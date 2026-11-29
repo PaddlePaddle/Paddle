@@ -1923,6 +1923,13 @@ def kl_div(
             True)
 
     """
+    check_type(reduction, 'reduction', str, 'kl_div')
+    if reduction not in ['none', 'mean', 'sum', 'batchmean']:
+        raise ValueError(
+            "The value of 'reduction' in kl_div should be 'none', 'mean', "
+            f"'sum' or 'batchmean', but received {reduction!r}."
+        )
+
     # ugly type promotion
     if (
         base.data_feeder.convert_dtype(input.dtype) == 'float32'
@@ -1955,7 +1962,6 @@ def kl_div(
         check_variable_and_dtype(
             label, 'label', ['float32', 'float64'], 'kl_div'
         )
-        base.data_feeder.check_type(reduction, 'reduction', str, 'kl_div')
 
         loss = helper.create_variable_for_type_inference(dtype=input.dtype)
         helper.append_op(
