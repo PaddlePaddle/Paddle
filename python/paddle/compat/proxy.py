@@ -91,6 +91,18 @@ class RawOverriddenAttribute(OverriddenAttribute):
         return self._value
 
 
+# Type-identity attributes that third-party libraries read from
+# ``sys.modules['torch']`` to recognize "torch" (e.g. cuda.tile's C extension
+# classifies kernel-launch arguments via ``sys.modules['torch'].Tensor`` and
+# caches the result permanently). When the proxy occupies
+# ``sys.modules['torch']``, these attributes must NOT leak the paddle
+# stand-ins to readers outside the proxy scope: ``torch.Tensor`` being
+# ``paddle.Tensor`` makes every ``paddle.Tensor`` look like a torch tensor
+# downstream, which breaks C-level type-identity checks
+# (``torch._C._to_dlpack`` etc.).
+_PROXY_IDENTITY_ATTRS = frozenset({"Tensor"})
+
+
 class ProxyModule(types.ModuleType):
     def __init__(
         self,
@@ -104,6 +116,22 @@ class ProxyModule(types.ModuleType):
         self._overrides = overrides
 
     def __getattr__(self, name: str) -> Any:
+        if name in _PROXY_IDENTITY_ATTRS and not (
+            TORCH_PROXY_FINDER._globally_enabled
+            or _is_called_by_torch_proxy_local_enabled_module()
+        ):
+            # The reader is not a proxy-scoped module (or not Python code at
+            # all, e.g. a C extension): serve the attribute from the real
+            # torch if it is available, and pretend it does not exist
+            # otherwise, so bystanders never mistake paddle types for torch
+            # types. Scoped readers keep getting the paddle stand-ins below.
+            real_module = TORCH_MODULES_CACHE.get(self._proxy_name)
+            if real_module is not None and hasattr(real_module, name):
+                return getattr(real_module, name)
+            raise AttributeError(
+                f"module '{self._proxy_name}' has no attribute '{name}' "
+                "outside of the torch proxy scope"
+            )
         if name in self._overrides:
             return self._overrides[name].get_value()
         return getattr(self._original_module, name)
@@ -407,6 +435,12 @@ class TorchProxyMetaFinder:
                     if k in ("__name__", "__package__", "__path__", "__spec__"):
                         continue
                     if k in overrides:
+                        continue
+                    if k in _PROXY_IDENTITY_ATTRS:
+                        # Served frame-aware via ProxyModule.__getattr__ so
+                        # that readers outside the proxy scope never see the
+                        # paddle stand-in; must not be snapshotted into
+                        # module.__dict__.
                         continue
                     if isinstance(v, types.ModuleType):
                         v = _create_proxy_module(
