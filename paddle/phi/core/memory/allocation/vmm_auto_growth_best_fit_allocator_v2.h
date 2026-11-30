@@ -184,6 +184,7 @@ class VMMAutoGrowthBestFitAllocatorV2 : public Allocator {
     // Transfers the entire batch or restores every input on failure.
     void AddAllOrRestore(std::vector<DecoratedAllocationPtr>* allocations);
     bool Overlaps(void* ptr, size_t size) const;
+    bool HasBaseIf(void* ptr, const OverlapPredicate& predicate) const;
     bool AllOverlapsSatisfy(void* ptr,
                             size_t size,
                             const OverlapPredicate& predicate) const;
@@ -218,6 +219,7 @@ class VMMAutoGrowthBestFitAllocatorV2 : public Allocator {
       std::vector<DecoratedAllocationPtr>* allocations);
   bool IsRemapDestinationAllocation(
       const DecoratedAllocationPtr& allocation) const;
+  bool IsDestinationBaseTaken(void* ptr) const;
   bool CanPrepareDestinationRange(void* ptr, size_t size) const;
   bool PrepareDestinationRange(void* ptr, size_t size);
   bool TryReleaseUnderlyingAllocation(
