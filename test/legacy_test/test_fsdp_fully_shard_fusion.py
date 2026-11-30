@@ -1181,6 +1181,7 @@ class TestOffloadedStateViews(unittest.TestCase):
         self.assertTrue(sw1.local_tensor.place.is_gpu_place())
         self.assertTrue(sw2.local_tensor.place.is_gpu_place())
 
+
 class _FakeGroup:
     def __init__(self, nranks):
         self.nranks = nranks
