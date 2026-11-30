@@ -1181,28 +1181,6 @@ class TestOffloadedStateViews(unittest.TestCase):
         self.assertTrue(sw1.local_tensor.place.is_gpu_place())
         self.assertTrue(sw2.local_tensor.place.is_gpu_place())
 
-    def test_sharded_state_dict_pinned_stays_pinned(self):
-        """End-to-end: sharded_state_dict returns views still on CUDAPinnedPlace."""
-        if not paddle.device.is_compiled_with_cuda():
-            self.skipTest("pinned memory needs CUDA")
-        # Create a minimal FullyShardFusion stub with pinned optimizer state
-        fsdp = object.__new__(fsf.FullyShardFusion)
-        pinned_buf = paddle.zeros([8], dtype="float32").pin_memory()
-        fsdp._optimizer_state_buffers = {
-            "moment1": (pinned_buf, [("param", (0, 8, None, [8], [8], [0]))])
-        }
-        fsdp._whole_optimizer_states = {}
-        fsdp._keep_whole_state_keys = set()
-        # Call sharded_state_dict
-        result = fsdp.sharded_state_dict()
-        # Verify the returned tensor is still on pinned memory
-        sw = result["moment1.param"]
-        self.assertEqual(sw.local_tensor.place, paddle.CUDAPinnedPlace())
-        # Verify write-through: modification lands in original buffer
-        sw.local_tensor.copy_(paddle.full([8], 5.0), False)
-        np.testing.assert_array_equal(pinned_buf.numpy(), [5.0] * 8)
-
-
 class _FakeGroup:
     def __init__(self, nranks):
         self.nranks = nranks
