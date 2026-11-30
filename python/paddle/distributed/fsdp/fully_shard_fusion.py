@@ -98,6 +98,7 @@ class BufferGroup:
     whole_owner_rank: int = None
     whole_shard_numel: int = None
     fsdp_group: object = None
+    outer_group: object = None  # HSDP replica group; None without HSDP
     params_buffer: 'TensorFusionBuffer' = None
     grads_buffer: 'TensorFusionBuffer' = None
     grads_use_sum: int = 0
@@ -540,7 +541,9 @@ class FSDPBufferManager:
             elif is_expert:
                 fsdp_group = self._ep_fsdp_group
             else:
-                fsdp_group = self._fsdp_group
+                fsdp_group = self.hcg.get_fsdp_inner_group()
+            if is_expert and self.hcg.get_fsdp_outer_group(is_expert=True):
+                fsdp_group = self.hcg.get_fsdp_inner_group(is_expert=True)
             key = (
                 param.dtype,
                 param.trainable,
@@ -673,6 +676,16 @@ class FSDPBufferManager:
                 shard_align_numel=shard_align,
                 comm_stream=self._comm_stream(group.fsdp_group),
             )
+            # HSDP: buffers on the HCG inner group replicate over the outer.
+            is_expert = group.is_expert_param
+            if group.fsdp_group is self.hcg.get_fsdp_inner_group(is_expert):
+                group.outer_group = self.hcg.get_fsdp_outer_group(is_expert)
+            if group.outer_group is not None:
+                paddle.distributed.broadcast(
+                    group.params_buffer.data_buffer,
+                    src=group.outer_group.ranks[0],
+                    group=group.outer_group,
+                )
             if fp8_numel:
                 init_fp8_buffer(group.params_buffer, params)
             if not params[0].stop_gradient:
@@ -747,6 +760,11 @@ class FSDPBufferManager:
             data_buffer = group.params_buffer.data_buffer
             for attr, value in group.clip_attrs:
                 setattr(data_buffer, attr, value)
+            # Count outer replicas once; keep-whole groups clip the params.
+            if group.outer_group is not None and group.outer_group.rank != 0:
+                replicas = group.params if group.keep_whole else []
+                for t in [data_buffer, *replicas]:
+                    t.is_firstly_shared = False
             # A replicated grad buffer is counted in the global norm by rank 0.
             if (
                 group.grads_buffer is not None
@@ -1482,6 +1500,7 @@ class FSDPCommManager:
         # Wait for all async reduce_scatter tasks, call before optimizer.step()
         self._wait_for_grad_comm(queue_limit=0)
         pending = []
+        outer_pending = []
         for group in self.buffer_manager.buffer_groups:
             grads_buffer = group.grads_buffer
             if grads_buffer is None:
@@ -1518,17 +1537,27 @@ class FSDPCommManager:
                 ):
                     grads_buffer.data_buffer.scale_(grads_buffer.grad_scale)
                     grads_buffer.grad_scaled = True
-                continue
-            if grads_buffer.tmp_data_buffer is None:
-                continue
-            grads_buffer.comm_task = grads_buffer.do_reduce_scatter()
-            pending.append(grads_buffer)
+            elif grads_buffer.tmp_data_buffer is not None:
+                grads_buffer.comm_task = grads_buffer.do_reduce_scatter()
+                pending.append(grads_buffer)
+            # HSDP: sum the inner-reduced grads over the outer group.
+            if group.outer_group is not None and (
+                grads_buffer.is_sharded
+                or grads_buffer.fsdp_degree == 1
+                or group.keep_whole
+            ):
+                outer_pending.append(group)
 
         for grads_buffer in pending:
             grads_buffer.comm_task.wait()
             grads_buffer.comm_task = None
             grads_buffer.accumulate_reduced_grad()
             self._release_reduced_grad_views(grads_buffer)
+
+        for group in outer_pending:
+            paddle.distributed.all_reduce(
+                group.grads_buffer.data_buffer, group=group.outer_group
+            )
 
         # Apply the deferred SUM-path scaling once on the reduced shard.
         for group in self.buffer_manager.buffer_groups:
