@@ -1130,10 +1130,10 @@ class TestClipParamsGrads(unittest.TestCase):
 class TestOffloadedStateViews(unittest.TestCase):
     """Optimizer states must be sliced in place regardless of placement."""
 
-    def _pinned(self):
+    def _pinned(self, numel=8):
         if not paddle.device.is_compiled_with_cuda():
             self.skipTest("pinned memory needs CUDA")
-        t = paddle.zeros([8], dtype="float32").pin_memory()
+        t = paddle.zeros([numel], dtype="float32").pin_memory()
         self.assertEqual(t.place, paddle.CUDAPinnedPlace())
         return t
 
@@ -1180,6 +1180,49 @@ class TestOffloadedStateViews(unittest.TestCase):
         )
         self.assertTrue(sw1.local_tensor.place.is_gpu_place())
         self.assertTrue(sw2.local_tensor.place.is_gpu_place())
+
+    def test_whole_state_scalar_state_returned_as_is(self):
+        """A 1-element state is passed through, not reshaped."""
+        tensor = self._pinned(numel=1)
+        sw = fsf.FullyShardFusion._whole_state_sharded_weight(
+            object.__new__(fsf.FullyShardFusion),
+            "scalar",
+            tensor,
+            (None, [4], [4], [0], None),
+        )
+        self.assertIs(sw.local_tensor, tensor)
+        self.assertEqual(sw.local_shape, (1,))
+        self.assertEqual(sw.global_shape, (1,))
+        self.assertEqual(sw.global_offset, (0,))
+
+    def test_whole_state_flattened_state_views_in_place(self):
+        """Flattened states are re-viewed on the pinned buffer."""
+        tensor = self._pinned()
+        flattened_range = slice(0, 8)
+        sw = fsf.FullyShardFusion._whole_state_sharded_weight(
+            object.__new__(fsf.FullyShardFusion),
+            "flat",
+            tensor,
+            (None, [3], [3], [0], flattened_range),
+        )
+        self.assertTrue(sw.is_flattened)
+        self.assertEqual(sw.flattened_range, flattened_range)
+        self.assertEqual(sw.local_tensor.place, paddle.CUDAPinnedPlace())
+        self.assertEqual(sw.local_tensor.shape, [8])
+
+    def test_whole_state_rejects_unmappable_state(self):
+        """Unmappable shape/range raises and restores the flag."""
+        flag = "FLAGS_pinned_memory_as_cpu_backend"
+        old = paddle.get_flags([flag])[flag]
+        tensor = self._pinned()
+        with self.assertRaises(ValueError):
+            fsf.FullyShardFusion._whole_state_sharded_weight(
+                object.__new__(fsf.FullyShardFusion),
+                "bad",
+                tensor,
+                (None, [3], [3], [0], None),
+            )
+        self.assertEqual(paddle.get_flags([flag])[flag], old)
 
 
 class _FakeGroup:
