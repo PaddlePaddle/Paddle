@@ -1127,6 +1127,61 @@ class TestClipParamsGrads(unittest.TestCase):
         np.testing.assert_array_equal(buf.numpy(), [0, 2, 4, 6, 4, 5, 6, 7])
 
 
+class TestOffloadedStateViews(unittest.TestCase):
+    """Optimizer states must be sliced in place regardless of placement."""
+
+    def _pinned(self):
+        if not paddle.device.is_compiled_with_cuda():
+            self.skipTest("pinned memory needs CUDA")
+        t = paddle.zeros([8], dtype="float32").pin_memory()
+        self.assertEqual(t.place, paddle.CUDAPinnedPlace())
+        return t
+
+    def test_create_sharded_weight_slices_in_place(self):
+        tensor = self._pinned()
+        sw = fsf.FullyShardFusion._create_sharded_weight(
+            object.__new__(fsf.FullyShardFusion),
+            "buf",
+            tensor,
+            (2, 6, None, [4], [8], [0]),
+        )
+        self.assertEqual(sw.local_tensor.place, paddle.CUDAPinnedPlace())
+        sw.local_tensor.copy_(paddle.full([4], 7.0), False)
+        np.testing.assert_array_equal(tensor.numpy(), [0, 0, 7, 7, 7, 7, 0, 0])
+
+    def test_whole_state_sharded_weight_views_in_place(self):
+        tensor = self._pinned()
+        sw = fsf.FullyShardFusion._whole_state_sharded_weight(
+            object.__new__(fsf.FullyShardFusion),
+            "buf",
+            tensor,
+            (None, [2, 4], [2, 4], [0, 0], None),
+        )
+        self.assertEqual(sw.local_tensor.place, paddle.CUDAPinnedPlace())
+        sw.local_tensor.copy_(paddle.full([2, 4], 3.0), False)
+        np.testing.assert_array_equal(tensor.numpy(), [3.0] * 8)
+
+    def test_gpu_tensor_stays_on_gpu(self):
+        """GPU tensors should not be affected by pinned-memory fixes."""
+        if not paddle.device.is_compiled_with_cuda():
+            self.skipTest("needs CUDA")
+        tensor = paddle.zeros([8], dtype="float32").cuda()
+        sw1 = fsf.FullyShardFusion._create_sharded_weight(
+            object.__new__(fsf.FullyShardFusion),
+            "a",
+            tensor,
+            (2, 6, None, [4], [8], [0]),
+        )
+        sw2 = fsf.FullyShardFusion._whole_state_sharded_weight(
+            object.__new__(fsf.FullyShardFusion),
+            "b",
+            tensor,
+            (None, [2, 4], [2, 4], [0, 0], None),
+        )
+        self.assertTrue(sw1.local_tensor.place.is_gpu_place())
+        self.assertTrue(sw2.local_tensor.place.is_gpu_place())
+
+
 class _FakeGroup:
     def __init__(self, nranks):
         self.nranks = nranks

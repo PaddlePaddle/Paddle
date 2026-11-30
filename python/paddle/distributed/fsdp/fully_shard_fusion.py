@@ -25,6 +25,9 @@ import paddle
 from paddle.autograd import PyLayer
 from paddle.base.framework import EagerParamBase
 from paddle.distributed import fleet
+from paddle.distributed.fleet.meta_optimizers.muon_sharding_optimizer import (
+    _pinned_memory_as_cpu_backend,
+)
 from paddle.distributed.fleet.utils.sequence_parallel_utils import (
     is_sequence_parallel_parameter,
 )
@@ -1738,9 +1741,12 @@ class FullyShardFusion:
             global_shape,
             global_offset,
         ) = slice_info
+        # Keep slice on the same place as source tensor.
         return ShardedWeight(
             key=key,
-            local_tensor=tensor._slice(begin, end),
+            local_tensor=paddle.Tensor(
+                tensor.get_tensor()._slice(begin, end), tensor.place
+            ),
             local_shape=local_shape,
             global_shape=global_shape,
             global_offset=global_offset,
@@ -2042,6 +2048,8 @@ class FullyShardFusion:
                 param.stop_gradient = stop_gradient
                 param.get_tensor()._set_dims(shape)
 
+    # Run view_shape on CPU backend when tensor is pinned.
+    @_pinned_memory_as_cpu_backend()
     def _whole_state_sharded_weight(self, key, tensor, desc):
         _, local_shape, global_shape, global_offset, flattened_range = desc
         numel = int(tensor.numel())
