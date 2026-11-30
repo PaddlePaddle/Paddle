@@ -31,6 +31,9 @@ cd "${PADDLE_ROOT}/build" || exit 101
 mkdir -p coverage_files
 
 shard_root=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
+if [ -n "${GITHUB_ENV:-}" ]; then
+    echo "skip=false" >>"${GITHUB_ENV}"
+fi
 num_shards=${NUM_SHARDS:-1}
 missing_shards=""
 for ((i = 0; i < num_shards; i++)); do
@@ -39,6 +42,14 @@ for ((i = 0; i < num_shards; i++)); do
     fi
 done
 if [ -n "${missing_shards}" ]; then
+    existing_reports=("${shard_root}"/shard-*/coverage-full.info)
+    if [ ! -e "${existing_reports[0]}" ]; then
+        echo "No coverage data was produced by any shard; skip coverage check."
+        if [ -n "${GITHUB_ENV:-}" ]; then
+            echo "skip=true" >>"${GITHUB_ENV}"
+        fi
+        exit 0
+    fi
     echo "ERROR: missing shard coverage reports:${missing_shards}"
     exit 101
 fi

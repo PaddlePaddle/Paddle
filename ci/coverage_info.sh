@@ -90,12 +90,12 @@ function init_gcov_tool() {
     fi
 }
 
-# NOTE: This gcda pre-cleaning step keeps/removes files by mapping PR
-# changed files to "*.gcda" paths. That is not always correct: for header-only
-# changes, or changes whose coverage is recorded in other translation units,
-# valid gcda may be removed before lcov capture. Keep the current behavior for
-# now because removing this step may increase "lcov/gcov --capture -d" cost.
-python ${PADDLE_ROOT}/ci/coverage_gcda_clean.py ${PR_ID} || exit 101
+# Keep all gcda files in shard mode. Each shard only runs a subset of tests;
+# cleaning by the PR changed files here can remove every gcda before lcov runs.
+# The merged report is filtered by the PR diff in coverage_collect.sh.
+if [ "${COVERAGE_SHARD_ONLY:-OFF}" != "ON" ]; then
+    python ${PADDLE_ROOT}/ci/coverage_gcda_clean.py ${PR_ID} || exit 101
+fi
 echo "::group::Run lcov"
 init_gcov_tool
 lcov --gcov-tool "${GCOV_TOOL}" --ignore-errors gcov --capture -d ./ -o coverage.info --rc lcov_branch_coverage=0
@@ -188,6 +188,11 @@ else
     echo "::endgroup::"
 fi
 
+if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ] && [ ! -s coverage-full.info ]; then
+    echo "ERROR: shard ${SHARD_INDEX} did not produce coverage-full.info"
+    exit 101
+fi
+
 function gen_python_full_report() {
     lcov --extract python-coverage.info \
         "${PADDLE_ROOT}/python/*" \
@@ -245,10 +250,18 @@ if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
     echo "::endgroup::"
 
     shard_dir=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}
-    mkdir -p ${shard_dir}
-    cp coverage-full.info ${shard_dir}/
+    mkdir -p ${shard_dir} || exit 101
+    cp coverage-full.info ${shard_dir}/ || exit 101
     if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
-        cp python-coverage-full.info ${shard_dir}/
+        if [ ! -s python-coverage-full.info ]; then
+            echo "ERROR: shard ${SHARD_INDEX} did not produce python-coverage-full.info"
+            exit 101
+        fi
+        cp python-coverage-full.info ${shard_dir}/ || exit 101
+    fi
+    if [ ! -s "${shard_dir}/coverage-full.info" ]; then
+        echo "ERROR: failed to upload C++ coverage for shard ${SHARD_INDEX}"
+        exit 101
     fi
     echo "Uploaded shard coverage to ${shard_dir}"
     exit 0

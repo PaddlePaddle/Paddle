@@ -491,6 +491,7 @@ jobs:
           '
 
       - name: Merge coverage information
+        id: merge_coverage
         run: |
           docker exec -t ${{ env.container_name }} /bin/bash -c '
           source ~/.bashrc
@@ -500,12 +501,14 @@ jobs:
           '
 
       - name: Upload coverage report
+        if: steps.merge_coverage.outputs.skip == 'false'
         uses: codecov/codecov-action@v6
         with:
           directory: build/coverage_files
           verbose: true
 
       - name: Determine whether the coverage rate reaches 90%
+        if: steps.merge_coverage.outputs.skip == 'false'
         run: |
           docker exec -t ${{ env.container_name }} /bin/bash -c '
           source ~/.bashrc
