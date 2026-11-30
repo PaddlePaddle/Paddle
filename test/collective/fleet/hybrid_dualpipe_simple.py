@@ -140,7 +140,11 @@ class SimpleNetPipeScheduleNodeDesc(SimpleNetPipeDesc):
         backward_loss_fn_node,
         backward_input_grads,
         scaler,
+        combine_bw_event_to_wait=None,
+        pp_stream=None,
     ):
+        if combine_bw_event_to_wait is not None:
+            combine_bw_event_to_wait.current_stream_wait()
         forward_outputs = forward_chunk.forward(forward_inputs)
         forward_outputs = (
             [forward_outputs]
