@@ -88,6 +88,33 @@ echo "::endgroup::"
 cp ${PADDLE_ROOT}/build/test/legacy_test/testsuite.py ${PADDLE_ROOT}/build/python
 cp -r ${PADDLE_ROOT}/build/test/white_list ${PADDLE_ROOT}/build/python
 
+NUM_SHARDS=${NUM_SHARDS:-1}
+SHARD_INDEX=${SHARD_INDEX:-0}
+if [ "${NUM_SHARDS}" -gt 1 ]; then
+    echo "::group::Generate shard ${SHARD_INDEX}/${NUM_SHARDS} ut_list"
+    ctest -N | awk -F ': ' '{print $2}' | sed '/^$/d' | sed '$d' > all_ut_list
+    python - "${SHARD_INDEX}" "${NUM_SHARDS}" <<'PYEOF' || exit 1
+import hashlib
+import sys
+
+shard_index = int(sys.argv[1])
+num_shards = int(sys.argv[2])
+with open('all_ut_list') as f:
+    tests = [line.strip() for line in f if line.strip()]
+shard_tests = [
+    test for test in tests
+    if int(hashlib.md5(test.encode('utf-8')).hexdigest(), 16) % num_shards
+    == shard_index
+]
+if not shard_tests:
+    sys.exit(f"shard {shard_index} has 0 tests out of {len(tests)}")
+with open('ut_list', 'w') as f:
+    f.write('\n'.join(shard_tests) + '\n')
+print(f"shard {shard_index}/{num_shards}: {len(shard_tests)}/{len(tests)} tests")
+PYEOF
+    echo "::endgroup::"
+fi
+
 ut_total_startTime_s=`date +%s`
 
 parallel_test_base_gpu_test
