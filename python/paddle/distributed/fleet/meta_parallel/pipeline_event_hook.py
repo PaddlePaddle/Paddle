@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Publishes pipeline scheduler events for performance profiling.
+"""Internal Fleet instrumentation for publishing pipeline scheduler events.
 
 The pipeline schedulers know things that nothing outside them can recover:
 scheduler-wide micro step identity, the virtual pipeline ``chunk_id``, which of
@@ -21,8 +21,7 @@ whether a particular p2p call was posted asynchronously, and where ``dW`` and
 early recompute actually ran. A profiler that guesses any of these silently
 misattributes time.
 
-So the schedulers publish those facts, and whoever wants them registers a
-listener::
+Profiling consumers can register a listener using an explicit import::
 
     from paddle.distributed.fleet.meta_parallel.pipeline_event_hook import (
         get_pipeline_event_hook,
@@ -66,11 +65,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-__all__ = [
-    "PipelineEventHook",
-    "get_pipeline_event_hook",
-    "NULL_SPAN",
-]
+# The scheduler instrumentation is not part of Paddle's public API.
+__all__ = []
 
 
 # ── event vocabulary ────────────────────────────────────────────────────
