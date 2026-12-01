@@ -5199,16 +5199,11 @@ def histogramdd(
     # ranges
     __check_ranges(D, ranges)
     if ranges is None:
-        ranges = paddle.zeros([D, 2], dtype=x.dtype)
         maxv = paddle.max(reshaped_input, axis=0).reshape([-1])
         minv = paddle.min(reshaped_input, axis=0).reshape([-1])
-
-        if paddle.in_dynamic_mode():
-            ranges[:, 0] = minv
-            ranges[:, 1] = maxv
-        else:
-            ranges = paddle.static.setitem(ranges, (slice(None), 0), minv)
-            ranges = paddle.static.setitem(ranges, (slice(None), 1), maxv)
+        # Expand constant dimensions by half a unit on either side.
+        padding = (minv == maxv).astype(x.dtype) * 0.5
+        ranges = paddle.stack([minv - padding, maxv + padding], axis=1)
     else:
         ranges = paddle.to_tensor(ranges, dtype=x.dtype).reshape([D, 2])
     # bins to edges
