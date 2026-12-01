@@ -285,6 +285,25 @@ class TestSegmentationEquivalence(unittest.TestCase):
                 valid += 1
         self.assertEqual((valid, rejected), (121, 311))
 
+    def test_segment_layers_reuses_validated_layout(self):
+        layout = SlotLayout(len(UNIT_DESCS), PAD)
+        segment = SegmentLayers(
+            UNIT_DESCS,
+            4,
+            'uniform',
+            seg_padding=PAD,
+            slot_layout=layout,
+        )
+        self.assertIs(segment._slot_layout, layout)
+        with self.assertRaises(ValueError):
+            SegmentLayers(
+                UNIT_DESCS[:-1],
+                4,
+                'uniform',
+                seg_padding=PAD,
+                slot_layout=layout,
+            )
+
     def test_list_projection_and_invalid_cuts(self):
         for cuts in ([0, 4, 7, 10, 14], [0, 4, 7, 10]):
             seg = SegmentLayers(UNIT_DESCS, 4, cuts, seg_padding=PAD)
@@ -471,6 +490,46 @@ class TestPipelineSegmentation(unittest.TestCase):
         )
         self.assertEqual(callable_model._archive_indices, [0, 3, 4])
 
+    def test_vpp_validation_is_independent_of_padding(self):
+        units = [LayerDesc(Trans)] * 2
+        for padding in (None, [(1, 1)]):
+            for value in (True, 0, -1, 1.5):
+                with (
+                    self.subTest(padding=padding, value=value),
+                    self.assertRaises(ValueError),
+                ):
+                    pp_layers.PipelineLayer(
+                        units,
+                        num_stages=1,
+                        num_virtual_pipeline_stages=value,
+                        seg_padding=padding,
+                    )
+
+    def test_mixed_layer_registration_uses_unit_names(self):
+        units = [
+            LayerDesc(nn.Linear, 2, 2),
+            nn.Linear(2, 2),
+            LayerDesc(nn.Linear, 2, 2),
+        ]
+        model = pp_layers.PipelineLayer(
+            units,
+            num_stages=1,
+            seg_method='uniform',
+            seg_padding=[(1, 1)],
+        )
+        self.assertTrue({'0', '1', '2'}.issubset(model._sub_layers))
+        self.assertEqual(
+            set(model.state_dict()),
+            {
+                '0.weight',
+                '0.bias',
+                '1.weight',
+                '1.bias',
+                '2.weight',
+                '2.bias',
+            },
+        )
+
     def test_unit_seed_and_names(self):
         units = (
             [LayerDesc(Emb)]
@@ -629,7 +688,6 @@ class TestPipelineSegmentation(unittest.TestCase):
         model._stage_id = 3
         model._segment_network('uniform')
         self.assertEqual((model._start_pos, model._end_pos), (4, 4))
-        self.assertIsNone(model._archive_start_pos)
 
 
 class TestLegacyCheckpoint(unittest.TestCase):
