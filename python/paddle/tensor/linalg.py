@@ -5066,7 +5066,9 @@ def histogramdd(
     Args:
         x (Tensor): The input tensor.
         bins (list[Tensor], list[int], or int): If list[Tensor], defines the sequences of bin edges. If list[int], defines the number of equal-width bins in each dimension. If int, defines the number of equal-width bins for all dimensions.
-        ranges (sequence[float]|None, optional): Defines the leftmost and rightmost bin edges in each dimension. If is None, set the minimum and maximum as leftmost and rightmost edges for each dimension.
+        ranges (sequence[float]|None, optional): Defines the leftmost and rightmost bin edges in each dimension.
+            If None, the range is inferred from the minimum and maximum in each dimension.
+            For a constant dimension with value `c`, the inferred range is `[c - 0.5, c + 0.5]`.
         density (bool, optional): If False (default), the result will contain the count (or total weight) in each bin. If True, each count (weight) is divided by the total count (total weight), then divided by the volume of its associated bin.
         weights (Tensor, optional): By default, each value in the input has weight 1. If a weight tensor is passed, each N-dimensional coordinate in input contributes its associated weight towards its bin's result. The weight tensor should have the same shape as the input tensor excluding its innermost dimension N.
         name (str|None, optional): For details, please refer to :ref:`api_guide_Name`. Generally, no setting is required. Default: None.
