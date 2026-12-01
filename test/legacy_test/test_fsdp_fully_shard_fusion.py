@@ -1081,7 +1081,7 @@ class TestReshardPolicy(unittest.TestCase):
 class TestClipParamsGrads(unittest.TestCase):
     """Covers ``FullyShardFusion.clip_params_grads`` and its stand-ins."""
 
-    def _clip_params_grads(self, rank):
+    def _clip_params_grads(self, rank, is_sharded=False, outer_group=None):
         w, frozen, other = (
             paddle.create_parameter([4], "float32") for _ in range(3)
         )
@@ -1090,7 +1090,7 @@ class TestClipParamsGrads(unittest.TestCase):
         buf = paddle.arange(8, dtype="float32")
         ns = types.SimpleNamespace
         grads_buffer = ns(
-            is_sharded=False,
+            is_sharded=is_sharded,
             data_buffer=buf,
             param_shard=lambda p: (0, 4, None) if p is w else None,
         )
@@ -1101,6 +1101,7 @@ class TestClipParamsGrads(unittest.TestCase):
             params=[w, frozen, other],
             whole_owner_rank=None,
             fsdp_group=ns(nranks=2),
+            outer_group=outer_group,
         )
         fsdp = object.__new__(fsf.FullyShardFusion)
         fsdp.buffer_manager = ns(buffer_groups=[group])
@@ -1125,6 +1126,21 @@ class TestClipParamsGrads(unittest.TestCase):
         self.assertFalse(stand_in.need_clip)
         grad.scale_(2.0)  # a view: the scale reaches the fused buffer
         np.testing.assert_array_equal(buf.numpy(), [0, 2, 4, 6, 4, 5, 6, 7])
+
+    def test_outer_replica_gets_stand_in(self):
+        outer = types.SimpleNamespace(rank=1)
+        w, _, stand_in, _ = self._clip_params_grads(
+            rank=0, is_sharded=True, outer_group=outer
+        )
+        self.assertIsNot(stand_in, w)
+        self.assertFalse(stand_in.is_firstly_shared)
+
+    def test_outer_rank0_counts_the_model_param(self):
+        outer = types.SimpleNamespace(rank=0)
+        w, _, param, _ = self._clip_params_grads(
+            rank=0, is_sharded=True, outer_group=outer
+        )
+        self.assertIs(param, w)
 
 
 class TestOffloadedStateViews(unittest.TestCase):
@@ -1242,6 +1258,12 @@ class _FakeHcg:
 
     def get_fsdp_group(self, is_expert=False):
         return self._group
+
+    def get_fsdp_inner_group(self, is_expert=False):
+        return self._group
+
+    def get_fsdp_outer_group(self, is_expert=False):
+        return None
 
     def get_data_parallel_world_size(self):
         return 1
@@ -1523,6 +1545,189 @@ class TestFinishGradsSyncTpSum(unittest.TestCase):
 
     def test_no_sum_without_sp_slices(self):
         self.assertEqual(self._run([]), [])
+
+
+def _outer_group(rank, first):
+    return types.SimpleNamespace(rank=rank, ranks=[first])
+
+
+class _HsdpHcg(_FakeHcg):
+    """Dense buffers replicated over an outer group (this rank: rank 1),
+    experts optionally over their own (this rank: rank 0)."""
+
+    def __init__(self, expert_outer, **kwargs):
+        super().__init__(**kwargs)
+        self.expert_group = _FakeGroup(self._group.nranks)
+        self.expert_group.id = 1
+        self.outer = _outer_group(rank=1, first=8)
+        self.expert_outer = (
+            _outer_group(rank=0, first=0) if expert_outer else None
+        )
+
+    def get_fsdp_group(self, is_expert=False):
+        return self.expert_group if is_expert else self._group
+
+    def get_fsdp_inner_group(self, is_expert=False):
+        return self.get_fsdp_group(is_expert)
+
+    def get_fsdp_outer_group(self, is_expert=False):
+        return self.expert_outer if is_expert else self.outer
+
+
+class TestHsdp(unittest.TestCase):
+    """HSDP replicas: outer broadcast of params, outer sum of grads, and
+    grad clip counting each replica once. Single process with faked comm."""
+
+    def _manager(self, hcg):
+        model = paddle.nn.Layer()
+        for name, shape in (
+            ("dense", [4, 4]),
+            ("whole", [2, 2, 4]),
+            ("expert", [4, 4]),
+        ):
+            param = model.create_parameter(shape)
+            param.expert = name == "expert"
+            param.keep_whole = name == "whole"
+            setattr(model, name, param)
+        with mock.patch.object(paddle.distributed, "broadcast") as broadcast:
+            manager = _build_manager(model, hcg)
+        return manager, broadcast.call_args_list
+
+    def _finish_grads_sync(
+        self, is_sharded, fsdp_degree, keep_whole, outer_rank
+    ):
+        waited = []
+        grads_buffer = types.SimpleNamespace(
+            is_sharded=is_sharded,
+            fsdp_degree=fsdp_degree,
+            tmp_data_buffer=object() if is_sharded else None,
+            comm_task=None,
+            do_reduce_scatter=lambda: _FakeTask(waited, 0),
+            accumulate_reduced_grad=lambda: None,
+            grad_scaled=False,
+            grad_scale=1.0,
+            grad_scale_pending=False,
+            data_buffer=paddle.zeros([4]),
+        )
+        group = types.SimpleNamespace(
+            grads_buffer=grads_buffer,
+            params_buffer=types.SimpleNamespace(
+                is_sharded=False,
+                status=fsf.BufferState.FREED,
+                fp8=None,
+                clear_tmp_buffer=lambda: None,
+            ),
+            fsdp_unit_id=None,
+            is_expert_param=False,
+            whole_shard_numel=None,
+            whole_owner_rank=None,
+            keep_whole=keep_whole,
+            outer_group=_outer_group(outer_rank, 8) if outer_rank else None,
+        )
+        bm = types.SimpleNamespace(
+            buffer_groups=[group],
+            sp_grad_slices=[],
+            tp_group=None,
+            model=paddle.nn.Layer(),
+        )
+        cm = fsf.FSDPCommManager(bm)
+        reduced = []
+
+        def all_reduce(tensor, group):
+            reduced.append((tensor, group))
+
+        with (
+            mock.patch.object(paddle.distributed, "all_reduce", all_reduce),
+            mock.patch.object(cm, "_release_reduced_grad_views"),
+        ):
+            cm.finish_grads_sync()
+        return waited, reduced, grads_buffer
+
+    @staticmethod
+    def _clipped_grad(shared):
+        param = paddle.create_parameter([4], "float32")
+        param.grad = paddle.full([4], 3.0)
+        param.is_firstly_shared = shared
+        clip = paddle.nn.ClipGradByGlobalNorm(1.0, auto_skip_clip=True)
+        ((_, grad),) = clip._dygraph_clip([(param, param.grad)])
+        return grad
+
+    def test_groups_take_their_inner_group_and_outer(self):
+        hcg = _HsdpHcg(True, sharding_nranks=16, cp_degree=1)
+        manager, calls = self._manager(hcg)
+        dense, whole, expert = manager.buffer_groups
+        self.assertIs(dense.fsdp_group, hcg.get_fsdp_group())
+        self.assertIs(dense.outer_group, hcg.outer)
+        self.assertIs(expert.fsdp_group, hcg.expert_group)
+        self.assertIs(expert.outer_group, hcg.expert_outer)
+        self.assertEqual(len(calls), 3)
+        for group, call in zip((dense, whole, expert), calls):
+            self.assertIs(call.args[0], group.params_buffer.data_buffer)
+            self.assertEqual(call.kwargs["src"], group.outer_group.ranks[0])
+            self.assertIs(call.kwargs["group"], group.outer_group)
+        # Replicas skip the global norm; keep-whole params clip themselves.
+        for buffer in (dense, whole):
+            self.assertFalse(buffer.params_buffer.data_buffer.is_firstly_shared)
+        self.assertFalse(whole.params[0].is_firstly_shared)
+        self.assertTrue(
+            getattr(expert.params_buffer.data_buffer, "is_firstly_shared", True)
+        )
+
+    def test_no_expert_outer_keeps_experts_sharded(self):
+        manager, _ = self._manager(
+            _HsdpHcg(False, sharding_nranks=16, cp_degree=1)
+        )
+        dense, _, expert = manager.buffer_groups
+        self.assertIs(dense.outer_group, manager.hcg.outer)
+        self.assertIsNone(expert.outer_group)
+
+    def test_no_outer_group_changes_nothing(self):
+        manager, calls = self._manager(_FakeHcg(16, 1))
+        self.assertEqual(calls, [])
+        for group in manager.buffer_groups:
+            self.assertIsNone(group.outer_group)
+            self.assertTrue(
+                getattr(
+                    group.params_buffer.data_buffer, "is_firstly_shared", True
+                )
+            )
+
+    def _assert_summed_over_outer(self, reduced, grads_buffer):
+        ((tensor, outer),) = reduced
+        self.assertIs(tensor, grads_buffer.data_buffer)
+        self.assertEqual(outer.rank, 1)
+
+    def test_sharded_grads_wait_then_sum_over_outer(self):
+        waited, reduced, grads_buffer = self._finish_grads_sync(
+            True, 16, False, 1
+        )
+        self.assertEqual(waited, [0])
+        self.assertIsNone(grads_buffer.comm_task)
+        self._assert_summed_over_outer(reduced, grads_buffer)
+
+    def test_replicated_grads_sum_over_outer(self):
+        _, reduced, grads_buffer = self._finish_grads_sync(False, 1, False, 1)
+        self._assert_summed_over_outer(reduced, grads_buffer)
+
+    def test_keep_whole_grads_sum_over_outer(self):
+        _, reduced, grads_buffer = self._finish_grads_sync(False, 2, True, 1)
+        self._assert_summed_over_outer(reduced, grads_buffer)
+
+    def test_partial_replicated_grads_stay_local(self):
+        _, reduced, _ = self._finish_grads_sync(False, 2, False, 1)
+        self.assertEqual(reduced, [])
+
+    def test_no_outer_group_no_outer_sum(self):
+        _, reduced, _ = self._finish_grads_sync(True, 16, False, None)
+        self.assertEqual(reduced, [])
+
+    def test_shared_param_counts_and_is_clipped(self):
+        grad = self._clipped_grad(True)
+        np.testing.assert_allclose(grad.numpy(), [0.5] * 4)
+
+    def test_unshared_param_adds_zero_and_is_kept(self):
+        grad = self._clipped_grad(False)
+        np.testing.assert_allclose(grad.numpy(), [3.0] * 4)
 
 
 if __name__ == "__main__":
