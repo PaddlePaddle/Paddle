@@ -13,8 +13,15 @@
 # limitations under the License.
 
 import unittest
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from paddle.distributed.fleet.meta_parallel import pipeline_parallel as pp_mod
+from paddle.distributed.fleet import DistributedStrategy
+from paddle.distributed.fleet.meta_parallel import (
+    pipeline_event_hook as pp_ev,
+    pipeline_parallel as pp_mod,
+)
 from paddle.distributed.fleet.meta_parallel.pipeline_parallel import (
     PipelineParallelMicroStepCallback,
     PipelineParallelMicroStepLocations,
@@ -278,6 +285,290 @@ class TestRaiseP2pIssuedAndWait(unittest.TestCase):
         handles = [_FakeReq(self.log, 'req0')]
         _raise_p2p_issued_and_wait(callbacks, handles, PLACEHOLDER, step_id=2)
         self.assertEqual(self.log, ['req0'])
+
+
+class TestPipelineEventHook(unittest.TestCase):
+    def setUp(self):
+        self.hook = pp_ev.PipelineEventHook()
+        self.events = []
+        self.handle = self.hook.register(
+            lambda event, payload: self.events.append((event, payload))
+        )
+
+    def test_forward_span_payload(self):
+        with self.hook.forward(micro=3, chunk=1):
+            self.assertEqual(
+                self.events, [(pp_ev.FORWARD_BEGIN, {'micro': 3, 'chunk': 1})]
+            )
+        self.assertEqual(
+            self.events,
+            [
+                (pp_ev.FORWARD_BEGIN, {'micro': 3, 'chunk': 1}),
+                (pp_ev.FORWARD_END, {'micro': 3, 'chunk': 1}),
+            ],
+        )
+
+    def test_nested_spans_close_on_error(self):
+        with (
+            self.assertRaisesRegex(RuntimeError, 'test failure'),
+            self.hook.step(),
+            self.hook.phase('cooldown', micro=7),
+        ):
+            raise RuntimeError('test failure')
+        payload = {'phase': 'cooldown', 'micro': 7}
+        self.assertEqual(
+            self.events,
+            [
+                (pp_ev.STEP_BEGIN, {}),
+                (pp_ev.PHASE_BEGIN, payload),
+                (pp_ev.PHASE_END, payload),
+                (pp_ev.STEP_END, {}),
+            ],
+        )
+
+    def test_unregistered_hook_uses_shared_null_span(self):
+        self.hook.unregister(self.handle)
+        self.assertIs(self.hook.step(), pp_ev.NULL_SPAN)
+        self.assertIs(self.hook.forward(micro=3), pp_ev.NULL_SPAN)
+        self.assertIs(pp_ev.PipelineEventHook().step(), pp_ev.NULL_SPAN)
+        with self.hook.step():
+            pass
+        self.assertEqual(self.events, [])
+
+
+class TestPipelineP2pWait(unittest.TestCase):
+    def setUp(self):
+        self.log = []
+        hook = pp_ev.PipelineEventHook()
+        hook.register(lambda event, payload: self.log.append((event, payload)))
+        self.wait_p2p = partial(
+            pp_mod.PipelineParallelWithInterleave._wait_p2p,
+            SimpleNamespace(_pp_hook=hook),
+        )
+        self.handles = [_FakeReq(self.log, f'req{i}') for i in range(4)]
+        self.reqs = p2p_mod.P2PReqs()
+        self.reqs.add_recvs(self.handles[:1])
+        self.reqs.add_sends(iter(self.handles[1:3]))
+        self.reqs.add_recvs([])
+        self.reqs.add_recvs(self.handles[3:])
+
+    def test_request_roles_follow_posting_order(self):
+        self.assertEqual(self.reqs, self.handles)
+        self.assertEqual(self.reqs.roles, ['recv', 'send', 'send', 'recv'])
+
+    def test_wait_preserves_order_and_uses_micro_by_role(self):
+        self.wait_p2p(pp_ev.DIRECTION_FORWARD, self.reqs, 10, 9)
+        expected = []
+        for i, (role, micro) in enumerate(
+            [('recv', 10), ('send', 9), ('send', 9), ('recv', 10)]
+        ):
+            payload = {
+                'direction': 'forward',
+                'micro': micro,
+                'chunk': None,
+                'role': role,
+            }
+            expected.extend(
+                [
+                    (pp_ev.P2P_WAIT_BEGIN, payload),
+                    f'req{i}',
+                    (pp_ev.P2P_WAIT_END, payload),
+                ]
+            )
+        self.assertEqual(self.log, expected)
+
+    def test_wait_only_traces_known_micro_ids(self):
+        self.wait_p2p(pp_ev.DIRECTION_BACKWARD, self.reqs, recv_micro=0)
+        payload = {
+            'direction': 'backward',
+            'micro': 0,
+            'chunk': None,
+            'role': 'recv',
+        }
+        self.assertEqual(
+            self.log,
+            [
+                (pp_ev.P2P_WAIT_BEGIN, payload),
+                'req0',
+                (pp_ev.P2P_WAIT_END, payload),
+                'req1',
+                'req2',
+                (pp_ev.P2P_WAIT_BEGIN, payload),
+                'req3',
+                (pp_ev.P2P_WAIT_END, payload),
+            ],
+        )
+
+    def test_model_can_wait_without_micro_ids(self):
+        handle = pp_mod.P2PAsyncHandle(
+            forward_handle_wait_fn=partial(
+                self.wait_p2p, pp_ev.DIRECTION_FORWARD, self.reqs
+            ),
+            forward_async_comm_fn=Mock(),
+            backward_handle_wait_fn=partial(
+                self.wait_p2p, pp_ev.DIRECTION_BACKWARD, self.reqs
+            ),
+            backward_async_comm_fn=Mock(),
+        )
+        handle.forward_handle_wait()
+        handle.backward_handle_wait()
+        self.assertEqual(self.log, ['req0', 'req1', 'req2', 'req3'] * 2)
+
+    def test_no_argument_wait_callbacks_are_supported(self):
+        handle = pp_mod.P2PAsyncHandle(
+            forward_handle_wait_fn=lambda: self.log.append('forward'),
+            forward_async_comm_fn=Mock(),
+            backward_handle_wait_fn=lambda: self.log.append('backward'),
+            backward_async_comm_fn=Mock(),
+        )
+        handle.forward_handle_wait()
+        handle.backward_handle_wait()
+        self.assertEqual(self.log, ['forward', 'backward'])
+
+    def test_wait_forwards_scheduler_micro_ids(self):
+        forward_wait, backward_wait = Mock(), Mock()
+        handle = pp_mod.P2PAsyncHandle(
+            forward_handle_wait_fn=forward_wait,
+            forward_async_comm_fn=Mock(),
+            backward_handle_wait_fn=backward_wait,
+            backward_async_comm_fn=Mock(),
+        )
+        handle.forward_handle_wait(3, 2)
+        handle.backward_handle_wait(5, 4)
+        forward_wait.assert_called_once_with(recv_micro=3, send_micro=2)
+        backward_wait.assert_called_once_with(recv_micro=5, send_micro=4)
+
+
+class TestPipelineScheduleEvents(unittest.TestCase):
+    def test_interleave_cooldown_is_training_only(self):
+        for scheduler in (
+            pp_mod.PipelineParallelWithInterleave,
+            pp_mod.PipelineParallelWithInterleaveFthenB,
+        ):
+            for forward_only in (True, False):
+                with self.subTest(
+                    scheduler=scheduler, forward_only=forward_only
+                ):
+                    hook = pp_ev.PipelineEventHook()
+                    events = []
+                    hook.register(
+                        lambda event, payload: events.append((event, payload))
+                    )
+                    # Run the real phase control flow on an interior stage;
+                    # replace model compute and transport with no-op calls.
+                    stage = Mock(
+                        _pp_hook=hook,
+                        processed_steps=0,
+                        _using_cache=True,
+                        accumulate_steps=8,
+                        num_stages=4,
+                        stage_id=1,
+                        num_model_chunks=2,
+                        _layers=SimpleNamespace(
+                            allreduce_shared_weight_gradients=Mock()
+                        ),
+                        _block_atten_res_opt=False,
+                        _overlap_p2p_comm=False,
+                        _best_unbalanced_scheduler=False,
+                        _enable_timer=False,
+                        _dynamic_shape=False,
+                        _clear_every_step_cache=False,
+                        _use_batch_p2p_comm=True,
+                        input_tensors=[[], []],
+                        output_tensors=[[], []],
+                        output_tensor_grads=[[], []],
+                    )
+                    stage.is_pipeline_first_stage.return_value = False
+                    stage.is_pipeline_last_stage.return_value = False
+                    stage._get_virtual_pp_rank.return_value = 0
+                    stage._forward_step_helper.return_value = (None, None)
+                    stage._forward_backward_helper.return_value = (
+                        None,
+                        None,
+                        None,
+                    )
+                    stage._rc_early_key.return_value = None
+                    stage._p2p_helper.send_forward_backward_recv_forward_backward.return_value = (
+                        None,
+                        None,
+                    )
+                    scheduler.forward_backward_pipeline(
+                        stage, None, scaler=None, forward_only=forward_only
+                    )
+                    self.assertEqual(events[0], (pp_ev.STEP_BEGIN, {}))
+                    self.assertEqual(events[-1], (pp_ev.STEP_END, {}))
+                    cooldown = [
+                        item
+                        for item in events
+                        if item[1].get('phase') == 'cooldown'
+                    ]
+                    if forward_only:
+                        self.assertEqual(cooldown, [])
+                        stage._backward_step_helper.assert_not_called()
+                    else:
+                        micro = (
+                            0
+                            if scheduler
+                            is pp_mod.PipelineParallelWithInterleaveFthenB
+                            else 8
+                        )
+                        payload = {'phase': 'cooldown', 'micro': micro}
+                        self.assertEqual(
+                            cooldown,
+                            [
+                                (pp_ev.PHASE_BEGIN, payload),
+                                (pp_ev.PHASE_END, payload),
+                            ],
+                        )
+                        stage._backward_step_helper.assert_called()
+
+    def test_pipeline_step_closes_on_schedule_error(self):
+        hook = pp_ev.PipelineEventHook()
+        events = []
+        hook.register(lambda event, payload: events.append(event))
+        stage = Mock(
+            _pp_hook=hook,
+            processed_steps=0,
+            num_stages=2,
+            stage_id=0,
+            accumulate_steps=4,
+        )
+        stage._wrap_data.side_effect = RuntimeError('schedule failed')
+        with self.assertRaisesRegex(RuntimeError, 'schedule failed'):
+            pp_mod.PipelineParallel.forward_backward_pipeline(stage, None)
+        self.assertEqual(events, [pp_ev.STEP_BEGIN, pp_ev.STEP_END])
+        self.assertEqual(stage.processed_steps, 0)
+
+    def test_legacy_profiling_config_warns(self):
+        strategy = DistributedStrategy()
+        strategy.hybrid_configs = {'pp_configs': {'profiling': True}}
+        with (
+            patch.object(pp_mod, 'PipelineLayer', Mock),
+            patch.object(pp_mod.p2p, 'initialize_p2p_groups'),
+            patch.object(
+                pp_mod.pp_ev, 'get_pipeline_event_hook', pp_ev.PipelineEventHook
+            ),
+        ):
+            hcg = Mock()
+            for dimension in (
+                'data',
+                'model',
+                'sep',
+                'sharding',
+                'moe_sharding',
+            ):
+                getattr(
+                    hcg, f'get_{dimension}_parallel_world_size'
+                ).return_value = 1
+            hcg.get_pipe_parallel_world_size.return_value = 2
+            hcg.get_stage_id.return_value = 0
+            hcg.get_global_rank.return_value = 0
+            with self.assertWarnsRegex(
+                FutureWarning, 'pp_configs.profiling.*get_pipeline_event_hook'
+            ):
+                pp_mod.PipelineParallel(
+                    Mock(full_name=lambda: 'test'), hcg, strategy
+                )
 
 
 if __name__ == "__main__":

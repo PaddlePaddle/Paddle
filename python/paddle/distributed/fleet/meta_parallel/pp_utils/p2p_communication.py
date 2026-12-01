@@ -583,43 +583,28 @@ def _p2p_ops_tuple_or_tensor(tensors, p2p_func, pp_rank, pp_group):
 
 
 class P2PReqs(list):
-    """isend / irecv 的 handle 列表，额外记住每个 handle 是发还是收。
+    """P2P handles and their send/recv roles, both in posting order.
 
-    对调用方来说它就是个 list —— ``for req in reqs: req.wait()`` 完全不用改，顺序也没动。
-
-    为什么要记：一次 ``send_x_recv_x`` 返回的是**一个**列表，里面既有发给下游的 isend
-    也有从上游来的 irecv，两者属于相差 1 的两个 microbatch。一条 span 盖住两半时只能标
-    其中一个 micro，于是"梯度早就到了却还在等"这种现象在 trace 上无法解释 —— 真正卡住的
-    是另一半。分开之后 recv 那段是"数据什么时候到"，send 那段是"对端什么时候来接"。
-
-    为什么必须在产生端记、不能事后按下标切：下面 ``_p2p_ops`` 里 handle 的入队顺序按
-    stage 奇偶不同，而且一个 tensor tuple 会展开成多个 handle，下标和方向之间没有稳定
-    关系。
+    Build with add_sends/add_recvs so tuple expansion and stage parity do not
+    break the association between a handle and its role.
     """
 
     __slots__ = ("roles",)
 
-    def __init__(self, iterable=()):
-        super().__init__(iterable)
+    def __init__(self):
+        super().__init__()
         self.roles = []
 
     def _add(self, role, reqs):
+        start = len(self)
         self.extend(reqs)
-        self.roles.extend([role] * len(reqs))
+        self.roles.extend([role] * (len(self) - start))
 
     def add_sends(self, reqs):
-        self._add("send", reqs)
+        self._add(pp_ev.ROLE_SEND, reqs)
 
     def add_recvs(self, reqs):
-        self._add("recv", reqs)
-
-    @property
-    def sends(self):
-        return [r for r, role in zip(self, self.roles) if role == "send"]
-
-    @property
-    def recvs(self):
-        return [r for r, role in zip(self, self.roles) if role == "recv"]
+        self._add(pp_ev.ROLE_RECV, reqs)
 
 
 def _p2p_ops(
@@ -794,21 +779,8 @@ def _p2p_helper(
     return tensor_recv_prev, tensor_recv_next, reqs
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 埋点：p2p 的 issue span 开在下面这些方法里，而不是 scheduler 的 33 个调用点上
-#
-# 每个方法对应唯一一个 op 名（recv_forward -> RF、send_forward_recv_forward -> SFRF …
-# 七个方法七个 op，一一对应），而"这次调用是不是异步"就是方法自己的 ``overlap_p2p_comm``
-# 参数。放在调用点意味着这两个值要靠人手和实参保持一致 —— 那正是错归属的来源：改写之前
-# ``VPPFhenBInBalancedMemory`` 里有两处 ``overlap_p2p_comm=True`` 却标着 ``is_async=False``，
-# 于是 3 us 的异步 post 被记进了 ``comm`` lane（"同步传输，真占 calc stream"）。挪进来之后
-# 它们是同一个值，这类不一致不可能再出现。
-#
-# ``micro_step_id`` 是唯一还需要调用点给的东西：microbatch 编号只有 scheduler 知道。
-# **不传就不开 span**，这不是静默降级：dualpipev 有自己的调度、拿不出这个身份，给它发一条
-# 没法归属的事件比不发更坏。
-# ══════════════════════════════════════════════════════════════════════
 def _p2p_span(op, micro_step_id, is_async=False):
+    # Only the scheduler can supply the microbatch identity.
     if micro_step_id is None:
         return pp_ev.NULL_SPAN
     return pp_ev.get_pipeline_event_hook().p2p_issue(

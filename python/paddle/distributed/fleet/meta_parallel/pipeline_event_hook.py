@@ -46,9 +46,14 @@ A region cannot be left open: ``__exit__`` publishes the end event even when the
 body raises. That removes a whole class of trace defect -- a begin with no end,
 which is what a truncated span looks like offline.
 
-With no listener registered, ``span()`` returns a module-level do-nothing
-context, so nothing is allocated and the cost is one truth test on a list. That
-is why these are safe to leave in the per-microbatch path.
+With no listener registered, ``span()`` returns a shared no-op context
+without allocating a span object.
+
+``PipelineParallelMicroStepCallback`` and
+``register_global_pipeline_parallel_hook`` provide control callbacks that can
+act on tensors during a microbatch. This module is observation-only: listeners
+receive scheduling metadata, including step, phase, and communication events.
+The control callback API remains supported.
 
 The event vocabulary below is the contract. Adding a field to a payload is
 backwards compatible; renaming an event is not.
@@ -64,8 +69,6 @@ if TYPE_CHECKING:
 __all__ = [
     "PipelineEventHook",
     "get_pipeline_event_hook",
-    "pipeline_event_span",
-    "pipeline_event_mark",
     "NULL_SPAN",
 ]
 
@@ -109,18 +112,14 @@ P2P_ISSUE_END = "p2p_issue_end"
 
 # The calc stream parked on req.wait(). payload: direction, micro, [chunk], [role]
 #
-# ``role`` splits the same stall by what was being waited on: one
-# ``send_x_recv_x`` returns the isend to the downstream stage *and* the irecv
-# from the upstream one in one list, and the two halves belong to microbatches
-# one apart, so a single span can only label one of them.
-# "OL" means the wait happened inside the model's overlapped_forward_backward
-# rather than in the scheduler, so it has no matching issue.
+# A mixed send/recv operation can return handles from different microbatches.
+# Wait in posting order and report each handle's role and micro ID separately.
+# Do not emit a wait event when its micro ID is unknown.
 P2P_WAIT_BEGIN = "p2p_wait_begin"
 P2P_WAIT_END = "p2p_wait_end"
 
-# Finer-grained spans added from model code. payload: name, [which], [layer]
-SUB_SPAN_BEGIN = "sub_span_begin"
-SUB_SPAN_END = "sub_span_end"
+ROLE_SEND = "send"
+ROLE_RECV = "recv"
 
 DIRECTION_FORWARD = "forward"
 DIRECTION_BACKWARD = "backward"
@@ -136,19 +135,6 @@ SPAN_WEIGHT_GRAD = "weight_grad"
 SPAN_RECOMPUTE = "recompute"
 SPAN_P2P_ISSUE = "p2p_issue"
 SPAN_P2P_WAIT = "p2p_wait"
-SPAN_SUB = "sub_span"
-
-SPAN_KINDS = (
-    SPAN_STEP,
-    SPAN_PHASE,
-    SPAN_FORWARD,
-    SPAN_BACKWARD,
-    SPAN_WEIGHT_GRAD,
-    SPAN_RECOMPUTE,
-    SPAN_P2P_ISSUE,
-    SPAN_P2P_WAIT,
-    SPAN_SUB,
-)
 
 
 class _NullSpan:
@@ -244,12 +230,7 @@ class PipelineEventHook:
 
     # ── publishing ─────────────────────────────────────────────────────
     def emit(self, event: str, **payload) -> None:
-        """Publish one event. Costs one truth test when nobody is listening.
-
-        Use this for the step boundaries, whose begin and end sit in different
-        places. Everything that brackets a region should use the span helpers
-        below instead, so it cannot be left half-open.
-        """
+        """Publish a single event. Use a span helper for paired events."""
         if not self._listeners:
             return
         for listener in list(self._listeners.values()):
@@ -270,12 +251,7 @@ class PipelineEventHook:
     # in a payload key is a TypeError here rather than a silently dropped field
     # a hundred thousand events later.
     def step(self):
-        """One optimizer step: step_begin on entry, step_end on exit.
-
-        For a scheduler whose whole step sits in one block (NoPipelineParallel).
-        The pipeline schedulers emit STEP_BEGIN / STEP_END at the two ends of
-        forward_backward_pipeline instead.
-        """
+        """Publish step_begin on scheduler entry and step_end on exit."""
         return self.span(SPAN_STEP)
 
     def phase(self, name: str, micro: int | None = None):
@@ -327,17 +303,7 @@ class PipelineEventHook:
         chunk: int | None = None,
         role: str | None = None,
     ):
-        """The calc stream parked on req.wait().
-
-        ``role`` splits the same stall by what was being waited on: one
-        ``send_x_recv_x`` returns the isend to the downstream stage *and* the
-        irecv from the upstream one in one list, and the two halves belong to
-        microbatches one apart, so a single span can only label one of them --
-        which is how "the gradient arrived long ago but it is still waiting"
-        becomes unexplainable on a trace. "OL" means the wait happened inside
-        the model's overlapped_forward_backward rather than in the scheduler, so
-        it has no matching issue.
-        """
+        """Wait for a posted P2P request with a known micro ID."""
         return self.span(
             SPAN_P2P_WAIT,
             direction=direction,
@@ -353,44 +319,3 @@ _HOOK = PipelineEventHook()
 def get_pipeline_event_hook() -> PipelineEventHook:
     """The process-wide hook. One pipeline per process, so one hook."""
     return _HOOK
-
-
-def pipeline_event_span(event, which=None, layer=None):
-    """Add a sub-span from model code::
-
-        with pipeline_event_span("attn.L12"):
-            ...
-
-    No-op (and no allocation) when nobody is listening.
-
-    The scheduler's identity for the enclosing forward/backward is not passed:
-    the listener latches it from the enclosing ``forward_*`` / ``backward_*``
-    event, so a sub-span is attributed to the right ``(micro, chunk)`` without
-    model code knowing anything about microbatches.
-
-    ``layer`` tags the span with a layer number, needed when one chunk holds
-    more than one transformer layer and the same span name fires twice per
-    window.
-
-    Same-named spans must be strictly sequential, never nested or interleaved.
-    Put a discriminator in the name (e.g. ``f"attn.L{layer_number}"``) if that
-    cannot be guaranteed.
-    """
-    return _HOOK.span(SPAN_SUB, name=event, which=which, layer=layer)
-
-
-def pipeline_event_mark(event, phase, which=None, layer=None) -> None:
-    """Sub-span as two separate calls. Prefer :func:`pipeline_event_span`.
-
-    Only for the places where begin and end genuinely cannot sit in one block.
-    A region opened here and never closed looks exactly like a truncated trace
-    offline, so the listener will report it rather than guess.
-    """
-    if not _HOOK.enabled:
-        return
-    _HOOK.emit(
-        SUB_SPAN_BEGIN if phase == "begin" else SUB_SPAN_END,
-        name=event,
-        which=which,
-        layer=layer,
-    )
