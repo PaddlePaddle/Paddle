@@ -75,7 +75,18 @@ OP_VJP_ATTRIBUTE_ARRAY_TEMPLATE = """
 OP_VJP_CALL_VJP_TEMPLATE = """
     std::vector<std::vector<Tensor>> tensor_res =
         primitive::{op_phi_name}_vjp(
-        {inputs_list}stop_gradients);"""
+        {inputs_list}stop_gradients{native_bn_arg});"""
+
+
+def _format_vjp_call(*, op_phi_name, inputs_list):
+    native_bn_arg = ""
+    if op_phi_name == "batch_norm":
+        native_bn_arg = ', op->name() == "pd_op.batch_norm_"'
+    return OP_VJP_CALL_VJP_TEMPLATE.format(
+        op_phi_name=op_phi_name,
+        inputs_list=inputs_list,
+        native_bn_arg=native_bn_arg,
+    )
 
 OP_VJP_STOPGRADIENT_TEMPLATE = """
     std::vector<std::vector<pir::Value>> res(tensor_res.size());
@@ -255,7 +266,7 @@ def gen_op_vjp_str(
     else:
         op_phi_name_suffix = ''
     op_phi_name_format = op_info.op_yaml_item['name'] + op_phi_name_suffix
-    call_vjp_code = OP_VJP_CALL_VJP_TEMPLATE.format(
+    call_vjp_code = _format_vjp_call(
         op_phi_name=op_phi_name_format,
         inputs_list=build_args_str,
     )

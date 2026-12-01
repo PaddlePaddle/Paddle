@@ -25,6 +25,15 @@
 #include "paddle/phi/kernels/full_kernel.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
 
+#if defined(PADDLE_WITH_CUDA) && !defined(PADDLE_WITH_HIP)
+#include <cub/cub.cuh>
+
+#include "paddle/common/flags.h"
+#include "paddle/phi/kernels/funcs/radix_sort.h"
+
+COMMON_DECLARE_bool(cudnn_deterministic);
+#endif
+
 namespace phi {
 
 static constexpr int kNumCUDAThreads = 512;
@@ -166,6 +175,259 @@ __global__ void GPURoiAlignBackward(const IndexType nthreads,
   }
 }
 
+
+#if defined(PADDLE_WITH_CUDA) && !defined(PADDLE_WITH_HIP)
+
+template <typename T>
+struct RoiAlignSampling {
+  T xmin, ymin, bin_h, bin_w;
+  int grid_h, grid_w;
+};
+
+template <typename T>
+__device__ RoiAlignSampling<T> GetRoiAlignSampling(
+    const T* offset_input_rois,
+    float spatial_scale,
+    int pooled_height,
+    int pooled_width,
+    int sampling_ratio,
+    bool continuous_coordinate) {
+  T roi_offset = continuous_coordinate ? T(0.5) : 0;
+    T roi_xmin = offset_input_rois[0] * spatial_scale - roi_offset;
+    T roi_ymin = offset_input_rois[1] * spatial_scale - roi_offset;
+    T roi_xmax = offset_input_rois[2] * spatial_scale - roi_offset;
+    T roi_ymax = offset_input_rois[3] * spatial_scale - roi_offset;
+
+    T roi_width = roi_xmax - roi_xmin;
+    T roi_height = roi_ymax - roi_ymin;
+    if (!continuous_coordinate) {
+      roi_width = max(roi_width, static_cast<T>(1.));
+      roi_height = max(roi_height, static_cast<T>(1.));
+    }
+    T bin_size_h = static_cast<T>(roi_height) / static_cast<T>(pooled_height);
+    T bin_size_w = static_cast<T>(roi_width) / static_cast<T>(pooled_width);
+    int roi_bin_grid_h = (sampling_ratio > 0)
+                             ? sampling_ratio
+                             : ceil(roi_height / pooled_height);
+    int roi_bin_grid_w =
+        (sampling_ratio > 0) ? sampling_ratio : ceil(roi_width / pooled_width);
+  return {roi_xmin, roi_ymin, bin_size_h, bin_size_w,
+          roi_bin_grid_h, roi_bin_grid_w};
+}
+
+template <typename T>
+__global__ void CountRoiAlignContributions(
+    const T* boxes, int64_t rois, float scale, int ph, int pw,
+    int sampling_ratio, bool aligned, int64_t* counts) {
+  CUDA_KERNEL_LOOP_TYPE(r, rois, int64_t) {
+    auto s = GetRoiAlignSampling(
+        boxes + r * kROISize, scale, ph, pw, sampling_ratio, aligned);
+    counts[r] = s.grid_h > 0 && s.grid_w > 0
+                    ? int64_t{4} * ph * pw * s.grid_h * s.grid_w
+                    : 0;
+  }
+}
+
+template <typename T>
+__global__ void EmitRoiAlignContributions(
+    const T* boxes, const int* batch_ids, const int64_t* ends,
+    int64_t rois, int64_t height, int64_t width, float scale,
+    int pooled_height, int pooled_width, int sampling_ratio, bool aligned,
+    int64_t invalid_key, int64_t* keys, int64_t* positions,
+    int64_t* source_bins, T* weights) {
+  const int64_t bins = static_cast<int64_t>(pooled_height) * pooled_width;
+  CUDA_KERNEL_LOOP_TYPE(i, rois * bins, int64_t) {
+    const int64_t r = i / bins;
+    const int64_t start = r == 0 ? 0 : ends[r - 1];
+    if (ends[r] == start) {
+      continue;
+    }
+
+    auto s = GetRoiAlignSampling(boxes + r * kROISize, scale,
+                                pooled_height, pooled_width,
+                                sampling_ratio, aligned);
+    const int64_t ph = (i % bins) / pooled_width;
+    const int64_t pw = i % pooled_width;
+    const T roi_ymin = s.ymin, roi_xmin = s.xmin;
+    const T bin_size_h = s.bin_h, bin_size_w = s.bin_w;
+    const int roi_bin_grid_h = s.grid_h, roi_bin_grid_w = s.grid_w;
+    int64_t slot = start +
+        (i % bins) * int64_t{4} * roi_bin_grid_h * roi_bin_grid_w;
+    const int64_t batch_offset =
+        static_cast<int64_t>(batch_ids[r]) * height * width;
+
+    for (int iy = 0; iy < roi_bin_grid_h; ++iy) {
+      for (int ix = 0; ix < roi_bin_grid_w; ++ix) {
+      const T y = roi_ymin + ph * bin_size_h +
+                  static_cast<T>(iy + .5f) * bin_size_h /
+                      static_cast<T>(roi_bin_grid_h);
+        const T x = roi_xmin + pw * bin_size_w +
+                    static_cast<T>(ix + .5f) * bin_size_w /
+                        static_cast<T>(roi_bin_grid_w);
+        T w1 = 0, w2 = 0, w3 = 0, w4 = 0;
+        int64_t x_low = -1, x_high = -1, y_low = -1, y_high = -1;
+        BilinearInterpolateGradient(height,
+                                    width,
+                                    y,
+                                    x,
+                                    &w1,
+                                    &w2,
+                                    &w3,
+                                    &w4,
+                                    &x_low,
+                                    &x_high,
+                                    &y_low,
+                                    &y_high);
+        const bool valid =
+            x_low >= 0 && x_high >= 0 && y_low >= 0 && y_high >= 0;
+        const int64_t pixels[] = {
+            y_low * width + x_low, y_low * width + x_high,
+            y_high * width + x_low, y_high * width + x_high};
+        const T corner_weights[] = {w1, w2, w3, w4};
+        for (int corner = 0; corner < 4; ++corner, ++slot) {
+          keys[slot] = valid ? batch_offset + pixels[corner] : invalid_key;
+          positions[slot] = slot;
+          source_bins[slot] = i;
+          weights[slot] = corner_weights[corner];
+        }
+      }
+    }
+  }
+}
+
+__global__ void WriteRoiAlignPixelRanges(
+    const int64_t* sorted_keys, int64_t items, int64_t pixels,
+    int64_t* starts, int64_t* ends) {
+  CUDA_KERNEL_LOOP_TYPE(i, items, int64_t) {
+    const int64_t key = sorted_keys[i];
+    if (key >= pixels) {
+      continue;
+    }
+    if (i == 0 || sorted_keys[i - 1] != key) {
+      starts[key] = i;
+    }
+    if (i + 1 == items || sorted_keys[i + 1] != key) {
+      ends[key] = i + 1;
+    }
+  }
+}
+
+template <typename T>
+__global__ void SumRoiAlignPixelGradients(
+    const T* out_grad, const int64_t* sorted_positions,
+    const int64_t* starts, const int64_t* ends, const int64_t* source_bins,
+    const int64_t* counts, const T* weights, int64_t input_size,
+    int64_t channels, int64_t hw, int64_t bins, T* dx) {
+  CUDA_KERNEL_LOOP_TYPE(i, input_size, int64_t) {
+    const int64_t nc = i / hw;
+    const int64_t pixel = (nc / channels) * hw + i % hw;
+    const int64_t end = ends[pixel];
+    if (end == 0) {
+      continue;
+    }
+    T sum = static_cast<T>(0);
+    for (int64_t j = starts[pixel]; j < end; ++j) {
+      const int64_t slot = sorted_positions[j];
+      const int64_t source = source_bins[slot];
+      const int64_t roi = source / bins;
+      const int64_t channel = nc % channels;
+      const int64_t bin = source % bins;
+      const T count = static_cast<T>(counts[roi] / (4 * bins));
+      sum += out_grad[(roi * channels + channel) * bins + bin] *
+             weights[slot] / count;
+    }
+    dx[i] = sum;
+  }
+}
+
+template <typename T, typename Context>
+void LaunchDeterministicRoiAlignBackward(
+    const Context& dev_ctx, const DenseTensor& boxes,
+    const DenseTensor& out_grad, const int* batch_ids, int64_t channels,
+    int64_t height, int64_t width, int ph, int pw, float scale,
+    int sampling_ratio, bool aligned, DenseTensor* dx) {
+  const auto stream = dev_ctx.stream();
+  cudaStreamCaptureStatus capture_status;
+  PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamIsCapturing(stream, &capture_status));
+  PADDLE_ENFORCE_EQ(
+      capture_status,
+      cudaStreamCaptureStatusNone,
+      common::errors::Unimplemented(
+          "Deterministic RoiAlign backward does not support CUDA Graph capture."));
+
+  const int64_t rois = boxes.dims()[0];
+  PADDLE_ENFORCE_LE(
+      rois, std::numeric_limits<int>::max(),
+      common::errors::InvalidArgument("Too many RoIs for the CUDA prefix sum."));
+  auto alloc_i64 = [&](DenseTensor* tensor, int64_t size) {
+    tensor->Resize({size});
+    return dev_ctx.template Alloc<int64_t>(tensor);
+  };
+
+  DenseTensor counts_t, offsets_t, scan_t;
+  auto* counts = alloc_i64(&counts_t, rois);
+  auto* offsets = alloc_i64(&offsets_t, rois);
+  CountRoiAlignContributions<T>
+      <<<NumBlocks(rois), kNumCUDAThreads, 0, stream>>>(
+          boxes.data<T>(), rois, scale, ph, pw, sampling_ratio, aligned, counts);
+
+  size_t scan_bytes = 0;
+  const int scan_size = static_cast<int>(rois);
+  PADDLE_ENFORCE_GPU_SUCCESS(cub::DeviceScan::InclusiveSum(
+      nullptr, scan_bytes, counts, offsets, scan_size, stream));
+  scan_t.Resize({static_cast<int64_t>(scan_bytes)});
+  auto* scan_buffer = dev_ctx.template Alloc<uint8_t>(&scan_t);
+  PADDLE_ENFORCE_GPU_SUCCESS(cub::DeviceScan::InclusiveSum(
+      scan_buffer, scan_bytes, counts, offsets, scan_size, stream));
+
+  int64_t items = 0;
+  memory_utils::Copy(CPUPlace(), &items, dev_ctx.GetPlace(),
+                     offsets + rois - 1, sizeof(items), stream);
+  dev_ctx.Wait();
+  if (items == 0) {
+    return;
+  }
+  PADDLE_ENFORCE_GT(
+      items, 0, common::errors::InvalidArgument("Invalid RoIAlign contribution count."));
+  PADDLE_ENFORCE_LE(
+      items, std::numeric_limits<int>::max(),
+      common::errors::InvalidArgument("Too many RoIAlign contributions for CUDA sort."));
+
+  DenseTensor keys_t, sorted_keys_t, positions_t, sorted_positions_t;
+  DenseTensor source_bins_t, weights_t, starts_t, ends_t;
+  auto* keys = alloc_i64(&keys_t, items);
+  auto* sorted_keys = alloc_i64(&sorted_keys_t, items);
+  auto* positions = alloc_i64(&positions_t, items);
+  auto* sorted_positions = alloc_i64(&sorted_positions_t, items);
+  auto* source_bins = alloc_i64(&source_bins_t, items);
+  weights_t.Resize({items});
+  auto* weights = dev_ctx.template Alloc<T>(&weights_t);
+
+  const int64_t bins = static_cast<int64_t>(ph) * pw;
+  const int64_t hw = height * width;
+  const int64_t pixels = dx->numel() / channels;
+  EmitRoiAlignContributions<T>
+      <<<NumBlocks(rois * bins), kNumCUDAThreads, 0, stream>>>(
+          boxes.data<T>(), batch_ids, offsets, rois, height, width, scale,
+          ph, pw, sampling_ratio, aligned, pixels, keys, positions,
+          source_bins, weights);
+
+  funcs::RadixSortPairs<int64_t, int64_t>(
+      dev_ctx, keys, sorted_keys, positions, sorted_positions, items);
+
+  auto* starts = alloc_i64(&starts_t, pixels);
+  auto* ends = alloc_i64(&ends_t, pixels);
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaMemsetAsync(ends, 0, pixels * sizeof(int64_t), stream));
+  WriteRoiAlignPixelRanges<<<NumBlocks(items), kNumCUDAThreads, 0, stream>>>(
+      sorted_keys, items, pixels, starts, ends);
+  SumRoiAlignPixelGradients<T>
+      <<<NumBlocks(dx->numel()), kNumCUDAThreads, 0, stream>>>(
+          out_grad.data<T>(), sorted_positions, starts, ends, source_bins,
+          counts, weights, dx->numel(), channels, hw, bins, dx->data<T>());
+}
+#endif
+
 template <typename T, typename Context>
 void RoiAlignGradKernel(const Context& dev_ctx,
                         const DenseTensor& x,
@@ -268,6 +530,15 @@ void RoiAlignGradKernel(const Context& dev_ctx,
   set_zero(dev_ctx, dx, static_cast<T>(0));
 
   int64_t output_grad_size = out_grad.numel();
+
+#if defined(PADDLE_WITH_CUDA) && !defined(PADDLE_WITH_HIP)
+  if (FLAGS_cudnn_deterministic && output_grad_size > 0) {
+    LaunchDeterministicRoiAlignBackward<T>(
+        dev_ctx, boxes, out_grad, roi_id_data, channels, height, width,
+        pooled_height, pooled_width, spatial_scale, sampling_ratio, aligned, dx);
+    return;
+  }
+#endif
   uint32_t blocks = NumBlocks(output_grad_size);
   uint32_t threads = kNumCUDAThreads;
 
