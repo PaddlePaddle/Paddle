@@ -27,6 +27,15 @@ from paddle.compat.proxy import create_fake_class, create_fake_function
 sys.path.append(str(pathlib.Path(__file__).parent / "fake_modules"))
 
 
+def _reset_scoped_torch_proxy():
+    finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+    while finder in sys.meta_path:
+        sys.meta_path.remove(finder)
+    with finder._lock:
+        finder._scope.clear()
+        finder._proxy_table.clear()
+
+
 def use_torch_inside_inner_function():
     import torch
 
@@ -113,6 +122,9 @@ class TestTorchProxyBlockedModule(unittest.TestCase):
 
 
 class TestTorchProxyLocalEnabledModule(unittest.TestCase):
+    def tearDown(self):
+        _reset_scoped_torch_proxy()
+
     def test_local_enabled_module(self):
         with self.assertRaises(ModuleNotFoundError):
             import torch_proxy_local_enabled_module
@@ -124,9 +136,11 @@ class TestTorchProxyLocalEnabledModule(unittest.TestCase):
         import torch_proxy_local_enabled_module
 
         torch_proxy_local_enabled_module.use_torch_compat_api()
+        _reset_scoped_torch_proxy()
         paddle.compat.proxy.TORCH_PROXY_FINDER._globally_enabled = False
         paddle.compat.proxy.TORCH_PROXY_FINDER._local_enabled_scope = set()
-        paddle.disable_compat()
+        if paddle.compat.proxy.TORCH_PROXY_FINDER in sys.meta_path:
+            paddle.disable_compat()
 
     def test_local_enabled_package_submodule(self):
         with paddle.use_compat_guard(scope="torch_proxy_local_enabled_package"):
@@ -136,20 +150,13 @@ class TestTorchProxyLocalEnabledModule(unittest.TestCase):
 
 
 class TestTorchProxySpecLookupReentrancy(unittest.TestCase):
-    """A name in the enabled scope must be resolved by a single lookup.
-
-    ``_find_spec_for_specific_module`` looks up the real spec with
-    ``importlib.util.find_spec`` while the proxy is disabled, which is what is
-    meant to keep the finder out of its own lookup. That only holds while the
-    finder is registered once: ``enable_compat`` appends it to ``sys.meta_path``
-    unconditionally, so nested guards leave duplicates behind, while
-    ``disable_compat`` drops a single occurrence. With a duplicate left in place
-    the lookup re-enters the finder for the very same name and starts over, and
-    a name that has no spec at all never converges, so the lookups fan out --
-    each one sweeping all of ``sys.modules`` to toggle the proxy.
-    """
+    """A name in the enabled scope must be resolved by a single lookup."""
 
     PACKAGE = "torch_proxy_local_enabled_package"
+
+    def tearDown(self):
+        _reset_scoped_torch_proxy()
+        self._forget_package()
 
     def _forget_package(self):
         for name in list(sys.modules):
@@ -157,29 +164,48 @@ class TestTorchProxySpecLookupReentrancy(unittest.TestCase):
                 del sys.modules[name]
 
     def _count_lookups(self, name, importer):
-        finder = paddle.compat.proxy.TORCH_PROXY_FINDER
-        finder_cls = type(finder)
-        original = finder_cls._find_spec_for_specific_module
+        if paddle.compat.proxy._use_legacy_scoped_proxy():
+            finder = paddle.compat.proxy.TORCH_PROXY_FINDER
+            finder_cls = type(finder)
+            original = finder_cls._find_spec_for_specific_module
+            lookups = []
+
+            def counting(self_, fullname, *args, **kwargs):
+                lookups.append(fullname)
+                return original(self_, fullname, *args, **kwargs)
+
+            finder_cls._find_spec_for_specific_module = counting
+            try:
+                with paddle.use_compat_guard(scope=self.PACKAGE):
+                    sys.meta_path.insert(0, finder)
+                    registrations = sys.meta_path.count(finder)
+                    try:
+                        importer()
+                    finally:
+                        sys.meta_path.remove(finder)
+            finally:
+                finder_cls._find_spec_for_specific_module = original
+            return lookups.count(name), registrations
+
+        finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+        original = finder.find_spec
         lookups = []
 
-        def counting(self_, fullname, *args, **kwargs):
+        def counting(fullname, path, target=None):
             lookups.append(fullname)
-            return original(self_, fullname, *args, **kwargs)
+            return original(fullname, path, target)
 
-        finder_cls._find_spec_for_specific_module = counting
+        finder.find_spec = counting
         try:
             with paddle.use_compat_guard(scope=self.PACKAGE):
-                # The duplicate registration nested guards leave behind. Without
-                # it, disabling the proxy really does take the finder out of the
-                # lookup and nothing can fan out.
-                sys.meta_path.insert(0, finder)
+                # Repeated enable_compat(scope=...) is idempotent: only one
+                # scoped finder lives in sys.meta_path, and it only delegates
+                # to finders registered after itself so it never re-enters.
+                paddle.enable_compat(scope=self.PACKAGE)
                 registrations = sys.meta_path.count(finder)
-                try:
-                    importer()
-                finally:
-                    sys.meta_path.remove(finder)
+                importer()
         finally:
-            finder_cls._find_spec_for_specific_module = original
+            finder.find_spec = original
         return lookups.count(name), registrations
 
     def test_missing_submodule_is_looked_up_once_per_registration(self):
@@ -190,11 +216,9 @@ class TestTorchProxySpecLookupReentrancy(unittest.TestCase):
                 importlib.import_module(missing)
 
         lookups, registrations = self._count_lookups(missing, importer)
-        # Every registered copy of the finder is asked once and none of them
-        # restarts the resolution. Without the reentrancy guard the lookups
-        # compound instead: 2 registrations were measured to cost 4 lookups,
-        # 3 cost 15 and 4 cost 64.
         self.assertEqual(lookups, registrations)
+        if not paddle.compat.proxy._use_legacy_scoped_proxy():
+            self.assertEqual(registrations, 1)
 
     def test_existing_submodule_is_looked_up_once_and_still_proxied(self):
         name = f"{self.PACKAGE}.submodule"
@@ -206,8 +230,6 @@ class TestTorchProxySpecLookupReentrancy(unittest.TestCase):
 
         try:
             lookups, _ = self._count_lookups(name, importer)
-            # The first registration resolves it, so the duplicate is never
-            # reached and the module is still loaded through the proxy loader.
             self.assertEqual(lookups, 1)
             module = imported["module"]
             self.assertTrue(
@@ -305,6 +327,84 @@ class TestDeviceAsTypeHints(unittest.TestCase):
             torch.device.is_compiled_with_xpu(),
             paddle.device.is_compiled_with_xpu(),
         )
+
+
+class TestLexicalScopedTorchProxy(unittest.TestCase):
+    """Invariants for the lexically bound scoped proxy."""
+
+    def tearDown(self):
+        _reset_scoped_torch_proxy()
+
+    def test_repeated_enable_is_idempotent(self):
+        if paddle.compat.proxy._use_legacy_scoped_proxy():
+            self.skipTest("Legacy scoped proxy stacks finders")
+        finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+        paddle.enable_compat(scope={"pkg_a"})
+        paddle.enable_compat(scope={"pkg_b"})
+        paddle.enable_compat(scope={"pkg_a"})
+        self.assertEqual(sys.meta_path.count(finder), 1)
+        self.assertNotIn(paddle.compat.proxy.TORCH_PROXY_FINDER, sys.meta_path)
+        self.assertEqual(finder.scope, {"pkg_a", "pkg_b"})
+
+    def test_from_torch_import_missing_submodule_raises_import_error(self):
+        if paddle.compat.proxy._use_legacy_scoped_proxy():
+            self.skipTest("Lexical scoped import invariant")
+        finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+        paddle.compat.proxy._register_compat_override()
+        finder.extend_scope({"fake_scoped_mod"})
+        finder._refresh_scoped_builtins()
+        g = {
+            "__name__": "fake_scoped_mod",
+            "__builtins__": finder._scoped_builtins,
+            paddle.compat.proxy.MAGIC_ENABLED_MODULE_ATTR: True,
+        }
+        with self.assertRaises(ImportError):
+            exec("from torch import backends", g)
+
+    def test_override_generation_sync(self):
+        if paddle.compat.proxy._use_legacy_scoped_proxy():
+            self.skipTest("Lexical scoped proxy generation invariant")
+        P = paddle.compat.proxy
+        finder = P.SCOPED_TORCH_PROXY_FINDER
+        P._register_compat_override()
+        finder.extend_scope({"gen_pkg"})
+        finder._refresh_scoped_builtins()
+        g_a = {
+            "__name__": "gen_pkg.a",
+            "__builtins__": finder._scoped_builtins,
+            P.MAGIC_ENABLED_MODULE_ATTR: True,
+        }
+        exec("import torch", g_a)
+        sentinel = object()
+        key = "torch._test_lexical_override_sentinel"
+        try:
+            P._extend_torch_proxy_overrides(
+                {key: P.RawOverriddenAttribute(sentinel)}
+            )
+            g_b = {
+                "__name__": "gen_pkg.b",
+                "__builtins__": finder._scoped_builtins,
+                P.MAGIC_ENABLED_MODULE_ATTR: True,
+            }
+            exec("import torch", g_b)
+            self.assertIs(
+                g_b["torch"]._test_lexical_override_sentinel, sentinel
+            )
+            self.assertIsNot(g_a["torch"], g_b["torch"])
+        finally:
+            P.GLOBAL_OVERRIDES.pop(key, None)
+            finder.drop_proxy_table()
+
+    def test_disable_compat_keeps_scope_persistent(self):
+        if paddle.compat.proxy._use_legacy_scoped_proxy():
+            self.skipTest("Lexical scope persistence invariant")
+        finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+        paddle.enable_compat(scope={"persistent_pkg"})
+        paddle.enable_compat()
+        paddle.disable_compat()
+        self.assertNotIn(paddle.compat.proxy.TORCH_PROXY_FINDER, sys.meta_path)
+        self.assertIn(finder, sys.meta_path)
+        self.assertIn("persistent_pkg", finder.scope)
 
 
 if __name__ == "__main__":

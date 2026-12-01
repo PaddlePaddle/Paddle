@@ -23,6 +23,15 @@ sys.path.append(str(pathlib.Path(__file__).parent / "fake_modules"))
 sys.path.append(str(pathlib.Path(__file__).parent / "fake_torch_modules"))
 
 
+def _reset_scoped_torch_proxy():
+    finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+    while finder in sys.meta_path:
+        sys.meta_path.remove(finder)
+    with finder._lock:
+        finder._scope.clear()
+        finder._proxy_table.clear()
+
+
 class TestTorchProxyMixRealTorch(unittest.TestCase):
     def check_is_not_proxy(self):
         import torch
@@ -109,6 +118,52 @@ class TestTorchProxyMixRealTorch(unittest.TestCase):
 
             self.check_is_not_proxy()
         self.check_is_not_proxy()
+
+    def test_lexical_scope_preserves_real_torch_and_type_hints(self):
+        if paddle.compat.proxy._use_legacy_scoped_proxy():
+            self.skipTest(
+                "Legacy scoped proxy evicts real torch from sys.modules"
+            )
+        import typing
+
+        import torch as real_torch
+
+        before = {
+            k: id(v)
+            for k, v in sys.modules.items()
+            if k == "torch" or k.startswith("torch.")
+        }
+        try:
+            with paddle.use_compat_guard(
+                enable=True, scope={"torch_proxy_local_enabled_package"}
+            ):
+                from torch_proxy_local_enabled_package import submodule
+
+                self.assertIs(submodule.use_torch_compat_api(), paddle.randn)
+                # Real torch stays intact in sys.modules (symptom B fixed).
+                self.assertIs(sys.modules["torch"], real_torch)
+                hints = typing.get_type_hints(real_torch.nn.Module.__init__)
+                self.assertIsInstance(hints, dict)
+            after = {
+                k: id(v)
+                for k, v in sys.modules.items()
+                if k == "torch" or k.startswith("torch.")
+            }
+            self.assertEqual(before, after)
+            # Known gap documented by design: importlib.import_module("torch")
+            # and sys.modules["torch"] still return the real torch.
+            import importlib
+
+            self.assertIs(importlib.import_module("torch"), real_torch)
+            self.assertIs(sys.modules["torch"], real_torch)
+        finally:
+            _reset_scoped_torch_proxy()
+            for name in list(sys.modules):
+                if (
+                    name == "torch_proxy_local_enabled_package"
+                    or name.startswith("torch_proxy_local_enabled_package.")
+                ):
+                    del sys.modules[name]
 
 
 if __name__ == "__main__":
