@@ -499,6 +499,33 @@ class TestPipelineP2pWait(unittest.TestCase):
 
 
 class TestPipelineScheduleEvents(unittest.TestCase):
+    def test_no_pipeline_step_starts_after_data_preprocessing(self):
+        hook = pp_ev.PipelineEventHook()
+        events = []
+        hook.register(lambda event, payload: events.append(event))
+        stage = Mock(_pp_hook=hook, accumulate_steps=1)
+        stage._forward_backward_microbatches = partial(
+            pp_mod.NoPipelineParallel._forward_backward_microbatches, stage
+        )
+
+        def preprocess():
+            events.append('preprocess')
+            return iter(())
+
+        data = pp_mod.PipelineDatasetPreprocessor(preprocess)
+        with self.assertRaises(StopIteration):
+            pp_mod.NoPipelineParallel.forward_backward_pipeline(stage, data)
+        self.assertEqual(
+            events,
+            [
+                'preprocess',
+                pp_ev.STEP_BEGIN,
+                pp_ev.PHASE_BEGIN,
+                pp_ev.PHASE_END,
+                pp_ev.STEP_END,
+            ],
+        )
+
     def test_interleave_cooldown_is_training_only(self):
         for scheduler in (
             pp_mod.PipelineParallelWithInterleave,

@@ -603,70 +603,74 @@ class NoPipelineParallel(MetaParallelBase):
                 self.micro_batch_size,
             )
 
-        loss_list = []
-        with self._pp_hook.step():
-            with self._pp_hook.phase("steady", micro=0):
-                for micro_step in range(self.accumulate_steps):
-                    # data prepare
-                    data_iter = next(micro_dataset)
-                    input_tensor = data_iter[0]
-                    label = data_iter[1]
-                    self._check_micro_batch_data_valid(input_tensor)
-                    self._check_micro_batch_data_valid(label)
+        return self._forward_backward_microbatches(
+            micro_dataset, return_micro_batch_loss
+        )
 
-                    with self._pp_hook.forward(micro=micro_step):
-                        # forward
-                        output_tensor = self._layers.forward(input_tensor)
+    @_with_pipeline_step
+    def _forward_backward_microbatches(
+        self, micro_dataset, return_micro_batch_loss
+    ):
+        with self._pp_hook.phase("steady", micro=0):
+            for micro_step in range(self.accumulate_steps):
+                # data prepare
+                data_iter = next(micro_dataset)
+                input_tensor = data_iter[0]
+                label = data_iter[1]
+                self._check_micro_batch_data_valid(input_tensor)
+                self._check_micro_batch_data_valid(label)
 
-                        # loss is loss_fn[loss_fn_idx]'s result
-                        loss = None
-                        # cal loss
-                        for idx, loss_fn in enumerate(self._layers._loss_fn):
-                            loss_tensor = loss_fn(output_tensor, label)
-                            assert isinstance(loss_tensor, paddle.Tensor), (
-                                "Currently, loss_fn should obtain Paddle.Tensor dtype"
-                            )
+                with self._pp_hook.forward(micro=micro_step):
+                    # forward
+                    output_tensor = self._layers.forward(input_tensor)
 
-                            if self.total_loss is None:
-                                self.total_loss = []
-                            # when self.total_loss length is less than idx, append a new tensor
-                            if len(self.total_loss) <= idx:
-                                self.total_loss.append([])
+                    # loss is loss_fn[loss_fn_idx]'s result
+                    loss = None
+                    # cal loss
+                    for idx, loss_fn in enumerate(self._layers._loss_fn):
+                        loss_tensor = loss_fn(output_tensor, label)
+                        assert isinstance(loss_tensor, paddle.Tensor), (
+                            "Currently, loss_fn should obtain Paddle.Tensor dtype"
+                        )
 
-                            self.total_loss[idx].append(loss_tensor.detach())
+                        if self.total_loss is None:
+                            self.total_loss = []
+                        # when self.total_loss length is less than idx, append a new tensor
+                        if len(self.total_loss) <= idx:
+                            self.total_loss.append([])
 
-                            if idx == self.loss_fn_idx:
-                                loss = loss_tensor
+                        self.total_loss[idx].append(loss_tensor.detach())
 
-                    # backward
-                    with (
-                        self._pp_hook.backward(micro=micro_step),
-                        paddle.amp.auto_cast(enable=False),
-                    ):
-                        if self.scaler:
-                            paddle.autograd.backward(self.scaler.scale(loss))
-                        else:
-                            paddle.autograd.backward(loss)
+                        if idx == self.loss_fn_idx:
+                            loss = loss_tensor
 
-                    assert self.total_loss is not None, (
-                        "train_batch() in last stage should obtain valid loss"
-                    )
-
-            losses = []
-            with paddle.amp.auto_cast(enable=False):
-                for idx in range(len(self._layers._loss_fn)):
-                    self.total_loss[idx] = paddle.to_tensor(
-                        self.total_loss[idx]
-                    )
-                    if not return_micro_batch_loss:
-                        # TODO(shenliang03): it will use mean/sum to calculate loss
-                        tmp = paddle.zeros_like(self.total_loss[idx][0])
-                        for loss in self.total_loss[idx]:
-                            tmp += loss.detach()
-                        losses.append(tmp / self.accumulate_steps)
+                # backward
+                with (
+                    self._pp_hook.backward(micro=micro_step),
+                    paddle.amp.auto_cast(enable=False),
+                ):
+                    if self.scaler:
+                        paddle.autograd.backward(self.scaler.scale(loss))
                     else:
-                        losses.append(self.total_loss[idx].detach())
-            return losses[0] if len(losses) == 1 else losses
+                        paddle.autograd.backward(loss)
+
+                assert self.total_loss is not None, (
+                    "train_batch() in last stage should obtain valid loss"
+                )
+
+        losses = []
+        with paddle.amp.auto_cast(enable=False):
+            for idx in range(len(self._layers._loss_fn)):
+                self.total_loss[idx] = paddle.to_tensor(self.total_loss[idx])
+                if not return_micro_batch_loss:
+                    # TODO(shenliang03): it will use mean/sum to calculate loss
+                    tmp = paddle.zeros_like(self.total_loss[idx][0])
+                    for loss in self.total_loss[idx]:
+                        tmp += loss.detach()
+                    losses.append(tmp / self.accumulate_steps)
+                else:
+                    losses.append(self.total_loss[idx].detach())
+        return losses[0] if len(losses) == 1 else losses
 
     def train_batch(
         self,
