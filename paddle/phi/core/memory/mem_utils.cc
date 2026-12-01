@@ -47,10 +47,36 @@
 #else
 #include <unistd.h>
 #endif
+#include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_multi_pool_allocator_v2.h"
 #endif
 namespace paddle {
 namespace memory {
+
+namespace allocation {
+
+bool NeedSplit(size_t block_size, size_t alignment, size_t alloc_size) {
+  return block_size > (alloc_size * 2) || (block_size - alloc_size) > alignment;
+}
+
+#if defined(PADDLE_WITH_CUDA)
+BlockPart MakeBlockPart(void* ptr, size_t size, int device) {
+  auto chunk = std::make_shared<VmmChunkMeta>();
+  chunk->base = reinterpret_cast<VmmDevicePtr>(ptr);
+  chunk->size = size;
+  auto handle = CUDAVirtualMemAllocator::GetHandleFromBasePtr(ptr);
+  PADDLE_ENFORCE_NE(
+      handle,
+      0,
+      common::errors::InvalidArgument(
+          "Allocation returned by underlying allocator is not VMM allocation"));
+  chunk->handle = handle;
+  chunk->device = device;
+  return BlockPart{chunk, 0, size};
+}
+#endif
+
+}  // namespace allocation
 
 namespace {
 

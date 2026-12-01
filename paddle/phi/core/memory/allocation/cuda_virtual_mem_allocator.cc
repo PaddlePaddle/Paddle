@@ -88,8 +88,11 @@ void CUDAVirtualMemAllocator::InitOnce() {
             << "actual_total: " << static_cast<double>(actual_total) / (1 << 20)
             << " MB";
 
-    virtual_mem_size_ = AlignedSize(
-        actual_total * kVirtualAddressSpaceSizeMultiplier, granularity_);
+    virtual_mem_size_ =
+        reservation_size_override_ > 0
+            ? AlignedSize(reservation_size_override_, granularity_)
+            : AlignedSize(actual_total * kVirtualAddressSpaceSizeMultiplier,
+                          granularity_);
 
     // Reserve the required contiguous virtual address space for the allocations
     // Reserving a larger VA range does not allocate physical memory up front.
@@ -105,6 +108,11 @@ void CUDAVirtualMemAllocator::InitOnce() {
 bool CUDAVirtualMemAllocator::IsAllocThreadSafe() const { return false; }
 
 void CUDAVirtualMemAllocator::FreeImpl(phi::Allocation* allocation) {
+  std::lock_guard<std::mutex> guard(mu_);
+  FreeImplUnlocked(allocation);
+}
+
+void CUDAVirtualMemAllocator::FreeImplUnlocked(phi::Allocation* allocation) {
   PADDLE_ENFORCE_EQ(
       allocation->place(),
       place_,
@@ -146,6 +154,7 @@ void CUDAVirtualMemAllocator::FreeImpl(phi::Allocation* allocation) {
 
 phi::Allocation* CUDAVirtualMemAllocator::AllocateImpl(size_t size) {
   InitOnce();
+  std::lock_guard<std::mutex> lock(mu_);
   size = AlignedSize(size, granularity_);
 
   CUdeviceptr ptr = virtual_mem_base_ + virtual_mem_alloced_offset_;
@@ -237,6 +246,88 @@ phi::Allocation* CUDAVirtualMemAllocator::AllocateImpl(size_t size) {
 
   return new Allocation(
       reinterpret_cast<void*>(ptr), size, Place(place_));  // NOLINT
+}
+
+void CUDAVirtualMemAllocator::SetReservationSize(size_t bytes) {
+  reservation_size_override_ = bytes;
+}
+
+phi::Allocation* CUDAVirtualMemAllocator::MapPhysicalUnlocked(
+    CUdeviceptr va, size_t aligned_size) {
+  CUmemGenericAllocationHandle handle;
+  paddle::platform::CUDADeviceGuard dev_guard(place_.device);
+
+  auto result = platform::RecordedGpuMemCreate(
+      &handle, aligned_size, &prop_, 0, place_.device);
+  if (result != CUDA_SUCCESS) {
+    if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+      PADDLE_THROW_BAD_ALLOC(common::errors::ResourceExhausted(
+          "\n\nOut of memory error on GPU %d. Cannot allocate %s physical "
+          "memory for the dual-end pool.\n\n",
+          place_.device,
+          string::HumanReadableSize(aligned_size)));
+    }
+    PADDLE_ENFORCE_GPU_SUCCESS(result);
+    return nullptr;
+  }
+
+  result = phi::dynload::cuMemMap(va, aligned_size, 0, handle, 0);
+  if (result != CUDA_SUCCESS) {
+    platform::RecordedGpuMemRelease(handle, aligned_size, place_.device);
+    PADDLE_ENFORCE_GPU_SUCCESS(result);
+    return nullptr;
+  }
+
+  result = phi::dynload::cuMemSetAccess(
+      va, aligned_size, access_desc_.data(), access_desc_.size());
+  if (result != CUDA_SUCCESS) {
+    phi::dynload::cuMemUnmap(va, aligned_size);
+    platform::RecordedGpuMemRelease(handle, aligned_size, place_.device);
+    PADDLE_ENFORCE_GPU_SUCCESS(result);
+    return nullptr;
+  }
+
+  virtual_2_physical_map_.emplace(va, std::make_pair(handle, aligned_size));
+  RegisterHandle(reinterpret_cast<void*>(va), handle);
+
+  return new Allocation(
+      reinterpret_cast<void*>(va), aligned_size, Place(place_));  // NOLINT
+}
+
+phi::Allocation* CUDAVirtualMemAllocator::MapAt(CUdeviceptr va, size_t size) {
+  InitOnce();
+  std::lock_guard<std::mutex> guard(mu_);
+  PADDLE_ENFORCE_EQ(
+      (va - virtual_mem_base_) % granularity_ == 0 && size % granularity_ == 0,
+      true,
+      common::errors::InvalidArgument(
+          "MapAt requires a granularity-aligned range, got va offset %d, "
+          "size %d, granularity %d.",
+          va - virtual_mem_base_,
+          size,
+          granularity_));
+  PADDLE_ENFORCE_EQ(
+      va >= virtual_mem_base_ &&
+          va + size <= virtual_mem_base_ + virtual_mem_size_,
+      true,
+      common::errors::InvalidArgument("MapAt range is outside the VA "
+                                      "reservation."));
+  auto* allocation = MapPhysicalUnlocked(va, size);
+  VLOG(10) << "MapAt va=" << va << ", size=" << size;
+  return allocation;
+}
+
+void CUDAVirtualMemAllocator::UnmapAt(phi::Allocation* backing) {
+  std::lock_guard<std::mutex> guard(mu_);
+  FreeImplUnlocked(backing);
+}
+
+size_t CUDAVirtualMemAllocator::QueryGranularity() {
+  paddle::platform::CUDADeviceGuard guard(place_.device);
+  size_t granularity = 0;
+  PADDLE_ENFORCE_GPU_SUCCESS(phi::dynload::cuMemGetAllocationGranularity(
+      &granularity, &prop_, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+  return granularity;
 }
 
 CUmemGenericAllocationHandle CUDAVirtualMemAllocator::GetHandleFromBasePtr(

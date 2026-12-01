@@ -16,6 +16,7 @@
 #include "paddle/common/flags.h"
 
 #include "glog/logging.h"
+#include "paddle/phi/core/memory/allocation/vmm_routing_allocator.h"
 
 COMMON_DECLARE_int64(offload_retry_times);
 
@@ -80,6 +81,11 @@ phi::Allocation* RetryAllocator::AllocateImpl(size_t size) {
       return alloc_func();
     }
   } catch (BadAlloc&) {
+    // An evictable request (vmm_evictable() scope, dual-end VMM pool) fails
+    // only after the pool has already evicted every evictable block it could,
+    // and its caller has a fallback (allocate stable / recompute). Waiting
+    // for other threads to free memory would just stall it for retry_time_.
+    if (tls_prefer_evictable) throw;
     {
       WaitedAllocateSizeGuard guard(&waited_allocate_size_, size);
       VLOG(10) << "Allocation failed when allocating " << size
