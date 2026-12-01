@@ -45,13 +45,6 @@ PHI_DEFINE_EXPORTED_uint64(
     "Memory (MiB) left outside the dual-end pool when its budget is derived "
     "from free memory, for the small pool, NCCL, cuBLAS workspaces, etc.");
 PHI_DEFINE_EXPORTED_bool(
-    vmm_dual_end_stable_in_evictable_holes,
-    false,
-    "Dual-end VMM pool: when a stable request would have to evict (no hole "
-    "below the stable end, no room between the two ends), first serve it "
-    "from a free hole above the evictable end, as a borrowed block. Off: "
-    "evict bottom-up right away.");
-PHI_DEFINE_EXPORTED_bool(
     vmm_dual_end_plan_window,
     false,
     "Dual-end VMM pool with a query hook (Python "
@@ -402,15 +395,6 @@ DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocateUnrouted(size_t size) {
       if (!live_borrowed_.empty() && live_borrowed_.begin()->first == c) {
         // A borrowed block bounds growth; it is never evicted.
         borrow_from = c + live_borrowed_.begin()->second;
-      } else if (FLAGS_vmm_dual_end_stable_in_evictable_holes) {
-        // Before evicting anything, take a free hole above c (left by freed
-        // evictable temporaries) as a borrowed block.
-        auto h = FindFreeBlock(size, c, limit_);
-        if (h != all_blocks_.end()) {
-          counters_["stable_borrowed"] += 1;
-          return Carve(
-              h, reinterpret_cast<uintptr_t>(h->ptr_), size, Kind::kBorrowed);
-        }
       }
       if (borrow_from == 0) {
         if (!planned && FLAGS_vmm_dual_end_plan_window && HasQueryHook()) {
