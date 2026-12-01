@@ -2404,12 +2404,15 @@ class FullyShardFusion:
     def _clip_slice_param(self, param, group):
         """``param`` itself, or a stand-in when this rank's copy must not count.
 
-        A replicated grads buffer is counted in the global norm by rank 0 only
-        (see ``_set_clip_attrs``). The flag goes on a stand-in named and tagged
-        like the stage1 sharding slice param, not on the model param, which
-        other code reads."""
+        A replicated grads buffer is counted in the global norm by fsdp rank
+        0 only, an HSDP one by outer rank 0 only (see ``_set_clip_attrs``).
+        The flag goes on a stand-in, not on the model param, which other
+        code reads."""
         grads_buffer = group.grads_buffer
-        if (
+        outer_replica = (
+            group.outer_group is not None and group.outer_group.rank != 0
+        )
+        if not outer_replica and (
             grads_buffer.is_sharded
             or group.whole_owner_rank is not None
             or group.fsdp_group.nranks <= 1
