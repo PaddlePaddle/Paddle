@@ -18,6 +18,7 @@ import sys
 import unittest
 import warnings
 from typing import Optional
+from unittest import mock
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -194,14 +195,28 @@ class TestTorchProxyIdentityAttrs(unittest.TestCase):
             self.assertNotIn("Tensor", proxy.__dict__)
 
             # Bystander view (this test module is not proxy-scoped): the
-            # real torch.Tensor when the real torch is available, an
-            # AttributeError otherwise -- never paddle.Tensor.
-            real_torch = proxy_mod.TORCH_MODULES_CACHE.get("torch")
-            if real_torch is not None and hasattr(real_torch, "Tensor"):
-                self.assertIs(proxy.Tensor, real_torch.Tensor)
-            else:
+            # real torch.Tensor when a real torch is cached, an
+            # AttributeError when it is not -- never paddle.Tensor. Both
+            # branches are pinned deterministically via patch.dict so that
+            # neither depends on whether the environment has a real torch.
+            import types
+
+            fake_real_torch = types.ModuleType("torch")
+            fake_real_torch.Tensor = type("Tensor", (), {})
+            with mock.patch.dict(
+                proxy_mod.TORCH_MODULES_CACHE, {"torch": fake_real_torch}
+            ):
+                self.assertIs(proxy.Tensor, fake_real_torch.Tensor)
+            with mock.patch.dict(
+                proxy_mod.TORCH_MODULES_CACHE, {}, clear=True
+            ):
                 with self.assertRaises(AttributeError):
-                    proxy.Tensor
+                    _ = proxy.Tensor
+                # Scoped readers are unaffected by the empty cache.
+                self.assertIs(
+                    torch_proxy_identity_reader.read_torch_tensor(),
+                    paddle.Tensor,
+                )
         finally:
             sys.modules.pop("torch", None)
             paddle.disable_compat()

@@ -116,15 +116,20 @@ class ProxyModule(types.ModuleType):
         self._overrides = overrides
 
     def __getattr__(self, name: str) -> Any:
-        if name in _PROXY_IDENTITY_ATTRS and not (
-            TORCH_PROXY_FINDER._globally_enabled
-            or _is_called_by_torch_proxy_local_enabled_module()
+        if name in _PROXY_IDENTITY_ATTRS and (
+            _is_called_by_torch_proxy_blocked_module()
+            or not (
+                TORCH_PROXY_FINDER._globally_enabled
+                or _is_called_by_torch_proxy_local_enabled_module()
+            )
         ):
-            # The reader is not a proxy-scoped module (or not Python code at
-            # all, e.g. a C extension): serve the attribute from the real
-            # torch if it is available, and pretend it does not exist
-            # otherwise, so bystanders never mistake paddle types for torch
-            # types. Scoped readers keep getting the paddle stand-ins below.
+            # The reader is not a proxy-scoped module (it is explicitly
+            # blocked, or not Python code at all, e.g. a C extension): serve
+            # the attribute from the real torch if it is available, and
+            # pretend it does not exist otherwise, so bystanders never
+            # mistake paddle types for torch types. This mirrors find_spec,
+            # where the blocked check takes precedence over the enabled
+            # scope. Scoped readers keep getting the paddle stand-ins below.
             real_module = TORCH_MODULES_CACHE.get(self._proxy_name)
             if real_module is not None and hasattr(real_module, name):
                 return getattr(real_module, name)
