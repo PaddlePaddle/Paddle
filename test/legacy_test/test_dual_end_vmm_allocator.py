@@ -108,17 +108,23 @@ class TestDualEndStatsAndHooks(unittest.TestCase):
         self.assertIsInstance(libpaddle._dual_end_stats(True), dict)
         self.assertIsInstance(libpaddle._dual_end_stats(reset=False), dict)
 
-    def test_set_and_clear_hooks(self):
+    def test_set_and_clear_evict_hook(self):
         calls = []
         libpaddle._set_dual_end_evict_hook(
             lambda ptr: calls.append(ptr) or True
         )
-        libpaddle._set_dual_end_query_hook(lambda ptr: True)
         # Replacing and clearing must not raise; with the pool disabled the
-        # hooks are simply never called.
+        # hook is simply never called.
         libpaddle._set_dual_end_evict_hook(None)
-        libpaddle._set_dual_end_query_hook(None)
         self.assertEqual(calls, [])
+
+    def test_live_is_all_false_without_a_pool(self):
+        # No dual-end pool exists in this process, so no address is live.
+        live = libpaddle._dual_end_live([0, 1, 1 << 20])
+        self.assertEqual(live, [False, False, False])
+
+    def test_live_accepts_an_empty_list(self):
+        self.assertEqual(libpaddle._dual_end_live([]), [])
 
     def test_route_window(self):
         libpaddle._dual_end_route_begin([0, 2])

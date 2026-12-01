@@ -44,16 +44,6 @@ PHI_DEFINE_EXPORTED_uint64(
     4096,
     "Memory (MiB) left outside the dual-end pool when its budget is derived "
     "from free memory, for the small pool, NCCL, cuBLAS workspaces, etc.");
-PHI_DEFINE_EXPORTED_bool(
-    vmm_dual_end_plan_window,
-    false,
-    "Dual-end VMM pool with a query hook (Python "
-    "libpaddle._set_dual_end_query_hook): before a stable request growing at "
-    "the stable end evicts in place, ask which evictable blocks in its window "
-    "are in use; if one is, place the request in the lowest window above it "
-    "whose blocks can all be evicted (as a borrowed block), so no block below "
-    "it is evicted for nothing. Off: evict bottom-up and borrow above the "
-    "first block in use.");
 
 namespace paddle {
 namespace memory {
@@ -68,16 +58,6 @@ DualEndEvictHook& EvictHook() {
   static DualEndEvictHook hook;
   return hook;
 }
-DualEndEvictHook& QueryHook() {
-  static DualEndEvictHook hook;
-  return hook;
-}
-DualEndEvictHook GetQueryHook() {
-  std::lock_guard<std::mutex> guard(EvictHookMutex());
-  return QueryHook();
-}
-bool HasQueryHook() { return static_cast<bool>(GetQueryHook()); }
-
 uintptr_t AlignDown(uintptr_t v, size_t a) { return v / a * a; }
 uintptr_t AlignUp(uintptr_t v, size_t a) { return (v + a - 1) / a * a; }
 
@@ -192,6 +172,13 @@ std::map<std::string, double> DualEndStats(bool reset) {
   return out;
 }
 
+std::vector<bool> DualEndLive(const std::vector<uintptr_t>& ptrs) {
+  std::vector<bool> out(ptrs.size(), false);
+  std::lock_guard<std::mutex> guard(RegistryMutex());
+  for (auto* pool : Registry()) pool->MarkLive(ptrs, &out);
+  return out;
+}
+
 void DualEndRecordHookNs(uint64_t gil_ns, uint64_t call_ns) {
   AddTime(&g_hook_gil, gil_ns);
   AddTime(&g_hook_py, call_ns);
@@ -229,11 +216,6 @@ std::vector<std::tuple<int64_t, uint64_t, uint64_t, int>> DualEndRouteEnd() {
 void SetDualEndEvictHook(DualEndEvictHook hook) {
   std::lock_guard<std::mutex> guard(EvictHookMutex());
   EvictHook() = std::move(hook);
-}
-
-void SetDualEndQueryHook(DualEndEvictHook hook) {
-  std::lock_guard<std::mutex> guard(EvictHookMutex());
-  QueryHook() = std::move(hook);
 }
 
 DualEndVirtualMemoryAutoGrowthBestFitAllocator::
@@ -360,11 +342,9 @@ DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocateUnrouted(size_t size) {
 
   // Stable: reuse a hole below s, else grow at s, evicting bottom-up.
   bool evicted_in_window = false;
-  bool planned = false;  // PlanWindow ran for this request
   while (true) {
     void* victim = nullptr;
     uintptr_t borrow_from = 0;
-    bool need_plan = false;
     {
       std::lock_guard<SpinLock> guard(spinlock_);
       const uintptr_t s = StableEnd();
@@ -397,25 +377,10 @@ DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocateUnrouted(size_t size) {
         borrow_from = c + live_borrowed_.begin()->second;
       }
       if (borrow_from == 0) {
-        if (!planned && FLAGS_vmm_dual_end_plan_window && HasQueryHook()) {
-          // Pick the window (asking which blocks are in use) before evicting
-          // anything, so nothing is evicted below a block in use.
-          need_plan = true;
-        } else {
-          victim = reinterpret_cast<void*>(c);
-        }
+        victim = reinterpret_cast<void*>(c);
       }
     }
 
-    if (need_plan) {
-      planned = true;
-      const uintptr_t w = PlanWindow(size);
-      if (w != 0) {
-        // A block in use lies in [s, s + size): borrow at w instead.
-        return AllocateBorrowed(size, w);
-      }
-      continue;  // [s, s + size) is all evictable: evict in place
-    }
     if (borrow_from != 0) {
       return AllocateBorrowed(size, borrow_from);
     }
@@ -491,61 +456,6 @@ bool DualEndVirtualMemoryAutoGrowthBestFitAllocator::Evict(void* victim) {
   VLOG(4) << "Dual-end evict " << victim << ": hook=" << evicted
           << " gone=" << gone;
   return gone;
-}
-
-uintptr_t DualEndVirtualMemoryAutoGrowthBestFitAllocator::PlanWindow(
-    size_t size) {
-  DualEndEvictHook query = GetQueryHook();
-  std::set<uintptr_t> pinned, ok;  // query answers
-  uintptr_t w = 0;
-  uintptr_t s0 = 0;
-  while (true) {
-    std::vector<uintptr_t> ask;
-    uintptr_t skip_to = 0;
-    {
-      std::lock_guard<SpinLock> guard(spinlock_);
-      const uintptr_t s = StableEnd();
-      if (s0 == 0) s0 = s;
-      w = std::max(w, s);
-      if (limit_ - w < size) {
-        counters_["plan_no_window_count"] += 1;
-        return w == s ? 0 : w;  // let the normal paths report / borrow
-      }
-      const uintptr_t end = w + size;
-      // Borrowed blocks are never evicted: step over them.
-      for (auto i = live_borrowed_.lower_bound(w);
-           i != live_borrowed_.end() && i->first < end;
-           ++i) {
-        skip_to = std::max<uintptr_t>(skip_to, i->first + i->second);
-      }
-      for (auto i = live_evictable_.lower_bound(w);
-           i != live_evictable_.end() && i->first < end;
-           ++i) {
-        if (pinned.count(i->first)) {
-          skip_to = std::max<uintptr_t>(skip_to, i->first + i->second);
-        } else if (!ok.count(i->first)) {
-          ask.push_back(i->first);
-        }
-      }
-    }
-    if (skip_to != 0 && ask.empty()) {
-      w = skip_to;
-      continue;
-    }
-    if (ask.empty()) break;  // every block in [w, w + size) can be evicted
-    for (uintptr_t a : ask) {
-      // Without spinlock_: the query runs Python.
-      (query(reinterpret_cast<void*>(a)) ? ok : pinned).insert(a);
-    }
-  }
-  std::lock_guard<SpinLock> guard(spinlock_);
-  counters_["plan_window_count"] += 1;
-  counters_["plan_pinned_seen"] += static_cast<double>(pinned.size());
-  if (w > s0) {
-    counters_["plan_skip_count"] += 1;
-    counters_["plan_skip_bytes"] += static_cast<double>(w - s0);
-  }
-  return w > StableEnd() ? w : 0;
 }
 
 phi::Allocation*
@@ -681,6 +591,21 @@ void DualEndVirtualMemoryAutoGrowthBestFitAllocator::CollectStats(
     counters_.clear();
     mapped_peak_ = mapped_;
     stable_end_peak_ = StableEnd() - base_;
+  }
+}
+
+void DualEndVirtualMemoryAutoGrowthBestFitAllocator::MarkLive(
+    const std::vector<uintptr_t>& ptrs, std::vector<bool>* out) const {
+  std::lock_guard<SpinLock> guard(spinlock_);
+  if (base_ == 0) return;  // not initialized yet
+  for (size_t i = 0; i < ptrs.size(); ++i) {
+    if ((*out)[i]) continue;
+    const uintptr_t addr = ptrs[i];
+    if (addr < base_ || addr >= limit_) continue;  // outside this pool's VA
+    if (live_stable_.count(addr) != 0 || live_evictable_.count(addr) != 0 ||
+        live_borrowed_.count(addr) != 0) {
+      (*out)[i] = true;
+    }
   }
 }
 

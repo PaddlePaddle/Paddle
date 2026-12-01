@@ -221,6 +221,37 @@ TEST(DualEndVMMAllocator, StableBorrowsAbovePinnedEvictable) {
   }
 }
 
+// DualEndLive reports the base address of every live block, of either end, and
+// nothing else: a freed block and an address that was never allocated are both
+// false.
+TEST(DualEndVMMAllocator, LiveReportsLiveBlocksOnly) {
+  auto place = phi::GPUPlace();
+  auto dual = MakeDualEnd(place);
+  auto tmp = dual->Allocate(4 * kMB);
+  const uintptr_t never = Ptr(tmp);  // freed below, never reallocated
+  auto s = dual->Allocate(8 * kMB);
+  AllocationPtr e;
+  {
+    EvictableScopeGuard g;
+    e = dual->Allocate(16 * kMB);
+  }
+  const uintptr_t ps = Ptr(s);
+  const uintptr_t pe = Ptr(e);
+  tmp.reset();
+  std::vector<bool> live = DualEndLive({never, ps, pe, 0});
+  ASSERT_EQ(live.size(), 4UL);
+  EXPECT_FALSE(live[0]);  // freed
+  EXPECT_TRUE(live[1]);   // live stable
+  EXPECT_TRUE(live[2]);   // live evictable
+  EXPECT_FALSE(live[3]);  // never allocated
+  // Freeing the stable block makes its address non-live; the evictable one
+  // stays live.
+  s.reset();
+  live = DualEndLive({ps, pe});
+  EXPECT_FALSE(live[0]);
+  EXPECT_TRUE(live[1]);
+}
+
 // Flag-off regression: the plain VMM V1 best-fit allocator is unaffected and
 // keeps serving allocations from its own low-end reservation.
 TEST(DualEndVMMAllocator, PlainBestFitStillWorks) {

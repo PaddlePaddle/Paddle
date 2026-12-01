@@ -45,14 +45,21 @@ namespace allocation {
 // it without holding its own lock, so the resulting free may re-enter.
 using DualEndEvictHook = std::function<bool(void*)>;
 PADDLE_API void SetDualEndEvictHook(DualEndEvictHook hook);
-// Query hook (FLAGS_vmm_dual_end_plan_window): called with the base address
-// of a live evictable block; returns true if the evict hook would drop it now
-// (false: in use). Must not free or allocate device memory.
-PADDLE_API void SetDualEndQueryHook(DualEndEvictHook hook);
 
 // Counters and gauges of all dual-end pools, summed. `reset` zeroes the
 // counters (not the gauges) after reading.
 PADDLE_API std::map<std::string, double> DualEndStats(bool reset);
+// Liveness of each address: true if it is the base address of a live block of
+// any dual-end pool (stable, evictable or borrowed). Addresses that were never
+// allocated, or whose block was freed, are false. Host-side lookup only.
+//
+// This answers "is there a live block at this address now", not "is the block
+// that was allocated there still alive": Free returns a block to the free list
+// and the next request may carve the same address again. A caller pairing this
+// with a routing window (DualEndRouteBegin) therefore has to keep only the last
+// entry of each repeated address in the window's log -- the earlier ones are
+// provably freed, or the address could not have been handed out again.
+PADDLE_API std::vector<bool> DualEndLive(const std::vector<uintptr_t>& ptrs);
 // Host time of one call of the Python evict hook, split into acquiring the
 // GIL and running the callable (reported by DualEndStats as hook_gil_* /
 // hook_py_*). Called by the pybind wrapper of the hook.
@@ -101,8 +108,6 @@ DualEndRouteEnd();
 //   the lowest window above the pinned block whose evictable blocks can all be
 //   evicted. A borrowed block has stable lifetime semantics (never evicted) but
 //   lives on the evictable side, so it bounds c instead of s.
-//   With FLAGS_vmm_dual_end_plan_window and a query hook the window is chosen
-//   before anything is evicted, so no block is evicted below one in use.
 // * evictable request Y: best fit among free blocks above c; otherwise take
 //   [c - Y, c). It never evicts anything; if that would cross s it throws
 //   BadAlloc and the caller must fall back (e.g. recompute).
@@ -133,6 +138,11 @@ class DualEndVirtualMemoryAutoGrowthBestFitAllocator : public Allocator {
 
   // Add this pool's counters and gauges to `out`.
   void CollectStats(std::map<std::string, double>* out, bool reset);
+  // Set out[i] for every ptrs[i] that is the base address of a live block of
+  // this pool, leaving the others alone (so callers can fold several pools
+  // into one result). Takes spinlock_ once for the whole batch.
+  void MarkLive(const std::vector<uintptr_t>& ptrs,
+                std::vector<bool>* out) const;
 
  protected:
   phi::Allocation* AllocateImpl(size_t size) override;
@@ -169,11 +179,6 @@ class DualEndVirtualMemoryAutoGrowthBestFitAllocator : public Allocator {
   // Serve a stable request above `from` (the end of a pinned evictable block)
   // as a borrowed block, evicting evictable blocks inside the chosen window.
   phi::Allocation* AllocateBorrowed(size_t size, uintptr_t from);
-  // FLAGS_vmm_dual_end_plan_window: lowest window start w >= s such that
-  // [w, w + size) holds no borrowed block and no evictable block the query
-  // hook reports in use. Returns w if w > s (borrow there), 0 if the request
-  // can grow at s. Takes spinlock_ itself.
-  uintptr_t PlanWindow(size_t size);
   // Run the eviction hook on `victim` without holding spinlock_. Returns true
   // if the block is no longer live afterwards.
   bool Evict(void* victim);

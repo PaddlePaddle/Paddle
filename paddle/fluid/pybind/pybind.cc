@@ -4015,6 +4015,16 @@ All parameter, weight, gradient are variables in Paddle.
         return paddle::memory::allocation::DualEndStats(reset);
       },
       py::arg("reset") = false);
+  // Liveness of each address in `ptrs`: true if it is the base address of a
+  // live block of any dual-end pool (stable, evictable or borrowed). Lets a
+  // caller tell the tensors a code region still holds from the temporaries it
+  // already released, without touching device memory.
+  m.def(
+      "_dual_end_live",
+      [](const std::vector<uintptr_t> &ptrs) {
+        return paddle::memory::allocation::DualEndLive(ptrs);
+      },
+      py::arg("ptrs"));
   // Allocation routing on this thread (see DualEndRouteBegin): requests
   // without the evictable tag get ordinals 0, 1, ...; those listed are served
   // as evictable requests, as are the k-th requests of the sizes in size_occ
@@ -4031,25 +4041,6 @@ All parameter, weight, gradient are variables in Paddle.
       py::arg("size_occ") = std::vector<std::pair<uint64_t, int64_t>>());
   m.def("_dual_end_route_end",
         []() { return paddle::memory::allocation::DualEndRouteEnd(); });
-  // Query hook for FLAGS_vmm_dual_end_plan_window: fn(ptr: int) -> bool, true
-  // if the evict hook would drop the evictable block at `ptr` now. Must not
-  // touch device memory. None clears.
-  m.def("_set_dual_end_query_hook", [](py::object fn) {
-    if (fn.is_none()) {
-      paddle::memory::allocation::SetDualEndQueryHook(nullptr);
-      return;
-    }
-    auto *holder = new py::object(fn);  // leaked on purpose, see below
-    paddle::memory::allocation::SetDualEndQueryHook([holder](void *ptr) {
-      py::gil_scoped_acquire gil;
-      try {
-        return (*holder)(reinterpret_cast<uintptr_t>(ptr)).cast<bool>();
-      } catch (py::error_already_set &e) {
-        LOG(WARNING) << "dual-end query hook raised: " << e.what();
-        return false;
-      }
-    });
-  });
   // Eviction hook for the dual-end pool: fn(ptr: int) -> bool, called when a
   // stable request needs the evictable block starting at `ptr`. None clears.
   m.def("_set_dual_end_evict_hook", [](py::object fn) {
