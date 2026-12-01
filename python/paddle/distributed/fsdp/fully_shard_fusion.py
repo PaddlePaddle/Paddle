@@ -23,7 +23,7 @@ import numpy as np
 
 import paddle
 from paddle.autograd import PyLayer
-from paddle.base.framework import EagerParamBase
+from paddle.base.framework import EagerParamBase, flag_guard
 from paddle.distributed import fleet
 from paddle.distributed.fleet.utils.sequence_parallel_utils import (
     is_sequence_parallel_parameter,
@@ -1738,9 +1738,12 @@ class FullyShardFusion:
             global_shape,
             global_offset,
         ) = slice_info
+        # Keep slice on the same place as source tensor.
         return ShardedWeight(
             key=key,
-            local_tensor=tensor._slice(begin, end),
+            local_tensor=paddle.Tensor(
+                tensor.get_tensor()._slice(begin, end), tensor.place
+            ),
             local_shape=local_shape,
             global_shape=global_shape,
             global_offset=global_offset,
@@ -2042,41 +2045,45 @@ class FullyShardFusion:
                 param.stop_gradient = stop_gradient
                 param.get_tensor()._set_dims(shape)
 
+    # Run view_shape on CPU backend when tensor is pinned.
     def _whole_state_sharded_weight(self, key, tensor, desc):
-        _, local_shape, global_shape, global_offset, flattened_range = desc
-        numel = int(tensor.numel())
-        if numel == int(np.prod(local_shape)):
-            return ShardedWeight(
-                key=key,
-                local_tensor=paddle._C_ops.view_shape(
-                    tensor, list(local_shape)
-                ),
-                local_shape=local_shape,
-                global_shape=global_shape,
-                global_offset=global_offset,
+        with flag_guard("FLAGS_pinned_memory_as_cpu_backend", True):
+            _, local_shape, global_shape, global_offset, flattened_range = desc
+            numel = int(tensor.numel())
+            if numel == int(np.prod(local_shape)):
+                return ShardedWeight(
+                    key=key,
+                    local_tensor=paddle._C_ops.view_shape(
+                        tensor, list(local_shape)
+                    ),
+                    local_shape=local_shape,
+                    global_shape=global_shape,
+                    global_offset=global_offset,
+                )
+            if numel == 1:
+                return ShardedWeight(
+                    key=key,
+                    local_tensor=tensor,
+                    local_shape=(1,),
+                    global_shape=(1,),
+                    global_offset=(0,),
+                )
+            if (
+                flattened_range is not None
+                and numel == flattened_range.stop - flattened_range.start
+            ):
+                return ShardedWeight(
+                    key=key,
+                    local_tensor=paddle._C_ops.view_shape(tensor, [numel]),
+                    local_shape=local_shape,
+                    global_shape=global_shape,
+                    global_offset=global_offset,
+                    is_flattened=True,
+                    flattened_range=flattened_range,
+                )
+            raise ValueError(
+                f"FSDP cannot map keep-whole optimizer state '{key}'."
             )
-        if numel == 1:
-            return ShardedWeight(
-                key=key,
-                local_tensor=tensor,
-                local_shape=(1,),
-                global_shape=(1,),
-                global_offset=(0,),
-            )
-        if (
-            flattened_range is not None
-            and numel == flattened_range.stop - flattened_range.start
-        ):
-            return ShardedWeight(
-                key=key,
-                local_tensor=paddle._C_ops.view_shape(tensor, [numel]),
-                local_shape=local_shape,
-                global_shape=global_shape,
-                global_offset=global_offset,
-                is_flattened=True,
-                flattened_range=flattened_range,
-            )
-        raise ValueError(f"FSDP cannot map keep-whole optimizer state '{key}'.")
 
     def all_gather_params(self):
         for group in self.buffer_manager.buffer_groups:
