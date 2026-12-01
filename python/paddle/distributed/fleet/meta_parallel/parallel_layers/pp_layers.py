@@ -273,22 +273,35 @@ class SegmentLayers:
         method="uniform",
         num_virtual_pipeline_stage=None,
         seg_padding=None,
+        slot_layout=None,
     ):
         self._layers_desc = layers_desc
         self.method = method
         self.num_parts = num_parts
         self.seg_padding = seg_padding
         self._slot_layout = None
-        if seg_padding is not None:
-            if type(num_parts) is not int or num_parts <= 0:
-                raise ValueError("num_parts must be a positive integer")
-            if num_virtual_pipeline_stage is not None and (
-                type(num_virtual_pipeline_stage) is not int
-                or num_virtual_pipeline_stage <= 0
-            ):
+        if type(num_parts) is not int or num_parts <= 0:
+            raise ValueError("num_parts must be a positive integer")
+        if num_virtual_pipeline_stage is not None and (
+            type(num_virtual_pipeline_stage) is not int
+            or num_virtual_pipeline_stage <= 0
+        ):
+            raise ValueError(
+                "num_virtual_pipeline_stage must be a positive integer"
+            )
+        if slot_layout is not None:
+            if not isinstance(slot_layout, SlotLayout):
+                raise ValueError("slot_layout must be a SlotLayout")
+            if slot_layout._num_units != len(layers_desc):
                 raise ValueError(
-                    "num_virtual_pipeline_stage must be a positive integer"
+                    "slot_layout must match the number of layer descriptions"
                 )
+            if seg_padding is not None:
+                expected_padding = slot_layout._parse_and_validate(seg_padding)
+                if expected_padding != slot_layout._paddings:
+                    raise ValueError("slot_layout must match seg_padding")
+            self._slot_layout = slot_layout
+        elif seg_padding is not None:
             self._slot_layout = SlotLayout(len(layers_desc), seg_padding)
         self.num_items = (
             len(layers_desc)
@@ -654,28 +667,23 @@ class PipelineLayer(nn.Layer):
         if num_stages is None and topology is None:
             raise ValueError("should provide num_stages or topology")
 
-        if seg_padding is not None and num_virtual_pipeline_stages is not None:
-            if (
-                type(num_virtual_pipeline_stages) is not int
-                or num_virtual_pipeline_stages <= 0
-            ):
-                raise ValueError(
-                    "num_virtual_pipeline_stages must be a positive integer"
-                )
-        if num_virtual_pipeline_stages:
-            assert isinstance(num_virtual_pipeline_stages, int), (
-                "virtual_pipeline_stage should be None or an int"
+        if num_virtual_pipeline_stages is not None and (
+            type(num_virtual_pipeline_stages) is not int
+            or num_virtual_pipeline_stages <= 0
+        ):
+            raise ValueError(
+                "num_virtual_pipeline_stages must be a positive integer"
             )
-            if num_virtual_pipeline_stages > 1:
-                logger.info(
-                    "set num_virtual_pipeline_stages > 1 means using interleave scheduler instead of 1f1b scheduler"
-                )
-                assert isinstance(seg_method, str), (
-                    "seg_method should be a str for interleave scheduler"
-                )
-                assert seg_method.startswith('layer:'), (
-                    "seg_method should be start with layer: for interleave scheduler"
-                )
+        if num_virtual_pipeline_stages and num_virtual_pipeline_stages > 1:
+            logger.info(
+                "set num_virtual_pipeline_stages > 1 means using interleave scheduler instead of 1f1b scheduler"
+            )
+            assert isinstance(seg_method, str), (
+                "seg_method should be a str for interleave scheduler"
+            )
+            assert seg_method.startswith('layer:'), (
+                "seg_method should be start with layer: for interleave scheduler"
+            )
 
         self._num_virtual_pipeline_stages = (
             1
@@ -1130,20 +1138,30 @@ class PipelineLayer(nn.Layer):
                                 },
                             )
 
-    def _segment_network_for_interleave(self, seg_method):
-        logger.info("start segment network for interleave scheduler")
+    def _segment_layers(
+        self, seg_method, num_parts, num_virtual_pipeline_stage=None
+    ):
         seg = SegmentLayers(
             self._layers_desc,
-            num_parts=self._num_stages,
+            num_parts=num_parts,
             method=seg_method,
-            num_virtual_pipeline_stage=self._num_virtual_pipeline_stages,
+            num_virtual_pipeline_stage=num_virtual_pipeline_stage,
             seg_padding=self._seg_padding,
+            slot_layout=self._slot_layout,
         )
-        self.segment_parts = seg.do_segment()
-
+        segment_parts = seg.do_segment()
         logger.info(
             f"segment with method: {seg_method}; result: "
-            + ", ".join(str(arg) for arg in self.segment_parts)
+            + ", ".join(str(arg) for arg in segment_parts)
+        )
+        return segment_parts
+
+    def _segment_network_for_interleave(self, seg_method):
+        logger.info("start segment network for interleave scheduler")
+        self.segment_parts = self._segment_layers(
+            seg_method,
+            self._num_stages,
+            self._num_virtual_pipeline_stages,
         )
 
         for i in range(
@@ -1172,18 +1190,10 @@ class PipelineLayer(nn.Layer):
             f"of the stage number, but got layer number={len(self._layers_desc)} "
             f"and stage number={self._num_stages}."
         )
-        seg = SegmentLayers(
-            self._layers_desc,
-            num_parts=self._num_stages * 2,
-            method=seg_method,
-            num_virtual_pipeline_stage=1,
-            seg_padding=self._seg_padding,
-        )
-        self.segment_parts = seg.do_segment()
-
-        logger.info(
-            f"segment with method: {seg_method}; result: "
-            + ", ".join(str(arg) for arg in self.segment_parts)
+        self.segment_parts = self._segment_layers(
+            seg_method,
+            self._num_stages * 2,
+            1,
         )
         first_start_pos = self.segment_parts[self._stage_id]
         first_end_pos = self.segment_parts[self._stage_id + 1]
@@ -1196,34 +1206,17 @@ class PipelineLayer(nn.Layer):
 
         self._start_poss = [first_start_pos, second_start_pos]
         self._end_poss = [first_end_pos, second_end_pos]
-        self._archive_start_poss = [
-            self._archive_offset_of(start, end)
-            for start, end in zip(self._start_poss, self._end_poss)
-        ]
-
         self._print_segmentation_for_debug()
 
     def _segment_network(self, seg_method):
         logger.info("start segment network..")
-        seg = SegmentLayers(
-            self._layers_desc,
-            num_parts=self._num_stages,
-            method=seg_method,
-            seg_padding=self._seg_padding,
-        )
-        self.segment_parts = seg.do_segment()
-
-        logger.info(
-            f"segment with method: {seg_method}; result: "
-            + ", ".join(str(arg) for arg in self.segment_parts)
+        self.segment_parts = self._segment_layers(
+            seg_method,
+            self._num_stages,
         )
 
         self._start_pos = self.segment_parts[self._stage_id]
         self._end_pos = self.segment_parts[self._stage_id + 1]
-        # Archive metadata for `layer_NN` filenames (see `_archive_offset_of`).
-        self._archive_start_pos = self._archive_offset_of(
-            self._start_pos, self._end_pos
-        )
         self._print_segmentation_for_debug()
 
     def _print_segmentation_for_debug(self):
@@ -1390,7 +1383,7 @@ class PipelineLayer(nn.Layer):
             # Sublayer name: always the UNIT index (R2: seeding and naming
             # follow the empty-layer-free numbering; padding slots never
             # participate in registration names).
-            layer_name = str(self._slot_of_unit(layer_index))
+            layer_name = str(layer_index)
 
             if isinstance(layer, nn.Layer):
                 self.groupable_layers.append(layer)
