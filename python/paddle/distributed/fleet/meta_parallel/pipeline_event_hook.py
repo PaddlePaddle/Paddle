@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Generic publisher for pipeline scheduler events.
+"""Publishes pipeline scheduler events for performance profiling.
 
 The pipeline schedulers know things that nothing outside them can recover:
 scheduler-wide micro step identity, the virtual pipeline ``chunk_id``, which of

@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import unittest
+from contextlib import ExitStack
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from paddle import nn
 from paddle.distributed.fleet import DistributedStrategy
 from paddle.distributed.fleet.meta_parallel import (
     pipeline_event_hook as pp_ev,
@@ -336,6 +338,63 @@ class TestPipelineEventHook(unittest.TestCase):
         self.assertEqual(self.events, [])
 
 
+class TestPipelineP2pIssue(unittest.TestCase):
+    def setUp(self):
+        self.log = []
+        self.handles = [_FakeReq(self.log, 'recv')]
+        hook = pp_ev.PipelineEventHook()
+        hook.register(lambda event, payload: self.log.append((event, payload)))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(
+            patch.object(pp_ev, 'get_pipeline_event_hook', return_value=hook)
+        )
+        stack.enter_context(patch.object(p2p_mod, '_timers', None))
+        self.helper = P2pHelper(use_cache=True, dynamic_shape=False)
+        stack.enter_context(patch.object(self.helper, '_recv_meta'))
+        stack.enter_context(
+            patch.object(p2p_mod, '_p2p_helper', side_effect=self._post)
+        )
+
+    def _post(self, *, wait_on_reqs, **kwargs):
+        self.log.append('post')
+        if wait_on_reqs:
+            for req in self.handles:
+                req.wait()
+        return PLACEHOLDER, None, self.handles
+
+    def test_recv_forward_emits_issue_payload(self):
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                self.log.clear()
+                self.helper.recv_forward(
+                    pp_first_stage=False,
+                    batch_p2p_comm=False,
+                    overlap_p2p_comm=overlap,
+                    micro_step_id=0,
+                )
+                payload = {
+                    'op': 'RF',
+                    'micro': 0,
+                    'chunk': None,
+                    'is_async': overlap,
+                }
+                self.assertEqual(
+                    self.log,
+                    [(pp_ev.P2P_ISSUE_BEGIN, payload), 'post']
+                    + ([] if overlap else ['recv'])
+                    + [(pp_ev.P2P_ISSUE_END, payload)],
+                )
+
+    def test_recv_forward_without_micro_posts_without_events(self):
+        tensor, handles = self.helper.recv_forward(
+            pp_first_stage=False, batch_p2p_comm=False, overlap_p2p_comm=True
+        )
+        self.assertIs(tensor, PLACEHOLDER)
+        self.assertIs(handles, self.handles)
+        self.assertEqual(self.log, ['post'])
+
+
 class TestPipelineP2pWait(unittest.TestCase):
     def setUp(self):
         self.log = []
@@ -521,6 +580,34 @@ class TestPipelineScheduleEvents(unittest.TestCase):
                             ],
                         )
                         stage._backward_step_helper.assert_called()
+
+    def test_balanced_memory_train_and_eval_emit_one_step_each(self):
+        # Bypass distributed setup; exercise the real super() dispatch in eval.
+        stage = pp_mod.VPPFhenBInBalancedMemory.__new__(
+            pp_mod.VPPFhenBInBalancedMemory
+        )
+        nn.Layer.__init__(stage)
+        stage._pp_hook = pp_ev.PipelineEventHook()
+        events = []
+        stage._pp_hook.register(lambda event, payload: events.append(event))
+        stage._reset_user_hooks_status = Mock()
+        stage._init_buffers = Mock()
+        stage._using_cache = True
+        stage._enable_offload_queue = False
+        stage._rc_forward_count = {}
+        stage._rc_backward_count = {}
+        stage.processed_steps = 0
+        stage.accumulate_steps = stage.num_stages = 2
+        stage._wrap_data = Mock(side_effect=RuntimeError('schedule failed'))
+        for forward_only in (True, False):
+            with self.subTest(forward_only=forward_only):
+                events.clear()
+                with self.assertRaisesRegex(RuntimeError, 'schedule failed'):
+                    stage.forward_backward_pipeline(
+                        None, scaler=None, forward_only=forward_only
+                    )
+                self.assertEqual(events, [pp_ev.STEP_BEGIN, pp_ev.STEP_END])
+                self.assertEqual(stage.processed_steps, 0)
 
     def test_pipeline_step_closes_on_schedule_error(self):
         hook = pp_ev.PipelineEventHook()
