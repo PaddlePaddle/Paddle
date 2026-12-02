@@ -499,16 +499,21 @@ jobs:
           source ${{ github.workspace }}/../../../proxy
           bash ${ci_scripts}/coverage_collect.sh
           '
+          skip=false
+          if [ -f build/coverage.skip ]; then
+            skip=$(cat build/coverage.skip)
+          fi
+          echo "skip=${skip}" >> "$GITHUB_OUTPUT"
 
       - name: Upload coverage report
-        if: steps.merge_coverage.outputs.skip == 'false'
+        if: steps.merge_coverage.outputs.skip != 'true'
         uses: codecov/codecov-action@v6
         with:
           directory: build/coverage_files
           verbose: true
 
       - name: Determine whether the coverage rate reaches 90%
-        if: steps.merge_coverage.outputs.skip == 'false'
+        if: steps.merge_coverage.outputs.skip != 'true'
         run: |
           docker exec -t ${{ env.container_name }} /bin/bash -c '
           source ~/.bashrc
