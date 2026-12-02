@@ -23,7 +23,7 @@ import numpy as np
 
 import paddle
 from paddle.autograd import PyLayer
-from paddle.base.framework import EagerParamBase
+from paddle.base.framework import EagerParamBase, flag_guard
 from paddle.distributed import fleet
 from paddle.distributed.fleet.utils.sequence_parallel_utils import (
     is_sequence_parallel_parameter,
@@ -98,6 +98,7 @@ class BufferGroup:
     whole_owner_rank: int = None
     whole_shard_numel: int = None
     fsdp_group: object = None
+    outer_group: object = None  # HSDP replica group; None without HSDP
     params_buffer: 'TensorFusionBuffer' = None
     grads_buffer: 'TensorFusionBuffer' = None
     grads_use_sum: int = 0
@@ -541,7 +542,9 @@ class FSDPBufferManager:
             elif is_expert:
                 fsdp_group = self._ep_fsdp_group
             else:
-                fsdp_group = self._fsdp_group
+                fsdp_group = self.hcg.get_fsdp_inner_group()
+            if is_expert and self.hcg.get_fsdp_outer_group(is_expert=True):
+                fsdp_group = self.hcg.get_fsdp_inner_group(is_expert=True)
             key = (
                 param.dtype,
                 param.trainable,
@@ -674,6 +677,16 @@ class FSDPBufferManager:
                 shard_align_numel=shard_align,
                 comm_stream=self._comm_stream(group.fsdp_group),
             )
+            # HSDP: buffers on the HCG inner group replicate over the outer.
+            is_expert = group.is_expert_param
+            if group.fsdp_group is self.hcg.get_fsdp_inner_group(is_expert):
+                group.outer_group = self.hcg.get_fsdp_outer_group(is_expert)
+            if group.outer_group is not None:
+                paddle.distributed.broadcast(
+                    group.params_buffer.data_buffer,
+                    src=group.outer_group.ranks[0],
+                    group=group.outer_group,
+                )
             if fp8_numel:
                 init_fp8_buffer(group.params_buffer, params)
             if not params[0].stop_gradient:
@@ -748,6 +761,11 @@ class FSDPBufferManager:
             data_buffer = group.params_buffer.data_buffer
             for attr, value in group.clip_attrs:
                 setattr(data_buffer, attr, value)
+            # Count outer replicas once; keep-whole groups clip the params.
+            if group.outer_group is not None and group.outer_group.rank != 0:
+                replicas = group.params if group.keep_whole else []
+                for t in [data_buffer, *replicas]:
+                    t.is_firstly_shared = False
             # A replicated grad buffer is counted in the global norm by rank 0.
             if (
                 group.grads_buffer is not None
@@ -1484,6 +1502,7 @@ class FSDPCommManager:
         # Wait for all async reduce_scatter tasks, call before optimizer.step()
         self._wait_for_grad_comm(queue_limit=0)
         pending = []
+        outer_pending = []
         for group in self.buffer_manager.buffer_groups:
             grads_buffer = group.grads_buffer
             if grads_buffer is None:
@@ -1520,17 +1539,27 @@ class FSDPCommManager:
                 ):
                     grads_buffer.data_buffer.scale_(grads_buffer.grad_scale)
                     grads_buffer.grad_scaled = True
-                continue
-            if grads_buffer.tmp_data_buffer is None:
-                continue
-            grads_buffer.comm_task = grads_buffer.do_reduce_scatter()
-            pending.append(grads_buffer)
+            elif grads_buffer.tmp_data_buffer is not None:
+                grads_buffer.comm_task = grads_buffer.do_reduce_scatter()
+                pending.append(grads_buffer)
+            # HSDP: sum the inner-reduced grads over the outer group.
+            if group.outer_group is not None and (
+                grads_buffer.is_sharded
+                or grads_buffer.fsdp_degree == 1
+                or group.keep_whole
+            ):
+                outer_pending.append(group)
 
         for grads_buffer in pending:
             grads_buffer.comm_task.wait()
             grads_buffer.comm_task = None
             grads_buffer.accumulate_reduced_grad()
             self._release_reduced_grad_views(grads_buffer)
+
+        for group in outer_pending:
+            paddle.distributed.all_reduce(
+                group.grads_buffer.data_buffer, group=group.outer_group
+            )
 
         # Apply the deferred SUM-path scaling once on the reduced shard.
         for group in self.buffer_manager.buffer_groups:
@@ -1762,9 +1791,12 @@ class FullyShardFusion:
             global_shape,
             global_offset,
         ) = slice_info
+        # Keep slice on the same place as source tensor.
         return ShardedWeight(
             key=key,
-            local_tensor=tensor._slice(begin, end),
+            local_tensor=paddle.Tensor(
+                tensor.get_tensor()._slice(begin, end), tensor.place
+            ),
             local_shape=local_shape,
             global_shape=global_shape,
             global_offset=global_offset,
@@ -2066,41 +2098,45 @@ class FullyShardFusion:
                 param.stop_gradient = stop_gradient
                 param.get_tensor()._set_dims(shape)
 
+    # Run view_shape on CPU backend when tensor is pinned.
     def _whole_state_sharded_weight(self, key, tensor, desc):
-        _, local_shape, global_shape, global_offset, flattened_range = desc
-        numel = int(tensor.numel())
-        if numel == int(np.prod(local_shape)):
-            return ShardedWeight(
-                key=key,
-                local_tensor=paddle._C_ops.view_shape(
-                    tensor, list(local_shape)
-                ),
-                local_shape=local_shape,
-                global_shape=global_shape,
-                global_offset=global_offset,
+        with flag_guard("FLAGS_pinned_memory_as_cpu_backend", True):
+            _, local_shape, global_shape, global_offset, flattened_range = desc
+            numel = int(tensor.numel())
+            if numel == int(np.prod(local_shape)):
+                return ShardedWeight(
+                    key=key,
+                    local_tensor=paddle._C_ops.view_shape(
+                        tensor, list(local_shape)
+                    ),
+                    local_shape=local_shape,
+                    global_shape=global_shape,
+                    global_offset=global_offset,
+                )
+            if numel == 1:
+                return ShardedWeight(
+                    key=key,
+                    local_tensor=tensor,
+                    local_shape=(1,),
+                    global_shape=(1,),
+                    global_offset=(0,),
+                )
+            if (
+                flattened_range is not None
+                and numel == flattened_range.stop - flattened_range.start
+            ):
+                return ShardedWeight(
+                    key=key,
+                    local_tensor=paddle._C_ops.view_shape(tensor, [numel]),
+                    local_shape=local_shape,
+                    global_shape=global_shape,
+                    global_offset=global_offset,
+                    is_flattened=True,
+                    flattened_range=flattened_range,
+                )
+            raise ValueError(
+                f"FSDP cannot map keep-whole optimizer state '{key}'."
             )
-        if numel == 1:
-            return ShardedWeight(
-                key=key,
-                local_tensor=tensor,
-                local_shape=(1,),
-                global_shape=(1,),
-                global_offset=(0,),
-            )
-        if (
-            flattened_range is not None
-            and numel == flattened_range.stop - flattened_range.start
-        ):
-            return ShardedWeight(
-                key=key,
-                local_tensor=paddle._C_ops.view_shape(tensor, [numel]),
-                local_shape=local_shape,
-                global_shape=global_shape,
-                global_offset=global_offset,
-                is_flattened=True,
-                flattened_range=flattened_range,
-            )
-        raise ValueError(f"FSDP cannot map keep-whole optimizer state '{key}'.")
 
     def all_gather_params(self):
         for group in self.buffer_manager.buffer_groups:
@@ -2399,12 +2435,15 @@ class FullyShardFusion:
     def _clip_slice_param(self, param, group):
         """``param`` itself, or a stand-in when this rank's copy must not count.
 
-        A replicated grads buffer is counted in the global norm by rank 0 only
-        (see ``_set_clip_attrs``). The flag goes on a stand-in named and tagged
-        like the stage1 sharding slice param, not on the model param, which
-        other code reads."""
+        A replicated grads buffer is counted in the global norm by fsdp rank
+        0 only, an HSDP one by outer rank 0 only (see ``_set_clip_attrs``).
+        The flag goes on a stand-in, not on the model param, which other
+        code reads."""
         grads_buffer = group.grads_buffer
-        if (
+        outer_replica = (
+            group.outer_group is not None and group.outer_group.rank != 0
+        )
+        if not outer_replica and (
             grads_buffer.is_sharded
             or group.whole_owner_rank is not None
             or group.fsdp_group.nranks <= 1
