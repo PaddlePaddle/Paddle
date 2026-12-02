@@ -165,6 +165,38 @@ class TestTorchProxyMixRealTorch(unittest.TestCase):
                 ):
                     del sys.modules[name]
 
+    def test_scoped_from_import_falls_back_to_blocked_torch_submodule(self):
+        P = paddle.compat.proxy
+        if P._use_legacy_scoped_proxy():
+            self.skipTest("Lexical scoped import invariant")
+        import torch._dynamo as real_dynamo
+
+        finder = P.SCOPED_TORCH_PROXY_FINDER
+        P._register_compat_override()
+        finder.extend_scope({"fake_scoped_mod"})
+        finder._refresh_scoped_builtins()
+        g = {
+            "__name__": "fake_scoped_mod",
+            "__builtins__": finder._scoped_builtins,
+            P.MAGIC_ENABLED_MODULE_ATTR: True,
+        }
+        blocked_modules = set(P.TORCH_PROXY_BLOCKED_MODULES)
+        try:
+            # There is no `paddle._dynamo`, so the proxy lookup fails.
+            with self.assertRaises(ImportError):
+                exec("from torch import _dynamo", g)
+
+            # `__import__` only sees `torch` here; the blocked name is in the
+            # fromlist and must still resolve to the real submodule.
+            paddle.compat.extend_torch_proxy_blocked_modules({"torch._dynamo"})
+            exec("from torch import _dynamo, nn", g)
+            self.assertIs(g["_dynamo"], real_dynamo)
+            self.assertIsInstance(g["nn"], ProxyModule)
+        finally:
+            P.TORCH_PROXY_BLOCKED_MODULES.clear()
+            P.TORCH_PROXY_BLOCKED_MODULES.update(blocked_modules)
+            _reset_scoped_torch_proxy()
+
 
 if __name__ == "__main__":
     unittest.main()

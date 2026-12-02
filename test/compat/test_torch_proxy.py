@@ -361,6 +361,70 @@ class TestLexicalScopedTorchProxy(unittest.TestCase):
         with self.assertRaises(ImportError):
             exec("from torch import backends", g)
 
+    def test_from_torch_import_missing_submodule_error_is_rewritten(self):
+        if paddle.compat.proxy._use_legacy_scoped_proxy():
+            self.skipTest("Lexical scoped import invariant")
+        finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+        paddle.compat.proxy._register_compat_override()
+        finder.extend_scope({"fake_scoped_mod"})
+        finder._refresh_scoped_builtins()
+        g = {
+            "__name__": "fake_scoped_mod",
+            "__builtins__": finder._scoped_builtins,
+            paddle.compat.proxy.MAGIC_ENABLED_MODULE_ATTR: True,
+        }
+
+        def fake_build(fullname, table):
+            if fullname == "torch.missing_submodule":
+                raise ModuleNotFoundError(
+                    f"No module named {fullname!r}", name=fullname
+                )
+            return object()
+
+        with (
+            unittest.mock.patch.object(
+                finder, "_build_scoped_proxy", fake_build
+            ),
+            self.assertRaises(ImportError) as cm,
+        ):
+            exec("from torch import missing_submodule", g)
+        self.assertEqual(
+            str(cm.exception),
+            "cannot import name 'missing_submodule' from 'torch'",
+        )
+
+    def test_from_torch_import_propagates_unrelated_missing_dependency(self):
+        if paddle.compat.proxy._use_legacy_scoped_proxy():
+            self.skipTest("Lexical scoped import invariant")
+        finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+        paddle.compat.proxy._register_compat_override()
+        finder.extend_scope({"fake_scoped_mod"})
+        finder._refresh_scoped_builtins()
+        g = {
+            "__name__": "fake_scoped_mod",
+            "__builtins__": finder._scoped_builtins,
+            paddle.compat.proxy.MAGIC_ENABLED_MODULE_ATTR: True,
+        }
+
+        def fake_build(fullname, table):
+            if fullname == "torch.missing_submodule":
+                # The paddle module body failed on a dependency unrelated to
+                # the requested torch submodule.
+                raise ModuleNotFoundError(
+                    "No module named 'unrelated_dependency'",
+                    name="unrelated_dependency",
+                )
+            return object()
+
+        with (
+            unittest.mock.patch.object(
+                finder, "_build_scoped_proxy", fake_build
+            ),
+            self.assertRaises(ModuleNotFoundError) as cm,
+        ):
+            exec("from torch import missing_submodule", g)
+        self.assertEqual(cm.exception.name, "unrelated_dependency")
+
     def test_override_generation_sync(self):
         if paddle.compat.proxy._use_legacy_scoped_proxy():
             self.skipTest("Lexical scoped proxy generation invariant")

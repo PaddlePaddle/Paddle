@@ -665,14 +665,36 @@ class ScopedTorchProxyFinder:
                 # walks the attribute chain.
                 return table["torch"]
             for item in fromlist:
-                if item == "*" or hasattr(leaf, item):
+                if item == "*":
+                    continue
+                if _is_torch_proxy_blocked_module(f"{name}.{item}"):
+                    # `name` is proxied but this child is blocked: resolve it
+                    # as an out-of-scope module would and bind the real object
+                    # on the proxy, which is where `IMPORT_FROM` reads it.
+                    # Checked before `hasattr` so that a same-named paddle
+                    # attribute does not shadow the blocked name.
+                    real_parent = builtins.__import__(
+                        name, globals, locals, (item,), 0
+                    )
+                    if not hasattr(real_parent, item):
+                        raise ImportError(
+                            f"cannot import name {item!r} from {name!r}",
+                            name=name,
+                        )
+                    setattr(leaf, item, getattr(real_parent, item))
+                    continue
+                if hasattr(leaf, item):
                     continue
                 try:
                     self._build_scoped_proxy(f"{name}.{item}", table)
-                except ModuleNotFoundError:
+                except ModuleNotFoundError as e:
                     # Without this, `IMPORT_FROM` falls back to
                     # `sys.modules[f"{name}.{item}"]` and hands out the real
-                    # torch submodule.
+                    # torch submodule. Only rewrite the error when the missing
+                    # module is the requested one; a failure deeper inside the
+                    # paddle module is a real error and is propagated as is.
+                    if e.name != f"{name}.{item}":
+                        raise
                     raise ImportError(
                         f"cannot import name {item!r} from {name!r}",
                         name=name,
