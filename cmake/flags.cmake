@@ -206,7 +206,7 @@ if(NOT WIN32)
       -Wdelete-non-virtual-dtor
       -Wno-unused-parameter
       -Wno-unused-function
-      # -Wno-error=literal-suffix #到不认识的警告参数，直接无视掉就好，不要报错。
+      # -Wno-error=literal-suffix
       -Wno-error=unused-local-typedefs
       -Wno-error=unused-function # Warnings in Numpy Header.
       -Wno-error=array-bounds # Warnings in Eigen::array

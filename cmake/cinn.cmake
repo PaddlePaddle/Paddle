@@ -3,11 +3,6 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(DOWNLOAD_MODEL_DIR "${CINN_THIRD_PARTY_PATH}/model")
 
 if(WITH_XPU_CADA)
-  # xtrans/clang treats narrowing conversions in brace-init (e.g. int64_t ->
-  # int) as a hard error by default (-Wc++11-narrowing), whereas gcc only
-  # warns. paddle/cinn and paddle/ap have many such call sites that are
-  # value-safe in practice (indices/sizes fit in int); silence the
-  # diagnostic for WITH_XPU_CADA builds instead of casting every call site.
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-c++11-narrowing")
 endif()
 
@@ -90,12 +85,6 @@ if(WITH_GPU OR WITH_XPU_CADA)
   endif()
 
   if(WITH_XPU_CADA)
-    # M100 support via xtrans: xtrans ships a CUDA/NVRTC/Driver-API
-    # compatible toolchain (nvcc wrapper, libnvrtc.so, libcuda.so.*.kunlun,
-    # standard CUDA headers) rooted at XTRANS_ROOT. CINN's CUDA
-    # codegen/nvrtc/runtime code is reused unmodified; only the toolchain
-    # root/library search paths differ from a stock NVIDIA CUDA install (no
-    # lib64/stubs, libs under targets/x86_64-linux/lib).
     message(STATUS "Enable CINN CUDA-compat (XPU_CADA / xtrans)")
     if(WITH_CUTLASS)
       message(
@@ -116,8 +105,6 @@ if(WITH_GPU OR WITH_XPU_CADA)
       endif()
     endif()
     set(CUDA_TOOLKIT_ROOT_DIR ${XTRANS_ROOT})
-    # xtrans has no lib64/stubs directory; libs live under
-    # targets/x86_64-linux/{lib,include} instead of the stock CUDA layout.
     set(XTRANS_LIB_DIR ${XTRANS_ROOT}/targets/x86_64-linux/lib)
     set(XTRANS_INCLUDE_DIR ${XTRANS_ROOT}/targets/x86_64-linux/include)
     set(CUDA_INCLUDE_DIRS ${XTRANS_INCLUDE_DIR})
@@ -153,24 +140,9 @@ if(WITH_GPU OR WITH_XPU_CADA)
 
   find_library(CUDASTUB libcuda.so HINTS ${CUDASTUB_HINTS} REQUIRED)
   find_library(CUBLAS libcublas.so HINTS ${CUDA_LIB_HINTS} REQUIRED)
-  # cudnn is intentionally NOT linked at compile time (no find_library +
-  # target_link_libraries here). CINN calls cudnn through phi's dynload
-  # wrapper (paddle/phi/backends/dynload/cudnn.h), which lazily dlopen's
-  # libcudnn.so on first real use, matching how the rest of Paddle already
-  # handles cudnn. This avoids making libcudnn.so a hard DT_NEEDED of
-  # cinnapi/cinncore: under WITH_XPU_CADA, xtrans's libcudnn.so itself
-  # dynamically depends on its own libLLVM-15.so (via libclang-cpp.so.15),
-  # and any process linking cinnapi (e.g. eager_generator) would otherwise
-  # load both xtrans's LLVM-15 and CINN's own statically-linked LLVM into
-  # the same process, causing their global llvm::cl::opt registries to
-  # collide and abort at startup.
   find_library(CURAND libcurand.so HINTS ${CUDA_LIB_HINTS} REQUIRED)
   find_library(CUSOLVER libcusolver.so HINTS ${CUDA_LIB_HINTS} REQUIRED)
   if(WITH_XPU_CADA)
-    # xtrans's libcusolver.so is dynamically linked against libcusparse.so
-    # (undefined cusparseCreate/cusparseDestroy/etc. at link time) instead of
-    # statically bundling it like the official NVIDIA cusolver, so it must be
-    # linked explicitly here.
     find_library(CUSPARSE libcusparse.so HINTS ${CUDA_LIB_HINTS} REQUIRED)
   endif()
 endif()
@@ -222,22 +194,6 @@ set(hlir_src CACHE INTERNAL "" FORCE)
 add_subdirectory(paddle/cinn)
 
 if(WITH_XPU_CADA)
-  # xtrans's libLLVM-15.so is built with RTTI OFF, so it exports no typeinfo for
-  # its polymorphic classes (llvm::ObjectCache, llvm::orc::SimpleCompiler,
-  # llvm::legacy::PassManager, ...). CINN subclasses/uses them. Compiling a TU
-  # with RTTI on that emits a vtable/typeinfo referencing those classes would
-  # need typeinfo that libLLVM-15 can't resolve -> link error in anything
-  # linking libcinnapi (e.g. eager_generator).
-  #
-  # execution_engine.cc must stay RTTI-ON because it transitively uses paddle's
-  # variant (paddle/utils/variant.h) which requires typeid/-frtti. The
-  # LLVM-polymorphic-touching bits it used to contain (NaiveObjectCache's
-  # out-of-line virtuals and the llvm::orc::SimpleCompiler construction) were
-  # moved into object_cache_rtti_off.cc, which is built with -fno-rtti here so
-  # those vtables/typeinfo are emitted without requiring LLVM typeinfo.
-  # llvm_optimizer.cc (legacy PassManager) compiles fine with -fno-rtti and
-  # stays in the list. (These files don't use dynamic_cast/typeid on CINN
-  # types, so dropping RTTI here is safe.)
   set_source_files_properties(
     ${CMAKE_SOURCE_DIR}/paddle/cinn/backends/llvm/object_cache_rtti_off.cc
     ${CMAKE_SOURCE_DIR}/paddle/cinn/backends/llvm/llvm_optimizer.cc
@@ -427,9 +383,6 @@ include_directories(${ISL_INCLUDE_DIR})
 
 # Add LLVM
 if(WITH_XPU_CADA)
-  # Use the xtdk LLVM 15.0.7 dev headers (matching the shared libLLVM-15.so that
-  # xtrans cudnn provides), NOT the residual LLVM-12 headers under
-  # dist/third_party/llvm/include which would clash with the 15.0.7 runtime lib.
   set(LLVM_INCLUDE_DIR "${XPU_CADA_LLVM15_ROOT}/include")
 else()
   set(LLVM_INCLUDE_DIR "${CMAKE_BINARY_DIR}/dist/third_party/llvm/include")

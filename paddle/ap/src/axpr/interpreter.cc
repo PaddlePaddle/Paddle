@@ -18,15 +18,6 @@
 
 namespace ap::axpr {
 
-// xtrans/clang's `if constexpr` branch inside a member-template lambda
-// (see CpsInterpreter::InterpretBuiltinSymbolCall in cps_interpreter.h,
-// which dispatches to `this->template InterpretBuiltinUnarySymbolCall<Sym>`
-// / `InterpretBuiltinBinarySymbolCall<Sym>` per builtin_symbol type) does
-// not implicitly instantiate these member function templates the way
-// GCC/system-clang do; the call sites end up as unresolved external
-// references at link time. Force explicit instantiation for every
-// builtin_symbol type used by CpsInterpreter so the definitions are
-// actually emitted into this translation unit.
 #define AP_EXPLICIT_INSTANTIATE_UNARY(Sym)      \
   template adt::Result<adt::Ok>                 \
   CpsInterpreter::InterpretBuiltinUnarySymbolCall<builtin_symbol::Sym>( \

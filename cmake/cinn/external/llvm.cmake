@@ -1,13 +1,6 @@
 include(FetchContent)
 
 if(WITH_XPU_CADA)
-  # On the KUNLUN M100 (xtrans) backend, xtrans's cudnn runtime drags in its own
-  # libLLVM-15.so. If CINN kept its downloaded LLVM-12 (statically linked), the
-  # two LLVMs would register the same cl::opt options into one process-global
-  # registry and abort. To make cudnn (eager conv/bn/pool) and CINN JIT coexist,
-  # CINN reuses the SAME libLLVM-15.so instance cudnn uses. We compile against
-  # the matching xtdk LLVM 15.0.7 dev headers, and at link/runtime bind the
-  # single shared libLLVM-15.so from XTRANS_ROOT (NOT a second static copy).
   set(XPU_CADA_LLVM15_ROOT
       ""
       CACHE PATH "xtdk LLVM 15.0.7 dev package (headers + cmake config)")
@@ -108,12 +101,6 @@ cmake -G Ninja ../llvm \
 add_definitions(${LLVM_DEFINITIONS})
 
 if(WITH_XPU_CADA)
-  # Link the single shared libLLVM-15.so from xtrans (same instance cudnn uses),
-  # NOT the static component archives, so the process holds exactly one LLVM and
-  # its cl::opt registry is not double-registered against cudnn's LLVM-15.
-  # Expose it as an IMPORTED target (like llvm_map_components_to_libnames does
-  # for the non-XPU path) so cinn_cc_library's target_link_libraries AND
-  # add_dependencies both accept it.
   add_library(xpu_cada_llvm15 SHARED IMPORTED GLOBAL)
   set_target_properties(xpu_cada_llvm15 PROPERTIES IMPORTED_LOCATION
                                                    ${XPU_CADA_LLVM15_SHARED})

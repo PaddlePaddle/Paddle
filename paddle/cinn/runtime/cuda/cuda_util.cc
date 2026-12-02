@@ -25,8 +25,6 @@
 #include <algorithm>
 #include <string>
 #ifdef CINN_WITH_CUDNN
-// See paddle/cinn/backends/cuda_util.h for why this uses phi's dynload
-// wrapper instead of <cudnn.h> directly.
 #include "paddle/phi/backends/dynload/cudnn.h"
 #endif
 

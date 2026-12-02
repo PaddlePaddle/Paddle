@@ -114,10 +114,6 @@ void InitializeLLVMPasses() {
       [&engine](llvm::orc::JITTargetMachineBuilder jtmb)
       -> llvm::Expected<
           std::unique_ptr<llvm::orc::IRCompileLayer::IRCompiler>> {
-    // The TMOwningSimpleCompiler (llvm::orc::SimpleCompiler) construction is
-    // performed inside a -fno-rtti TU (object_cache_rtti_off.cc) so that no
-    // llvm::orc::SimpleCompiler typeinfo is required when linking against the
-    // RTTI-OFF libLLVM-15 used by WITH_XPU_CADA.
     return CreateObjectCacheCompiler(std::move(jtmb), engine->cache_.get());
   };
 

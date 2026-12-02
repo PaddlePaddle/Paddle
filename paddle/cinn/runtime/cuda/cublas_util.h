@@ -18,18 +18,6 @@
 #include "glog/logging.h"
 #include "paddle/cinn/common/type.h"
 
-// xtrans's cublas_v2.h declares cublasGemmEx/cublasGemmBatchedEx with a
-// cudaDataType_t computeType parameter (matching the pre-CUDA-11
-// cublasComputeType_t-less API surface), unlike NVIDIA's official header
-// which uses cublasComputeType_t (e.g. CUBLAS_COMPUTE_32F) starting with
-// CUDA 11. Map to the numerically-equivalent cudaDataType_t (CUDA_R_32F)
-// under xtrans so the same call sites compile against both header flavors.
-//
-// cublasGemmStridedBatchedEx is the exception: xtrans's header textually
-// redirects it to cublasGemmStridedBatchedEx_v2 (guarded by PADDLE_WITH_CUDA,
-// see cublas_v2.h's "Paddle-specific symbol redirection" block), and that
-// _v2 entry point still takes the standard cublasComputeType_t, so it must
-// keep using CUBLAS_COMPUTE_32F directly rather than this macro.
 #if defined(PADDLE_WITH_XPU_CADA)
 #define CINN_CUBLAS_COMPUTE_32F CUDA_R_32F
 #else

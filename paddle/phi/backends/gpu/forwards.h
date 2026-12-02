@@ -35,8 +35,6 @@ using cublasLtHandle_t = struct cublasLtContext *;
 
 #ifndef PADDLE_WITH_CUSTOM_DEVICE
 // Forward declaration of cuDNN types.
-// Skip when cudnn.h is already included — its types may be macro-mapped
-// (e.g. xpudnn wrapper) and conflict with these forward declarations.
 #ifndef CUDNN_VERSION
 using cudnnHandle_t = struct cudnnContext *;
 using cudnnTensorDescriptor_t = struct cudnnTensorStruct *;

@@ -107,8 +107,6 @@ llvm::Type *CinnTypeToLLVMType(cinn::common::Type type,
                       ::common::errors::InvalidArgument(
                           "Customized type name should not be empty."));
 #if LLVM_VERSION_MAJOR >= 15
-    // Module::getTypeByName was removed in LLVM 15; the static
-    // StructType::getTypeByName(ctx, name) is the replacement (exists since 12).
     ir_type = llvm::StructType::getTypeByName(
         m->getContext(), "struct." + type.customized_type());
 #else

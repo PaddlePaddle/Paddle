@@ -1630,9 +1630,6 @@ PHI_DEFINE_EXPORTED_bool(npu_storage_format, false, "");
  * Value Range: bool, default=true
  * Example:
  * Note: Enable CUDNNv8 Frontend API for CUDNN kernels.
- * Disabled by default on WITH_XPU_CADA because xtrans's xpudnn 8.x does not
- * implement the cudnn_frontend graph-based backend operations; the legacy
- * cudnnConvolutionForward / cudnnPoolingForward path works correctly.
  */
 #ifdef PADDLE_WITH_XPU_CADA
 PHI_DEFINE_EXPORTED_bool(enable_cudnn_frontend, false, "");

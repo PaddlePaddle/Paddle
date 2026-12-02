@@ -231,18 +231,6 @@ __device__ inline double FN_FP64(rcp)(double x) {
     return {mean, m2, weight};                                                 \
   }
 
-// NOTE: on WITH_XPU_CADA, do NOT emit a concrete (non-template) __shfl_down_sync/
-// __shfl_xor_sync overload here for each welford_* type. xtrans's own
-// <xtdk_warp_sync_functions.h> declares an UNCONSTRAINED template
-// __shfl_down_sync<MaskT, T>(...) that matches ANY T equally well as a
-// hand-written concrete overload of the same signature -- when BOTH exist,
-// xtrans's compiler resolves the call to its own template (not the concrete
-// overload), which then hard-fails trying to call plain __shfl_down() on a
-// struct. The ONLY thing that reliably wins here is an EXPLICIT
-// SPECIALIZATION of xtrans's template (see CINN_XPU_CADA_STRUCT_SHFL_
-// SPECIALIZE below, applied to welford_fp32/fp64), so this macro must skip
-// generating shfl overloads for WITH_XPU_CADA and let that specialization
-// provide them instead.
 #ifdef PADDLE_WITH_XPU_CADA
 #define WELFORD_SHFL_SYNC_MACRO(TYPENAME, DTYPE, SHFL_FUNC, ARG2_TYPE, ARG2)
 #else
@@ -303,11 +291,6 @@ EXPAND_WELFORD_MACRO(fp64, double)
   }
 
 // shfl primitives for argidx
-// NOTE: on WITH_XPU_CADA, skip emitting a concrete overload here for the
-// same reason WELFORD_SHFL_SYNC_MACRO does above -- xtrans's own
-// unconstrained __shfl_down_sync<MaskT,T> template beats a hand-written
-// concrete overload of the same signature, so CINN_XPU_CADA_STRUCT_SHFL_
-// SPECIALIZE's explicit specialization must be the only overload provider.
 #ifdef PADDLE_WITH_XPU_CADA
 #define ARGIDX_SHFL_SYNC_MACRO(                                             \
     TYPENAME, DTYPE, ITYPE, SHFL_FUNC, ARG2_TYPE, ARG2)
@@ -922,25 +905,6 @@ __device__ inline bool cinn_any(const bool left, const bool right) {
 
 #ifdef PADDLE_WITH_XPU_CADA
 }  // extern "C"
-// xtrans's own <xtdk_warp_sync_functions.h> declares an UNCONSTRAINED
-// template <typename MaskT, typename T> __shfl_down_sync(MaskT, T, unsigned,
-// int) that accepts ANY type T (its body just forwards to plain
-// __shfl_down(var, ...), which only has scalar/half/bfloat16 overloads).
-// Because it is unconstrained, it is just as good a match as any SFINAE-
-// constrained generic template we could add here for struct types (neither
-// is "more specialized" than the other from the compiler's point of view,
-// since they differ only in an unused trailing template parameter), so a
-// generic is_class<T> SFINAE overload does NOT reliably win overload
-// resolution against it -- xtrans's template gets selected instead, then
-// hard-fails instantiating __shfl_down(var, ...) for a struct type. The
-// only mechanism that unconditionally wins here is EXPLICIT SPECIALIZATION
-// of xtrans's own template for each concrete struct type CINN_WARP_SHUFFLE_
-// INTERNAL_IMPL/WELFORD_SHFL_SYNC_MACRO/ARGIDX_SHFL_SYNC_MACRO instantiate
-// it with (welford_fp32/fp64, argidx_*): an explicit specialization is
-// always preferred over the primary template, regardless of any competing
-// overload's constraints. (Templates/specializations cannot have C++-
-// linkage-only features under `extern "C"`, so this block is taken out of
-// the surrounding extern "C" { ... } and put back afterwards.)
 #define CINN_XPU_CADA_STRUCT_SHFL_SPECIALIZE(TYPENAME)                     \
   template <>                                                              \
   __device__ inline TYPENAME __shfl_down_sync<unsigned, TYPENAME>(         \
@@ -973,12 +937,6 @@ __device__ inline bool cinn_any(const bool left, const bool right) {
 
 CINN_XPU_CADA_STRUCT_SHFL_SPECIALIZE(welford_fp32)
 CINN_XPU_CADA_STRUCT_SHFL_SPECIALIZE(welford_fp64)
-// float16/bfloat16's own concrete __shfl_down_sync/__shfl_xor_sync overloads
-// are skipped for WITH_XPU_CADA (see float16_xpu_cada.h/bfloat16.h) for the
-// same reason -- xtrans's unconstrained template would win over them too.
-// Provide the same functionality via explicit specialization instead,
-// converting to the underlying __half/__nv_bfloat16 and back like the
-// skipped overloads did.
 #if defined(CINN_CUDA_FP16)
 template <>
 __device__ inline cinn::common::float16
@@ -1039,13 +997,6 @@ CINN_XPU_CADA_STRUCT_SHFL_SPECIALIZE(argidx_u8_i32)
 CINN_XPU_CADA_STRUCT_SHFL_SPECIALIZE(argidx_u8_i64)
 
 #undef CINN_XPU_CADA_STRUCT_SHFL_SPECIALIZE
-// argidx_* structs also hit the __promote2 hard-error described above for
-// float16/bfloat16/welford_* whenever max()/min() is called on them:
-// xtrans's cmath max<T1,T2> template is unconditionally a candidate
-// alongside ARGIDX_COMBINE_MACRO's own non-template max/min, and
-// instantiating __promote2<argidx_*, argidx_*> hard-errors on decltype(void()
-// + void()) before overload resolution can even prefer the non-template
-// overload. Specialize __promote2 for every argidx_* type to bypass that.
 #define CINN_XPU_CADA_ARGIDX_PROMOTE2_SPECIALIZE(TYPENAME) \
   namespace __houyi {                                      \
   template <>                                               \

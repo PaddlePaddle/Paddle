@@ -26,8 +26,6 @@
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Error.h>
-// Completes llvm::Target (used via TargetMachine::getTarget() below). The header
-// moved from Support/ to MC/ in LLVM 14.
 #if LLVM_VERSION_MAJOR >= 14
 #include <llvm/MC/TargetRegistry.h>
 #else

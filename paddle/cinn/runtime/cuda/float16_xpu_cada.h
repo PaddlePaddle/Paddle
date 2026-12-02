@@ -12,20 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// This file is a WITH_XPU_CADA-only variant of float16.h. It exists
-// because xtrans/clang, unlike nvcc, applies strict C++ overload
-// resolution: cinn::common::float16's non-explicit `operator float()`
-// together with a non-explicit `operator double()` makes any call to a
-// function overloaded on both float and double (xtrans's own
-// __shfl_down/__shfl_xor, its device <cmath> max()/min(), etc.)
-// ambiguous, since both implicit conversions are equally viable. Real
-// __half only converts to float, so nvcc never hits this. Rather than
-// changing the shared float16.h (which every CUDA/HIP/SYCL backend
-// includes, and which some existing code may rely on for the implicit
-// float16->double conversion), this variant makes every conversion
-// explicit and is only ever selected for WITH_XPU_CADA builds (see
-// paddle/cinn/backends/nvrtc/header_generator.cc).
-
 #ifndef CINN_COMMON_FLOAT16_XPU_CADA_H
 #define CINN_COMMON_FLOAT16_XPU_CADA_H
 
@@ -72,8 +58,6 @@
 #define CINN_ALIGN(x)
 #endif  // __cplusplus
 
-// The `HOST` macro definition is not used here, it has a potential
-// conflict with the enumeration `kHOST` representing the backend.
 #ifndef __host__
 #define __host__
 #endif
@@ -86,16 +70,10 @@ namespace cinn {
 namespace common {
 #endif  // __cplusplus
 
-// Use CINN_ALIGNED(2) to ensure that each float16 will be allocated
-// and aligned at least on a 2-byte boundary, which leads to efficient
-// memory access of float16 struct and also makes float16 compatible
-// with CUDA half
 struct CINN_ALIGN(2) float16 {
   uint16_t x;
 
 #ifdef __cplusplus
-  // The following defaulted special class member functions
-  // are added to make float16 pass the std::is_trivial test
   float16() = default;
   float16(const float16& o) = default;
   float16& operator=(const float16& o) = default;
@@ -699,16 +677,6 @@ __device__ inline cinn::common::float16 __shfl_up_sync(
       __shfl_up_sync(mask, var.to_half(), delta, width));
 }
 
-// NOTE: on WITH_XPU_CADA, a concrete (non-template) __shfl_down_sync/
-// __shfl_xor_sync overload here would collide with xtrans's own
-// unconstrained __shfl_down_sync<MaskT,T> template from <xtdk_warp_sync_
-// functions.h> -- when both exist for the same call, xtrans's compiler
-// resolves to its own template (not this concrete overload), which then
-// hard-fails calling plain __shfl_down() on a non-scalar type. The fix is
-// an EXPLICIT SPECIALIZATION of xtrans's template instead (see
-// cinn_cuda_runtime_source.cuh's CINN_XPU_CADA_STRUCT_SHFL_SPECIALIZE,
-// applied to cinn::common::float16 below), so skip this concrete overload
-// for WITH_XPU_CADA.
 #ifndef PADDLE_WITH_XPU_CADA
 __device__ inline cinn::common::float16 __shfl_down_sync(
     unsigned mask,
@@ -738,13 +706,6 @@ __host__ __device__ inline cinn::common::float16 min(
   return a < b ? a : b;
 }
 
-// xtrans/clang's __clang_houyi_cmath.h __promote2<A1,A2> hard-errors (not a
-// SFINAE-friendly substitution failure) when both operands are a non-numeric
-// class type like cinn::common::float16, because its body unconditionally
-// computes decltype(__type1() + __type2()) which becomes decltype(void() +
-// void()). This explicit specialization short-circuits that computation so
-// max()/min()'s cmath-template candidate never gets instantiated, letting
-// overload resolution correctly pick the non-template overloads above.
 namespace __houyi {
 template <>
 struct __promote2<cinn::common::float16, cinn::common::float16> {
@@ -752,10 +713,6 @@ struct __promote2<cinn::common::float16, cinn::common::float16> {
 };
 }  // namespace __houyi
 
-// xtrans/clang only declares the plain (non-_sync) __shfl_down/__shfl_up/
-// __shfl_xor overloads for scalar/__half/__xpu_bfloat16 types, never for
-// cinn::common::float16, so these are added here (mirroring the CINN_HIP_FP16
-// block below) rather than being ambiguous like max()/min() above.
 __device__ inline cinn::common::float16 __shfl(cinn::common::float16 var,
                                                 int srcLane,
                                                 int width = warpSize) {

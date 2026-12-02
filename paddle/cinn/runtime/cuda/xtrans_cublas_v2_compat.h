@@ -13,19 +13,6 @@
 // limitations under the License.
 #pragma once
 
-// xtrans's cublas_v2.h has a "Paddle-specific symbol redirection" block
-// guarded by #ifdef PADDLE_WITH_CUDA that textually rewrites several cublas
-// function names (e.g. cublasStrsmBatched, cublasGemmStridedBatchedEx) to
-// their _v2 counterparts, on the assumption that libcublas.so exports both
-// the original int-width symbols and the int64_t-widened _v2 symbols (as
-// NVIDIA's official cuBLAS does since some CUDA version). xtrans's own
-// libcublas.so only exports the original symbols, so including cublas_v2.h
-// with PADDLE_WITH_CUDA defined leaves CINN's CUDA runtime with unresolved
-// _v2 references at link time.
-//
-// Include this header instead of <cublas_v2.h> directly in
-// paddle/cinn/runtime/cuda to get the original (non-_v2) symbol names under
-// xtrans, while leaving the official NVIDIA CUDA build path untouched.
 #if defined(PADDLE_WITH_XPU_CADA) && defined(PADDLE_WITH_CUDA)
 #undef PADDLE_WITH_CUDA
 #include <cublas_v2.h>

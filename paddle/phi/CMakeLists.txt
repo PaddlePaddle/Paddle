@@ -237,7 +237,6 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(phi_core rt)
 endif()
 
-# Link clang builtins (e.g. __truncsfhf2) when using clang with xtrans backend
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   get_filename_component(_CLANG_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
   get_filename_component(_CLANG_ROOT "${_CLANG_BIN_DIR}" DIRECTORY)

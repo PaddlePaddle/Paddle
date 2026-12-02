@@ -6,8 +6,6 @@ if((NOT WITH_GPU)
 endif()
 
 if(WITH_XPU_CADA)
-  # xtrans ships a 0-byte libnvToolsExt.so stub (no NVTX implementation), so
-  # never treat NVTX as available under WITH_XPU_CADA.
   set(NVTX_FOUND OFF)
   return()
 endif()

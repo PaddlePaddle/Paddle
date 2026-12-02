@@ -14,15 +14,6 @@
 
 #pragma once
 
-// This header intentionally only depends on LLVM headers (no CINN / paddle
-// headers). NaiveObjectCache subclasses llvm::ObjectCache and the compiler
-// helper constructs llvm::orc::SimpleCompiler; both are polymorphic LLVM types.
-// xtrans's libLLVM-15 is built with RTTI OFF and therefore does not export
-// typeinfo for these classes. Definitions that emit vtables/typeinfo for them
-// (NaiveObjectCache's out-of-line virtuals, the SimpleCompiler construction)
-// live in object_cache_rtti_off.cc which is compiled with -fno-rtti under
-// WITH_XPU_CADA, so no LLVM typeinfo is required at link time.
-
 #include <llvm/ADT/StringMap.h>
 #include <llvm/ExecutionEngine/ObjectCache.h>
 #include <llvm/ExecutionEngine/Orc/IRCompileLayer.h>
@@ -44,10 +35,6 @@ class NaiveObjectCache : public llvm::ObjectCache {
   llvm::StringMap<std::unique_ptr<llvm::MemoryBuffer>> cached_objects_;
 };
 
-// Factory that builds a TargetMachine from `jtmb` and returns an
-// llvm::orc::IRCompiler (a TMOwningSimpleCompiler) wired to `cache`.
-// Defined in object_cache_rtti_off.cc so the SimpleCompiler vtable/typeinfo is
-// emitted in a -fno-rtti translation unit under WITH_XPU_CADA.
 llvm::Expected<std::unique_ptr<llvm::orc::IRCompileLayer::IRCompiler>>
 CreateObjectCacheCompiler(llvm::orc::JITTargetMachineBuilder jtmb,
                           llvm::ObjectCache *cache);
