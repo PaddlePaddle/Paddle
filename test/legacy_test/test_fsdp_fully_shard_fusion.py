@@ -1753,11 +1753,13 @@ class TestHsdp(unittest.TestCase):
             do_reduce_scatter=lambda: _FakeTask(waited, 0),
             accumulate_reduced_grad=lambda: None,
             grad_scaled=False,
+            grad_layout_converted=False,
             grad_scale=1.0,
             grad_scale_pending=False,
             data_buffer=paddle.zeros([4]),
         )
         group = types.SimpleNamespace(
+            params=[],
             grads_buffer=grads_buffer,
             params_buffer=types.SimpleNamespace(
                 is_sharded=False,
