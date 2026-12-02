@@ -1432,6 +1432,18 @@ class FSDPCommManager:
             if group.fsdp_unit_id > unit_id:
                 self._reduce_group_grads(group)
 
+    def _has_pending_grad_hook(self, group):
+        # A detached branch may still read params after backward leaves the unit.
+        # Dense grad hooks clear param data after all uses; bound params must wait.
+        # Expert grads bypass these hooks.
+        if group.is_expert_param:
+            return False
+        return any(
+            getattr(param, "_fsdp_grad_hooked", False)
+            and param._is_initialized()
+            for param in group.params
+        )
+
     def _release_params_after_unit(self, unit_id):
         if unit_id is None:
             return
@@ -1447,6 +1459,10 @@ class FSDPCommManager:
             if not params_buffer.is_sharded:
                 continue
             if params_buffer.status in (BufferState.READY, BufferState.USING):
+                if self._has_pending_grad_hook(group):
+                    # Retried on the next unit change; freed by
+                    # reset_params_buffer_status at the latest.
+                    continue
                 for param in group.params:
                     stop_gradient = param.stop_gradient
                     _shape = param.shape
