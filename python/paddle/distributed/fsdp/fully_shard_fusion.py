@@ -928,17 +928,9 @@ class FSDPCommManager:
         return "after_forward"
 
     def _keeps_non_unit_gathered(self, group):
-        # keep_non_unit_gathered: params outside every FSDP unit (embedding,
-        # LM head, small heads) stay gathered from the first forward of the
-        # step to its end, as in stage1, so code may read them directly
-        # without calling their owner's forward.
-        return (
-            self.keep_non_unit_gathered
-            and group.fsdp_unit_id is None
-            and not group.keep_whole
-            and group.params_buffer.is_sharded
-            and group.params_buffer.fp8 is None
-        )
+        # Non-unit params stay bound for the whole step, readable without
+        # their owner's forward. Unsharded buffers too: also cleared at build.
+        return self.keep_non_unit_gathered and group.fsdp_unit_id is None
 
     def _keep_after_forward(self, group):
         if self._keeps_non_unit_gathered(group):
