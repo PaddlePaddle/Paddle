@@ -172,6 +172,7 @@ class TensorFusionBuffer:
         self.grad_accum_steps = 1
         self.grad_scale = 1.0 / self.grad_div
         self.grad_scaled = False  # unsharded: already scaled this step
+        self.grad_layout_converted = False
         self.grad_scale_pending = False  # sharded: shard still needs scaling
         self.total_buffer_size = 0
         self.param_offsets = {}
@@ -1300,6 +1301,7 @@ class FSDPCommManager:
                 group.grads_buffer.ensure_data_buffer()
                 group.grads_buffer.data_buffer.zero_()
                 group.grads_buffer.grad_scaled = False
+                group.grads_buffer.grad_layout_converted = False
                 group.grads_buffer.grad_scale_pending = False
 
     def _release_dense_grad_buffer(self, grads_buffer):
@@ -1544,8 +1546,10 @@ class FSDPCommManager:
         # param that param_slice covers.
         for group in self.buffer_manager.buffer_groups:
             grads_buffer = group.grads_buffer
-            if grads_buffer is None or getattr(
-                grads_buffer, "_data_released", False
+            if (
+                grads_buffer is None
+                or grads_buffer.grad_layout_converted
+                or getattr(grads_buffer, "_data_released", False)
             ):
                 continue
             for param in group.params:
@@ -1557,6 +1561,7 @@ class FSDPCommManager:
                         _view_slice(grads_buffer.data_buffer, lo, hi),
                         param_slice,
                     )
+            grads_buffer.grad_layout_converted = True
         # Sum over tp on the reduced shards only.
         if self.buffer_manager.sp_grad_slices:
             _sum_slices_over_group(
