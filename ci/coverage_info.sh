@@ -98,8 +98,18 @@ if [ "${COVERAGE_SHARD_ONLY:-OFF}" != "ON" ]; then
 fi
 echo "::group::Run lcov"
 init_gcov_tool
+if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
+    find . -name '*.gcda' -print > "coverage-gcda-before-${SHARD_INDEX}.txt"
+fi
 lcov --gcov-tool "${GCOV_TOOL}" --ignore-errors gcov --capture -d ./ -o coverage.info --rc lcov_branch_coverage=0
+capture_status=$?
+if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
+    find . -name '*.gcda' -print > "coverage-gcda-after-${SHARD_INDEX}.txt"
+fi
 echo "::endgroup::"
+if [ "${capture_status}" -ne 0 ]; then
+    exit 101
+fi
 
 mkdir coverage_files
 
@@ -180,17 +190,14 @@ function gen_full_report_npu() {
     mv -f coverage-full.tmp coverage-full.info
 }
 
-if [ ${WITH_XPU:-OFF} == "ON" ]; then
-    gen_full_report_xpu || true
-else
-    echo "::group::Gen full report"
-    gen_full_report || true  # coverage-full.info
-    echo "::endgroup::"
-fi
-
-if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ] && [ ! -s coverage-full.info ]; then
-    echo "ERROR: shard ${SHARD_INDEX} did not produce coverage-full.info"
-    exit 101
+if [ "${COVERAGE_SHARD_ONLY:-OFF}" != "ON" ]; then
+    if [ ${WITH_XPU:-OFF} == "ON" ]; then
+        gen_full_report_xpu || true
+    else
+        echo "::group::Gen full report"
+        gen_full_report || true  # coverage-full.info
+        echo "::endgroup::"
+    fi
 fi
 
 function gen_python_full_report() {
@@ -240,30 +247,20 @@ function gen_coverage_diff() {
 }
 
 if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
-    echo "::group::Generate shard ${SHARD_INDEX} coverage"
-    coverage combine $(ls python-coverage.data.*) || NO_PYTHON_COVERAGE_DATA=1
-    coverage xml -i -o python-coverage.xml || [[ "${NO_PYTHON_COVERAGE_DATA}" == "1" ]]
-    `$(python ${PADDLE_ROOT}/ci/coverage_python_coverage.py > python-coverage.info)` || [[ "${NO_PYTHON_COVERAGE_DATA}" == "1" ]]
-    if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
-        gen_python_full_report
-    fi
-    echo "::endgroup::"
-
-    shard_dir=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}
-    mkdir -p ${shard_dir} || exit 101
-    cp coverage-full.info ${shard_dir}/ || exit 101
-    if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
-        if [ ! -s python-coverage-full.info ]; then
-            echo "ERROR: shard ${SHARD_INDEX} did not produce python-coverage-full.info"
-            exit 101
-        fi
-        cp python-coverage-full.info ${shard_dir}/ || exit 101
-    fi
-    if [ ! -s "${shard_dir}/coverage-full.info" ]; then
-        echo "ERROR: failed to upload C++ coverage for shard ${SHARD_INDEX}"
+    echo "::group::Generate shard ${SHARD_INDEX} raw coverage"
+    if [ ! -s coverage.info ]; then
+        echo "ERROR: shard ${SHARD_INDEX} did not produce coverage.info"
         exit 101
     fi
-    echo "Uploaded shard coverage to ${shard_dir}"
+    shard_dir=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}
+    mkdir -p ${shard_dir} || exit 101
+    cp coverage.info ${shard_dir}/ || exit 101
+    if [ ! -s "${shard_dir}/coverage.info" ]; then
+        echo "ERROR: failed to upload raw coverage for shard ${SHARD_INDEX}"
+        exit 101
+    fi
+    comm -13 "coverage-gcda-before-${SHARD_INDEX}.txt" "coverage-gcda-after-${SHARD_INDEX}.txt" > "${shard_dir}/updated-gcda.txt" || exit 101
+    echo "Uploaded raw shard coverage to ${shard_dir}"
     exit 0
 fi
 
