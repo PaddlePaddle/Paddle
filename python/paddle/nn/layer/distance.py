@@ -50,8 +50,9 @@ class PairwiseDistance(Layer):
     Shape:
         - x: A vector of shape :math:`[D]` or a batch of vectors, for example
           :math:`[B_1, \ldots, B_k, D]`. Supported dtypes are float16, float32 and float64.
-        - y: A tensor with a shape broadcastable with ``x`` and the same dtype.
-        - output: The same dtype as the inputs. If the broadcasted difference
+        - y: A tensor with a shape broadcastable with ``x``. Supported dtypes
+          are float16, float32 and float64.
+        - output: The dtype of the difference ``x - y``. If that difference
           has shape :math:`[B_1, \ldots, B_k, D]`, the output shape is
           :math:`[B_1, \ldots, B_k]` when :attr:`keepdim` is False or
           :math:`[B_1, \ldots, B_k, 1]` when it is True. Two vectors of shape

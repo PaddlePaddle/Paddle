@@ -65,7 +65,7 @@ def pairwise_distance(
             Generally, no setting is required. Default: None.
 
     Returns:
-        Tensor, the dtype is same as input tensor.
+        Tensor with the dtype of the difference ``x - y``.
 
         If the broadcasted difference has shape :math:`[B_1, \ldots, B_k, D]`,
         the output has shape :math:`[B_1, \ldots, B_k]` when :attr:`keepdim` is
