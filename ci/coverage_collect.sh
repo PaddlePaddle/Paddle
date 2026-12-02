@@ -32,15 +32,19 @@ mkdir -p coverage_files
 
 shard_root=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
 skip_file="${PADDLE_ROOT}/build/coverage.skip"
+prepared_report="${shard_root}/coverage-full.info"
+if [ -s "${prepared_report}" ]; then
+    cp "${prepared_report}" coverage-full.info || exit 101
+fi
 num_shards=${NUM_SHARDS:-1}
 missing_shards=""
 for ((i = 0; i < num_shards; i++)); do
-    if [ ! -f "${shard_root}/shard-${i}/coverage-full.info" ]; then
+    if [ ! -f "${shard_root}/shard-${i}/coverage.info" ]; then
         missing_shards="${missing_shards} shard-${i}"
     fi
 done
 if [ -n "${missing_shards}" ]; then
-    existing_reports=("${shard_root}"/shard-*/coverage-full.info)
+    existing_reports=("${shard_root}"/shard-*/coverage.info)
     if [ ! -e "${existing_reports[0]}" ]; then
         echo "No coverage data was produced by any shard; skip coverage check."
         echo "true" >"${skip_file}" || exit 101
@@ -50,18 +54,64 @@ if [ -n "${missing_shards}" ]; then
     exit 101
 fi
 
-lcov_args=()
-for report in "${shard_root}"/shard-*/coverage-full.info; do
-    [ -f "${report}" ] && lcov_args+=("-a" "${report}")
-done
-lcov "${lcov_args[@]}" -o coverage-full.info --rc lcov_branch_coverage=0 || exit 101
+if [ ! -s coverage-full.info ]; then
+    lcov_args=()
+    for report in "${shard_root}"/shard-*/coverage.info; do
+        [ -f "${report}" ] && lcov_args+=("-a" "${report}")
+    done
+    lcov "${lcov_args[@]}" -o coverage-merged.info --rc lcov_branch_coverage=0 || exit 101
+
+    function gen_full_report() {
+    lcov --extract coverage-merged.info \
+        "${PADDLE_ROOT}/paddle/fluid/framework/*" \
+        "${PADDLE_ROOT}/paddle/fluid/imperative/*" \
+        "${PADDLE_ROOT}/paddle/fluid/inference/*" \
+        "${PADDLE_ROOT}/paddle/fluid/memory/*" \
+        "${PADDLE_ROOT}/paddle/fluid/operators/*" \
+        "${PADDLE_ROOT}/paddle/fluid/eager/*" \
+        "${PADDLE_ROOT}/paddle/fluid/pir/*" \
+        "${PADDLE_ROOT}/paddle/fluid/ir_adaptor/*" \
+        "${PADDLE_ROOT}/paddle/phi/*" \
+        "${PADDLE_ROOT}/paddle/pir/*" \
+        "${PADDLE_ROOT}/paddle/ap/*" \
+        "${PADDLE_ROOT}/paddle/common/*" \
+        "${PADDLE_ROOT}/paddle/utils/*" \
+        "${PADDLE_ROOT}/paddle/cinn/*" \
+        -o coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    mv -f coverage-full.tmp coverage-full.info || return 1
+    lcov --remove coverage-full.info \
+        "${PADDLE_ROOT}/paddle/fluid/framework/*_test*" \
+        "${PADDLE_ROOT}/paddle/fluid/*/*test*" \
+        "${PADDLE_ROOT}/paddle/fluid/*/*/*test*" \
+        "${PADDLE_ROOT}/paddle/fluid/inference/tests/*" \
+        "${PADDLE_ROOT}/paddle/fluid/inference/api/demo_ci/*" \
+        "${PADDLE_ROOT}/paddle/fluid/eager/tests/*" \
+        "${PADDLE_ROOT}/paddle/phi/tests/*" \
+        -o coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    mv -f coverage-full.tmp coverage-full.info
+}
+
+    gen_full_report || exit 101
+fi
+
+function gen_python_full_report() {
+    lcov --extract python-coverage.info \
+        "${PADDLE_ROOT}/python/*" \
+        -o python-coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    mv -f python-coverage-full.tmp python-coverage-full.info || return 1
+    lcov --remove python-coverage-full.info \
+        '/*/tests/*' \
+        -o python-coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    mv -f python-coverage-full.tmp python-coverage-full.info
+}
 
 python_lcov_args=()
 for report in "${shard_root}"/shard-*/python-coverage-full.info; do
     [ -f "${report}" ] && python_lcov_args+=("-a" "${report}")
 done
 if [ ${#python_lcov_args[@]} -gt 0 ]; then
-    lcov "${python_lcov_args[@]}" -o python-coverage-full.info --rc lcov_branch_coverage=0 || exit 101
+    lcov "${python_lcov_args[@]}" -o python-coverage.info --rc lcov_branch_coverage=0 || exit 101
+    gen_python_full_report || exit 101
 else
     NO_PYTHON_COVERAGE_DATA=1
 fi
