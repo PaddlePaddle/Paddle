@@ -38,14 +38,19 @@ from paddle.distributed.fleet.meta_parallel.parallel_layers import pp_layers
 
 
 def _has_distributed_support():
-    """Return True if the current Paddle build supports distributed."""
+    """Return True if the current Paddle build supports distributed.
+
+    ``PipelineLayer.__init__`` reads ``ParallelEnv().device_id``, which is
+    unset on CPU-only builds (macOS/Linux CPU CI). Probe the exact attribute
+    instead of only constructing the object.
+    """
     try:
         import paddle.distributed as dist
 
-        dist.ParallelEnv()
+        device_id = dist.ParallelEnv().device_id
         dist.get_world_size()
         dist.get_rank()
-        return True
+        return device_id is not None
     except Exception:
         return False
 
@@ -396,6 +401,9 @@ class TestSegmentationEquivalence(unittest.TestCase):
         unit_cuts = slo.do_segment()
         self.assertTrue(any(a == b for a, b in zip(unit_cuts, unit_cuts[1:])))
 
+    @unittest.skipUnless(
+        _HAS_DIST, "PipelineLayer requires distributed support"
+    )
     def test_empty_segment_build_interval_safe(self):
         """A unit interval [a, a) builds an empty run without crash."""
         model = pp_layers.PipelineLayer(
