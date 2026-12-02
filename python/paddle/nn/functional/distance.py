@@ -41,36 +41,36 @@ def pairwise_distance(
 ) -> paddle.Tensor:
     r"""
 
-    It computes the pairwise distance between two vectors. The
-    distance is calculated by p-order norm:
+    Computes the p-norm of ``x - y + epsilon`` along the last dimension.
+    The subtraction follows Paddle's broadcasting rules. The last dimension
+    of the broadcasted difference is the vector dimension, so the inputs can
+    have multiple batch dimensions.
 
     .. math::
 
-        \Vert x \Vert _p = \left( \sum_{i=1}^n \vert x_i \vert ^ p \right) ^ {1/p}.
+        \operatorname{distance}(x, y) = \lVert x - y + \epsilon \rVert_p.
 
     Parameters:
-        x (Tensor): Tensor, shape is :math:`[N, D]` or :math:`[D]`, where :math:`N`
-            is batch size, :math:`D` is the dimension of vector. Available dtype is
-            float16, float32, float64.
-        y (Tensor): Tensor, shape is :math:`[N, D]` or :math:`[D]`, where :math:`N`
-            is batch size, :math:`D` is the dimension of vector. Available dtype is
-            float16, float32, float64.
+        x (Tensor): First input, for example a vector of shape :math:`[D]`
+            or a batch of vectors of shape :math:`[B_1, \ldots, B_k, D]`.
+            Supported dtypes are float16, float32 and float64.
+        y (Tensor): Second input, with a shape broadcastable with ``x``.
+            Supported dtypes are float16, float32 and float64.
         p (float, optional): The order of norm. Default: :math:`2.0`.
-        epsilon (float, optional): Add small value to avoid division by zero.
-            Default: :math:`1e-6`.
-        keepdim (bool, optional): Whether to reserve the reduced dimension
-            in the output Tensor. The result tensor is one dimension less than
-            the result of ``|x-y|`` unless :attr:`keepdim` is True. Default: False.
+        epsilon (float, optional): Value added to each element of the difference
+            before computing the norm. Default: :math:`1e-6`.
+        keepdim (bool, optional): Whether to keep the reduced last dimension
+            in the output tensor. Default: False.
         name (str|None, optional): For details, please refer to :ref:`api_guide_Name`.
             Generally, no setting is required. Default: None.
 
     Returns:
         Tensor, the dtype is same as input tensor.
 
-        - If :attr:`keepdim` is True, the output shape is :math:`[N, 1]` or :math:`[1]`,
-          depending on whether the input has data shaped as :math:`[N, D]`.
-        - If :attr:`keepdim` is False, the output shape is :math:`[N]` or :math:`[]`,
-          depending on whether the input has data shaped as :math:`[N, D]`.
+        If the broadcasted difference has shape :math:`[B_1, \ldots, B_k, D]`,
+        the output has shape :math:`[B_1, \ldots, B_k]` when :attr:`keepdim` is
+        False, and :math:`[B_1, \ldots, B_k, 1]` when it is True. Two vectors of
+        shape :math:`[D]` therefore produce a scalar or a tensor of shape :math:`[1]`.
 
     Examples:
         .. code-block:: pycon
@@ -82,6 +82,12 @@ def pairwise_distance(
             >>> print(distance)
             Tensor(shape=[2], dtype=float64, place=Place(cpu), stop_gradient=True,
             [4.99999860, 4.99999860])
+
+            >>> x = paddle.to_tensor([[[0.0, 3.0, 4.0]], [[0.0, 5.0, 12.0]]])
+            >>> y = paddle.zeros([3])
+            >>> distance = paddle.nn.functional.pairwise_distance(x, y, epsilon=0.0)
+            >>> distance.numpy().tolist()
+            [[5.0], [13.0]]
     """
     if in_dynamic_or_pir_mode():
         sub = _C_ops.subtract(x, y)
