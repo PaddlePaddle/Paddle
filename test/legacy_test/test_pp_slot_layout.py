@@ -36,6 +36,22 @@ import paddle
 from paddle import nn
 from paddle.distributed.fleet.meta_parallel.parallel_layers import pp_layers
 
+
+def _has_distributed_support():
+    """Return True if the current Paddle build supports distributed."""
+    try:
+        import paddle.distributed as dist
+
+        dist.ParallelEnv()
+        dist.get_world_size()
+        dist.get_rank()
+        return True
+    except Exception:
+        return False
+
+
+_HAS_DIST = _has_distributed_support()
+
 # In CI the binary dir is prepended to PYTHONPATH, so this import resolves to
 # the built implementation. Local runs against the source tree need the same
 # PYTHONPATH setup (see the PR description).
@@ -413,6 +429,7 @@ class TestSegmentationEquivalence(unittest.TestCase):
         schedule.nodes[0].backward()
 
 
+@unittest.skipUnless(_HAS_DIST, "PipelineLayer requires distributed support")
 class TestPipelineSegmentation(unittest.TestCase):
     def setUp(self):
         paddle.set_device('cpu')
@@ -690,6 +707,7 @@ class TestPipelineSegmentation(unittest.TestCase):
         self.assertEqual((model._start_pos, model._end_pos), (4, 4))
 
 
+@unittest.skipUnless(_HAS_DIST, "PipelineLayer requires distributed support")
 class TestLegacyCheckpoint(unittest.TestCase):
     def setUp(self):
         paddle.set_device('cpu')
