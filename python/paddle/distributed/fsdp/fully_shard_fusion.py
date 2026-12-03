@@ -869,6 +869,16 @@ class FSDPCommManager:
         self.buffer_cnt_in_using = 0
         self.need_zero_grads = True
         self._last_backward_unit_id = None
+        # Progress of the current backward pass, per buffer group: how many
+        # grad hooks it must still fire (_bwd_pending) and how many it has
+        # (_bwd_fired). A param's hook fires once per backward, after all its
+        # uses, so fired == pending means nothing reads that group again.
+        # _release_params_after_unit requires it: eager backward runs a unit's
+        # FusionBackwardHook as soon as that unit's output gradient exists,
+        # before the unit's own nodes, so unit order alone does not prove a
+        # higher unit is done.
+        self._bwd_pending = Counter()
+        self._bwd_fired = Counter()
         # Experimental: False syncs grads only on the last micro-batch.
         self.sync_grads_each_microbatch = True
         self.grad_accum_steps = 1
@@ -1132,6 +1142,17 @@ class FSDPCommManager:
                 req_gids.append(gid)
 
         if is_backward:
+            # Open a new accounting window per group once the previous one is
+            # drained. A repeat gather inside the same backward (reuse after a
+            # shard) must not reset progress, or the window never closes.
+            per_gid = Counter(
+                self.buffer_manager.param_to_buffer_id[param.name]
+                for param in params
+            )
+            for gid, count in per_gid.items():
+                if self._bwd_fired.get(gid, 0) >= self._bwd_pending.get(gid, 0):
+                    self._bwd_pending[gid] = count
+                    self._bwd_fired[gid] = 0
             unit_id = self.buffer_manager.buffer_groups[
                 req_gids[0]
             ].fsdp_unit_id
@@ -1429,7 +1450,7 @@ class FSDPCommManager:
     def _release_params_after_unit(self, unit_id):
         if unit_id is None:
             return
-        for group in self.buffer_manager.buffer_groups:
+        for gid, group in enumerate(self.buffer_manager.buffer_groups):
             if group.fsdp_unit_id is None:
                 continue
             if group.fsdp_unit_id <= unit_id:
@@ -1440,14 +1461,27 @@ class FSDPCommManager:
             params_buffer = group.params_buffer
             if not params_buffer.is_sharded:
                 continue
-            if params_buffer.status in (BufferState.READY, BufferState.USING):
-                for param in group.params:
-                    stop_gradient = param.stop_gradient
-                    _shape = param.shape
-                    param._clear_data()
-                    param.stop_gradient = stop_gradient
-                    param.get_tensor()._set_dims(_shape)
-                self._free_params_buffer(params_buffer)
+            # Unit order alone does not prove this unit's backward finished:
+            # eager backward runs a unit's FusionBackwardHook as soon as that
+            # unit's output gradient exists, before the unit's own nodes, so a
+            # lower unit's hook can arrive while a higher unit is still mid
+            # backward. Releasing then clears params a pending node still
+            # reads -- a recompute segment's grad, for one -- and backward dies
+            # with "Tensor holds no memory" inside e.g. RmsNormGradNode.
+            # Require the group's own evidence instead: every grad hook this
+            # backward must fire has fired, and the buffer was sharded after
+            # its last use. Otherwise leave it to reset_params_buffer_status.
+            if self._bwd_fired[gid] < self._bwd_pending[gid]:
+                continue
+            if params_buffer.status != BufferState.READY:
+                continue
+            for param in group.params:
+                stop_gradient = param.stop_gradient
+                _shape = param.shape
+                param._clear_data()
+                param.stop_gradient = stop_gradient
+                param.get_tensor()._set_dims(_shape)
+            self._free_params_buffer(params_buffer)
 
     def _release_reduced_grad_views(self, grads_buffer):
         if not grads_buffer.is_sharded:
@@ -2645,6 +2679,9 @@ class FullyShardFusion:
         @paddle.autograd.no_grad()
         def comm_hook(grad):
             comm_manager._maybe_zero_grads()
+            gid = comm_manager.buffer_manager.param_to_buffer_id.get(param.name)
+            if gid is not None:
+                comm_manager._bwd_fired[gid] += 1
             comm_manager._ensure_grads_writable(param)
             # A fused kernel may compute this parameter's gradient in fp32 and
             # stash it here. Autograd casts whatever it returns down to the
