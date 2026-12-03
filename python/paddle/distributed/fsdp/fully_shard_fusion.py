@@ -1004,7 +1004,20 @@ class FSDPCommManager:
         elif self.buffer_cnt_in_using > 0:
             self.buffer_cnt_in_using -= 1
 
-    def _release_one_buffer_if_needed(self, keep=()):
+    def _group_drained(self, gid):
+        """Whether the current backward saw every grad hook this group fires.
+
+        Requires a window to be open (``pending > 0``) *and* every hook it
+        expects to be accounted for, so a buffer is never freed on a missing or
+        stale completion record. A group with no hook at all -- expert params,
+        whose gradient comes from the fused MoE kernels -- never opens one and
+        is therefore always refused here, staying gathered until
+        reset_params_buffer_status().
+        """
+        pending = self._bwd_pending[gid]
+        return pending > 0 and self._bwd_fired[gid] >= pending
+
+    def _release_one_buffer_if_needed(self, keep=(), is_backward=False):
         # Release a buffer with the READY status if needed
         while self.buffer_cnt_in_using >= self.gather_buffer_limit:
             found = False
@@ -1015,6 +1028,11 @@ class FSDPCommManager:
                     not group.params_buffer.is_sharded
                     or group.params_buffer.fp8 is not None
                 ):
+                    continue
+                # During backward READY only means "sharded after some use";
+                # evicting on that would undo the guarantee
+                # _release_params_after_unit relies on.
+                if is_backward and not self._group_drained(gid_idx):
                     continue
                 if group.params_buffer.status == BufferState.READY:
                     group.params_buffer.status = BufferState.FREED
@@ -1051,7 +1069,9 @@ class FSDPCommManager:
             next_gid += step
         return gids
 
-    def _release_ready_buffers(self, need_numel, limit, keep=()):
+    def _release_ready_buffers(
+        self, need_numel, limit, keep=(), is_backward=False
+    ):
         # Free READY buffers outside `keep`, oldest first, until it fits.
         if self.gathered_numel + need_numel <= limit:
             return
@@ -1062,6 +1082,10 @@ class FSDPCommManager:
             if params_buffer.fp8 is not None or getattr(
                 params_buffer, "keep_gathered", False
             ):
+                continue
+            # Same rule as _release_one_buffer_if_needed: during backward,
+            # READY alone is not evidence that nothing still reads the group.
+            if is_backward and not self._group_drained(gid):
                 continue
             if params_buffer.status == BufferState.READY:
                 self._free_params_buffer(params_buffer)
@@ -1205,7 +1229,10 @@ class FSDPCommManager:
                         continue
                     if params_buffer.status == BufferState.FREED:
                         self._release_ready_buffers(
-                            params_buffer.total_buffer_size, limit, keep
+                            params_buffer.total_buffer_size,
+                            limit,
+                            keep,
+                            is_backward,
                         )
                         self._issue_async_gather(gid)
             else:
@@ -1215,7 +1242,7 @@ class FSDPCommManager:
                     if not group.params_buffer.is_sharded:
                         continue
                     if group.params_buffer.status == BufferState.FREED:
-                        self._release_one_buffer_if_needed(keep)
+                        self._release_one_buffer_if_needed(keep, is_backward)
                         self._issue_async_gather(gid)
 
         for param in params:
@@ -1263,7 +1290,10 @@ class FSDPCommManager:
                 if next_params_buffer.status != BufferState.FREED:
                     continue
                 self._release_ready_buffers(
-                    next_params_buffer.total_buffer_size, limit, keep
+                    next_params_buffer.total_buffer_size,
+                    limit,
+                    keep,
+                    is_backward,
                 )
                 self._issue_async_gather(next_gid)
         elif self.enable_overlap:
@@ -1276,7 +1306,7 @@ class FSDPCommManager:
                     continue
                 if next_params_buffer.status != BufferState.FREED:
                     continue
-                self._release_one_buffer_if_needed(keep)
+                self._release_one_buffer_if_needed(keep, is_backward)
                 if self.buffer_cnt_in_using >= self.gather_buffer_limit:
                     break
                 self._issue_async_gather(next_gid)
@@ -1487,10 +1517,9 @@ class FSDPCommManager:
             # was already drained while its backward was still pending. Require
             # this group's own evidence: every grad hook this backward must
             # fire has fired, and the buffer was sharded after its last use.
-            # Expert groups carry a zero pending count (no grad hook), so they
-            # are held back by the status check alone and freed by
-            # reset_params_buffer_status at the end of the step.
-            if self._bwd_fired[gid] < self._bwd_pending[gid]:
+            # A group with no hook at all has no such evidence and is refused
+            # here by _group_drained, then freed by reset_params_buffer_status.
+            if not self._group_drained(gid):
                 continue
             # USING means a reader still holds the buffer; leave it.
             if params_buffer.status != BufferState.READY:
