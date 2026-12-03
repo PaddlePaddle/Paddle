@@ -90,22 +90,16 @@ function init_gcov_tool() {
     fi
 }
 
-# Keep all gcda files in shard mode. Each shard only runs a subset of tests;
-# cleaning by the PR changed files here can remove every gcda before lcov runs.
-# The merged report is filtered by the PR diff in coverage_collect.sh.
-if [ "${COVERAGE_SHARD_ONLY:-OFF}" != "ON" ]; then
-    python ${PADDLE_ROOT}/ci/coverage_gcda_clean.py ${PR_ID} || exit 101
-fi
+# Clean gcda files unrelated to the PR before capture. Without this step
+# "lcov --capture" walks the whole build tree and takes ~1h per shard; with it
+# the capture only covers the PR-related gcda and finishes in minutes. A PR
+# with no C++ changes ends up with no gcda at all; that case is reported as
+# "no coverage data" and skipped by coverage_collect.sh.
+python ${PADDLE_ROOT}/ci/coverage_gcda_clean.py ${PR_ID} || exit 101
 echo "::group::Run lcov"
 init_gcov_tool
-if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
-    find . -name '*.gcda' -print > "coverage-gcda-before-${SHARD_INDEX}.txt"
-fi
 lcov --gcov-tool "${GCOV_TOOL}" --ignore-errors gcov --capture -d ./ -o coverage.info --rc lcov_branch_coverage=0
 capture_status=$?
-if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
-    find . -name '*.gcda' -print > "coverage-gcda-after-${SHARD_INDEX}.txt"
-fi
 echo "::endgroup::"
 if [ "${capture_status}" -ne 0 ]; then
     exit 101
@@ -247,7 +241,7 @@ function gen_coverage_diff() {
 }
 
 if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
-    echo "::group::Generate shard ${SHARD_INDEX} raw coverage"
+    echo "::group::Generate shard ${SHARD_INDEX} coverage"
     if [ ! -s coverage.info ]; then
         echo "ERROR: shard ${SHARD_INDEX} did not produce coverage.info"
         exit 101
@@ -256,11 +250,23 @@ if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
     mkdir -p ${shard_dir} || exit 101
     cp coverage.info ${shard_dir}/ || exit 101
     if [ ! -s "${shard_dir}/coverage.info" ]; then
-        echo "ERROR: failed to upload raw coverage for shard ${SHARD_INDEX}"
+        echo "ERROR: failed to upload C++ coverage for shard ${SHARD_INDEX}"
         exit 101
     fi
-    comm -13 "coverage-gcda-before-${SHARD_INDEX}.txt" "coverage-gcda-after-${SHARD_INDEX}.txt" > "${shard_dir}/updated-gcda.txt" || exit 101
-    echo "Uploaded raw shard coverage to ${shard_dir}"
+    coverage combine $(ls python-coverage.data.*) || NO_PYTHON_COVERAGE_DATA=1
+    if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
+        coverage xml -i -o python-coverage.xml || true
+        `$(python ${PADDLE_ROOT}/ci/coverage_python_coverage.py > python-coverage.info)` || NO_PYTHON_COVERAGE_DATA=1
+        if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
+            gen_python_full_report
+            if [ ! -s python-coverage-full.info ]; then
+                echo "ERROR: shard ${SHARD_INDEX} did not produce python-coverage-full.info"
+                exit 101
+            fi
+            cp python-coverage-full.info ${shard_dir}/ || exit 101
+        fi
+    fi
+    echo "Uploaded shard coverage to ${shard_dir}"
     exit 0
 fi
 
