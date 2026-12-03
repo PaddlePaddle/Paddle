@@ -33,6 +33,24 @@ from paddle.utils import strtobool
 
 from .log_util import logger
 
+# The loop window of the looped decoder (PaddleFleet LoopBlock): imported lazily
+# to keep this module free of a distributed import at load time. Cached module,
+# None when it cannot be imported; the module itself knows whether it is on.
+_loop_window = None
+
+
+def _get_loop_window():
+    global _loop_window
+    if _loop_window is None:
+        try:
+            from paddle.distributed.communication.gin_overlap import (
+                loop_window as _lw,
+            )
+        except Exception:
+            return None
+        _loop_window = _lw
+    return _loop_window
+
 
 def _share_tensor_ipc_meta(tensor):
     if tensor is None:
@@ -716,6 +734,16 @@ class FusedCommBuffer:
         )
 
     def add_grad(self, param, use_comm=True):
+        # Looped decoder: during a replayed pass (pass >= 2) the loop range's
+        # parameters execute one more Acc / manual reduce hook per pass. Their
+        # gradient is already in main_grad (written by the Acc before its reduce
+        # hooks run) and the pass-1 call later in the same step sees every
+        # contribution, so this call only skips the bookkeeping: no check-in, no
+        # communication. Outside the window nothing changes.
+        lw = _get_loop_window()
+        if lw is not None and lw.active_for(param.name):
+            return
+
         assert param.name in self._params_step_dict
 
         if not self._release_grads or self._params_step_dict[param.name] > 0:
