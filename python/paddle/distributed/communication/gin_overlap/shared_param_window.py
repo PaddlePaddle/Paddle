@@ -60,32 +60,23 @@ gradient arrives, before that node computes any input gradient:
 
 The last pass is not hooked at all (it runs in the trunk), so nothing reopens
 the window for it.  A per-tag counter rather than a bool keeps the state
-consistent if open and close ever land on the same node, and lets ``reset``
-recover from a step whose backward raised.
+consistent if open and close ever land on the same node, and lets
+``reset(tag)`` recover from a step whose backward raised.
 
-Turned on by the producer: the looped decoder calls ``enable``, ``publish``
-(the names it executes per graph), ``reset`` (entry of every forward) and the
-``watch_*`` hooks.  Nothing in this module changes a gradient; ``add_grad``
+Driven by the producer when stage1 gradient communication is enabled: the
+producer calls ``publish(tag, names)`` (the names it executes per graph),
+``reset(tag)`` (entry of every forward) and the ``watch_*`` hooks.  Calling
+``watch_open`` or ``watch_close`` for a tag that has not been published raises
+``RuntimeError``.  Nothing in this module changes a gradient; ``add_grad``
 skips its bookkeeping only.
 """
 
-_enabled = False
 # tag -> names of the parameters that execute once per graph under that tag
 _param_names_by_tag = {}
 # name -> tags that execute the parameter; the reverse index of the above
 _tags_by_name = {}
 # tag -> number of hooked backward regions of that tag currently open
 _hook_pass_by_tag = {}
-
-
-def enable(flag):
-    """Turn the window on or off (the producer decides; off is zero cost)."""
-    global _enabled
-    _enabled = bool(flag)
-    if not _enabled:
-        reset()
-        _param_names_by_tag.clear()
-        _tags_by_name.clear()
 
 
 def publish(tag, names):
@@ -103,15 +94,13 @@ def publish(tag, names):
         _tags_by_name.setdefault(name, set()).add(tag)
 
 
-def reset():
-    """Start of a forward: close any region left open by a raised backward."""
-    _hook_pass_by_tag.clear()
+def reset(tag):
+    """Close any region of ``tag`` left open by a raised backward."""
+    _hook_pass_by_tag.pop(tag, None)
 
 
 def active_for(name):
     """Whether ``add_grad`` must skip this parameter's call right now."""
-    if not _enabled:
-        return False
     for tag in _tags_by_name.get(name, ()):
         if _hook_pass_by_tag.get(tag, 0) > 0:
             return True
@@ -123,8 +112,12 @@ def watch_open(tensor, tag):
 
     Runs as a gradient hook, so it must not build ops.
     """
-    if not _enabled:
-        return
+    if tag not in _param_names_by_tag:
+        raise RuntimeError(
+            f"shared_param_window.watch_open: tag {tag!r} has not been "
+            "published; call publish(tag, names) before watching tensors for "
+            "it."
+        )
     if tensor.stop_gradient:
         raise RuntimeError(
             "shared_param_window.watch_open: the pass output has "
@@ -139,8 +132,12 @@ def watch_close(tensor, tag):
 
     Runs as a gradient hook, so it must not build ops.
     """
-    if not _enabled:
-        return
+    if tag not in _param_names_by_tag:
+        raise RuntimeError(
+            f"shared_param_window.watch_close: tag {tag!r} has not been "
+            "published; call publish(tag, names) before watching tensors for "
+            "it."
+        )
     if tensor.stop_gradient:
         raise RuntimeError(
             "shared_param_window.watch_close: the pass input has "
