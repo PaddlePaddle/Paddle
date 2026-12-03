@@ -32,33 +32,34 @@ mkdir -p coverage_files
 
 shard_root=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
 skip_file="${PADDLE_ROOT}/build/coverage.skip"
+# Judge reads these flags from a separate docker exec; pass them through the
+# mounted build dir instead of the environment.
+cpp_gate_file="${PADDLE_ROOT}/build/coverage-cpp-gate"
+python_gate_file="${PADDLE_ROOT}/build/coverage-python-gate"
 num_shards=${NUM_SHARDS:-1}
-missing_shards=""
-for ((i = 0; i < num_shards; i++)); do
-    if [ ! -f "${shard_root}/shard-${i}/coverage.info" ]; then
-        missing_shards="${missing_shards} shard-${i}"
-    fi
-done
-if [ -n "${missing_shards}" ]; then
-    existing_reports=("${shard_root}"/shard-*/coverage.info)
-    if [ ! -e "${existing_reports[0]}" ]; then
-        # No shard produced C++ coverage data (e.g. a CI-only PR): nothing to
-        # check, skip codecov upload and the 90% gate.
-        echo "No coverage data was produced by any shard; skip coverage check."
-        echo "true" >"${skip_file}" || exit 101
-        exit 0
-    fi
-    # A shard without coverage.info simply ran no test that touched a PR
-    # changed C++ file (its gcda were cleaned before capture). Merge the
-    # shards that do have data instead of failing the whole job.
-    echo "WARNING: shards without C++ coverage data, merging without them:${missing_shards}"
-fi
 
-lcov_args=()
+# C++ coverage: a shard without coverage.info simply ran no test that touched a
+# PR changed C++ file (its gcda were cleaned before capture).
+cpp_reports=()
 for report in "${shard_root}"/shard-*/coverage.info; do
-    [ -f "${report}" ] && lcov_args+=("-a" "${report}")
+    [ -f "${report}" ] && cpp_reports+=("${report}")
 done
-lcov "${lcov_args[@]}" -o coverage.info --rc lcov_branch_coverage=0 || exit 101
+
+# Python coverage: shards upload python-coverage-full.info independently of the
+# C++ data, so a Python-only PR still has python reports even when no shard has
+# coverage.info.
+python_lcov_args=()
+for report in "${shard_root}"/shard-*/python-coverage-full.info; do
+    [ -f "${report}" ] && python_lcov_args+=("-a" "${report}")
+done
+
+if [ ${#cpp_reports[@]} -eq 0 ] && [ ${#python_lcov_args[@]} -eq 0 ]; then
+    # No coverage data of any kind was produced (e.g. a CI-only PR): skip
+    # codecov upload and both gates.
+    echo "No coverage data was produced by any shard; skip coverage check."
+    echo "true" >"${skip_file}" || exit 101
+    exit 0
+fi
 
 function gen_full_report() {
     lcov --extract coverage.info \
@@ -90,7 +91,21 @@ function gen_full_report() {
     mv -f coverage-full.tmp coverage-full.info
 }
 
-gen_full_report || exit 101
+# Merge the C++ shard reports and produce the full report used by the gate.
+NO_CPP_COVERAGE_DATA=0
+if [ ${#cpp_reports[@]} -gt 0 ]; then
+    lcov_args=()
+    for report in "${cpp_reports[@]}"; do
+        lcov_args+=("-a" "${report}")
+    done
+    lcov "${lcov_args[@]}" -o coverage.info --rc lcov_branch_coverage=0 || exit 101
+    gen_full_report || exit 101
+    echo "true" >"${cpp_gate_file}" || exit 101
+else
+    echo "WARNING: no shard produced C++ coverage data; skip C++ merge and gate"
+    echo "false" >"${cpp_gate_file}" || exit 101
+    NO_CPP_COVERAGE_DATA=1
+fi
 
 function gen_python_full_report() {
     lcov --extract python-coverage.info \
@@ -103,33 +118,35 @@ function gen_python_full_report() {
     mv -f python-coverage-full.tmp python-coverage-full.info
 }
 
-python_lcov_args=()
-for report in "${shard_root}"/shard-*/python-coverage-full.info; do
-    [ -f "${report}" ] && python_lcov_args+=("-a" "${report}")
-done
+NO_PYTHON_COVERAGE_DATA=0
 if [ ${#python_lcov_args[@]} -gt 0 ]; then
     lcov "${python_lcov_args[@]}" -o python-coverage.info --rc lcov_branch_coverage=0 || exit 101
     gen_python_full_report || exit 101
+    echo "true" >"${python_gate_file}" || exit 101
 else
+    echo "WARNING: no shard produced python coverage data; skip python merge and gate"
+    echo "false" >"${python_gate_file}" || exit 101
     NO_PYTHON_COVERAGE_DATA=1
 fi
 
-if [ "${PR_ID}" != "" ]; then
-    COVERAGE_DIFF_PATTERN="$(python "${PADDLE_ROOT}/ci/coverage_pull_request.py" files "${PR_ID}")"
-    python "${PADDLE_ROOT}/ci/coverage_pull_request.py" diff "${PR_ID}" >git-diff.out
+if [ "${NO_CPP_COVERAGE_DATA}" != "1" ]; then
+    if [ "${PR_ID}" != "" ]; then
+        COVERAGE_DIFF_PATTERN="$(python "${PADDLE_ROOT}/ci/coverage_pull_request.py" files "${PR_ID}")"
+        python "${PADDLE_ROOT}/ci/coverage_pull_request.py" diff "${PR_ID}" >git-diff.out
+    fi
+    lcov --extract coverage-full.info \
+        ${COVERAGE_DIFF_PATTERN} \
+        -o coverage-diff.info --rc lcov_branch_coverage=0 || exit 101
+    python "${PADDLE_ROOT}/ci/coverage_diff.py" coverage-diff.info git-diff.out >coverage-diff.tmp || exit 101
+    mv -f coverage-diff.tmp coverage-diff.info
+    cp coverage-diff.info coverage_files
 fi
-lcov --extract coverage-full.info \
-    ${COVERAGE_DIFF_PATTERN} \
-    -o coverage-diff.info --rc lcov_branch_coverage=0 || exit 101
-python "${PADDLE_ROOT}/ci/coverage_diff.py" coverage-diff.info git-diff.out >coverage-diff.tmp || exit 101
-mv -f coverage-diff.tmp coverage-diff.info
-cp coverage-diff.info coverage_files
 
-if [ "${GIT_PR_ID}" != "" ]; then
-    COVERAGE_DIFF_PATTERN="$(python "${PADDLE_ROOT}/ci/coverage_pull_request.py" files "${GIT_PR_ID}")"
-    python "${PADDLE_ROOT}/ci/coverage_pull_request.py" diff "${GIT_PR_ID}" >python-git-diff.out
-fi
 if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
+    if [ "${GIT_PR_ID}" != "" ]; then
+        COVERAGE_DIFF_PATTERN="$(python "${PADDLE_ROOT}/ci/coverage_pull_request.py" files "${GIT_PR_ID}")"
+        python "${PADDLE_ROOT}/ci/coverage_pull_request.py" diff "${GIT_PR_ID}" >python-git-diff.out
+    fi
     lcov --extract python-coverage-full.info \
         ${COVERAGE_DIFF_PATTERN} \
         -o python-coverage-diff.info --rc lcov_branch_coverage=0 || exit 101
