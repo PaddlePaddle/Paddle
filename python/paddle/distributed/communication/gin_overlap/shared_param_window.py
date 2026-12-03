@@ -41,9 +41,9 @@ Tagged regions
 Every producer owns a tag (``"loop"`` for the looped decoder, one per
 ``mtp_share`` user, ...) and publishes the names of the parameters it executes
 once per graph under that tag.  ``active_for`` answers from the tags of a name
-and the per-tag open count, so independent producers open and close their
-regions independently: a tag closing does not affect a parameter that another
-still-open tag also owns.
+and each tag's ``hook_pass`` flag, so independent producers open and close
+their regions independently: a tag closing does not affect a parameter that
+another still-open tag also owns.
 
 How the window opens and closes
 -------------------------------
@@ -59,9 +59,8 @@ gradient arrives, before that node computes any input gradient:
     last layer of pass p has backpropagated.
 
 The last pass is not hooked at all (it runs in the trunk), so nothing reopens
-the window for it.  A per-tag counter rather than a bool keeps the state
-consistent if open and close ever land on the same node, and lets
-``reset(tag)`` recover from a step whose backward raised.
+the window for it.  ``reset(tag)`` clears the flag at the start of the next
+forward to recover from a step whose backward raised.
 
 Driven by the producer when stage1 gradient communication is enabled: the
 producer calls ``publish(tag, names)`` (the names it executes per graph),
@@ -75,7 +74,7 @@ skips its bookkeeping only.
 _param_names_by_tag = {}
 # name -> tags that execute the parameter; the reverse index of the above
 _tags_by_name = {}
-# tag -> number of hooked backward regions of that tag currently open
+# tag -> whether a hooked backward region of that tag is currently open
 _hook_pass_by_tag = {}
 
 
@@ -102,7 +101,7 @@ def reset(tag):
 def active_for(name):
     """Whether ``add_grad`` must skip this parameter's call right now."""
     for tag in _tags_by_name.get(name, ()):
-        if _hook_pass_by_tag.get(tag, 0) > 0:
+        if _hook_pass_by_tag.get(tag, False):
             return True
     return False
 
@@ -148,10 +147,10 @@ def watch_close(tensor, tag):
 
 
 def _enter(tag):
-    """Open one hooked backward region of ``tag`` (run by a watch hook)."""
-    _hook_pass_by_tag[tag] = _hook_pass_by_tag.get(tag, 0) + 1
+    """Mark ``tag``'s hooked backward region open (run by a watch hook)."""
+    _hook_pass_by_tag[tag] = True
 
 
 def _exit(tag):
-    """Close one hooked backward region of ``tag`` (run by a watch hook)."""
-    _hook_pass_by_tag[tag] = max(0, _hook_pass_by_tag.get(tag, 0) - 1)
+    """Mark ``tag``'s hooked backward region closed (run by a watch hook)."""
+    _hook_pass_by_tag[tag] = False
