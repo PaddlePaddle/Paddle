@@ -92,11 +92,15 @@ def reset():
 
 
 def enter():
-    _enter("")
+    """Open the window (run by a watch hook when the grad arrives)."""
+    global _depth
+    _depth += 1
 
 
 def exit():
-    _exit("")
+    """Close the window (run by a watch hook when the grad arrives)."""
+    global _depth
+    _depth = max(0, _depth - 1)
 
 
 def depth():
@@ -112,23 +116,6 @@ def active_for(name):
     return _enabled and _depth > 0 and name in _loop_param_names
 
 
-def _enter(tag):
-    global _depth
-    _depth += 1
-
-
-def _exit(tag):
-    global _depth
-    _depth = max(0, _depth - 1)
-
-
-def _tag(t):
-    try:
-        return str(t.name)[:28]
-    except Exception:
-        return "?"
-
-
 def watch_open(t):
     """Open the window when ``t``'s gradient arrives (a replayed pass' output)."""
     if not _enabled:
@@ -139,8 +126,7 @@ def watch_open(t):
             "window would never open and the looped parameters would never be "
             "counted."
         )
-    name = _tag(t)
-    t._register_grad_hook(lambda g: _enter(name))
+    t._register_grad_hook(lambda _g: enter())
 
 
 def watch_close(t):
@@ -153,5 +139,4 @@ def watch_close(t):
             "window would never close and pass 1 of the loop range would not be "
             "counted."
         )
-    name = _tag(t)
-    t._register_grad_hook(lambda g: _exit(name))
+    t._register_grad_hook(lambda _g: exit())
