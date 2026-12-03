@@ -165,11 +165,12 @@ class TestTorchProxyMixRealTorch(unittest.TestCase):
                 ):
                     del sys.modules[name]
 
-    def test_scoped_from_import_falls_back_to_blocked_torch_submodule(self):
+    def test_scoped_blocked_torch_imports(self):
         P = paddle.compat.proxy
         if P._use_legacy_scoped_proxy():
             self.skipTest("Lexical scoped import invariant")
         import torch._dynamo as real_dynamo
+        import torch.nn as real_nn
 
         finder = P.SCOPED_TORCH_PROXY_FINDER
         P._register_compat_override()
@@ -178,20 +179,34 @@ class TestTorchProxyMixRealTorch(unittest.TestCase):
         g = {
             "__name__": "fake_scoped_mod",
             "__builtins__": finder._scoped_builtins,
-            P.MAGIC_ENABLED_MODULE_ATTR: True,
         }
         blocked_modules = set(P.TORCH_PROXY_BLOCKED_MODULES)
         try:
-            # There is no `paddle._dynamo`, so the proxy lookup fails.
+            # 1. Unblocked name missing from paddle raises ImportError.
             with self.assertRaises(ImportError):
                 exec("from torch import _dynamo", g)
 
-            # `__import__` only sees `torch` here; the blocked name is in the
-            # fromlist and must still resolve to the real submodule.
             paddle.compat.extend_torch_proxy_blocked_modules({"torch._dynamo"})
+            # 2. Direct `import torch.<blocked>` returns the real submodule.
+            exec("import torch._dynamo as d", g)
+            self.assertIs(g["d"], real_dynamo)
+
+            # 3. Mixed from-import returns real blocked + proxied unblocked.
             exec("from torch import _dynamo, nn", g)
             self.assertIs(g["_dynamo"], real_dynamo)
             self.assertIsInstance(g["nn"], ProxyModule)
+
+            paddle.compat.extend_torch_proxy_blocked_modules(
+                {"torch.nn", "torch.no_such_blocked_attr"}
+            )
+            # 4. Blocked name also on paddle is not shadowed by proxy.
+            exec("from torch import nn", g)
+            self.assertIs(g["nn"], real_nn)
+            self.assertNotIsInstance(g["nn"], ProxyModule)
+
+            # 5. Blocked name missing from real torch raises ImportError.
+            with self.assertRaises(ImportError):
+                exec("from torch import no_such_blocked_attr", g)
         finally:
             P.TORCH_PROXY_BLOCKED_MODULES.clear()
             P.TORCH_PROXY_BLOCKED_MODULES.update(blocked_modules)
