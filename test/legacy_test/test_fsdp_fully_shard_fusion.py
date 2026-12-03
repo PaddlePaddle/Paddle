@@ -31,6 +31,7 @@ distributed launch:
 * summing sequence-parallel grads over tensor parallel.
 * the unit-change release in backward, which must wait for the grad hooks
   of a unit whose branch is cut from the unit input.
+* converting gradient layouts once per gradient lifecycle.
 """
 
 import contextlib
@@ -1689,6 +1690,153 @@ class TestSpGradSlicesInManager(unittest.TestCase):
         self.assertEqual(manager.sp_grad_slices, [])
 
 
+class TestFinishGradsSyncLayoutConversion(unittest.TestCase):
+    """Exercise real CPU grad buffers without distributed collectives."""
+
+    def setUp(self):
+        device = paddle.get_device()
+        paddle.set_device("cpu")
+        self.addCleanup(paddle.set_device, device)
+
+    def _build(self, sharded=False, num_params=1):
+        params = [
+            paddle.create_parameter([4], "float32") for _ in range(num_params)
+        ]
+        with (
+            mock.patch.object(
+                fsf, "get_current_device_type", return_value="gpu"
+            ),
+            mock.patch.object(paddle.distributed, "get_rank", return_value=0),
+        ):
+            buf = fsf.TensorFusionBuffer(
+                0,
+                params,
+                _FakeGroup(2 if sharded else 1),
+                paddle.float32,
+                grad_div=2,
+            )
+        bm = types.SimpleNamespace(
+            buffer_groups=[],
+            sp_grad_slices=[],
+            tp_group="tp",
+            model=_FakeLayer(params),
+        )
+        cm = fsf.FSDPCommManager(bm)
+        bm.buffer_groups = [fsf.BufferGroup(params=params, grads_buffer=buf)]
+        self.assertFalse(buf.grad_layout_converted)
+        cm._maybe_zero_grads()
+        return cm, buf, params
+
+    def _seed_grad(self, buf, param):
+        lo, hi, _ = buf.param_shard(param)
+        paddle.assign(
+            paddle.to_tensor([1.0, 2.0, 3.0, 4.0]),
+            fsf._view_slice(buf.data_buffer, lo, hi),
+        )
+        # Stand in for the completed SUM-path reduction on a sharded buffer.
+        buf.grad_scale_pending = buf.is_sharded
+
+    def _converter(self):
+        def convert(grad, param_slice):
+            self.assertEqual(param_slice, slice(0, 4))
+            # Non-idempotent: applying this transpose twice restores the input.
+            paddle.assign(grad.reshape([2, 2]).T.flatten(), grad)
+
+        return mock.Mock(side_effect=convert)
+
+    def test_repeated_sync_without_backward_converts_once(self):
+        for sharded in (False, True):
+            with self.subTest(sharded=sharded):
+                cm, buf, (param,) = self._build(sharded=sharded)
+                convert = self._converter()
+                param._fsdp_grad_to_param_layout = convert
+                self._seed_grad(buf, param)
+                cm.finish_grads_sync()
+                expected = buf.data_buffer.numpy().copy()
+                np.testing.assert_array_equal(
+                    expected[:4], [0.5, 1.5, 1.0, 2.0]
+                )
+                cm.finish_grads_sync()
+                convert.assert_called_once()
+                self.assertTrue(buf.grad_layout_converted)
+                np.testing.assert_array_equal(buf.data_buffer.numpy(), expected)
+
+    def test_next_step_zero_resets_and_reconverts(self):
+        for sharded in (False, True):
+            with self.subTest(sharded=sharded):
+                cm, buf, (param,) = self._build(sharded=sharded)
+                convert = self._converter()
+                param._fsdp_grad_to_param_layout = convert
+                self._seed_grad(buf, param)
+                cm.finish_grads_sync()
+                # A no-op zero check must not reset the current lifecycle.
+                cm._maybe_zero_grads()
+                self.assertTrue(buf.grad_layout_converted)
+                cm.need_zero_grads = True
+                cm._maybe_zero_grads()
+                self.assertFalse(buf.grad_layout_converted)
+                self.assertFalse(buf.grad_scaled)
+                self.assertFalse(buf.grad_scale_pending)
+                np.testing.assert_array_equal(
+                    buf.data_buffer.numpy(), np.zeros(buf.data_buffer.shape)
+                )
+                self._seed_grad(buf, param)
+                cm.finish_grads_sync()
+                cm.finish_grads_sync()
+                self.assertEqual(convert.call_count, 2)
+                np.testing.assert_array_equal(
+                    buf.data_buffer.numpy()[:4], [0.5, 1.5, 1.0, 2.0]
+                )
+
+    def test_mark_only_after_all_params_succeed(self):
+        cm, buf, params = self._build(num_params=2)
+        first = mock.Mock()
+        last = mock.Mock(side_effect=RuntimeError("conversion failed"))
+        params[0]._fsdp_grad_to_param_layout = first
+        params[1]._fsdp_grad_to_param_layout = last
+        with self.assertRaisesRegex(RuntimeError, "conversion failed"):
+            cm.finish_grads_sync()
+        first.assert_called_once()
+        last.assert_called_once()
+        self.assertFalse(buf.grad_layout_converted)
+        last.side_effect = None
+        cm.finish_grads_sync()
+        self.assertTrue(buf.grad_layout_converted)
+        cm.finish_grads_sync()
+        self.assertEqual(first.call_count, 2)
+        self.assertEqual(last.call_count, 2)
+
+    def test_released_and_missing_buffers_are_skipped(self):
+        cm, buf, (param,) = self._build()
+        param._fsdp_grad_to_param_layout = mock.Mock()
+        buf._data_released = True
+        cm.buffer_manager.buffer_groups.append(fsf.BufferGroup())
+        cm.finish_grads_sync()
+        param._fsdp_grad_to_param_layout.assert_not_called()
+        self.assertFalse(buf.grad_layout_converted)
+
+    def test_conversion_precedes_tp_sum(self):
+        cm, buf, (param,) = self._build(sharded=True)
+        param._fsdp_grad_to_param_layout = self._converter()
+        self._seed_grad(buf, param)
+        slices = [(buf, 0, 4)]
+        cm.buffer_manager.sp_grad_slices = slices
+
+        def tp_sum(actual_slices, group):
+            self.assertEqual(actual_slices, slices)
+            self.assertEqual(group, "tp")
+            self.assertTrue(buf.grad_layout_converted)
+            np.testing.assert_array_equal(
+                buf.data_buffer.numpy()[:4], [0.5, 1.5, 1.0, 2.0]
+            )
+
+        with mock.patch.object(
+            fsf, "_sum_slices_over_group", side_effect=tp_sum
+        ) as sum_mock:
+            cm.finish_grads_sync()
+        sum_mock.assert_called_once_with(slices, "tp")
+
+
 class TestFinishGradsSyncTpSum(unittest.TestCase):
     """finish_grads_sync sums the sp slices over tp after the reduce."""
 
@@ -1775,11 +1923,13 @@ class TestHsdp(unittest.TestCase):
             do_reduce_scatter=lambda: _FakeTask(waited, 0),
             accumulate_reduced_grad=lambda: None,
             grad_scaled=False,
+            grad_layout_converted=False,
             grad_scale=1.0,
             grad_scale_pending=False,
             data_buffer=paddle.zeros([4]),
         )
         group = types.SimpleNamespace(
+            params=[],
             grads_buffer=grads_buffer,
             params_buffer=types.SimpleNamespace(
                 is_sharded=False,
