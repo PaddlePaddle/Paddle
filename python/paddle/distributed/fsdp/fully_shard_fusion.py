@@ -1004,6 +1004,17 @@ class FSDPCommManager:
         elif self.buffer_cnt_in_using > 0:
             self.buffer_cnt_in_using -= 1
 
+    def _group_in_flight(self, gid):
+        """A backward opened this group's window and has not drained it yet.
+
+        Direction-agnostic on purpose: a recompute replay re-enters the forward
+        hooks *during* backward, so gating eviction on "is this the backward
+        call" would leave the replayed unit unprotected. Windows are cleared at
+        the end of a step, so a plain forward sees none open.
+        """
+        pending = self._bwd_pending[gid]
+        return pending > 0 and self._bwd_fired[gid] < pending
+
     def _group_drained(self, gid):
         """Whether the current backward saw every grad hook this group fires.
 
@@ -1017,7 +1028,7 @@ class FSDPCommManager:
         pending = self._bwd_pending[gid]
         return pending > 0 and self._bwd_fired[gid] >= pending
 
-    def _release_one_buffer_if_needed(self, keep=(), is_backward=False):
+    def _release_one_buffer_if_needed(self, keep=()):
         # Release a buffer with the READY status if needed
         while self.buffer_cnt_in_using >= self.gather_buffer_limit:
             found = False
@@ -1029,10 +1040,11 @@ class FSDPCommManager:
                     or group.params_buffer.fp8 is not None
                 ):
                     continue
-                # During backward READY only means "sharded after some use";
-                # evicting on that would undo the guarantee
-                # _release_params_after_unit relies on.
-                if is_backward and not self._group_drained(gid_idx):
+                # READY only means "sharded after some use". Evicting a group
+                # whose backward is still in flight leaves its params holding
+                # stale data and under-reports the budget (freeing the tmp
+                # buffer does not drop the memory the params still hold).
+                if self._group_in_flight(gid_idx):
                     continue
                 if group.params_buffer.status == BufferState.READY:
                     group.params_buffer.status = BufferState.FREED
@@ -1069,9 +1081,7 @@ class FSDPCommManager:
             next_gid += step
         return gids
 
-    def _release_ready_buffers(
-        self, need_numel, limit, keep=(), is_backward=False
-    ):
+    def _release_ready_buffers(self, need_numel, limit, keep=()):
         # Free READY buffers outside `keep`, oldest first, until it fits.
         if self.gathered_numel + need_numel <= limit:
             return
@@ -1083,9 +1093,8 @@ class FSDPCommManager:
                 params_buffer, "keep_gathered", False
             ):
                 continue
-            # Same rule as _release_one_buffer_if_needed: during backward,
-            # READY alone is not evidence that nothing still reads the group.
-            if is_backward and not self._group_drained(gid):
+            # Same rule as _release_one_buffer_if_needed.
+            if self._group_in_flight(gid):
                 continue
             if params_buffer.status == BufferState.READY:
                 self._free_params_buffer(params_buffer)
@@ -1229,10 +1238,7 @@ class FSDPCommManager:
                         continue
                     if params_buffer.status == BufferState.FREED:
                         self._release_ready_buffers(
-                            params_buffer.total_buffer_size,
-                            limit,
-                            keep,
-                            is_backward,
+                            params_buffer.total_buffer_size, limit, keep
                         )
                         self._issue_async_gather(gid)
             else:
@@ -1242,7 +1248,7 @@ class FSDPCommManager:
                     if not group.params_buffer.is_sharded:
                         continue
                     if group.params_buffer.status == BufferState.FREED:
-                        self._release_one_buffer_if_needed(keep, is_backward)
+                        self._release_one_buffer_if_needed(keep)
                         self._issue_async_gather(gid)
 
         for param in params:
@@ -1290,11 +1296,16 @@ class FSDPCommManager:
                 if next_params_buffer.status != BufferState.FREED:
                     continue
                 self._release_ready_buffers(
-                    next_params_buffer.total_buffer_size,
-                    limit,
-                    keep,
-                    is_backward,
+                    next_params_buffer.total_buffer_size, limit, keep
                 )
+                # The release above is best effort: with a group in flight
+                # nothing may be evictable. Prefetching anyway would gather on
+                # top of an already full budget, so skip the optional gather.
+                if (
+                    self.gathered_numel + next_params_buffer.total_buffer_size
+                    > limit
+                ):
+                    continue
                 self._issue_async_gather(next_gid)
         elif self.enable_overlap:
             keep = set(req_gids)
@@ -1306,7 +1317,7 @@ class FSDPCommManager:
                     continue
                 if next_params_buffer.status != BufferState.FREED:
                     continue
-                self._release_one_buffer_if_needed(keep, is_backward)
+                self._release_one_buffer_if_needed(keep)
                 if self.buffer_cnt_in_using >= self.gather_buffer_limit:
                     break
                 self._issue_async_gather(next_gid)
