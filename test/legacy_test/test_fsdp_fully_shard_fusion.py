@@ -51,7 +51,12 @@ class _NoopCommManager:
     """
 
     def __init__(self):
-        self.buffer_manager = types.SimpleNamespace(tie_param_name=None)
+        # ``param_to_buffer_id`` is read by the grad hook to find its group;
+        # an empty map keeps that accounting dormant for these fakes.
+        self.buffer_manager = types.SimpleNamespace(
+            tie_param_name=None, param_to_buffer_id={}
+        )
+        self._bwd_pending = {}
 
     def _maybe_zero_grads(self):
         pass
@@ -864,6 +869,19 @@ class TestPrefetchBySizeSequence(unittest.TestCase):
                 )
         return params
 
+    def _fire_grad_hooks(self, unit):
+        """Simulate this unit's params reporting their gradients.
+
+        The real hooks are registered on parameters, which these fakes never
+        go through, so the accounting has to be driven by hand for a group to
+        count as drained. Expert params own no hook in production either, so
+        their groups keep no window and stay gathered until step end.
+        """
+        for gid in self.units[unit]:
+            pending = self.cm._bwd_pending.get(gid)
+            if pending is not None:
+                pending.clear()
+
     def _run_step(self):
         groups = self.cm.buffer_manager.buffer_groups
         order = sorted(self.units)
@@ -880,16 +898,28 @@ class TestPrefetchBySizeSequence(unittest.TestCase):
                 groups[gid].params_buffer.status for gid in self.units[unit]
             ]
             params = self._gather(unit, is_backward=True)
-            # Sharded units after this one were released on entering it.
+            # Sharded units after this one were released on entering it, once
+            # their own grad hooks had fired. An expert group never fires one,
+            # so it stays gathered until reset_params_buffer_status.
             for later in order:
                 if later <= unit:
                     continue
                 for gid in self.units[later]:
-                    buf = groups[gid].params_buffer
+                    group = groups[gid]
+                    buf = group.params_buffer
                     if not buf.is_sharded:
+                        continue
+                    if group.is_expert_param:
+                        # No grad hook, so never released here; eviction may
+                        # still have freed it.
+                        self.assertIn(
+                            buf.status,
+                            (fsf.BufferState.READY, fsf.BufferState.FREED),
+                        )
                         continue
                     self.assertEqual(buf.status, fsf.BufferState.FREED)
             self.cm.shard_params(params, is_backward=True)
+            self._fire_grad_hooks(unit)
             self._check_accounting()
         self.cm.reset_params_buffer_status()
         self.assertEqual(self.cm.gathered_numel, 0)
@@ -1047,8 +1077,8 @@ class TestReshardPolicy(unittest.TestCase):
 
     def test_after_step_keeps_through_backward(self):
         for policy, expected in (
-            ("after_backward", [False, False]),
-            ("after_step", [False, True]),
+            ("after_backward", [fsf.BufferState.FREED] * 2),
+            ("after_step", [fsf.BufferState.FREED, fsf.BufferState.READY]),
         ):
             cm = _make_comm_manager(
                 _LAYOUT, reshard_policy=policy, reshard_filter="expert"
@@ -1057,19 +1087,56 @@ class TestReshardPolicy(unittest.TestCase):
             for g in groups:
                 g.params = []
                 g.params_buffer.status = fsf.BufferState.USING
-            # Backward of unit 2 is done: unit 3 (gid 6, 7) is released.
+            # Backward of unit 2 is done: unit 3 (gid 6, 7) is released, but
+            # only once it was re-sharded after its own grad hooks fired.
+            for gid in (6, 7):
+                groups[gid].params_buffer.status = fsf.BufferState.READY
+                cm._bwd_pending[gid] = set()
             cm._release_params_after_unit(2)
             self.assertEqual(
-                [
-                    groups[gid].params_buffer.status == fsf.BufferState.USING
-                    for gid in (6, 7)
-                ],
+                [groups[gid].params_buffer.status for gid in (6, 7)],
                 expected,
             )
             for gid in range(6):
                 self.assertEqual(
                     groups[gid].params_buffer.status, fsf.BufferState.USING
                 )
+
+    def _release_layout(self, policy):
+        cm = _make_comm_manager(_LAYOUT, reshard_policy=policy)
+        groups = cm.buffer_manager.buffer_groups
+        for group in groups:
+            group.params = [paddle.create_parameter([2], "float32")]
+            group.params_buffer.status = fsf.BufferState.READY
+        return cm, groups
+
+    def test_undrained_group_is_not_released(self):
+        """The crash this guard fixes: a unit is entered while a higher unit's
+        backward is still running, so its params must survive the release."""
+        for policy in ("after_forward", "after_backward"):
+            cm, groups = self._release_layout(policy)
+            for gid in (6, 7):
+                # Window open, no grad hook fired yet: still in flight.
+                cm._bwd_pending[gid] = {p.name for p in groups[gid].params}
+            cm._release_params_after_unit(2)
+            for gid in (6, 7):
+                self.assertEqual(
+                    groups[gid].params_buffer.status, fsf.BufferState.READY
+                )
+                for param in groups[gid].params:
+                    self.assertTrue(param._is_initialized())
+
+    def test_drained_group_is_released(self):
+        cm, groups = self._release_layout("after_backward")
+        for gid in (6, 7):
+            cm._bwd_pending[gid] = set()
+        cm._release_params_after_unit(2)
+        for gid in (6, 7):
+            self.assertEqual(
+                groups[gid].params_buffer.status, fsf.BufferState.FREED
+            )
+            for param in groups[gid].params:
+                self.assertFalse(param._is_initialized())
 
     def test_non_unit_gather_without_non_unit_groups(self):
         cm = _make_comm_manager(_LAYOUT, keep_non_unit_gathered=True)

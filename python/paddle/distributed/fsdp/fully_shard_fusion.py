@@ -15,7 +15,7 @@
 import contextlib
 import math
 import re
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -869,18 +869,19 @@ class FSDPCommManager:
         self.buffer_cnt_in_using = 0
         self.need_zero_grads = True
         self._last_backward_unit_id = None
-        # Progress of the current backward pass, per buffer group: how many
-        # grad hooks it must still fire (_bwd_pending) and how many it has
-        # (_bwd_fired). A param's hook fires once per backward, after all its
-        # uses, so fired == pending means nothing reads that group again --
-        # provided every param of the group owns a hook, which is why expert
-        # params are left out of the count (see all_gather_params).
-        # _release_params_after_unit requires it: eager backward runs a unit's
-        # FusionBackwardHook as soon as that unit's output gradient exists,
-        # before the unit's own nodes, so unit order alone does not prove a
-        # higher unit is done.
-        self._bwd_pending = Counter()
-        self._bwd_fired = Counter()
+        # Progress of the current backward pass, per buffer group: the names of
+        # the params whose grad hook has not fired yet. A param's hook fires
+        # once per backward, after all its uses, so an empty set means nothing
+        # reads that group again -- provided the param owns a hook, which is why
+        # expert params are left out (see all_gather_params).
+        # Names rather than a count: a group can be gathered several times in
+        # one backward, and a micro-batch can leave it partly fired, so counting
+        # would let a later pass reach the total while params are still pending.
+        # _release_params_after_unit requires the empty set: eager backward runs
+        # a unit's FusionBackwardHook as soon as that unit's output gradient
+        # exists, before the unit's own nodes, so unit order alone does not
+        # prove a higher unit is done.
+        self._bwd_pending = {}
         # Experimental: False syncs grads only on the last micro-batch.
         self.sync_grads_each_microbatch = True
         self.grad_accum_steps = 1
@@ -1012,8 +1013,7 @@ class FSDPCommManager:
         call" would leave the replayed unit unprotected. Windows are cleared at
         the end of a step, so a plain forward sees none open.
         """
-        pending = self._bwd_pending[gid]
-        return pending > 0 and self._bwd_fired[gid] < pending
+        return bool(self._bwd_pending.get(gid))
 
     def _group_drained(self, gid):
         """Whether the current backward saw every grad hook this group fires.
@@ -1025,8 +1025,8 @@ class FSDPCommManager:
         is therefore always refused here, staying gathered until
         reset_params_buffer_status().
         """
-        pending = self._bwd_pending[gid]
-        return pending > 0 and self._bwd_fired[gid] >= pending
+        pending = self._bwd_pending.get(gid)
+        return pending is not None and not pending
 
     def _release_one_buffer_if_needed(self, keep=()):
         # Release a buffer with the READY status if needed
@@ -1177,23 +1177,26 @@ class FSDPCommManager:
                 req_gids.append(gid)
 
         if is_backward:
-            # Open a new accounting window per group once the previous one is
-            # drained. A repeat gather inside the same backward (reuse after a
-            # shard) must not reset progress, or the window never closes.
+            # Record the params this gather made live. A group with nothing
+            # outstanding starts a new window; one that is still draining only
+            # gains the names this gather brings, so a later pass cannot reach
+            # "drained" while the earlier params are still pending.
             # Expert params are excluded: their gradient comes out of the fused
             # MoE kernels instead of autograd, so no grad hook fires for them
-            # and a window would never close. Their groups keep a zero pending
-            # count and are left to the status check, i.e. freed by
-            # reset_params_buffer_status at step end.
-            per_gid = Counter(
-                self.buffer_manager.param_to_buffer_id[param.name]
-                for param in params
-                if not getattr(param, "is_moe_param", False)
-            )
-            for gid, count in per_gid.items():
-                if self._bwd_fired.get(gid, 0) >= self._bwd_pending.get(gid, 0):
-                    self._bwd_pending[gid] = count
-                    self._bwd_fired[gid] = 0
+            # and a window would never close. Their groups never get an entry
+            # and are left to reset_params_buffer_status at step end.
+            per_gid = defaultdict(set)
+            for param in params:
+                if getattr(param, "is_moe_param", False):
+                    continue
+                gid = self.buffer_manager.param_to_buffer_id[param.name]
+                per_gid[gid].add(param.name)
+            for gid, names in per_gid.items():
+                pending = self._bwd_pending.get(gid)
+                if pending:
+                    pending |= names
+                else:
+                    self._bwd_pending[gid] = set(names)
             unit_id = self.buffer_manager.buffer_groups[
                 req_gids[0]
             ].fsdp_unit_id
@@ -1347,11 +1350,9 @@ class FSDPCommManager:
         self._last_backward_unit_id = None
         self._non_unit_ready = False
         # A backward cut short (an exception, an AMP over/underflow skip)
-        # leaves groups with fired < pending. A stale pending would keep the
-        # next step's window from reopening, holding those groups back for a
-        # whole step, so both counters start over here.
+        # leaves names outstanding. Starting over keeps them from holding a
+        # group back for a whole step.
         self._bwd_pending.clear()
-        self._bwd_fired.clear()
         for group in self.buffer_manager.buffer_groups:
             params_buffer = group.params_buffer
             if params_buffer.fp8 is not None:
@@ -2735,13 +2736,19 @@ class FullyShardFusion:
             return
         param._fsdp_grad_hooked = True
         comm_manager = self.comm_manager
+        # Resolve the group once: the hook runs for every parameter on every
+        # backward, and a param without a buffer (a fused kernel's stand-in,
+        # or one never gathered) has nothing to account for.
+        param_name = getattr(param, "name", None)
+        gid = comm_manager.buffer_manager.param_to_buffer_id.get(param_name)
 
         @paddle.autograd.no_grad()
         def comm_hook(grad):
             comm_manager._maybe_zero_grads()
-            gid = comm_manager.buffer_manager.param_to_buffer_id.get(param.name)
             if gid is not None:
-                comm_manager._bwd_fired[gid] += 1
+                pending = comm_manager._bwd_pending.get(gid)
+                if pending is not None:
+                    pending.discard(param_name)
             comm_manager._ensure_grads_writable(param)
             # A fused kernel may compute this parameter's gradient in fp32 and
             # stash it here. Autograd casts whatever it returns down to the
