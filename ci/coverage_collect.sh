@@ -42,12 +42,16 @@ done
 if [ -n "${missing_shards}" ]; then
     existing_reports=("${shard_root}"/shard-*/coverage.info)
     if [ ! -e "${existing_reports[0]}" ]; then
+        # No shard produced C++ coverage data (e.g. a CI-only PR): nothing to
+        # check, skip codecov upload and the 90% gate.
         echo "No coverage data was produced by any shard; skip coverage check."
         echo "true" >"${skip_file}" || exit 101
         exit 0
     fi
-    echo "ERROR: missing shard coverage reports:${missing_shards}"
-    exit 101
+    # A shard without coverage.info simply ran no test that touched a PR
+    # changed C++ file (its gcda were cleaned before capture). Merge the
+    # shards that do have data instead of failing the whole job.
+    echo "WARNING: shards without C++ coverage data, merging without them:${missing_shards}"
 fi
 
 lcov_args=()

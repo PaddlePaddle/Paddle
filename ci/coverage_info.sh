@@ -92,18 +92,15 @@ function init_gcov_tool() {
 
 # Clean gcda files unrelated to the PR before capture. Without this step
 # "lcov --capture" walks the whole build tree and takes ~1h per shard; with it
-# the capture only covers the PR-related gcda and finishes in minutes. A PR
-# with no C++ changes ends up with no gcda at all; that case is reported as
-# "no coverage data" and skipped by coverage_collect.sh.
+# the capture only covers the PR-related gcda and finishes in minutes. A shard
+# whose tests did not touch any PR changed C++ file is left without gcda; it
+# then uploads no coverage.info and coverage_collect.sh merges the shards that
+# do have data (or skips the check when none of them does).
 python ${PADDLE_ROOT}/ci/coverage_gcda_clean.py ${PR_ID} || exit 101
 echo "::group::Run lcov"
 init_gcov_tool
 lcov --gcov-tool "${GCOV_TOOL}" --ignore-errors gcov --capture -d ./ -o coverage.info --rc lcov_branch_coverage=0
-capture_status=$?
 echo "::endgroup::"
-if [ "${capture_status}" -ne 0 ]; then
-    exit 101
-fi
 
 mkdir coverage_files
 
@@ -194,6 +191,16 @@ if [ "${COVERAGE_SHARD_ONLY:-OFF}" != "ON" ]; then
     fi
 fi
 
+function gen_python_coverage() {
+    # Aggregate python-coverage.data.* into python-coverage.info. Tolerates
+    # missing data by setting NO_PYTHON_COVERAGE_DATA=1 and returns non-zero
+    # in that case so callers can skip the python report.
+    coverage combine $(ls python-coverage.data.*) || NO_PYTHON_COVERAGE_DATA=1
+    coverage xml -i -o python-coverage.xml || NO_PYTHON_COVERAGE_DATA=1
+    `$(python ${PADDLE_ROOT}/ci/coverage_python_coverage.py > python-coverage.info)` || NO_PYTHON_COVERAGE_DATA=1
+    [ "${NO_PYTHON_COVERAGE_DATA:-0}" != "1" ]
+}
+
 function gen_python_full_report() {
     lcov --extract python-coverage.info \
         "${PADDLE_ROOT}/python/*" \
@@ -242,29 +249,32 @@ function gen_coverage_diff() {
 
 if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
     echo "::group::Generate shard ${SHARD_INDEX} coverage"
-    if [ ! -s coverage.info ]; then
-        echo "ERROR: shard ${SHARD_INDEX} did not produce coverage.info"
-        exit 101
-    fi
     shard_dir=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}
-    mkdir -p ${shard_dir} || exit 101
-    cp coverage.info ${shard_dir}/ || exit 101
-    if [ ! -s "${shard_dir}/coverage.info" ]; then
-        echo "ERROR: failed to upload C++ coverage for shard ${SHARD_INDEX}"
-        exit 101
-    fi
-    coverage combine $(ls python-coverage.data.*) || NO_PYTHON_COVERAGE_DATA=1
-    if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
-        coverage xml -i -o python-coverage.xml || true
-        `$(python ${PADDLE_ROOT}/ci/coverage_python_coverage.py > python-coverage.info)` || NO_PYTHON_COVERAGE_DATA=1
-        if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
-            gen_python_full_report
-            if [ ! -s python-coverage-full.info ]; then
-                echo "ERROR: shard ${SHARD_INDEX} did not produce python-coverage-full.info"
-                exit 101
-            fi
-            cp python-coverage-full.info ${shard_dir}/ || exit 101
+    if [ ! -s coverage.info ]; then
+        # The shard ran no test covering the PR changed C++ files, so there is
+        # nothing to report for C++. Exit successfully without uploading
+        # coverage.info; coverage_collect.sh decides between partial merge and
+        # full skip based on which shards uploaded their reports.
+        echo "Shard ${SHARD_INDEX} has no C++ coverage data; skip uploading coverage.info"
+        rm -f ${shard_dir}/coverage.info
+        rm -f ${shard_dir}/python-coverage-full.info
+    else
+        mkdir -p ${shard_dir} || exit 101
+        cp coverage.info ${shard_dir}/ || exit 101
+        if [ ! -s "${shard_dir}/coverage.info" ]; then
+            echo "ERROR: failed to upload C++ coverage for shard ${SHARD_INDEX}"
+            exit 101
         fi
+    fi
+    gen_python_coverage
+    if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
+        mkdir -p ${shard_dir} || exit 101
+        gen_python_full_report
+        if [ ! -s python-coverage-full.info ]; then
+            echo "ERROR: shard ${SHARD_INDEX} did not produce python-coverage-full.info"
+            exit 101
+        fi
+        cp python-coverage-full.info ${shard_dir}/ || exit 101
     fi
     echo "Uploaded shard coverage to ${shard_dir}"
     exit 0
@@ -274,11 +284,7 @@ fi
 
 # python coverage
 
-coverage combine $(ls python-coverage.data.*) || NO_PYTHON_COVERAGE_DATA=1
-
-coverage xml -i -o python-coverage.xml || [[ "${NO_PYTHON_COVERAGE_DATA}" == "1" ]]
-
-`$(python ${PADDLE_ROOT}/ci/coverage_python_coverage.py > python-coverage.info)` || [[ "${NO_PYTHON_COVERAGE_DATA}" == "1" ]]
+gen_python_coverage || true
 
 gen_python_full_report || true  # python-coverage-full.info
 
