@@ -19,8 +19,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 import paddle
-from paddle.distributed.communication.gin_overlap import shared_param_window
-from paddle.distributed.fleet.utils import recompute, tensor_fusion_helper
+from paddle.distributed.fleet.utils import (
+    recompute,
+    shared_param_window,
+    tensor_fusion_helper,
+)
 from paddle.distributed.fleet.utils.tensor_fusion_helper import (
     HOOK_ACTION,
     FusedCommBuffer,

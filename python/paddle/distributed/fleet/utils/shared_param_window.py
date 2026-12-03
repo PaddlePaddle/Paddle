@@ -45,6 +45,11 @@ and each tag's ``hook_pass`` flag, so independent producers open and close
 their regions independently: a tag closing does not affect a parameter that
 another still-open tag also owns.
 
+Precondition: hooked backward regions under the same tag must execute serially
+and must not nest or overlap (a single boolean flag per tag tracks whether the
+region is open).  If two regions can be open concurrently, assign them distinct
+tags.
+
 How the window opens and closes
 -------------------------------
 Hooks are tensor gradient hooks (``Tensor._register_grad_hook``), which run in

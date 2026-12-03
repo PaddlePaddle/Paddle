@@ -23,7 +23,6 @@ import numpy as np
 import paddle
 from paddle.base import unique_name
 from paddle.base.framework import EagerParamBase
-from paddle.distributed.communication.gin_overlap import shared_param_window
 from paddle.framework import (
     _current_expected_place_,
     base as imperative_base,
@@ -32,6 +31,7 @@ from paddle.framework import (
 from paddle.framework.recall_error import check_naninf
 from paddle.utils import strtobool
 
+from . import shared_param_window
 from .log_util import logger
 
 
