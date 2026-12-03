@@ -753,6 +753,9 @@ class ClipGradByGlobalNorm(ClipGradBase):
                 merge_grad = get_tensor_from_selected_rows(merge_grad)
 
             sum_square = _squared_l2_norm(merge_grad)
+            # Ranks not owning a shared grad add 0 but still clip it.
+            if not getattr(p, 'is_firstly_shared', True):
+                sum_square = paddle.zeros_like(sum_square)
 
             # if the gradient mesh is not equal to src mesh
             # do reshard to get the result of squared_l2 from other pp stage mesh

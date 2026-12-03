@@ -134,6 +134,7 @@ def _fully_shard_manual_parallel(
     comm_unit_size=None,
     reshard_policy="after_forward",
     reshard_filter="all",
+    keep_non_unit_gathered=False,
     buffer_pool=None,
     zero_sm_all_gather=False,
     zero_sm_min_bytes=1 << 20,
@@ -155,6 +156,7 @@ def _fully_shard_manual_parallel(
         comm_unit_size=comm_unit_size,
         reshard_policy=reshard_policy,
         reshard_filter=reshard_filter,
+        keep_non_unit_gathered=keep_non_unit_gathered,
         buffer_pool=buffer_pool,
         zero_sm_all_gather=zero_sm_all_gather,
         zero_sm_min_bytes=zero_sm_min_bytes,
@@ -207,6 +209,7 @@ def fully_shard(
     comm_unit_size: int | None = None,
     reshard_policy: str = "after_forward",
     reshard_filter: str | Callable[..., bool] = "all",
+    keep_non_unit_gathered: bool = False,
     buffer_pool: str | None = None,
     zero_sm_all_gather: bool = False,
     zero_sm_min_bytes: int = 1 << 20,
@@ -277,6 +280,12 @@ def fully_shard(
             ``"dense"``: non-expert parameters only. A callable for per-layer
             selection is reserved and not supported yet. Defaults to
             ``"all"``.
+        keep_non_unit_gathered (bool, optional): Manual parallel mode only.
+            Keep parameters outside every FSDP unit (embedding, LM head,
+            small heads) all-gathered from the first forward of a step to
+            its end, as in stage1, so code may read them without calling
+            their owner's forward. Costs one full copy of these parameters.
+            Defaults to False.
         buffer_pool (str | None, optional): Manual parallel mode only. Reuse
             persistent gather buffers. ``"params"``: param buffers; ``"all"``:
             also grad buffers. Defaults to None.
@@ -345,6 +354,7 @@ def fully_shard(
             *args,
             reshard_policy=reshard_policy,
             reshard_filter=reshard_filter,
+            keep_non_unit_gathered=keep_non_unit_gathered,
             buffer_pool=buffer_pool,
             zero_sm_all_gather=zero_sm_all_gather,
             zero_sm_min_bytes=zero_sm_min_bytes,
