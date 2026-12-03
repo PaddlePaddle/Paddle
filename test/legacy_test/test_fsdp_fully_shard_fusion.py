@@ -29,6 +29,8 @@ distributed launch:
 * the grads buffer ``grad_div`` under context parallel.
 * ``full`` -- export through CPU copies of the released params.
 * summing sequence-parallel grads over tensor parallel.
+* the unit-change release in backward, which must wait for the grad hooks
+  of a unit whose branch is cut from the unit input.
 * converting gradient layouts once per gradient lifecycle.
 """
 
@@ -1077,6 +1079,174 @@ class TestReshardPolicy(unittest.TestCase):
         cm._ensure_non_unit_gathered()
         self.assertTrue(cm._non_unit_ready)
         cm.all_gather_params.assert_not_called()
+
+
+class TestReleaseWaitsForGradHook(unittest.TestCase):
+    """``_release_params_after_unit`` keeps a group whose hooked params are
+    still bound: their grad hooks have not fired, so they may still be read."""
+
+    def _unit3_bound(self, hooked=True):
+        cm = _make_comm_manager(_LAYOUT)
+        groups = cm.buffer_manager.buffer_groups
+        for g in groups:
+            g.params = []
+            g.params_buffer.status = fsf.BufferState.USING
+        params = []
+        for gid in (6, 7):  # Unit 3: dense, expert.
+            param = paddle.create_parameter([2], "float32")
+            param._fsdp_grad_hooked = hooked
+            groups[gid].params = [param]
+            params.append(param)
+        return cm, groups, params
+
+    def test_bound_dense_param_defers_release(self):
+        cm, groups, (dense, expert) = self._unit3_bound()
+        cm._release_params_after_unit(2)
+        self.assertEqual(groups[6].params_buffer.status, fsf.BufferState.USING)
+        self.assertTrue(dense._is_initialized())
+        # Expert grads bypass the grad hook: released as before.
+        self.assertEqual(groups[7].params_buffer.status, fsf.BufferState.FREED)
+        self.assertFalse(expert._is_initialized())
+
+        # The grad hook reshards the param; the next unit change frees it.
+        dense._clear_data()
+        cm._release_params_after_unit(1)
+        self.assertEqual(groups[6].params_buffer.status, fsf.BufferState.FREED)
+
+    def test_param_without_grad_hook_is_released(self):
+        cm, groups, params = self._unit3_bound(hooked=False)
+        cm._release_params_after_unit(2)
+        for gid, param in zip((6, 7), params):
+            self.assertEqual(
+                groups[gid].params_buffer.status, fsf.BufferState.FREED
+            )
+            self.assertFalse(param._is_initialized())
+
+    def test_reset_frees_deferred_group(self):
+        cm, groups, (dense, _) = self._unit3_bound()
+        cm._release_params_after_unit(2)
+        cm.reset_params_buffer_status()
+        self.assertEqual(groups[6].params_buffer.status, fsf.BufferState.FREED)
+        self.assertFalse(dense._is_initialized())
+
+
+class _SavedParamsBuffer(_GatherParamsBuffer):
+    """All-gather restores the values the params had at build time."""
+
+    def __init__(self, gid, params):
+        super().__init__(gid, params, True, [], [])
+        self._full = np.concatenate([p.numpy().reshape(-1) for p in params])
+
+    def get_tmp_buffer(self):
+        if self.tmp_data_buffer is None:
+            self.tmp_data_buffer = paddle.to_tensor(self._full)
+        return self.tmp_data_buffer
+
+
+class _AttachAuxLoss(paddle.autograd.PyLayer):
+    """Hangs an auxiliary loss on a unit's output."""
+
+    @staticmethod
+    def forward(ctx, out, loss):
+        ctx.save_for_backward(loss)
+        return paddle.assign(out)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (loss,) = ctx.saved_tensor()
+        return grad, paddle.ones_like(loss)
+
+
+class _UnitWithCutBranch(paddle.nn.Layer):
+    """A unit with an auxiliary branch cut from the unit input by detach, so
+    no node upstream of the unit waits for the branch in backward."""
+
+    def __init__(self):
+        super().__init__()
+        self.main = paddle.nn.Linear(4, 4)
+        self.branch = paddle.nn.LayerList(
+            [paddle.nn.Linear(4, 4) for _ in range(4)]
+        )
+
+    def forward(self, x):
+        out = self.main(x)
+        h = x.detach()
+        h.stop_gradient = False
+        for layer in self.branch:
+            h = paddle.tanh(layer(h))
+        return _AttachAuxLoss.apply(out, h.sum())
+
+
+class TestBackwardBranchCutFromUnitInput(unittest.TestCase):
+    """Real autograd through the layer and grad hooks: the cut branch of a
+    unit may run after backward entered the previous unit, and must still
+    read the unit's params."""
+
+    def _run(self, comm_unit_size):
+        paddle.seed(0)
+        units = paddle.nn.LayerList([_UnitWithCutBranch() for _ in range(4)])
+        model = paddle.nn.Sequential(*units)
+        x = paddle.randn([2, 4])
+        model(x).sum().backward()
+        expected = {p.name: p.grad.numpy() for p in model.parameters()}
+        model.clear_gradients()
+
+        groups, param_to_gid, grads = [], {}, {}
+        for gid, unit in enumerate(units):
+            params = unit.parameters()
+            for param in params:
+                param_to_gid[param.name] = gid
+
+                def get_main_grad(shape=None, param=param):
+                    grads.setdefault(
+                        param.name, paddle.zeros(param.shape, "float32")
+                    )
+                    param.main_grad = grads[param.name]
+                    return param.main_grad
+
+                param.get_main_grad = get_main_grad
+            groups.append(
+                types.SimpleNamespace(
+                    fsdp_unit_id=gid,
+                    is_expert_param=False,
+                    params=params,
+                    grads_buffer=None,
+                    grads_use_cnt=0,
+                    params_buffer=_SavedParamsBuffer(gid, params),
+                )
+            )
+        bm = types.SimpleNamespace(
+            buffer_groups=groups,
+            param_to_buffer_id=param_to_gid,
+            tie_param_name=None,
+            is_fsdp_unit=lambda layer: isinstance(layer, _UnitWithCutBranch),
+        )
+        cm = fsf.FSDPCommManager(bm, comm_unit_size=comm_unit_size)
+        fsdp = object.__new__(fsf.FullyShardFusion)
+        fsdp.buffer_manager, fsdp.comm_manager = bm, cm
+        fsdp.register_tensor_fusion_hooks(model)
+        # Sharded params hold no data outside their unit.
+        cm.shard_params(model.parameters())
+
+        for _ in range(2):
+            grads.clear()
+            model(x).sum().backward()
+            cm.reset_params_buffer_status()
+            for param in model.parameters():
+                self.assertFalse(param._is_initialized())
+                np.testing.assert_array_equal(
+                    grads[param.name].numpy(), expected[param.name]
+                )
+            for g in groups:
+                self.assertEqual(g.params_buffer.status, fsf.BufferState.FREED)
+            self.assertEqual(cm.buffer_cnt_in_using, 0)
+            self.assertEqual(cm.gathered_numel, 0)
+
+    def test_prefetch_by_layer(self):
+        self._run(comm_unit_size=None)
+
+    def test_prefetch_by_size(self):
+        self._run(comm_unit_size=80)
 
 
 class TestClipParamsGrads(unittest.TestCase):
