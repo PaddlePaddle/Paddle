@@ -872,7 +872,9 @@ class FSDPCommManager:
         # Progress of the current backward pass, per buffer group: how many
         # grad hooks it must still fire (_bwd_pending) and how many it has
         # (_bwd_fired). A param's hook fires once per backward, after all its
-        # uses, so fired == pending means nothing reads that group again.
+        # uses, so fired == pending means nothing reads that group again --
+        # provided every param of the group owns a hook, which is why expert
+        # params are left out of the count (see all_gather_params).
         # _release_params_after_unit requires it: eager backward runs a unit's
         # FusionBackwardHook as soon as that unit's output gradient exists,
         # before the unit's own nodes, so unit order alone does not prove a
@@ -1145,9 +1147,15 @@ class FSDPCommManager:
             # Open a new accounting window per group once the previous one is
             # drained. A repeat gather inside the same backward (reuse after a
             # shard) must not reset progress, or the window never closes.
+            # Expert params are excluded: their gradient comes out of the fused
+            # MoE kernels instead of autograd, so no grad hook fires for them
+            # and a window would never close. Their groups keep a zero pending
+            # count and are left to the status check, i.e. freed by
+            # reset_params_buffer_status at step end.
             per_gid = Counter(
                 self.buffer_manager.param_to_buffer_id[param.name]
                 for param in params
+                if not getattr(param, "is_moe_param", False)
             )
             for gid, count in per_gid.items():
                 if self._bwd_fired.get(gid, 0) >= self._bwd_pending.get(gid, 0):
@@ -1297,6 +1305,12 @@ class FSDPCommManager:
     def reset_params_buffer_status(self):
         self._last_backward_unit_id = None
         self._non_unit_ready = False
+        # A backward cut short (an exception, an AMP over/underflow skip)
+        # leaves groups with fired < pending. A stale pending would keep the
+        # next step's window from reopening, holding those groups back for a
+        # whole step, so both counters start over here.
+        self._bwd_pending.clear()
+        self._bwd_fired.clear()
         for group in self.buffer_manager.buffer_groups:
             params_buffer = group.params_buffer
             if params_buffer.fp8 is not None:
@@ -1468,11 +1482,17 @@ class FSDPCommManager:
             # backward. Releasing then clears params a pending node still
             # reads -- a recompute segment's grad, for one -- and backward dies
             # with "Tensor holds no memory" inside e.g. RmsNormGradNode.
-            # Require the group's own evidence instead: every grad hook this
-            # backward must fire has fired, and the buffer was sharded after
-            # its last use. Otherwise leave it to reset_params_buffer_status.
+            # Nor is a unit's dense groups being drained enough evidence: in
+            # the crash this guard fixes, every dense group of the higher unit
+            # was already drained while its backward was still pending. Require
+            # this group's own evidence: every grad hook this backward must
+            # fire has fired, and the buffer was sharded after its last use.
+            # Expert groups carry a zero pending count (no grad hook), so they
+            # are held back by the status check alone and freed by
+            # reset_params_buffer_status at the end of the step.
             if self._bwd_fired[gid] < self._bwd_pending[gid]:
                 continue
+            # USING means a reader still holds the buffer; leave it.
             if params_buffer.status != BufferState.READY:
                 continue
             for param in group.params:
