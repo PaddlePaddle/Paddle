@@ -247,6 +247,12 @@ bool VMMAutoGrowthBestFitAllocatorV2::UnderlyingAllocationRegistry::Overlaps(
   return HasOverlap(ptr, size);
 }
 
+bool VMMAutoGrowthBestFitAllocatorV2::UnderlyingAllocationRegistry::HasBaseIf(
+    void* ptr, const OverlapPredicate& predicate) const {
+  auto it = allocations_by_ptr_.find(reinterpret_cast<uint8_t*>(ptr));
+  return it != allocations_by_ptr_.end() && predicate(*it->second);
+}
+
 bool VMMAutoGrowthBestFitAllocatorV2::UnderlyingAllocationRegistry::
     AllOverlapsSatisfy(void* ptr,
                        size_t size,
@@ -1020,8 +1026,21 @@ bool VMMAutoGrowthBestFitAllocatorV2::IsRemapDestinationAllocation(
   return true;
 }
 
+bool VMMAutoGrowthBestFitAllocatorV2::IsDestinationBaseTaken(void* ptr) const {
+  // A backing whose leading pages were remapped away keeps its registry base
+  // while that VA is unmapped. A destination at that VA would reuse the same
+  // base, causing an error.
+  return underlying_allocations_.HasBaseIf(
+      ptr, [this](const DecoratedAllocationPtr& allocation) {
+        return !IsRemapDestinationAllocation(allocation);
+      });
+}
+
 bool VMMAutoGrowthBestFitAllocatorV2::CanPrepareDestinationRange(
     void* ptr, size_t size) const {
+  if (IsDestinationBaseTaken(ptr)) {
+    return false;
+  }
   if (underlying_allocations_.AllOverlapsSatisfy(
           ptr, size, [this](const DecoratedAllocationPtr& allocation) {
             return IsRemapDestinationAllocation(allocation);
@@ -1034,6 +1053,10 @@ bool VMMAutoGrowthBestFitAllocatorV2::CanPrepareDestinationRange(
 
 bool VMMAutoGrowthBestFitAllocatorV2::PrepareDestinationRange(void* ptr,
                                                               size_t size) {
+  // Checked before EraseOverlapsIf so a rejected range releases nothing.
+  if (IsDestinationBaseTaken(ptr)) {
+    return false;
+  }
   const bool released_owned_overlaps = underlying_allocations_.EraseOverlapsIf(
       ptr, size, [this](const DecoratedAllocationPtr& allocation) {
         if (!IsRemapDestinationAllocation(allocation)) {
