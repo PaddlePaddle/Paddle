@@ -296,10 +296,6 @@ class SegmentLayers:
                 raise ValueError(
                     "slot_layout must match the number of layer descriptions"
                 )
-            if seg_padding is not None:
-                expected_padding = slot_layout._parse_and_validate(seg_padding)
-                if expected_padding != slot_layout._paddings:
-                    raise ValueError("slot_layout must match seg_padding")
             self._slot_layout = slot_layout
         elif seg_padding is not None:
             self._slot_layout = SlotLayout(len(layers_desc), seg_padding)
@@ -396,24 +392,30 @@ class SegmentLayers:
                 f"Please remove the empty-layer pattern from seg_method."
             )
 
-    def _segment_on_descs(self, layername):
-        """Legacy segmentation on the descs sequence (no seg_padding)."""
-        weights = [0] * len(self._layers_desc)
-        weight_idxs = self._gen_layer_weight(layername)
-        for idx in weight_idxs:
-            weights[idx] = 1
+    def _accumulate_cuts(self, weights):
+        """The legacy weight-accumulation loop, shared by both index spaces.
 
+        Asserts on indivisible totals for the legacy path and raises
+        ``ValueError`` for the slot path so the check survives ``python -O``.
+        """
         actual_num_parts = (
             self.num_parts
             if self.num_virtual_pipeline_stage is None
             else self.total_parts
         )
-
-        assert sum(weights) % actual_num_parts == 0, (
-            f"number of layers ({sum(weights)}) should be divided by "
-            f"part number({actual_num_parts})"
-        )
-        part_size = sum(weights) // actual_num_parts
+        total = sum(weights)
+        if self._slot_layout is not None:
+            if total % actual_num_parts != 0:
+                raise ValueError(
+                    f"number of slots ({total}) should be divided by "
+                    f"part number({actual_num_parts})"
+                )
+        else:
+            assert total % actual_num_parts == 0, (
+                f"number of layers ({total}) should be divided by "
+                f"part number({actual_num_parts})"
+            )
+        part_size = total // actual_num_parts
         result = [0 for _ in range(actual_num_parts + 1)]
 
         memory_counter = 0
@@ -425,45 +427,28 @@ class SegmentLayers:
                 result_idx += 1
                 memory_counter = 0
         result[actual_num_parts] = len(weights)
-        self.unit_segment_parts = None
         return result
+
+    def _segment_on_descs(self, layername):
+        """Legacy segmentation on the descs sequence (no seg_padding)."""
+        weights = [0] * len(self._layers_desc)
+        for idx in self._gen_layer_weight(layername):
+            weights[idx] = 1
+        self.unit_segment_parts = None
+        return self._accumulate_cuts(weights)
 
     def _segment_on_slots(self, layername):
         """Run the legacy weight-accumulation segmentation on the SLOT
         sequence: empty slots get weight 1 (equal to the legacy EmptyLayer),
         real units keep the class-name regex logic."""
-        weights = [0] * self._slot_layout.num_slots()
-        for s in range(self._slot_layout.num_slots()):
-            if self._slot_layout.slot_is_empty(s):
+        layout = self._slot_layout
+        weights = [0] * layout.num_slots()
+        for s in range(layout.num_slots()):
+            if layout.slot_is_empty(s):
                 weights[s] = 1
-        weight_idxs = self._gen_layer_weight(layername)
-        for u in weight_idxs:
-            weights[self._slot_layout.slot_of_unit(u)] = 1
-
-        actual_num_parts = (
-            self.num_parts
-            if self.num_virtual_pipeline_stage is None
-            else self.total_parts
-        )
-
-        if sum(weights) % actual_num_parts != 0:
-            raise ValueError(
-                f"number of slots ({sum(weights)}) should be divided by "
-                f"part number({actual_num_parts})"
-            )
-        part_size = sum(weights) // actual_num_parts
-        result = [0 for _ in range(actual_num_parts + 1)]
-
-        memory_counter = 0
-        result_idx = 1
-        for idx, weight in enumerate(weights):
-            memory_counter += weight
-            if memory_counter == part_size:
-                result[result_idx] = idx + 1
-                result_idx += 1
-                memory_counter = 0
-        result[actual_num_parts] = len(weights)
-        return result
+        for u in self._gen_layer_weight(layername):
+            weights[layout.slot_of_unit(u)] = 1
+        return self._accumulate_cuts(weights)
 
     def _project_cuts(self, slot_cuts):
         """Store slot cuts in `slot_segment_parts` and return the unit-space
@@ -509,8 +494,6 @@ class SegmentLayers:
         return weight_idxs
 
     def uniform(self, num_items, num_parts):
-        if type(num_parts) is not int or num_parts <= 0:
-            raise ValueError("num_parts must be a positive integer")
         result = [0 for _ in range(num_parts + 1)]
         part_size = math.floor(num_items / num_parts)
         extra_layers = num_items % num_parts
@@ -832,13 +815,6 @@ class PipelineLayer(nn.Layer):
         if self._slot_layout is None:
             return unit_idx
         return self._slot_layout.slot_of_unit(unit_idx)
-
-    def _archive_offset_of(self, unit_start, unit_end):
-        """Archive offset for `layer_NN` filenames: the SLOT index of the
-        segment's first unit; None for an empty segment."""
-        if self._slot_layout is not None and unit_start == unit_end:
-            return None
-        return self._slot_of_unit(unit_start)
 
     def get_model_chunks(self):
         return (
