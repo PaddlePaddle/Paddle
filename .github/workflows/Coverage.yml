@@ -336,7 +336,6 @@ jobs:
           ON_INFER: "ON"
           COVERAGE_FILE: ${{ github.workspace }}/build/python-coverage.data
           COVERAGE_SHARD_ONLY: "ON"
-          COVERAGE_FINALIZE: "OFF"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -380,7 +379,6 @@ jobs:
             -e ON_INFER \
             -e COVERAGE_FILE \
             -e COVERAGE_SHARD_ONLY \
-            -e COVERAGE_FINALIZE \
             -e SHARD_INDEX \
             -e NUM_SHARDS \
             -e GITHUB_TOKEN \
@@ -415,7 +413,6 @@ jobs:
           '
 
       - name: Generate shard coverage information
-        id: generate_shard_coverage
         run: |
           docker exec -t ${{ env.container_name }} /bin/bash -c '
           source ~/.bashrc
@@ -423,47 +420,6 @@ jobs:
           source ${{ github.workspace }}/../../../proxy
           source ${ci_scripts}/utils.sh; check_coverage
           '
-          if [ "${COVERAGE_FINALIZE}" == "ON" ]; then
-            shard_root=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
-            docker exec -t ${{ env.container_name }} /bin/bash -c '
-            shard_root=$1
-            lcov_args=()
-            for report in ${shard_root}/shard-*/coverage.info; do
-              [ -f "${report}" ] && lcov_args+=("-a" "${report}")
-            done
-            lcov "${lcov_args[@]}" -o build/coverage-merged.info --rc lcov_branch_coverage=0 || exit 101
-            lcov --extract build/coverage-merged.info \
-              "${PADDLE_ROOT}/paddle/fluid/framework/*" \
-              "${PADDLE_ROOT}/paddle/fluid/imperative/*" \
-              "${PADDLE_ROOT}/paddle/fluid/inference/*" \
-              "${PADDLE_ROOT}/paddle/fluid/memory/*" \
-              "${PADDLE_ROOT}/paddle/fluid/operators/*" \
-              "${PADDLE_ROOT}/paddle/fluid/eager/*" \
-              "${PADDLE_ROOT}/paddle/fluid/pir/*" \
-              "${PADDLE_ROOT}/paddle/fluid/ir_adaptor/*" \
-              "${PADDLE_ROOT}/paddle/phi/*" \
-              "${PADDLE_ROOT}/paddle/pir/*" \
-              "${PADDLE_ROOT}/paddle/ap/*" \
-              "${PADDLE_ROOT}/paddle/common/*" \
-              "${PADDLE_ROOT}/paddle/utils/*" \
-              "${PADDLE_ROOT}/paddle/cinn/*" \
-              -o build/coverage-full.tmp --rc lcov_branch_coverage=0 || exit 101
-            lcov --remove build/coverage-full.tmp \
-              "${PADDLE_ROOT}/paddle/fluid/framework/*_test*" \
-              "${PADDLE_ROOT}/paddle/fluid/*/*test*" \
-              "${PADDLE_ROOT}/paddle/fluid/*/*/*test*" \
-              "${PADDLE_ROOT}/paddle/fluid/inference/tests/*" \
-              "${PADDLE_ROOT}/paddle/fluid/inference/api/demo_ci/*" \
-              "${PADDLE_ROOT}/paddle/fluid/eager/tests/*" \
-              "${PADDLE_ROOT}/paddle/phi/tests/*" \
-              -o build/coverage-full.tmp --rc lcov_branch_coverage=0 || exit 101
-            cp build/coverage-full.tmp ${shard_root}/coverage-full.info || exit 101
-            ' _ "${shard_root}"
-            if [ ! -s "${shard_root}/coverage-full.info" ]; then
-              echo "ERROR: failed to finalize merged coverage"
-              exit 101
-            fi
-          fi
 
       - name: Terminate and delete the container
         if: always()

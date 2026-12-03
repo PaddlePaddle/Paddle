@@ -32,10 +32,6 @@ mkdir -p coverage_files
 
 shard_root=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
 skip_file="${PADDLE_ROOT}/build/coverage.skip"
-prepared_report="${shard_root}/coverage-full.info"
-if [ -s "${prepared_report}" ]; then
-    cp "${prepared_report}" coverage-full.info || exit 101
-fi
 num_shards=${NUM_SHARDS:-1}
 missing_shards=""
 for ((i = 0; i < num_shards; i++)); do
@@ -54,15 +50,14 @@ if [ -n "${missing_shards}" ]; then
     exit 101
 fi
 
-if [ ! -s coverage-full.info ]; then
-    lcov_args=()
-    for report in "${shard_root}"/shard-*/coverage.info; do
-        [ -f "${report}" ] && lcov_args+=("-a" "${report}")
-    done
-    lcov "${lcov_args[@]}" -o coverage-merged.info --rc lcov_branch_coverage=0 || exit 101
+lcov_args=()
+for report in "${shard_root}"/shard-*/coverage.info; do
+    [ -f "${report}" ] && lcov_args+=("-a" "${report}")
+done
+lcov "${lcov_args[@]}" -o coverage.info --rc lcov_branch_coverage=0 || exit 101
 
-    function gen_full_report() {
-    lcov --extract coverage-merged.info \
+function gen_full_report() {
+    lcov --extract coverage.info \
         "${PADDLE_ROOT}/paddle/fluid/framework/*" \
         "${PADDLE_ROOT}/paddle/fluid/imperative/*" \
         "${PADDLE_ROOT}/paddle/fluid/inference/*" \
@@ -91,8 +86,7 @@ if [ ! -s coverage-full.info ]; then
     mv -f coverage-full.tmp coverage-full.info
 }
 
-    gen_full_report || exit 101
-fi
+gen_full_report || exit 101
 
 function gen_python_full_report() {
     lcov --extract python-coverage.info \
