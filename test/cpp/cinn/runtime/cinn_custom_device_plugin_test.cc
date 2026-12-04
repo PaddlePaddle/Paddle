@@ -26,6 +26,7 @@
 #if defined(CINN_WITH_CUSTOM_DEVICE) && defined(PADDLE_WITH_CUSTOM_DEVICE)
 
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
@@ -112,7 +113,9 @@ static const char* kDeviceTypeB = "FakeCinnDeviceB";
 
 class CinnPluginTest : public ::testing::Test {
  protected:
-  static void SetUpTestSuite() {
+  // The bundled googletest is 1.9.0, which predates SetUpTestSuite (added in
+  // 1.10); SetUpTestCase is the hook actually invoked for this version.
+  static void SetUpTestCase() {
     RegisterFakeDeviceWithCinn(kDeviceTypeA);
     RegisterFakeDeviceWithCinn(kDeviceTypeB);
   }
@@ -159,9 +162,10 @@ TEST_F(CinnPluginTest, ParallelFirstAccessReturnsSingleton) {
 
   auto results = RunConcurrentGetInstance(place, /*nthreads=*/32);
 
+  // GetInstance returns a reference, so no thread can record a null pointer;
+  // the only thing worth asserting is that all threads observed one instance.
   Plugin* expected = results[0];
-  ASSERT_NE(expected, nullptr);
-  for (size_t i = 1; i < results.size(); ++i) {
+  for (size_t i = 0; i < results.size(); ++i) {
     EXPECT_EQ(results[i], expected)
         << "Thread " << i << " received a different instance (data race)";
   }

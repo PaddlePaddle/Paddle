@@ -234,11 +234,10 @@ CinnCustomDevicePlugin& CinnCustomDevicePlugin::GetInstance(
   plugin_ptr->InitWrappers(cif);
 
   // Publish under lock. try_emplace is a no-op if another thread already
-  // inserted while we were constructing; in that case we discard plugin_ptr
-  // and return the existing instance.
+  // inserted while we were constructing; `.first` then refers to the winner's
+  // entry and the locally built plugin_ptr is destroyed on return.
   std::lock_guard<std::mutex> lock(instances_mutex);
-  auto [it, inserted] =
-      instances.try_emplace(device_type, std::move(plugin_ptr));
+  auto it = instances.try_emplace(device_type, std::move(plugin_ptr)).first;
   return *(it->second);
 }
 
