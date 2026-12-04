@@ -28,6 +28,7 @@
 #include "paddle/cinn/runtime/custom_device/custom_device_backend_api.h"
 
 #include <atomic>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -122,35 +123,40 @@ class CinnPluginTest : public ::testing::Test {
 
 // ---------------------------------------------------------------------------
 // Test 1: concurrent GetInstance calls on an ALREADY-INITIALISED device type
-// (the read-only fast path) must all return the same object address.
+// (the read-only fast path) must all return the same object address, and the
+// published instance's observable state (toolchain pointer) must be fully
+// constructed by the time the priming call returns.
 // ---------------------------------------------------------------------------
 TEST_F(CinnPluginTest, ConcurrentSameDeviceReturnsSingleton) {
   phi::Place place(phi::AllocationType::CUSTOM, 0, kDeviceTypeA);
   Plugin& canonical = Plugin::GetInstance(place);  // prime the singleton
+  ASSERT_NE(canonical.GetToolchain(), nullptr);
+  auto* canonical_toolchain = canonical.GetToolchain();
 
   auto results = RunConcurrentGetInstance(place, /*nthreads=*/32);
   for (size_t i = 0; i < results.size(); ++i) {
     EXPECT_EQ(results[i], &canonical)
         << "Thread " << i << " got a different Plugin instance";
+    // Every concurrently-observed instance must expose the same, already
+    // initialised toolchain (no partially-constructed publication).
+    EXPECT_EQ(results[i]->GetToolchain(), canonical_toolchain);
   }
 }
 
 // ---------------------------------------------------------------------------
 // Test 2: threads race to perform the very FIRST insertion into the empty
-// map for a device type whose singleton has not been created yet. This is
-// the exact crash site of the unfixed data race.
+// map — this is the exact crash site of the unfixed data race.
 //
-// Premise: the process-wide singleton map is keyed by device_type, and this
-// test uses a type name that NO other test in this binary touches, and that
-// is registered here for the first time. The "first access" premise holds on
-// the first execution of this test in the process (gtest runs each TEST once
-// per process), so the fresh registration below guarantees the map has no
-// entry for this type when the threads start.
+// Uniqueness guarantee: a fresh device_type name is generated per test run
+// using an atomic counter, ensuring the function-local static map has no
+// prior entry for this type regardless of --gtest_repeat or test ordering.
 // ---------------------------------------------------------------------------
 TEST_F(CinnPluginTest, ParallelFirstAccessReturnsSingleton) {
-  static const char* kFirstAccessType = "FakeCinnDeviceFirstAccess";
-  RegisterFakeDeviceWithCinn(kFirstAccessType);
-  phi::Place place(phi::AllocationType::CUSTOM, 0, kFirstAccessType);
+  static std::atomic<int> counter{0};
+  int idx = counter.fetch_add(1, std::memory_order_relaxed);
+  std::string fresh_type = "FakeCinnDeviceFirstAccess_" + std::to_string(idx);
+  RegisterFakeDeviceWithCinn(fresh_type.c_str());
+  phi::Place place(phi::AllocationType::CUSTOM, 0, fresh_type);
 
   auto results = RunConcurrentGetInstance(place, /*nthreads=*/32);
 
