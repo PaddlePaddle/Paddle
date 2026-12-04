@@ -158,8 +158,11 @@ class TestCopyRows(unittest.TestCase):
                 num_rows=3,
             )
 
-    @unittest.skipUnless(core.is_compiled_with_cuda(), "needs a GPU build")
     def test_places_must_match_and_be_cpu_or_gpu(self):
+        if not core.is_compiled_with_cuda():
+            # A CPU build has no CUDAPlace / CUDAPinnedPlace to mix in; the CPU
+            # branch of CopyRows is covered by the other cases.
+            self.skipTest("needs a GPU build")
         cpu = paddle.to_tensor(
             np.arange(12, dtype="float32"), place=paddle.CPUPlace()
         )
