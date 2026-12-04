@@ -25,14 +25,13 @@
 
 #if defined(CINN_WITH_CUSTOM_DEVICE) && defined(PADDLE_WITH_CUSTOM_DEVICE)
 
-#include "paddle/cinn/runtime/custom_device/custom_device_backend_api.h"
-
 #include <atomic>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "paddle/cinn/runtime/custom_device/custom_device_backend_api.h"
 #include "paddle/phi/backends/custom/fake_cpu_device.h"
 #include "paddle/phi/backends/device_ext.h"
 #include "paddle/phi/backends/device_manager.h"
