@@ -124,7 +124,8 @@ void Copy(const Context& dev_ctx,
 // out of) a narrower one in one call. src and dst must be initialized,
 // contiguous, on the same CPU or GPU place, of the same dtype, and must not
 // overlap. On GPU it is one asynchronous 2D copy on the stream of the place's
-// device context, ordered with the kernels that run on that context.
+// device context, ordered with the kernels that run on that context; GPU
+// places are supported in CUDA builds only.
 PADDLE_API void CopyRows(const DenseTensor& src,
                          int64_t src_row_stride,
                          int64_t dst_row_stride,

@@ -1153,7 +1153,7 @@ void CopyRows(const DenseTensor& src,
     }
     return;
   }
-#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+#ifdef PADDLE_WITH_CUDA
   if (place.GetType() == AllocationType::GPU) {
     const auto* gpu_context = static_cast<const GPUContext*>(
         DeviceContextPool::Instance().Get(place));
@@ -1170,7 +1170,7 @@ void CopyRows(const DenseTensor& src,
   }
 #endif
   PADDLE_THROW(common::errors::Unimplemented(
-      "CopyRows supports CPU and GPU tensors, but received %s.", place));
+      "CopyRows supports CPU and CUDA GPU tensors, but received %s.", place));
 }
 
 template <>

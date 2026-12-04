@@ -91,8 +91,9 @@ void GpuMemcpySync(void *dst,
                    size_t count,
                    gpuMemcpyKind kind);
 
+#ifdef PADDLE_WITH_CUDA
 //! Copy height rows of width bytes asynchronously. Row i is read at
-//! src + i * src_pitch and written at dst + i * dst_pitch.
+//! src + i * src_pitch and written at dst + i * dst_pitch. CUDA only.
 void GpuMemcpy2DAsync(void *dst,
                       size_t dst_pitch,
                       const void *src,
@@ -101,6 +102,7 @@ void GpuMemcpy2DAsync(void *dst,
                       size_t height,
                       gpuMemcpyKind kind,
                       gpuStream_t stream);
+#endif
 
 //! Copy memory from one device to another device asynchronously.
 void GpuMemcpyPeerAsync(void *dst,
