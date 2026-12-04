@@ -19,21 +19,21 @@ import numpy as np
 
 import paddle
 from paddle import nn
-from paddle.distributed.fleet.recompute.recompute import (
-    current_recompute_ctx,
+from paddle.distributed.fleet.recompute import (
+    current_recompute_segment_id as current_recompute_ctx,
 )
 from paddle.distributed.fleet.utils import recompute
 
 
 class TestCurrentRecomputeCtx(unittest.TestCase):
-    """Test current_recompute_ctx() segment id semantics."""
+    """Test _recompute_segment_holder and current_recompute_segment_id()."""
 
     def test_outside_returns_none(self):
         """Outside any recompute segment the API returns None."""
         self.assertIsNone(current_recompute_ctx())
 
     def test_inside_returns_int(self):
-        """Inside a recompute forward pass the API returns an int."""
+        """Inside a recompute forward pass the API returns an int (id of ctx)."""
 
         seen = []
 

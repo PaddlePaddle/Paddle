@@ -124,38 +124,51 @@ class RecomputeContext:
 
 _recompute_context = RecomputeContext()
 
-# Monotonically increasing counter for recompute segment IDs.  Each new
-# RecomputeFunction.forward call gets the next integer; the same integer is
-# published again in the matching backward replay so callers always see the
-# same value in both passes of one segment.  Using a plain integer rather than
-# id(ctx) avoids the Python object-id reuse problem: a ctx may be GC'd between
-# two consecutive recompute() calls, letting the next ctx land at the same
-# address and collide on id().
-import itertools as _itertools
-
-_recompute_segment_counter = _itertools.count(1)
-_recompute_ctx_holder = threading.local()  # holds the current segment id (int)
+# Thread-local that holds the active RecomputeFunction ctx object while
+# run_function executes (both the no-grad first pass and the has-grad recompute
+# pass in backward). External callers that need a stable, per-segment unique
+# key should call current_recompute_segment_id(); it returns id(ctx), which is
+# identical in both passes of one segment because backward hands the original
+# ctx back to run_function.
+_recompute_segment_holder = threading.local()
 
 
-def current_recompute_ctx():
-    """Return the integer segment id of the active recompute segment, or ``None``.
+@contextlib.contextmanager
+def _recompute_segment(ctx):
+    """Publish *ctx* as the active recompute segment for the current thread.
 
-    Returns the **same integer** in both the no-grad first pass and the
-    has-grad recompute pass triggered by backward, so it is a stable,
-    per-segment unique key that callers can use to pair state stored during
-    the first pass with the recompute pass.
+    Saves and restores the previous value so nested segments work correctly:
+    the inner segment's ctx is visible while it executes; the outer ctx is
+    restored when the inner segment exits.
+    """
+    previous = getattr(_recompute_segment_holder, 'ctx', None)
+    _recompute_segment_holder.ctx = ctx
+    try:
+        yield
+    finally:
+        _recompute_segment_holder.ctx = previous
 
-    Returns ``None`` when called outside any :class:`RecomputeFunction`
-    segment.
+
+def current_recompute_segment_id() -> int | None:
+    """Return the unique id of the active recompute segment, or ``None``.
+
+    Inside a :class:`RecomputeFunction` segment this returns ``id(ctx)``,
+    which is the same value in both the no-grad first pass and the has-grad
+    recompute pass triggered by backward.  Callers can use it as a dict key
+    to pair state stored during the first pass with the matching recompute
+    pass, without relying on FIFO replay order.
+
+    Returns ``None`` when called outside any recompute segment.
 
     Example::
 
-        >>> from paddle.distributed.fleet.recompute.recompute import current_recompute_ctx
-        >>> seg_id = current_recompute_ctx()
+        >>> from paddle.distributed.fleet.recompute import current_recompute_segment_id
+        >>> seg_id = current_recompute_segment_id()
         >>> if seg_id is not None:
         ...     frames[seg_id] = compute_frame(...)
     """
-    return getattr(_recompute_ctx_holder, 'value', None)
+    ctx = getattr(_recompute_segment_holder, 'ctx', None)
+    return None if ctx is None else id(ctx)
 
 
 def is_in_recompute() -> bool:
@@ -412,18 +425,8 @@ class RecomputeFunction(PyLayer):
 
         ctx.amp_white_list, ctx.amp_black_list = tracer._get_amp_op_list()
 
-        # A nested/child segment would overwrite the holder; save and restore
-        # so segments nest correctly (last-in wins while inner runs, outer
-        # value is back once the inner segment leaves).
-        seg_id = next(_recompute_segment_counter)
-        ctx._recompute_segment_id = seg_id
-        _previous_ctx = getattr(_recompute_ctx_holder, 'value', None)
-        _recompute_ctx_holder.value = seg_id
-        try:
-            with paddle.no_grad(), _recompute_context:
-                outputs = run_function(*args, **kwargs)
-        finally:
-            _recompute_ctx_holder.value = _previous_ctx
+        with _recompute_segment(ctx), paddle.no_grad(), _recompute_context:
+            outputs = run_function(*args, **kwargs)
 
         # save input for backward
         ctx.inputs = []
@@ -537,16 +540,10 @@ class RecomputeFunction(PyLayer):
                     _recompute_context,
                 ):
                     detached_inputs = detach_variable(tuple(inputs))
-                    _previous_ctx = getattr(
-                        _recompute_ctx_holder, 'value', None
-                    )
-                    _recompute_ctx_holder.value = ctx._recompute_segment_id
-                    try:
+                    with _recompute_segment(ctx):
                         outputs = ctx.run_function(
                             *detached_inputs, **ctx.kwargs
                         )
-                    finally:
-                        _recompute_ctx_holder.value = _previous_ctx
             else:
                 with (
                     paddle.amp.auto_cast(
@@ -559,16 +556,10 @@ class RecomputeFunction(PyLayer):
                     _recompute_context,
                 ):
                     detached_inputs = detach_variable(tuple(inputs))
-                    _previous_ctx = getattr(
-                        _recompute_ctx_holder, 'value', None
-                    )
-                    _recompute_ctx_holder.value = ctx._recompute_segment_id
-                    try:
+                    with _recompute_segment(ctx):
                         outputs = ctx.run_function(
                             *detached_inputs, **ctx.kwargs
                         )
-                    finally:
-                        _recompute_ctx_holder.value = _previous_ctx
 
             if isinstance(outputs, core.eager.Tensor):
                 outputs = (outputs,)
