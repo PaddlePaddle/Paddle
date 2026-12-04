@@ -109,8 +109,7 @@ class VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator
   VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator(
       const std::shared_ptr<VirtualMemoryAutoGrowthBestFitAllocator>
           &small_allocator,
-      const std::shared_ptr<VirtualMemoryAutoGrowthBestFitAllocator>
-          &large_allocator,
+      const std::shared_ptr<Allocator> &large_allocator,
       size_t alignment,
       const GPUPlace &place)
       : MultiScalePoolAllocator(

@@ -48,6 +48,7 @@
 #include "paddle/phi/core/memory/allocation/cuda_malloc_async_allocator.h"
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator.h"
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator_v2.h"
+#include "paddle/phi/core/memory/allocation/dual_end_virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_allocator_v2.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_multi_pool_allocator_v2.h"
@@ -93,6 +94,17 @@ PHI_DEFINE_EXPORTED_bool(
 PHI_DEFINE_EXPORTED_bool(use_virtual_memory_auto_growth,
                          false,
                          "Use VirtualMemoryAutoGrowthBestFitAllocator.");
+PHI_DEFINE_EXPORTED_bool(
+    use_virtual_memory_auto_growth_evictable_end,
+    false,
+    "When using VirtualMemoryAutoGrowthBestFitAllocator (V1), replace the "
+    "large pool with a dual-end allocator over one VA reservation sized to the "
+    "physical budget (FLAGS_vmm_dual_end_budget_in_mb). Stable allocations "
+    "grow up from the low end; allocations in the vmm_evictable() scope grow "
+    "down from the high end. Both ends shrink as their blocks are freed. A "
+    "stable request that reaches the evictable end evicts evictable blocks "
+    "bottom-up through the registered eviction hook, so the new stable block "
+    "stays contiguous with the stable end. Freeing never unmaps.");
 PHI_DEFINE_EXPORTED_bool(use_vmm_auto_growth_best_fit_allocator_v2,
                          true,
                          "Use VMMAutoGrowthBestFitAllocatorV2 by default for "
@@ -1129,9 +1141,20 @@ class AllocatorFacadePrivate {
                     cuda_allocator_small, platform::GpuMinChunkSize(), p)
               : nullptr;
       auto cuda_allocator_large = std::make_shared<CUDAVirtualMemAllocator>(p);
-      auto vmm_allocator_large =
-          std::make_shared<VirtualMemoryAutoGrowthBestFitAllocator>(
-              cuda_allocator_large, platform::GpuMinChunkSize(), p);
+      std::shared_ptr<Allocator> vmm_allocator_large;
+      if (FLAGS_use_virtual_memory_auto_growth_evictable_end) {
+        // Dual-end large pool: stable blocks grow up from the low end,
+        // evictable (vmm_evictable()-tagged) blocks grow down from the high
+        // end of a VA reservation sized to the physical budget. A stable
+        // request that reaches the evictable end evicts from its bottom.
+        vmm_allocator_large =
+            std::make_shared<DualEndVirtualMemoryAutoGrowthBestFitAllocator>(
+                cuda_allocator_large, platform::GpuMinChunkSize(), p);
+      } else {
+        vmm_allocator_large =
+            std::make_shared<VirtualMemoryAutoGrowthBestFitAllocator>(
+                cuda_allocator_large, platform::GpuMinChunkSize(), p);
+      }
 
       cuda_allocators_[p][stream] = std::make_shared<
           VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator>(
@@ -1213,9 +1236,16 @@ class AllocatorFacadePrivate {
                     cuda_allocator_small, platform::GpuMinChunkSize(), p)
               : nullptr;
       auto cuda_allocator_large = std::make_shared<CUDAVirtualMemAllocator>(p);
-      auto vmm_allocator_large =
-          std::make_shared<VirtualMemoryAutoGrowthBestFitAllocator>(
-              cuda_allocator_large, platform::GpuMinChunkSize(), p);
+      std::shared_ptr<Allocator> vmm_allocator_large;
+      if (FLAGS_use_virtual_memory_auto_growth_evictable_end) {
+        vmm_allocator_large =
+            std::make_shared<DualEndVirtualMemoryAutoGrowthBestFitAllocator>(
+                cuda_allocator_large, platform::GpuMinChunkSize(), p);
+      } else {
+        vmm_allocator_large =
+            std::make_shared<VirtualMemoryAutoGrowthBestFitAllocator>(
+                cuda_allocator_large, platform::GpuMinChunkSize(), p);
+      }
 
       allocators_[p] = std::make_shared<
           VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator>(

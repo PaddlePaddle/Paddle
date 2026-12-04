@@ -31,12 +31,14 @@ class StatAllocator;
 class StreamSafeCUDAAllocator;
 class VirtualMemoryAutoGrowthBestFitAllocator;
 class VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator;
+class DualEndVirtualMemoryAutoGrowthBestFitAllocator;
 class VMMAutoGrowthBestFitAllocatorV2;
 class VMMAutoGrowthBestFitMultiPoolAllocatorV2;
 }  // namespace allocation
 
 using allocation::Allocator;
 using allocation::AutoGrowthBestFitAllocator;
+using allocation::DualEndVirtualMemoryAutoGrowthBestFitAllocator;
 using allocation::RetryAllocator;
 using allocation::StatAllocator;
 using allocation::StreamSafeCUDAAllocator;
@@ -92,6 +94,7 @@ class AllocatorVisitor : public AllocatorVisitorReqImpl {
   virtual void Visit(VirtualMemoryAutoGrowthBestFitAllocator* allocator);
   virtual void Visit(
       VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator* allocator);
+  virtual void Visit(DualEndVirtualMemoryAutoGrowthBestFitAllocator* allocator);
   virtual void Visit(VMMAutoGrowthBestFitAllocatorV2* allocator);
   virtual void Visit(VMMAutoGrowthBestFitMultiPoolAllocatorV2* allocator);
 #endif
@@ -323,6 +326,8 @@ class AllBlocksInfoVisitor : public AllocatorComputeStreamVisitor {
   void Visit(AutoGrowthBestFitAllocator* allocator) override;
   void Visit(VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator* allocator)
       override;
+  void Visit(
+      DualEndVirtualMemoryAutoGrowthBestFitAllocator* allocator) override;
   void Visit(VMMAutoGrowthBestFitAllocatorV2* allocator) override;
   void Visit(VMMAutoGrowthBestFitMultiPoolAllocatorV2* allocator) override;
 
