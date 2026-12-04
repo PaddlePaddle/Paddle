@@ -124,6 +124,39 @@ class RecomputeContext:
 
 _recompute_context = RecomputeContext()
 
+# Monotonically increasing counter for recompute segment IDs.  Each new
+# RecomputeFunction.forward call gets the next integer; the same integer is
+# published again in the matching backward replay so callers always see the
+# same value in both passes of one segment.  Using a plain integer rather than
+# id(ctx) avoids the Python object-id reuse problem: a ctx may be GC'd between
+# two consecutive recompute() calls, letting the next ctx land at the same
+# address and collide on id().
+import itertools as _itertools
+
+_recompute_segment_counter = _itertools.count(1)
+_recompute_ctx_holder = threading.local()  # holds the current segment id (int)
+
+
+def current_recompute_ctx():
+    """Return the integer segment id of the active recompute segment, or ``None``.
+
+    Returns the **same integer** in both the no-grad first pass and the
+    has-grad recompute pass triggered by backward, so it is a stable,
+    per-segment unique key that callers can use to pair state stored during
+    the first pass with the recompute pass.
+
+    Returns ``None`` when called outside any :class:`RecomputeFunction`
+    segment.
+
+    Example::
+
+        >>> from paddle.distributed.fleet.recompute.recompute import current_recompute_ctx
+        >>> seg_id = current_recompute_ctx()
+        >>> if seg_id is not None:
+        ...     frames[seg_id] = compute_frame(...)
+    """
+    return getattr(_recompute_ctx_holder, 'value', None)
+
 
 def is_in_recompute() -> bool:
     """
@@ -379,8 +412,18 @@ class RecomputeFunction(PyLayer):
 
         ctx.amp_white_list, ctx.amp_black_list = tracer._get_amp_op_list()
 
-        with paddle.no_grad(), _recompute_context:
-            outputs = run_function(*args, **kwargs)
+        # A nested/child segment would overwrite the holder; save and restore
+        # so segments nest correctly (last-in wins while inner runs, outer
+        # value is back once the inner segment leaves).
+        seg_id = next(_recompute_segment_counter)
+        ctx._recompute_segment_id = seg_id
+        _previous_ctx = getattr(_recompute_ctx_holder, 'value', None)
+        _recompute_ctx_holder.value = seg_id
+        try:
+            with paddle.no_grad(), _recompute_context:
+                outputs = run_function(*args, **kwargs)
+        finally:
+            _recompute_ctx_holder.value = _previous_ctx
 
         # save input for backward
         ctx.inputs = []
@@ -494,7 +537,16 @@ class RecomputeFunction(PyLayer):
                     _recompute_context,
                 ):
                     detached_inputs = detach_variable(tuple(inputs))
-                    outputs = ctx.run_function(*detached_inputs, **ctx.kwargs)
+                    _previous_ctx = getattr(
+                        _recompute_ctx_holder, 'value', None
+                    )
+                    _recompute_ctx_holder.value = ctx._recompute_segment_id
+                    try:
+                        outputs = ctx.run_function(
+                            *detached_inputs, **ctx.kwargs
+                        )
+                    finally:
+                        _recompute_ctx_holder.value = _previous_ctx
             else:
                 with (
                     paddle.amp.auto_cast(
@@ -507,7 +559,16 @@ class RecomputeFunction(PyLayer):
                     _recompute_context,
                 ):
                     detached_inputs = detach_variable(tuple(inputs))
-                    outputs = ctx.run_function(*detached_inputs, **ctx.kwargs)
+                    _previous_ctx = getattr(
+                        _recompute_ctx_holder, 'value', None
+                    )
+                    _recompute_ctx_holder.value = ctx._recompute_segment_id
+                    try:
+                        outputs = ctx.run_function(
+                            *detached_inputs, **ctx.kwargs
+                        )
+                    finally:
+                        _recompute_ctx_holder.value = _previous_ctx
 
             if isinstance(outputs, core.eager.Tensor):
                 outputs = (outputs,)
