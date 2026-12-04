@@ -53,21 +53,33 @@ class TestCurrentRecomputeCtx(unittest.TestCase):
         self.assertIsNone(current_recompute_ctx())
 
     def test_segment_ids_strictly_increasing(self):
-        """Consecutive recompute() calls get strictly increasing ids."""
+        """Consecutive recompute() calls get strictly increasing ids.
 
-        forward_ids = []
+        body is called twice per recompute() invocation (no-grad pass +
+        recompute pass in backward), so 3 iterations yield 6 entries.
+        Each pair shares the same id; the three distinct ids are strictly
+        increasing.
+        """
+
+        all_ids = []
 
         def body(x):
-            forward_ids.append(current_recompute_ctx())
+            all_ids.append(current_recompute_ctx())
             return x * x
 
         for _ in range(3):
             x = paddle.to_tensor([1.0], stop_gradient=False)
             recompute(body, x).sum().backward()
 
-        self.assertEqual(len(forward_ids), 3)
+        # 3 segments × 2 passes each = 6 entries
+        self.assertEqual(len(all_ids), 6)
+        # Extract the three forward-pass ids (every other entry starting at 0)
+        forward_ids = all_ids[0::2]
         self.assertEqual(len(set(forward_ids)), 3)
         self.assertEqual(forward_ids, sorted(forward_ids))
+        # Each forward id equals its paired recompute id
+        recompute_ids = all_ids[1::2]
+        self.assertEqual(forward_ids, recompute_ids)
 
     def test_forward_backward_pairing(self):
         """The recompute pass sees the same id the first pass stored.
@@ -200,7 +212,8 @@ class TestCurrentRecomputeCtx(unittest.TestCase):
                 return self.fc(x) * self.fc(x)
 
         model = Model()
-        x = paddle.randn([2, 8], stop_gradient=False)
+        x = paddle.randn([2, 8])
+        x.stop_gradient = False
         out = recompute(model.body, x)
         out.sum().backward()
         self.assertIsNotNone(model.fc.weight.grad)
