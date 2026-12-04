@@ -26,6 +26,7 @@
 #include "test/cpp/eager/data_structure_tests/grad_node_test.h"
 #include "test/cpp/eager/test_utils.h"
 COMMON_DECLARE_bool(tensor_md5_checksum_use_binary_format);
+COMMON_DECLARE_string(tensor_checksum_algo);
 
 PD_DECLARE_KERNEL(full, CPU, ALL_LAYOUT);
 
@@ -559,6 +560,14 @@ TEST(EagerUtils, SaveTensorMD5CheckSumToFile) {
   EXPECT_SAVE_TENSOR_MD5_CHECKSUM_SUCCESS(opt_tensors)
   EXPECT_SAVE_TENSOR_MD5_CHECKSUM_SUCCESS(complex64_t)
   EXPECT_SAVE_TENSOR_MD5_CHECKSUM_SUCCESS(complex128_t)
+  // test xor checksum
+  FLAGS_tensor_checksum_algo = "xor";
+  EXPECT_SAVE_TENSOR_MD5_CHECKSUM_SUCCESS(t)
+  EXPECT_SAVE_TENSOR_MD5_CHECKSUM_SUCCESS(optional_t)
+  EXPECT_SAVE_TENSOR_MD5_CHECKSUM_SUCCESS(tensors)
+  EXPECT_SAVE_TENSOR_MD5_CHECKSUM_SUCCESS(opt_tensors)
+  EXPECT_SAVE_TENSOR_MD5_CHECKSUM_SUCCESS(complex64_t)
+  FLAGS_tensor_checksum_algo = "md5";
   // test Fake dist tensor
   t.set_impl(std::make_shared<phi::distributed::DistTensor>());
   EXPECT_SAVE_TENSOR_MD5_CHECKSUM_SUCCESS(t)

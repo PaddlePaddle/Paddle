@@ -39,11 +39,13 @@
 #include "paddle/phi/core/compat/convert_utils.h"
 #include "paddle/phi/core/tensor_meta.h"
 #include "paddle/phi/kernels/funcs/tensor_formatter.h"
+#include "paddle/phi/kernels/funcs/tensor_xor_checksum.h"
 
 #include "paddle/utils/md5.h"
 COMMON_DECLARE_bool(enable_unique_name);
 COMMON_DECLARE_int32(tensor_md5_checksum_precision);
 COMMON_DECLARE_bool(tensor_md5_checksum_use_binary_format);
+COMMON_DECLARE_string(tensor_checksum_algo);
 #ifdef _WIN32
 #define getprocessid GetCurrentProcessId
 typedef int pid_t;
@@ -932,6 +934,31 @@ std::string GetTensorMD5Checksum(const paddle::Tensor& t) {
   }
   return paddle::md5(data_str);
 }
+
+// 8 hex digits: XOR of the raw bytes as little-endian uint32 words.
+std::string GetTensorXorChecksum(const paddle::Tensor& t) {
+  if (!t.defined() || !t.has_allocation()) {
+    return "None";
+  }
+  phi::DenseTensor* dense = nullptr;
+  if (t.is_dist_tensor()) {
+    dense = std::static_pointer_cast<phi::distributed::DistTensor>(t.impl())
+                ->unsafe_mutable_value();
+  } else {
+    dense = dynamic_cast<phi::DenseTensor*>(t.impl().get());
+  }
+  if (dense == nullptr) {
+    return "None";
+  }
+  const uint32_t checksum =
+      dense->meta().is_contiguous()
+          ? phi::funcs::TensorXorChecksum(*dense)
+          : phi::funcs::TensorXorChecksum(
+                paddle::experimental::Trans2Contiguous(*dense));
+  std::stringstream ss;
+  ss << std::hex << std::setw(8) << std::setfill('0') << checksum;
+  return ss.str();
+}
 /**
  * Print Input Output (level 0 means least info, level 2 means most info)
  * **/
@@ -1467,7 +1494,9 @@ void SaveStringToFile(const std::string& file_path,
 
 TEST_API void SaveTensorMD5CheckSumToFile(const std::string& file_path,
                                           const paddle::Tensor& t) {
-  const std::string& md5_checksum = GetTensorMD5Checksum(t);
+  const std::string& md5_checksum = FLAGS_tensor_checksum_algo == "xor"
+                                        ? GetTensorXorChecksum(t)
+                                        : GetTensorMD5Checksum(t);
   SaveStringToFile(file_path, t.name() + ":" + md5_checksum + "\n", "append");
 }
 TEST_API void SaveTensorMD5CheckSumToFile(
