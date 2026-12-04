@@ -1099,15 +1099,15 @@ void CopyRows(const DenseTensor& src,
       true,
       common::errors::InvalidArgument(
           "CopyRows: row_numel and num_rows must be positive, but received "
-          "row_numel = %d, num_rows = %d.",
+          "row_numel = %lld, num_rows = %lld.",
           row_numel,
           num_rows));
   PADDLE_ENFORCE_EQ(
       src_row_stride >= row_numel && dst_row_stride >= row_numel,
       true,
       common::errors::InvalidArgument(
-          "CopyRows: a row stride must be at least row_numel = %d, but "
-          "received src_row_stride = %d, dst_row_stride = %d.",
+          "CopyRows: a row stride must be at least row_numel = %lld, but "
+          "received src_row_stride = %lld, dst_row_stride = %lld.",
           row_numel,
           src_row_stride,
           dst_row_stride));
@@ -1115,8 +1115,8 @@ void CopyRows(const DenseTensor& src,
       RowsFit(src.numel(), src_row_stride, row_numel, num_rows),
       true,
       common::errors::OutOfRange(
-          "CopyRows: %d rows of %d elements with a row stride of %d do not "
-          "fit in the %d elements of src.",
+          "CopyRows: %lld rows of %lld elements with a row stride of %lld do "
+          "not fit in the %lld elements of src.",
           num_rows,
           row_numel,
           src_row_stride,
@@ -1125,8 +1125,8 @@ void CopyRows(const DenseTensor& src,
       RowsFit(dst->numel(), dst_row_stride, row_numel, num_rows),
       true,
       common::errors::OutOfRange(
-          "CopyRows: %d rows of %d elements with a row stride of %d do not "
-          "fit in the %d elements of dst.",
+          "CopyRows: %lld rows of %lld elements with a row stride of %lld do "
+          "not fit in the %lld elements of dst.",
           num_rows,
           row_numel,
           dst_row_stride,

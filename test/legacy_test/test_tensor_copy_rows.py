@@ -25,7 +25,9 @@ from paddle.base import core
 DTYPES = ("float32", "float16", "bfloat16", "int64")
 
 
-DEVICES = ("cpu", "gpu") if core.is_compiled_with_cuda() else ("cpu",)
+# CopyRows has a GPU branch in CUDA builds only; on a ROCm build it raises Unimplemented for GPU places.
+CUDA_GPU = core.is_compiled_with_cuda() and not core.is_compiled_with_rocm()
+DEVICES = ("cpu", "gpu") if CUDA_GPU else ("cpu",)
 
 
 def tensor(values, dtype):
@@ -159,10 +161,11 @@ class TestCopyRows(unittest.TestCase):
             )
 
     def test_places_must_match_and_be_cpu_or_gpu(self):
-        if not core.is_compiled_with_cuda():
-            # A CPU build has no CUDAPlace / CUDAPinnedPlace to mix in; the CPU
-            # branch of CopyRows is covered by the other cases.
-            self.skipTest("needs a GPU build")
+        if not CUDA_GPU:
+            # A CPU build has no CUDAPlace / CUDAPinnedPlace to mix in and a
+            # ROCm build has no GPU branch of CopyRows; the CPU branch is
+            # covered by the other cases.
+            self.skipTest("needs a CUDA GPU build")
         cpu = paddle.to_tensor(
             np.arange(12, dtype="float32"), place=paddle.CPUPlace()
         )
@@ -180,7 +183,7 @@ class TestCopyRows(unittest.TestCase):
             np.zeros(6, dtype="float32"), place=paddle.CUDAPinnedPlace()
         )
         with self.assertRaisesRegex(
-            Exception, "CopyRows supports CPU and GPU tensors"
+            Exception, "CopyRows supports CPU and CUDA GPU tensors"
         ):
             pinned_dst._copy_rows_from(
                 pinned_src,
