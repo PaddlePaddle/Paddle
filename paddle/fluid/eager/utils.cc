@@ -41,9 +41,14 @@
 #include "paddle/phi/kernels/funcs/tensor_formatter.h"
 
 #include "paddle/utils/md5.h"
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+#include "paddle/phi/backends/gpu/gpu_context.h"
+#include "paddle/phi/kernels/funcs/tensor_md5_tree.h"
+#endif
 COMMON_DECLARE_bool(enable_unique_name);
 COMMON_DECLARE_int32(tensor_md5_checksum_precision);
 COMMON_DECLARE_bool(tensor_md5_checksum_use_binary_format);
+COMMON_DECLARE_bool(tensor_md5_checksum_gpu_tree);
 #ifdef _WIN32
 #define getprocessid GetCurrentProcessId
 typedef int pid_t;
@@ -825,73 +830,85 @@ std::string EagerUtils::GradNodeStr(const paddle::Tensor& t) {
   }
 }
 
+// The md5 equals the one computed from the old per-element stringstream dump:
+// binary mode hashes the raw buffer (complex = real then imag, contiguous),
+// text mode prints each element with "%.*f" (same as std::fixed).
 template <typename T>
-std::string FormatData(const phi::DenseTensor& print_tensor,
-                       int precision,
-                       bool use_binary = false) {
-  int64_t print_size = print_tensor.numel();
-  std::stringstream data_stream;
+std::string TensorMD5(const phi::DenseTensor& tensor,
+                      int precision,
+                      bool use_binary) {
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+  if (use_binary && FLAGS_tensor_md5_checksum_gpu_tree &&
+      tensor.place().GetType() == phi::AllocationType::GPU) {
+    auto* dev_ctx = static_cast<phi::GPUContext*>(
+        phi::DeviceContextPool::Instance().Get(tensor.place()));
+    return paddle::md5(phi::funcs::TensorMD5TreeDigests(*dev_ctx, tensor));
+  }
+#endif
+  int64_t numel = tensor.numel();
   const T* data = nullptr;
   phi::DenseTensor cpu_tensor;
-  if (print_tensor.place().GetType() == phi::AllocationType::CPU) {
-    data = print_tensor.data<T>();
+  if (tensor.place().GetType() == phi::AllocationType::CPU) {
+    data = tensor.data<T>();
   } else {
-    phi::CPUPlace cpu_place;
-
     phi::DeviceContextPool& pool = phi::DeviceContextPool::Instance();
-    auto dev_ctx = pool.Get(print_tensor.place());
-
-    phi::Copy(*dev_ctx, print_tensor, cpu_place, true, &cpu_tensor);
+    phi::Copy(
+        *pool.Get(tensor.place()), tensor, phi::CPUPlace(), true, &cpu_tensor);
     data = cpu_tensor.data<T>();
   }
+  if (use_binary) {
+    return paddle::md5(data, numel * sizeof(T));
+  }
 
-  if (print_size > 0) {
-    auto print_element =
-        [&data_stream, &precision, &use_binary](const auto& elem) {
-          auto to_binary = [](const auto& elem) {
-            const unsigned char* bytes =
-                reinterpret_cast<const unsigned char*>(&elem);
-            std::ostringstream oss;
-            for (size_t i = 0; i < sizeof(elem); ++i) {
-              oss << bytes[i];
-            }
-            return oss.str();
-          };
-          if constexpr (std::is_same_v<T, phi::complex64> ||
-                        std::is_same_v<T, phi::complex128>) {
-            if (use_binary) {
-              data_stream << to_binary(elem.real) << to_binary(elem.imag);
-            } else {
-              data_stream << std::fixed << std::setprecision(precision)
-                          << static_cast<double>(elem.real) << "+" << std::fixed
-                          << std::setprecision(precision)
-                          << static_cast<double>(elem.imag) << "j";
-            }
-          } else {
-            if (use_binary) {
-              data_stream << to_binary(elem);
-            } else {
-              data_stream << std::fixed << std::setprecision(precision)
-                          << static_cast<double>(elem);
-            }
-          }
-        };
-
-    print_element(data[0]);
-    for (int64_t i = 1; i < print_size; ++i) {
-      print_element(data[i]);
+  std::string text;
+  char buf[512];
+  for (int64_t i = 0; i < numel; ++i) {
+    int n = 0;
+    if constexpr (std::is_same_v<T, phi::complex64> ||
+                  std::is_same_v<T, phi::complex128>) {
+      n = snprintf(buf,
+                   sizeof(buf),
+                   "%.*f+%.*fj",
+                   precision,
+                   static_cast<double>(data[i].real),
+                   precision,
+                   static_cast<double>(data[i].imag));
+    } else {
+      n = snprintf(
+          buf, sizeof(buf), "%.*f", precision, static_cast<double>(data[i]));
+    }
+    // ponytail: %f of a huge double (e.g. 1e308) can exceed buf, fall back to
+    // a heap string in that rare case.
+    if (n < static_cast<int>(sizeof(buf))) {
+      text.append(buf, n);
+    } else {
+      std::string big(n + 1, '\0');
+      if constexpr (std::is_same_v<T, phi::complex64> ||
+                    std::is_same_v<T, phi::complex128>) {
+        snprintf(big.data(),
+                 big.size(),
+                 "%.*f+%.*fj",
+                 precision,
+                 static_cast<double>(data[i].real),
+                 precision,
+                 static_cast<double>(data[i].imag));
+      } else {
+        snprintf(big.data(),
+                 big.size(),
+                 "%.*f",
+                 precision,
+                 static_cast<double>(data[i]));
+      }
+      text.append(big.data(), n);
     }
   }
-  return data_stream.str();
+  return paddle::md5(text);
 }
 
 std::string GetTensorMD5Checksum(const paddle::Tensor& t) {
   if (!t.defined() || !t.has_allocation()) {
     return "None";
   }
-  // only data
-  phi::funcs::TensorFormatter formatter;
-  std::stringstream data_stream;
   phi::DenseTensor* dense_tensor_ptr = nullptr;
   if (t.is_dist_tensor()) {
     auto dist_t =
@@ -904,33 +921,30 @@ std::string GetTensorMD5Checksum(const paddle::Tensor& t) {
   auto dtype = dense_tensor.dtype();
   int precision = FLAGS_tensor_md5_checksum_precision;
   bool use_binary = FLAGS_tensor_md5_checksum_use_binary_format;
-  std::string data_str = "";
   if (dtype == phi::DataType::FLOAT32) {
-    data_str = FormatData<float>(dense_tensor, precision, use_binary);
+    return TensorMD5<float>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::FLOAT64) {
-    data_str = FormatData<double>(dense_tensor, precision, use_binary);
+    return TensorMD5<double>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::INT32) {
-    data_str = FormatData<int>(dense_tensor, precision, use_binary);
+    return TensorMD5<int>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::INT64) {
-    data_str = FormatData<int64_t>(dense_tensor, precision, use_binary);
+    return TensorMD5<int64_t>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::BOOL) {
-    data_str = FormatData<bool>(dense_tensor, precision, use_binary);
+    return TensorMD5<bool>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::FLOAT16) {
-    data_str = FormatData<phi::float16>(dense_tensor, precision, use_binary);
+    return TensorMD5<phi::float16>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::BFLOAT16) {
-    data_str = FormatData<phi::bfloat16>(dense_tensor, precision, use_binary);
+    return TensorMD5<phi::bfloat16>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::FLOAT8_E4M3FN) {
-    data_str =
-        FormatData<phi::float8_e4m3fn>(dense_tensor, precision, use_binary);
+    return TensorMD5<phi::float8_e4m3fn>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::FLOAT8_E5M2) {
-    data_str =
-        FormatData<phi::float8_e5m2>(dense_tensor, precision, use_binary);
+    return TensorMD5<phi::float8_e5m2>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::COMPLEX64) {
-    data_str = FormatData<phi::complex64>(dense_tensor, precision, use_binary);
+    return TensorMD5<phi::complex64>(dense_tensor, precision, use_binary);
   } else if (dtype == phi::DataType::COMPLEX128) {
-    data_str = FormatData<phi::complex128>(dense_tensor, precision, use_binary);
+    return TensorMD5<phi::complex128>(dense_tensor, precision, use_binary);
   }
-  return paddle::md5(data_str);
+  return paddle::md5(std::string());
 }
 /**
  * Print Input Output (level 0 means least info, level 2 means most info)
