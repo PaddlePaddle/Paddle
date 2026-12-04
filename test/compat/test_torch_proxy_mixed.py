@@ -28,7 +28,7 @@ def _reset_scoped_torch_proxy():
     while finder in sys.meta_path:
         sys.meta_path.remove(finder)
     with finder._lock:
-        finder._scope.clear()
+        finder._scope = frozenset()
         finder._proxy_table.clear()
 
 

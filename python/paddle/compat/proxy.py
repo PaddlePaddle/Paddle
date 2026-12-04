@@ -209,7 +209,9 @@ def _is_torch_module(name: str) -> bool:
     return _is_specific_module_or_its_submodule(name, "torch")
 
 
-def _is_torch_proxy_local_enabled_module(name: str, scope: set[str]) -> bool:
+def _is_torch_proxy_local_enabled_module(
+    name: str, scope: frozenset[str]
+) -> bool:
     for enabled_module in scope:
         if _is_specific_module_or_its_submodule(name, enabled_module):
             return True
@@ -531,12 +533,12 @@ class ScopedTorchProxyFinder:
             return getattr(self._inner, name)
 
     def __init__(self) -> None:
-        self._scope: set[str] = set()
+        self._scope: frozenset[str] = frozenset()
         # Private proxy table shared by all in-scope modules (maps `torch*`
         # fullnames to ProxyModule instances, never touching `sys.modules`).
         self._proxy_table: dict[str, ProxyModule] = {}
-        # Guards both the scope set and the proxy table: imports from
-        # different threads build the same table.
+        # Guards scope replacement (copy-on-write) and proxy table writes:
+        # imports from different threads build the same table.
         self._lock = threading.RLock()
         self._scoped_builtins: dict[str, Any] = {}
 
@@ -545,10 +547,10 @@ class ScopedTorchProxyFinder:
     # ------------------------------------------------------------------
     def extend_scope(self, scope: set[str]) -> None:
         with self._lock:
-            self._scope |= scope
+            self._scope = self._scope | frozenset(scope)
 
     @property
-    def scope(self) -> set[str]:
+    def scope(self) -> frozenset[str]:
         return self._scope
 
     def _is_in_scope(self, name: str) -> bool:
