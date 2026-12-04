@@ -64,8 +64,8 @@ gradient arrives, before that node computes any input gradient:
     last layer of pass p has backpropagated.
 
 The last pass is not hooked at all (it runs in the trunk), so nothing reopens
-the window for it.  ``reset(tag)`` clears the flag at the start of the next
-forward to recover from a step whose backward raised.
+the window for it.  ``reset(tag)`` at the start of the next forward raises if
+a region of the tag is still open, i.e. the previous backward did not finish.
 
 Driven by the producer when stage1 gradient communication is enabled: the
 producer calls ``publish(tag, names)`` (the names it executes per graph),
@@ -99,8 +99,19 @@ def publish(tag, names):
 
 
 def reset(tag):
-    """Close any region of ``tag`` left open by a raised backward."""
-    _hook_pass_by_tag.pop(tag, None)
+    """Start of a forward: a region of ``tag`` must not be left open.
+
+    A still-open region means the previous backward did not finish (it raised
+    between ``watch_open`` and ``watch_close``), so that step's gradient
+    accounting is already inconsistent. Clear the state so a caller that
+    catches this error does not carry it into later steps, then raise.
+    """
+    if _hook_pass_by_tag.pop(tag, False):
+        raise RuntimeError(
+            f"shared_param_window: tag {tag!r} was still open at the start of "
+            "a forward; the previous backward did not finish (it raised "
+            "between watch_open and watch_close)."
+        )
 
 
 def active_for(name):

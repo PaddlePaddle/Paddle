@@ -155,10 +155,13 @@ class TestSharedParamWindowState(_WindowTestCase):
         self.assertFalse(shared_param_window.active_for("mtp_only"))
         self.assertFalse(shared_param_window.active_for("shared"))
 
-        # reset(tag) closes only that tag and is a no-op for closed/unknown tags.
+        # reset(tag) raises when that tag is still open (the previous backward
+        # did not finish), clears only that tag, and is a no-op for
+        # closed/unknown tags.
         shared_param_window._enter("loop")
         shared_param_window._enter("mtp")
-        shared_param_window.reset("loop")
+        with self.assertRaisesRegex(RuntimeError, "still open"):
+            shared_param_window.reset("loop")
         self.assertFalse(shared_param_window.active_for("loop_only"))
         self.assertTrue(shared_param_window.active_for("mtp_only"))
         self.assertTrue(shared_param_window.active_for("shared"))
