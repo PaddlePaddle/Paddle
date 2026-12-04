@@ -14,6 +14,8 @@ limitations under the License. */
 
 #include "paddle/phi/core/tensor_utils.h"
 
+#include <cstring>
+
 #include "glog/logging.h"
 
 #include "paddle/phi/api/lib/data_transform.h"
@@ -24,6 +26,8 @@ limitations under the License. */
 #endif
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 #include "paddle/phi/backends/gpu/cuda/cuda_graph_with_memory_pool.h"
+#include "paddle/phi/backends/gpu/gpu_info.h"
+#include "paddle/phi/backends/gpu/gpu_types.h"
 #endif
 #include "paddle/phi/common/data_type.h"
 #include "paddle/phi/common/memory_utils.h"
@@ -1046,6 +1050,128 @@ std::vector<T> _GetVectorFromTensor(const DenseTensor* x) {
 }
 
 }  // namespace
+
+namespace {
+
+// Whether num_rows rows of row_numel elements, consecutive rows starting
+// row_stride elements apart, lie within the first numel elements:
+// (num_rows - 1) * row_stride + row_numel <= numel, written so that no
+// argument can overflow it.
+bool RowsFit(int64_t numel,
+             int64_t row_stride,
+             int64_t row_numel,
+             int64_t num_rows) {
+  return row_numel <= numel &&
+         (num_rows == 1 || row_stride <= (numel - row_numel) / (num_rows - 1));
+}
+
+}  // namespace
+
+void CopyRows(const DenseTensor& src,
+              int64_t src_row_stride,
+              int64_t dst_row_stride,
+              int64_t row_numel,
+              int64_t num_rows,
+              DenseTensor* dst) {
+  PADDLE_ENFORCE_NOT_NULL(
+      dst, common::errors::InvalidArgument("CopyRows: dst is nullptr."));
+  PADDLE_ENFORCE_EQ(src.initialized() && dst->initialized(),
+                    true,
+                    common::errors::PreconditionNotMet(
+                        "CopyRows: src and dst must be initialized."));
+  PADDLE_ENFORCE_EQ(src.meta().is_contiguous() && dst->meta().is_contiguous(),
+                    true,
+                    common::errors::InvalidArgument(
+                        "CopyRows: src and dst must be contiguous."));
+  PADDLE_ENFORCE_EQ(
+      src.dtype(),
+      dst->dtype(),
+      common::errors::InvalidArgument(
+          "CopyRows: src is %s but dst is %s.", src.dtype(), dst->dtype()));
+  PADDLE_ENFORCE_EQ(src.place(),
+                    dst->place(),
+                    common::errors::InvalidArgument(
+                        "CopyRows: src is on %s but dst is on %s.",
+                        src.place(),
+                        dst->place()));
+  PADDLE_ENFORCE_EQ(
+      row_numel > 0 && num_rows > 0,
+      true,
+      common::errors::InvalidArgument(
+          "CopyRows: row_numel and num_rows must be positive, but received "
+          "row_numel = %d, num_rows = %d.",
+          row_numel,
+          num_rows));
+  PADDLE_ENFORCE_EQ(
+      src_row_stride >= row_numel && dst_row_stride >= row_numel,
+      true,
+      common::errors::InvalidArgument(
+          "CopyRows: a row stride must be at least row_numel = %d, but "
+          "received src_row_stride = %d, dst_row_stride = %d.",
+          row_numel,
+          src_row_stride,
+          dst_row_stride));
+  PADDLE_ENFORCE_EQ(
+      RowsFit(src.numel(), src_row_stride, row_numel, num_rows),
+      true,
+      common::errors::OutOfRange(
+          "CopyRows: %d rows of %d elements with a row stride of %d do not "
+          "fit in the %d elements of src.",
+          num_rows,
+          row_numel,
+          src_row_stride,
+          src.numel()));
+  PADDLE_ENFORCE_EQ(
+      RowsFit(dst->numel(), dst_row_stride, row_numel, num_rows),
+      true,
+      common::errors::OutOfRange(
+          "CopyRows: %d rows of %d elements with a row stride of %d do not "
+          "fit in the %d elements of dst.",
+          num_rows,
+          row_numel,
+          dst_row_stride,
+          dst->numel()));
+
+  const size_t element_size = SizeOf(src.dtype());
+  const size_t row_bytes = row_numel * element_size;
+  const size_t src_pitch = src_row_stride * element_size;
+  const size_t dst_pitch = dst_row_stride * element_size;
+  const char* src_ptr = static_cast<const char*>(src.data());
+  char* dst_ptr = static_cast<char*>(dst->data());
+  PADDLE_ENFORCE_EQ(
+      src_ptr + (num_rows - 1) * src_pitch + row_bytes <= dst_ptr ||
+          dst_ptr + (num_rows - 1) * dst_pitch + row_bytes <= src_ptr,
+      true,
+      common::errors::InvalidArgument(
+          "CopyRows: the rows of src and dst overlap."));
+
+  const Place& place = src.place();
+  if (place.GetType() == AllocationType::CPU) {
+    for (int64_t row = 0; row < num_rows; ++row) {
+      std::memcpy(
+          dst_ptr + row * dst_pitch, src_ptr + row * src_pitch, row_bytes);
+    }
+    return;
+  }
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+  if (place.GetType() == AllocationType::GPU) {
+    const auto* gpu_context = static_cast<const GPUContext*>(
+        DeviceContextPool::Instance().Get(place));
+    backends::gpu::SetDeviceId(place.GetDeviceId());
+    backends::gpu::GpuMemcpy2DAsync(dst_ptr,
+                                    dst_pitch,
+                                    src_ptr,
+                                    src_pitch,
+                                    row_bytes,
+                                    num_rows,
+                                    gpuMemcpyDeviceToDevice,
+                                    gpu_context->stream());
+    return;
+  }
+#endif
+  PADDLE_THROW(common::errors::Unimplemented(
+      "CopyRows supports CPU and GPU tensors, but received %s.", place));
+}
 
 template <>
 std::vector<float> GetVectorFromTensor<float>(const DenseTensor* x) {

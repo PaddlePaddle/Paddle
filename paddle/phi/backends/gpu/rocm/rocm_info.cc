@@ -293,6 +293,18 @@ void GpuMemcpySync(void *dst,
   PADDLE_ENFORCE_GPU_SUCCESS(hipMemcpy(dst, src, count, kind));
 }
 
+void GpuMemcpy2DAsync(void *dst,
+                      size_t dst_pitch,
+                      const void *src,
+                      size_t src_pitch,
+                      size_t width,
+                      size_t height,
+                      gpuMemcpyKind kind,
+                      gpuStream_t stream) {
+  PADDLE_ENFORCE_GPU_SUCCESS(hipMemcpy2DAsync(
+      dst, dst_pitch, src, src_pitch, width, height, kind, stream));
+}
+
 void GpuMemcpyPeerAsync(void *dst,
                         int dst_device,
                         const void *src,

@@ -690,6 +690,32 @@ void BindTensor(pybind11::module &m) {  // NOLINT
              }
              return self.Slice(begin_idx, end_idx);
            })
+      .def(
+          "_copy_rows_from",
+          [](DenseTensor &self,
+             const DenseTensor &src,
+             int64_t src_row_stride,
+             int64_t dst_row_stride,
+             int64_t row_numel,
+             int64_t num_rows) {
+            phi::CopyRows(src,
+                          src_row_stride,
+                          dst_row_stride,
+                          row_numel,
+                          num_rows,
+                          &self);
+          },
+          py::arg("src"),
+          py::arg("src_row_stride"),
+          py::arg("dst_row_stride"),
+          py::arg("row_numel"),
+          py::arg("num_rows"),
+          R"DOC(
+           Copy num_rows rows of row_numel elements from src into this
+           tensor: row i is read at element i * src_row_stride of src and
+           written at element i * dst_row_stride of this tensor. See
+           phi::CopyRows.
+           )DOC")
       .def("_numel", &phi::DenseTensor::numel)
       .def("_is_initialized",
            [](const DenseTensor &self) { return self.IsInitialized(); })

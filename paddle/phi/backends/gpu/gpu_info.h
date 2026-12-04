@@ -91,6 +91,17 @@ void GpuMemcpySync(void *dst,
                    size_t count,
                    gpuMemcpyKind kind);
 
+//! Copy height rows of width bytes asynchronously. Row i is read at
+//! src + i * src_pitch and written at dst + i * dst_pitch.
+void GpuMemcpy2DAsync(void *dst,
+                      size_t dst_pitch,
+                      const void *src,
+                      size_t src_pitch,
+                      size_t width,
+                      size_t height,
+                      gpuMemcpyKind kind,
+                      gpuStream_t stream);
+
 //! Copy memory from one device to another device asynchronously.
 void GpuMemcpyPeerAsync(void *dst,
                         int dst_device,
