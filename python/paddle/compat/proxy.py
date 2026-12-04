@@ -615,6 +615,13 @@ class ScopedTorchProxyFinder:
         module.__loader__ = spec.loader
         spec.loader.exec_module(module)
         table[fullname] = module
+        # Register submodules already built by the proxy.
+        for attr, val in module.__dict__.items():
+            if not isinstance(val, ProxyModule):
+                continue
+            if _is_torch_proxy_blocked_module(f"{fullname}.{attr}"):
+                continue
+            table.setdefault(f"{fullname}.{attr}", val)
         if parent is not None:
             setattr(parent, child_name, module)
         return module
