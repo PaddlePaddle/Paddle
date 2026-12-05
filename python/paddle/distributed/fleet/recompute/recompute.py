@@ -124,6 +124,51 @@ class RecomputeContext:
 
 _recompute_context = RecomputeContext()
 
+# Thread-local that holds the active RecomputeFunction ctx object while
+# run_function executes (both the no-grad first pass and the has-grad recompute
+# pass in backward). External callers that need a stable, per-segment unique
+# key should call current_recompute_segment_id(); it returns id(ctx), which is
+# identical in both passes of one segment because backward hands the original
+# ctx back to run_function.
+_recompute_segment_holder = threading.local()
+
+
+@contextlib.contextmanager
+def _recompute_segment(ctx):
+    """Publish *ctx* as the active recompute segment for the current thread.
+
+    Saves and restores the previous value so nested segments work correctly:
+    the inner segment's ctx is visible while it executes; the outer ctx is
+    restored when the inner segment exits.
+    """
+    previous = getattr(_recompute_segment_holder, 'ctx', None)
+    _recompute_segment_holder.ctx = ctx
+    try:
+        yield
+    finally:
+        _recompute_segment_holder.ctx = previous
+
+
+def current_recompute_segment_id() -> int | None:
+    """Return the id of the active recompute segment ctx, or ``None``.
+
+    Returns ``id(ctx)`` while inside a :class:`RecomputeFunction` segment.
+    The same value is returned in both the no-grad first pass and the
+    has-grad recompute pass, because backward hands the original ctx back
+    to ``run_function``.
+
+    Returns ``None`` outside any recompute segment.
+
+    Example::
+
+        >>> from paddle.distributed.fleet.recompute import current_recompute_segment_id
+        >>> seg_id = current_recompute_segment_id()
+        >>> if seg_id is not None:
+        ...     frames[seg_id] = compute_frame(...)
+    """
+    ctx = getattr(_recompute_segment_holder, 'ctx', None)
+    return None if ctx is None else id(ctx)
+
 
 def is_in_recompute() -> bool:
     """
@@ -379,7 +424,7 @@ class RecomputeFunction(PyLayer):
 
         ctx.amp_white_list, ctx.amp_black_list = tracer._get_amp_op_list()
 
-        with paddle.no_grad(), _recompute_context:
+        with _recompute_segment(ctx), paddle.no_grad(), _recompute_context:
             outputs = run_function(*args, **kwargs)
 
         # save input for backward
@@ -494,7 +539,10 @@ class RecomputeFunction(PyLayer):
                     _recompute_context,
                 ):
                     detached_inputs = detach_variable(tuple(inputs))
-                    outputs = ctx.run_function(*detached_inputs, **ctx.kwargs)
+                    with _recompute_segment(ctx):
+                        outputs = ctx.run_function(
+                            *detached_inputs, **ctx.kwargs
+                        )
             else:
                 with (
                     paddle.amp.auto_cast(
@@ -507,7 +555,10 @@ class RecomputeFunction(PyLayer):
                     _recompute_context,
                 ):
                     detached_inputs = detach_variable(tuple(inputs))
-                    outputs = ctx.run_function(*detached_inputs, **ctx.kwargs)
+                    with _recompute_segment(ctx):
+                        outputs = ctx.run_function(
+                            *detached_inputs, **ctx.kwargs
+                        )
 
             if isinstance(outputs, core.eager.Tensor):
                 outputs = (outputs,)
