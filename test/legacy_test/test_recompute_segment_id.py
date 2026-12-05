@@ -53,12 +53,13 @@ class TestCurrentRecomputeCtx(unittest.TestCase):
         self.assertIsNone(current_recompute_ctx())
 
     def test_segment_ids_strictly_increasing(self):
-        """Consecutive recompute() calls get strictly increasing ids.
+        """The same ctx is handed back in both passes of one segment.
 
-        body is called twice per recompute() invocation (no-grad pass +
-        recompute pass in backward), so 3 iterations yield 6 entries.
-        Each pair shares the same id; the three distinct ids are strictly
-        increasing.
+        ``current_recompute_segment_id()`` returns ``id(ctx)``.  We only
+        guarantee that the first (no-grad) pass and the recompute pass of
+        the *same* segment see the same value.  Uniqueness across segments
+        is not guaranteed because Python may reuse ``id()`` after a ctx
+        is garbage-collected.
         """
 
         all_ids = []
@@ -73,13 +74,14 @@ class TestCurrentRecomputeCtx(unittest.TestCase):
 
         # 3 segments × 2 passes each = 6 entries
         self.assertEqual(len(all_ids), 6)
-        # Extract the three forward-pass ids (every other entry starting at 0)
-        forward_ids = all_ids[0::2]
-        self.assertEqual(len(set(forward_ids)), 3)
-        self.assertEqual(forward_ids, sorted(forward_ids))
-        # Each forward id equals its paired recompute id
-        recompute_ids = all_ids[1::2]
-        self.assertEqual(forward_ids, recompute_ids)
+        # Each forward-pass id must equal its paired recompute id
+        for i in range(3):
+            self.assertEqual(
+                all_ids[i * 2],
+                all_ids[i * 2 + 1],
+                f"segment {i}: forward id {all_ids[i * 2]} != "
+                f"recompute id {all_ids[i * 2 + 1]}",
+            )
 
     def test_forward_backward_pairing(self):
         """The recompute pass sees the same id the first pass stored.

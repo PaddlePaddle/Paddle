@@ -150,13 +150,21 @@ def _recompute_segment(ctx):
 
 
 def current_recompute_segment_id() -> int | None:
-    """Return the unique id of the active recompute segment, or ``None``.
+    """Return ``id(ctx)`` of the active recompute segment, or ``None``.
 
-    Inside a :class:`RecomputeFunction` segment this returns ``id(ctx)``,
-    which is the same value in both the no-grad first pass and the has-grad
-    recompute pass triggered by backward.  Callers can use it as a dict key
-    to pair state stored during the first pass with the matching recompute
-    pass, without relying on FIFO replay order.
+    Inside a :class:`RecomputeFunction` segment this returns ``id(ctx)``.
+    The backward replay hands the *same* ctx object back to ``run_function``,
+    so the first (no-grad) pass and the recompute pass of one segment see
+    the same value.  Callers can use it as a dict key to pair state stored
+    during the first pass with the matching recompute pass, without
+    relying on FIFO replay order.
+
+    Note: like any Python ``id()``, the value may be reused after the ctx
+    object is garbage-collected.  A consumer keying on it must consume
+    (``pop``) its entry within the same backward, which is how the
+    refined-recompute pairing works: the entry is written during the
+    forward pass and removed during the recompute pass of that same
+    segment, while the ctx is still alive.
 
     Returns ``None`` when called outside any recompute segment.
 
