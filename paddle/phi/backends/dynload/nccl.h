@@ -57,9 +57,17 @@ ncclResult_t ncclCommFreeMemOptConfig(ncclMemOptConfig_t* config);
 // nccl_device.h (nccl_device/core.h in 2.30.x and 2.31.x), which must not be
 // included here. The prototypes must match nccl_device.h exactly, so that both
 // declarations can coexist when nccl_device.h is included after this header.
-#if NCCL_VERSION_CODE >= 23007 && !defined(_NCCL_DEVICE_CORE_H_)
+#if NCCL_VERSION_CODE >= 23007
+
+// ---- 在 core.h（2.31 和 2.32 都有），include 过就不重复声明 ----
+#if !defined(_NCCL_DEVICE_CORE_H_)
 struct ncclDevComm;
 typedef struct ncclDevComm ncclDevComm_t;
+#endif
+
+// ---- requirements + 3 个函数：2.32+ 在 host.h，2.30/2.31 在 core.h ----
+#if NCCL_VERSION_CODE >= 23200
+#if !defined(_NCCL_DEVICE_HOST_H_)
 struct ncclDevCommRequirements;
 typedef struct ncclDevCommRequirements ncclDevCommRequirements_t;
 
@@ -71,6 +79,23 @@ ncclResult_t ncclGetLsaDevicePointer(ncclWindow_t window,
                                      size_t offset,
                                      int lsaRank,
                                      void** outPtr);
+#endif
+#else
+#if !defined(_NCCL_DEVICE_CORE_H_)
+struct ncclDevCommRequirements;
+typedef struct ncclDevCommRequirements ncclDevCommRequirements_t;
+
+ncclResult_t ncclDevCommCreate(ncclComm_t comm,
+                               ncclDevCommRequirements_t const* reqs,
+                               ncclDevComm_t* outDevComm);
+ncclResult_t ncclDevCommDestroy(ncclComm_t comm, ncclDevComm_t const* devComm);
+ncclResult_t ncclGetLsaDevicePointer(ncclWindow_t window,
+                                     size_t offset,
+                                     int lsaRank,
+                                     void** outPtr);
+#endif
+#endif
+
 #endif
 #ifdef __cplusplus
 }
