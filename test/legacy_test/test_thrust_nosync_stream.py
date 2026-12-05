@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The GPU unique and sparse CSR kernels use thrust without stream sync.
+# The GPU unique, sparse CSR and 1-D argsort kernels do not sync the stream.
 # User-created streams are non-blocking, so any work these kernels put on
-# the legacy default stream would race with the thrust calls. Run them on
+# the legacy default stream would race with the kernel's own work. Run them on
 # a user stream and compare with numpy.
 
 import unittest
@@ -79,6 +79,28 @@ class TestThrustNoSyncOnUserStream(unittest.TestCase):
             inverse.numpy().reshape(-1), ref_inverse.reshape(-1)
         )
         np.testing.assert_array_equal(counts.numpy(), ref_counts)
+
+    def test_argsort_1d(self):
+        # The 1-D path copies the input with a stream-ordered memcpy
+        # instead of thrust::copy, then sorts in place.
+        x_np = self.rng.integers(0, 1 << 10, size=[1 << 20], dtype=np.int64)
+        x = paddle.to_tensor(x_np)
+        for descending in (False, True):
+            key = -x_np if descending else x_np
+            ref_ids = np.argsort(key, kind='stable')
+            ids = self.run_on_stream(
+                lambda t: paddle.argsort(t, descending=descending, stable=True),
+                x,
+            )
+            np.testing.assert_array_equal(ids.numpy(), ref_ids)
+            out = self.run_on_stream(
+                lambda t: paddle.sort(t, descending=descending, stable=True),
+                x,
+            )
+            np.testing.assert_array_equal(out.numpy(), x_np[ref_ids])
+        # Without stable the order inside a run of equal keys is not fixed.
+        ids = self.run_on_stream(paddle.argsort, x)
+        np.testing.assert_array_equal(x_np[ids.numpy()], np.sort(x_np))
 
     def gen_masked(self, shape):
         x_np = self.rng.standard_normal(shape).astype(np.float32)
