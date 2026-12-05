@@ -118,6 +118,21 @@ void Copy(const Context& dev_ctx,
           bool blocking,
           TensorArray* dst);
 
+// Copies num_rows rows of row_numel elements from src to dst. Row i is read at
+// element i * src_row_stride of src and written at element i * dst_row_stride
+// of dst, so a block of columns of a row-major matrix can be copied into (or
+// out of) a narrower one in one call. src and dst must be initialized,
+// contiguous, on the same CPU or GPU place, of the same dtype, and must not
+// overlap. On GPU it is one asynchronous 2D copy on the stream of the place's
+// device context, ordered with the kernels that run on that context; GPU
+// places are supported in CUDA builds only.
+PADDLE_API void CopyRows(const DenseTensor& src,
+                         int64_t src_row_stride,
+                         int64_t dst_row_stride,
+                         int64_t row_numel,
+                         int64_t num_rows,
+                         DenseTensor* dst);
+
 template <typename T>
 void TensorFromVector(const std::vector<T>& src,
                       const phi::DeviceContext& ctx,
