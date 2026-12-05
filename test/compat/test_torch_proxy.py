@@ -16,7 +16,9 @@ import importlib
 import pathlib
 import sys
 import unittest
+import warnings
 from typing import Optional
+from unittest import mock
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -133,6 +135,91 @@ class TestTorchProxyLocalEnabledModule(unittest.TestCase):
             from torch_proxy_local_enabled_package import submodule
 
             self.assertIs(submodule.use_torch_compat_api(), paddle.randn)
+
+
+class TestTorchProxyIdentityAttrs(unittest.TestCase):
+    """Type-identity attributes must not leak paddle stand-ins to readers
+    outside the proxy scope.
+
+    Third-party libraries (e.g. cuda.tile's C extension) recognize torch by
+    reading ``sys.modules['torch'].Tensor``. If that attribute is
+    ``paddle.Tensor``, every paddle tensor is mistaken for a torch tensor
+    downstream, breaking C-level type-identity checks.
+    """
+
+    def setUp(self):
+        # Other tests in this file may leave compat enabled (e.g. when an
+        # environment with a real torch installed trips their
+        # ModuleNotFoundError expectations); start from a clean state.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            paddle.disable_compat()
+        sys.modules.pop("torch", None)
+
+    def tearDown(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            paddle.disable_compat()
+        sys.modules.pop("torch", None)
+
+    def test_tensor_identity_isolated_from_bystanders(self):
+        import importlib.util
+
+        import paddle.compat.proxy as proxy_mod
+
+        paddle.enable_compat(scope="torch_proxy_identity_reader")
+        try:
+            # Import the scoped reader first: its name matches the enabled
+            # scope, so it is loaded by SpecificModuleLoader, whose guard
+            # teardown restores the real torch into sys.modules on exit.
+            import torch_proxy_identity_reader
+
+            # Install the proxy directly: a scoped module's lazy `import torch`
+            # may legitimately resolve to the real torch restored in
+            # sys.modules by an earlier test's guard teardown, which would
+            # make this test's outcome depend on suite ordering.
+            sys.modules.pop("torch", None)
+            spec = proxy_mod.TORCH_PROXY_FINDER._find_spec_for_torch_module(
+                "torch"
+            )
+            proxy = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(proxy)
+            sys.modules["torch"] = proxy
+
+            # The scoped (marked) module must see paddle.Tensor.
+            self.assertIs(
+                torch_proxy_identity_reader.read_torch_tensor(), paddle.Tensor
+            )
+            self.assertIsInstance(proxy, proxy_mod.ProxyModule)
+            # 'Tensor' must be served frame-aware, never snapshotted.
+            self.assertNotIn("Tensor", proxy.__dict__)
+
+            # Bystander view (this test module is not proxy-scoped): the
+            # real torch.Tensor when a real torch is cached, an
+            # AttributeError when it is not -- never paddle.Tensor. Both
+            # branches are pinned deterministically via patch.dict so that
+            # neither depends on whether the environment has a real torch.
+            import types
+
+            fake_real_torch = types.ModuleType("torch")
+            fake_real_torch.Tensor = type("Tensor", (), {})
+            with mock.patch.dict(
+                proxy_mod.TORCH_MODULES_CACHE, {"torch": fake_real_torch}
+            ):
+                self.assertIs(proxy.Tensor, fake_real_torch.Tensor)
+            with mock.patch.dict(
+                proxy_mod.TORCH_MODULES_CACHE, {}, clear=True
+            ):
+                with self.assertRaises(AttributeError):
+                    _ = proxy.Tensor
+                # Scoped readers are unaffected by the empty cache.
+                self.assertIs(
+                    torch_proxy_identity_reader.read_torch_tensor(),
+                    paddle.Tensor,
+                )
+        finally:
+            sys.modules.pop("torch", None)
+            paddle.disable_compat()
 
 
 class TestTorchProxySpecLookupReentrancy(unittest.TestCase):
