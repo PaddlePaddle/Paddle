@@ -87,6 +87,9 @@ jobs:
           PY_VERSION: "3.12"
           WITH_SHARED_PHI: "ON"
           WITH_CINN: "ON"
+          # CINN custom-device runtime only compiles its sources (and the
+          # matching C++ UTs under test/cpp/cinn) when WITH_CUSTOM_DEVICE is on.
+          WITH_CUSTOM_DEVICE: "ON"
           INFERENCE_DEMO_INSTALL_DIR: /root/.cache/coverage
           CCACHE_MAXSIZE: 50G
           CCACHE_LIMIT_MULTIPLE: 0.8
@@ -133,6 +136,7 @@ jobs:
             -e PY_VERSION \
             -e WITH_SHARED_PHI \
             -e WITH_CINN \
+            -e WITH_CUSTOM_DEVICE \
             -e INFERENCE_DEMO_INSTALL_DIR \
             -e CCACHE_MAXSIZE \
             -e CCACHE_LIMIT_MULTIPLE \
