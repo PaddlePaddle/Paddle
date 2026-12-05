@@ -224,6 +224,7 @@ def pixel_unshuffle(
     return out
 
 
+@param_one_alias(["x", "input"])
 def channel_shuffle(
     x: Tensor,
     groups: int,
@@ -236,6 +237,7 @@ def channel_shuffle(
 
     Parameters:
         x (Tensor): 4-D tensor, the data type should be float32 or float64.
+            Alias: ``input``.
         groups (int): Number of groups to divide channels in.
         data_format (str, optional): The data format of the input and output data. An optional string of NCHW or NHWC. The default is NCHW. When it is NCHW, the data is stored in the order of [batch_size, input_channels, input_height, input_width].
         name (str|None, optional): Name for the operation (optional, default is None). Normally there is no need for user to set this property. For more information, please refer to :ref:`api_guide_Name`.
@@ -258,7 +260,7 @@ def channel_shuffle(
               [[0.30000001]],
               [[0.40000001]],
               [[0.50000000]]]])
-            >>> y = F.channel_shuffle(x, 3)
+            >>> y = F.channel_shuffle(input=x, groups=3)
             >>> print(y)
             Tensor(shape=[1, 6, 1, 1], dtype=float32, place=Place(cpu), stop_gradient=True,
             [[[[0.        ]],
