@@ -228,6 +228,13 @@ class TestFunctionCosineEmbeddingLoss(unittest.TestCase):
 
         self.assertRaises(ValueError, test_label_type_error)
 
+        def test_reduction_value_error():
+            paddle.nn.functional.cosine_embedding_loss(
+                input1, input2, label, margin=0.5, reduction='reduce_mean'
+            )
+
+        self.assertRaises(ValueError, test_reduction_value_error)
+
 
 class TestClassCosineEmbeddingLoss(unittest.TestCase):
     def setUp(self):
