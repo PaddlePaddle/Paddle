@@ -64,11 +64,28 @@ void GradNodeRunProgram::CaptureScopeTensorsForBackward() {
   }
   // Packing may invoke Python and throw. Drop holders only after every pack
   // succeeded, and only from scope objects, not exported outputs or hook args.
+  // Revalidate every release target after all pack hooks have returned.
+  std::vector<phi::DenseTensor *> release_targets;
+  release_targets.reserve(packed.size());
+  for (const auto &saved : packed) {
+    auto *variable = saved.scope->FindVar(saved.name);
+    PADDLE_ENFORCE_NOT_NULL(
+        variable,
+        common::errors::NotFound(
+            "Saved run_program variable %s is missing before holder release.",
+            saved.name));
+    PADDLE_ENFORCE_EQ(
+        variable->IsType<phi::DenseTensor>(),
+        true,
+        common::errors::InvalidArgument(
+            "Saved run_program variable %s must remain a DenseTensor.",
+            saved.name));
+    release_targets.push_back(variable->GetMutable<phi::DenseTensor>());
+  }
+
   saved_scope_tensors_ = std::move(packed);
-  for (auto &saved : saved_scope_tensors_) {
-    saved.scope->FindVar(saved.name)
-        ->GetMutable<phi::DenseTensor>()
-        ->MoveMemoryHolder();
+  for (auto *target : release_targets) {
+    target->MoveMemoryHolder();
   }
 #endif
 }
