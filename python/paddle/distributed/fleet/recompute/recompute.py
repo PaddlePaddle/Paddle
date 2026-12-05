@@ -155,8 +155,7 @@ def current_recompute_segment_id() -> int | None:
     Returns ``id(ctx)`` while inside a :class:`RecomputeFunction` segment.
     The same value is returned in both the no-grad first pass and the
     has-grad recompute pass, because backward hands the original ctx back
-    to ``run_function``.  Callers use it as a dict key to pair state
-    written in the first pass with the matching recompute pass.
+    to ``run_function``.
 
     Returns ``None`` outside any recompute segment.
 
