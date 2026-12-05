@@ -387,7 +387,15 @@ void ArgsortKernel(const Context& dev_ctx,
 #endif
     auto cu_stream = dev_ctx.stream();
     thrust::sequence(exec_policy, ids_data, ids_data + size);
-    thrust::copy(exec_policy, in_data, in_data + size, out_data);
+    // Not thrust::copy: before Thrust 2.8 its device-to-device path ends
+    // with an unconditional cudaStreamSynchronize, even under par_nosync.
+    // A stream-ordered memcpy keeps the kernel asynchronous.
+    phi::memory_utils::Copy(dev_ctx.GetPlace(),
+                            out_data,
+                            dev_ctx.GetPlace(),
+                            in_data,
+                            sizeof(T) * size,
+                            cu_stream);
     const int64_t per_number = (1LL << 31) - 1;
     int64_t start = 0;
     int64_t end = std::min(start + per_number, size);
@@ -420,6 +428,7 @@ void ArgsortKernel(const Context& dev_ctx,
                                       temp_data,
                                       temp_ids,
                                       descending);
+          // Inputs above 2^31 elements only; thrust::copy is kept here.
           thrust::copy(exec_policy, temp_ids, temp_ids + end, ids_data);
           thrust::copy(exec_policy, temp_data, temp_data + end, out_data);
         }
