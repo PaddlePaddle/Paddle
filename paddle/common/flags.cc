@@ -909,7 +909,7 @@ PHI_DEFINE_EXPORTED_bool(
  * Debug related FLAG
  * Name: tensor_checksum_algo
  * Since Version: 3.3
- * Value Range: string, default="md5"
+ * Value Range: string, default="xor"
  * Example: FLAGS_tensor_checksum_algo=xor
  * Note: Checksum written by FLAGS_tensor_checksum_output_path. "md5"
  * hashes the formatted data on CPU. "xor" XORs the raw tensor bytes as
@@ -917,7 +917,7 @@ PHI_DEFINE_EXPORTED_bool(
  * copied back) and is bit exact, like md5 with binary format.
  */
 PHI_DEFINE_EXPORTED_string(tensor_checksum_algo,
-                           "md5",
+                           "xor",
                            "Tensor checksum algorithm, md5 or xor.");
 
 /**
