@@ -59,13 +59,15 @@ ncclResult_t ncclCommFreeMemOptConfig(ncclMemOptConfig_t* config);
 // declarations can coexist when nccl_device.h is included after this header.
 #if NCCL_VERSION_CODE >= 23007
 
-// ---- 在 core.h（2.31 和 2.32 都有），include 过就不重复声明 ----
+// ncclDevComm is declared in core.h (in both 2.31 and 2.32); skip it if
+// core.h has already been included.
 #if !defined(_NCCL_DEVICE_CORE_H_)
 struct ncclDevComm;
 typedef struct ncclDevComm ncclDevComm_t;
 #endif
 
-// ---- requirements + 3 个函数：2.32+ 在 host.h，2.30/2.31 在 core.h ----
+// ncclDevCommRequirements and the three host functions are declared in
+// host.h in 2.32+ and in core.h in 2.30/2.31.
 #if NCCL_VERSION_CODE >= 23200
 #if !defined(_NCCL_DEVICE_HOST_H_)
 struct ncclDevCommRequirements;
