@@ -31,6 +31,7 @@ from paddle.framework import (
 from paddle.framework.recall_error import check_naninf
 from paddle.utils import strtobool
 
+from . import shared_param_window
 from .log_util import logger
 
 
@@ -716,6 +717,15 @@ class FusedCommBuffer:
         )
 
     def add_grad(self, param, use_comm=True):
+        # A parameter that several independent backward graphs execute (a
+        # replayed pass of the looped decoder, mtp_share, ...) calls this once
+        # per graph, but only the last graph's gradient holds every
+        # contribution. While another graph's backward region is open for this
+        # parameter, skip the bookkeeping (no check-in, no communication); the
+        # last call of the step does it. Outside a window nothing changes.
+        if shared_param_window.active_for(param.name):
+            return
+
         assert param.name in self._params_step_dict
 
         if not self._release_grads or self._params_step_dict[param.name] > 0:
