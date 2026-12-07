@@ -19,47 +19,57 @@
 #include "paddle/phi/backends/all_context.h"
 #include "paddle/phi/backends/context_pool.h"
 #include "paddle/phi/common/data_type.h"
+#include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/tensor_utils.h"
 
 namespace phi::funcs {
 
-static uint32_t XorChecksumHost(const void* data, size_t nbytes) {
+static std::vector<uint32_t> XorChecksumHost(const void* data,
+                                             size_t nbytes,
+                                             int regions) {
   const auto* p = static_cast<const uint8_t*>(data);
-  uint32_t acc = 0;
-  size_t i = 0;
-  for (; i + 4 <= nbytes; i += 4) {
-    uint32_t w;
-    std::memcpy(&w, p + i, 4);
-    acc ^= w;
+  std::vector<uint32_t> out(regions, 0);
+  for (int r = 0; r < regions; ++r) {
+    const auto [first, last] = XorRegionWords(nbytes, regions, r);
+    for (int64_t i = first; i < last; ++i) {
+      const size_t ofs = static_cast<size_t>(i) * 4;
+      uint32_t w = 0;  // the tail word is zero padded
+      std::memcpy(&w, p + ofs, std::min<size_t>(4, nbytes - ofs));
+      out[r] ^= w;
+    }
   }
-  if (i < nbytes) {
-    uint32_t w = 0;
-    std::memcpy(&w, p + i, nbytes - i);
-    acc ^= w;
-  }
-  return acc;
+  return out;
 }
 
-uint32_t TensorXorChecksum(const DenseTensor& tensor) {
+std::vector<uint32_t> TensorXorChecksumRegional(const DenseTensor& tensor,
+                                                int regions) {
+  PADDLE_ENFORCE_EQ(
+      regions >= 1 && regions <= 64,
+      true,
+      common::errors::InvalidArgument(
+          "XOR checksum regions must be in [1, 64], but got %d.", regions));
   const size_t nbytes =
       static_cast<size_t>(tensor.numel()) * SizeOf(tensor.dtype());
-  if (nbytes == 0) return 0;
+  if (nbytes == 0) return std::vector<uint32_t>(regions, 0);
 
+  if (tensor.place().GetType() == AllocationType::CPU) {
+    return XorChecksumHost(tensor.data(), nbytes, regions);
+  }
   auto* dev_ctx = DeviceContextPool::Instance().Get(tensor.place());
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
-  // A misaligned view (nonzero byte offset) falls through to the host path.
+  // The device kernel loads aligned uint32 words; a view with a byte offset
+  // that is not a multiple of 4 is copied to the host instead.
   if (tensor.place().GetType() == AllocationType::GPU &&
       reinterpret_cast<uintptr_t>(tensor.data()) % 4 == 0) {
-    return XorChecksumGPU(
-        *static_cast<const GPUContext*>(dev_ctx), tensor.data(), nbytes);
+    return XorChecksumGPU(*static_cast<const GPUContext*>(dev_ctx),
+                          tensor.data(),
+                          nbytes,
+                          regions);
   }
 #endif
-  if (tensor.place().GetType() == AllocationType::CPU) {
-    return XorChecksumHost(tensor.data(), nbytes);
-  }
   DenseTensor cpu_tensor;
   Copy(*dev_ctx, tensor, CPUPlace(), true, &cpu_tensor);
-  return XorChecksumHost(cpu_tensor.data(), nbytes);
+  return XorChecksumHost(cpu_tensor.data(), nbytes, regions);
 }
 
 }  // namespace phi::funcs

@@ -13,8 +13,11 @@
 // limitations under the License.
 
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "paddle/phi/core/dense_tensor.h"
 
@@ -24,16 +27,32 @@ class GPUContext;
 
 namespace phi::funcs {
 
+// Word range [first, last) of region `r` when the (nbytes + 3) / 4 words are
+// split into `regions` parts, earlier parts taking the remainder. This is
+// OpGuard's "flat-u32-le-v1" layout; empty regions are kept.
+inline std::pair<int64_t, int64_t> XorRegionWords(size_t nbytes,
+                                                  int regions,
+                                                  int r) {
+  const int64_t nwords = static_cast<int64_t>((nbytes + 3) / 4);
+  const int64_t base = nwords / regions, rem = nwords % regions;
+  const int64_t first = r * base + std::min<int64_t>(r, rem);
+  return {first, first + base + (r < rem ? 1 : 0)};
+}
+
 // XOR of the raw bytes of a contiguous tensor, read as little-endian uint32
-// words. A tail shorter than 4 bytes is zero padded; an empty tensor gives 0.
-// GPU tensors are reduced on the device and only 4 bytes are copied back.
-PADDLE_API uint32_t TensorXorChecksum(const DenseTensor& tensor);
+// words, one value per region of XorRegionWords. A tail shorter than 4 bytes
+// is zero padded; an empty region gives 0. `regions` must be in [1, 64]; the
+// XOR of all regions equals the regions=1 value. GPU tensors are reduced on
+// the device and only the results are copied back (one stream sync).
+PADDLE_API std::vector<uint32_t> TensorXorChecksumRegional(
+    const DenseTensor& tensor, int regions);
 
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 // `data` must be 4-byte aligned device memory of `nbytes` > 0 bytes.
-uint32_t XorChecksumGPU(const GPUContext& dev_ctx,
-                        const void* data,
-                        size_t nbytes);
+std::vector<uint32_t> XorChecksumGPU(const GPUContext& dev_ctx,
+                                     const void* data,
+                                     size_t nbytes,
+                                     int regions);
 #endif
 
 }  // namespace phi::funcs

@@ -46,6 +46,8 @@ COMMON_DECLARE_bool(enable_unique_name);
 COMMON_DECLARE_int32(tensor_md5_checksum_precision);
 COMMON_DECLARE_bool(tensor_md5_checksum_use_binary_format);
 COMMON_DECLARE_string(tensor_checksum_algo);
+COMMON_DECLARE_int32(tensor_checksum_regions);
+COMMON_DECLARE_string(tensor_checksum_output_format);
 #ifdef _WIN32
 #define getprocessid GetCurrentProcessId
 typedef int pid_t;
@@ -887,6 +889,15 @@ std::string FormatData(const phi::DenseTensor& print_tensor,
   return data_stream.str();
 }
 
+// The local DenseTensor of a dense or dist tensor; nullptr for other kinds.
+static phi::DenseTensor* GetDenseTensorPtr(const paddle::Tensor& t) {
+  if (t.is_dist_tensor()) {
+    return std::static_pointer_cast<phi::distributed::DistTensor>(t.impl())
+        ->unsafe_mutable_value();
+  }
+  return dynamic_cast<phi::DenseTensor*>(t.impl().get());
+}
+
 std::string GetTensorMD5Checksum(const paddle::Tensor& t) {
   if (!t.defined() || !t.has_allocation()) {
     return "None";
@@ -894,15 +905,7 @@ std::string GetTensorMD5Checksum(const paddle::Tensor& t) {
   // only data
   phi::funcs::TensorFormatter formatter;
   std::stringstream data_stream;
-  phi::DenseTensor* dense_tensor_ptr = nullptr;
-  if (t.is_dist_tensor()) {
-    auto dist_t =
-        std::static_pointer_cast<phi::distributed::DistTensor>(t.impl());
-    dense_tensor_ptr = dist_t->unsafe_mutable_value();
-  } else {
-    dense_tensor_ptr = dynamic_cast<phi::DenseTensor*>(t.impl().get());
-  }
-  auto& dense_tensor = *(dense_tensor_ptr);
+  auto& dense_tensor = *GetDenseTensorPtr(t);
   auto dtype = dense_tensor.dtype();
   int precision = FLAGS_tensor_md5_checksum_precision;
   bool use_binary = FLAGS_tensor_md5_checksum_use_binary_format;
@@ -935,28 +938,78 @@ std::string GetTensorMD5Checksum(const paddle::Tensor& t) {
   return paddle::md5(data_str);
 }
 
+static phi::DenseTensor* GetAllocatedDenseTensor(const paddle::Tensor& t) {
+  return t.defined() && t.has_allocation() ? GetDenseTensorPtr(t) : nullptr;
+}
+
+// Raw-byte XOR of the tensor in logical (contiguous) order, per region.
+static std::vector<uint32_t> DenseXorChecksum(const phi::DenseTensor& dense,
+                                              int regions) {
+  return dense.meta().is_contiguous()
+             ? phi::funcs::TensorXorChecksumRegional(dense, regions)
+             : phi::funcs::TensorXorChecksumRegional(
+                   paddle::experimental::Trans2Contiguous(dense), regions);
+}
+
 // 8 hex digits: XOR of the raw bytes as little-endian uint32 words.
 std::string GetTensorXorChecksum(const paddle::Tensor& t) {
-  if (!t.defined() || !t.has_allocation()) {
-    return "None";
-  }
-  phi::DenseTensor* dense = nullptr;
-  if (t.is_dist_tensor()) {
-    dense = std::static_pointer_cast<phi::distributed::DistTensor>(t.impl())
-                ->unsafe_mutable_value();
-  } else {
-    dense = dynamic_cast<phi::DenseTensor*>(t.impl().get());
-  }
+  const phi::DenseTensor* dense = GetAllocatedDenseTensor(t);
   if (dense == nullptr) {
     return "None";
   }
-  const uint32_t checksum =
-      dense->meta().is_contiguous()
-          ? phi::funcs::TensorXorChecksum(*dense)
-          : phi::funcs::TensorXorChecksum(
-                paddle::experimental::Trans2Contiguous(*dense));
   std::stringstream ss;
-  ss << std::hex << std::setw(8) << std::setfill('0') << checksum;
+  ss << std::hex << std::setw(8) << std::setfill('0')
+     << DenseXorChecksum(*dense, 1)[0];
+  return ss.str();
+}
+
+static std::string JsonString(const std::string& s) {
+  std::string out = "\"";
+  for (char c : s) {
+    if (c == '"' || c == '\\') out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// One JSON line in the layout of an OpGuard trace tensor summary
+// (xor_sig_mode "bytes", scheme "flat-u32-le-v1"), plus the tensor name.
+static std::string GetTensorXorChecksumJson(const paddle::Tensor& t,
+                                            int regions) {
+  const phi::DenseTensor* dense = GetAllocatedDenseTensor(t);
+  if (dense == nullptr) {
+    return "{\"name\":" + JsonString(t.name()) + ",\"type\":\"undef\"}";
+  }
+  const std::vector<uint32_t> sig = DenseXorChecksum(*dense, regions);
+  const size_t nbytes =
+      static_cast<size_t>(dense->numel()) * phi::SizeOf(dense->dtype());
+  const phi::Place& place = dense->place();
+  const std::string device =
+      place.GetType() == phi::AllocationType::GPU
+          ? "cuda:" + std::to_string(place.GetDeviceId())
+          : (place.GetType() == phi::AllocationType::CPU ? "cpu"
+                                                         : place.DebugString());
+  std::stringstream ss;
+  ss << "{\"name\":" << JsonString(t.name()) << ",\"shape\":[";
+  for (int i = 0; i < dense->dims().size(); ++i) {
+    ss << (i ? "," : "") << dense->dims()[i];
+  }
+  ss << "],\"dtype\":\"torch." << phi::DataTypeToString(dense->dtype())
+     << "\",\"device\":" << JsonString(device)
+     << ",\"numel\":" << dense->numel() << ",\"xor_signature\":[";
+  for (int r = 0; r < regions; ++r) {
+    ss << (r ? "," : "") << sig[r];
+  }
+  ss << "],\"xor_sig_mode\":\"bytes\",\"xor_sig_layout\":{"
+     << "\"scheme\":\"flat-u32-le-v1\",\"regions\":" << regions
+     << ",\"logical_nbytes\":" << nbytes << ",\"byte_ranges\":[";
+  for (int r = 0; r < regions; ++r) {
+    const auto [first, last] = phi::funcs::XorRegionWords(nbytes, regions, r);
+    ss << (r ? "," : "") << "["
+       << std::min<size_t>(static_cast<size_t>(first) * 4, nbytes) << ","
+       << std::min<size_t>(static_cast<size_t>(last) * 4, nbytes) << "]";
+  }
+  ss << "]}}";
   return ss.str();
 }
 /**
@@ -1494,10 +1547,32 @@ void SaveStringToFile(const std::string& file_path,
 
 TEST_API void SaveTensorMD5CheckSumToFile(const std::string& file_path,
                                           const paddle::Tensor& t) {
-  const std::string& md5_checksum = FLAGS_tensor_checksum_algo == "xor"
-                                        ? GetTensorXorChecksum(t)
-                                        : GetTensorMD5Checksum(t);
-  SaveStringToFile(file_path, t.name() + ":" + md5_checksum + "\n", "append");
+  const std::string& algo = FLAGS_tensor_checksum_algo;
+  const std::string& format = FLAGS_tensor_checksum_output_format;
+  PADDLE_ENFORCE_EQ(algo == "xor" || algo == "md5",
+                    true,
+                    common::errors::InvalidArgument(
+                        "FLAGS_tensor_checksum_algo must be xor or md5, but "
+                        "got %s.",
+                        algo));
+  PADDLE_ENFORCE_EQ(
+      format == "text" || (format == "jsonl" && algo == "xor"),
+      true,
+      common::errors::InvalidArgument(
+          "FLAGS_tensor_checksum_output_format must be text, or jsonl with "
+          "FLAGS_tensor_checksum_algo=xor, but got %s with %s.",
+          format,
+          algo));
+  if (format == "jsonl") {
+    SaveStringToFile(
+        file_path,
+        GetTensorXorChecksumJson(t, FLAGS_tensor_checksum_regions) + "\n",
+        "append");
+    return;
+  }
+  const std::string checksum =
+      algo == "xor" ? GetTensorXorChecksum(t) : GetTensorMD5Checksum(t);
+  SaveStringToFile(file_path, t.name() + ":" + checksum + "\n", "append");
 }
 TEST_API void SaveTensorMD5CheckSumToFile(
     const std::string& file_path, const paddle::optional<paddle::Tensor>& t) {

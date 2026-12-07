@@ -908,17 +908,44 @@ PHI_DEFINE_EXPORTED_bool(
 /**
  * Debug related FLAG
  * Name: tensor_checksum_algo
- * Since Version: 3.3
+ * Since Version: 3.5.0
  * Value Range: string, default="xor"
  * Example: FLAGS_tensor_checksum_algo=xor
  * Note: Checksum written by FLAGS_tensor_checksum_output_path. "md5"
  * hashes the formatted data on CPU. "xor" XORs the raw tensor bytes as
- * little-endian uint32 words (on device for GPU tensors, only 4 bytes are
- * copied back) and is bit exact, like md5 with binary format.
+ * little-endian uint32 words (on device for GPU tensors, only the results
+ * are copied back); equal byte sequences always give equal values.
  */
 PHI_DEFINE_EXPORTED_string(tensor_checksum_algo,
                            "xor",
                            "Tensor checksum algorithm, md5 or xor.");
+
+/**
+ * Debug related FLAG
+ * Name: tensor_checksum_output_format
+ * Since Version: 3.5.0
+ * Value Range: string, default="text"
+ * Example: FLAGS_tensor_checksum_output_format=jsonl
+ * Note: "text" writes "<name>:<checksum>" lines. "jsonl" (xor only) writes one
+ * JSON object per tensor with shape/dtype/device/numel and the regional
+ * xor_signature/xor_sig_layout of OpGuard's "flat-u32-le-v1" scheme.
+ */
+PHI_DEFINE_EXPORTED_string(tensor_checksum_output_format,
+                           "text",
+                           "Tensor checksum output format, text or jsonl.");
+
+/**
+ * Debug related FLAG
+ * Name: tensor_checksum_regions
+ * Since Version: 3.5.0
+ * Value Range: int32, default=4, [1, 64]
+ * Example: FLAGS_tensor_checksum_regions=4
+ * Note: Number of xor regions per tensor. Only used when
+ * FLAGS_tensor_checksum_output_format=jsonl; "text" writes one value.
+ */
+PHI_DEFINE_EXPORTED_int32(tensor_checksum_regions,
+                          4,
+                          "Number of xor checksum regions, 1 to 64.");
 
 /**
  * Debug related FLAG
