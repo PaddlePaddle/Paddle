@@ -21,7 +21,8 @@ from paddle.framework import core
 
 
 @unittest.skipIf(
-    not core.is_compiled_with_cuda(), "requires CUDA (deterministic CUDA path)"
+    not core.is_compiled_with_cuda() or core.is_compiled_with_rocm(),
+    "requires CUDA (deterministic CUDA path is not built on ROCm)",
 )
 class TestRoiAlignDeterministic(unittest.TestCase):
     """Coverage for the deterministic RoIAlign CUDA backward.
@@ -34,6 +35,7 @@ class TestRoiAlignDeterministic(unittest.TestCase):
 
     def setUp(self):
         np.random.seed(0)
+        self._old_flags = paddle.get_flags(["FLAGS_cudnn_deterministic"])
         self.boxes = paddle.to_tensor(
             np.array(
                 [[1.0, 1.0, 5.0, 5.0], [2.0, 2.0, 6.0, 6.0]],
@@ -42,6 +44,10 @@ class TestRoiAlignDeterministic(unittest.TestCase):
         )
         self.boxes_num = paddle.to_tensor([1, 1], dtype="int32")
         self.x_shape = [2, 3, 8, 8]
+
+    def tearDown(self):
+        if hasattr(self, "_old_flags"):
+            paddle.set_flags(self._old_flags)
 
     def _backward_grad(self, deterministic, sampling_ratio, aligned):
         paddle.set_flags({"FLAGS_cudnn_deterministic": deterministic})
