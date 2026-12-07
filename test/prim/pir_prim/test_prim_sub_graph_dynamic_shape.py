@@ -915,13 +915,17 @@ class TestPrimThree(unittest.TestCase):
             np.testing.assert_allclose(ref, actual, rtol=self.tol)
 
 
-class TestPrimBatchNormNative(TestPrimThree):
+class PrimBatchNormNativeMixin:
     """In-place batch_norm with use_global_stats=True, NCHW, 4D and float32.
 
     decomp_trans.cc keeps the native kernel for this configuration so that the
     CINN path aligns with eager, so the op stays in the prim program instead of
     being decomposed. The decomposed variants are covered by
     test_batch_norm_global_stats_decomp.py.
+
+    This is a plain mixin (not a TestCase) so unittest does not collect it as
+    a standalone case; concrete classes inherit ``base_net`` from here and
+    ``setUp``/``test_prim_all_dynamic`` from TestPrimThree.
     """
 
     def base_net(self, flag=None):
@@ -1047,7 +1051,7 @@ class TestPrimLerp3(TestPrimThree):
         self.tol = 1e-5
 
 
-class TestPrimBatchNorm(TestPrimBatchNormNative):
+class TestPrimBatchNorm(PrimBatchNormNativeMixin, TestPrimThree):
     def setUp(self):
         np.random.seed(2023)
         self.shape_x = [30, 40, 50, 60]
@@ -1068,7 +1072,7 @@ class TestPrimBatchNorm(TestPrimBatchNormNative):
         self.tol = 1e-5
 
 
-class TestPrimBatchNorm2(TestPrimBatchNormNative):
+class TestPrimBatchNorm2(PrimBatchNormNativeMixin, TestPrimThree):
     def setUp(self):
         np.random.seed(2023)
         self.shape_x = [30, 40, 50, 60]
@@ -1089,7 +1093,7 @@ class TestPrimBatchNorm2(TestPrimBatchNormNative):
         self.tol = 1e-5
 
 
-class TestPrimBatchNorm3(TestPrimBatchNormNative):
+class TestPrimBatchNorm3(PrimBatchNormNativeMixin, TestPrimThree):
     def setUp(self):
         np.random.seed(2023)
         self.shape_x = [30, 40, 50, 60]
@@ -1110,7 +1114,7 @@ class TestPrimBatchNorm3(TestPrimBatchNormNative):
         self.tol = 1e-5
 
 
-class TestPrimBatchNorm4(TestPrimBatchNormNative):
+class TestPrimBatchNorm4(PrimBatchNormNativeMixin, TestPrimThree):
     def setUp(self):
         np.random.seed(2023)
         self.shape_x = [30, 40, 50, 60]
