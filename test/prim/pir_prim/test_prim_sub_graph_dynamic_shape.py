@@ -915,6 +915,47 @@ class TestPrimThree(unittest.TestCase):
             np.testing.assert_allclose(ref, actual, rtol=self.tol)
 
 
+class TestPrimBatchNormNative(TestPrimThree):
+    """In-place batch_norm with use_global_stats=True, NCHW, 4D and float32.
+
+    decomp_trans.cc keeps the native kernel for this configuration so that the
+    CINN path aligns with eager, so the op stays in the prim program instead of
+    being decomposed. The decomposed variants are covered by
+    test_batch_norm_global_stats_decomp.py.
+    """
+
+    def base_net(self, flag=None):
+        x = paddle.to_tensor(self.x)
+        y = paddle.to_tensor(self.y)
+        z = paddle.to_tensor(self.z)
+        if flag == "prim":
+            core._set_prim_all_enabled(True)
+            fn = apply_to_static(
+                self.net,
+                use_cinn=self.enable_cinn,
+                input_spec=[
+                    InputSpec(shape=self.init_x_shape, dtype=self.dtype_x),
+                    InputSpec(shape=self.init_y_shape, dtype=self.dtype_y),
+                    InputSpec(shape=self.init_z_shape, dtype=self.dtype_z),
+                ],
+            )
+            fn.eval()
+        else:
+            fn = self.net
+        res = fn(x, y, z)
+
+        if flag == "prim":
+            ops = [
+                op.name()
+                for op in fn.get_concrete_program(x, y, z)[-1]
+                .program.forward_program.global_block()
+                .ops
+            ]
+            assert self.necessary_ops in ops
+            core._set_prim_all_enabled(False)
+        return res
+
+
 class TestPrimAddmm(TestPrimThree):
     def setUp(self):
         np.random.seed(2024)
@@ -1006,7 +1047,7 @@ class TestPrimLerp3(TestPrimThree):
         self.tol = 1e-5
 
 
-class TestPrimBatchNorm(TestPrimThree):
+class TestPrimBatchNorm(TestPrimBatchNormNative):
     def setUp(self):
         np.random.seed(2023)
         self.shape_x = [30, 40, 50, 60]
@@ -1027,7 +1068,7 @@ class TestPrimBatchNorm(TestPrimThree):
         self.tol = 1e-5
 
 
-class TestPrimBatchNorm2(TestPrimThree):
+class TestPrimBatchNorm2(TestPrimBatchNormNative):
     def setUp(self):
         np.random.seed(2023)
         self.shape_x = [30, 40, 50, 60]
@@ -1048,7 +1089,7 @@ class TestPrimBatchNorm2(TestPrimThree):
         self.tol = 1e-5
 
 
-class TestPrimBatchNorm3(TestPrimThree):
+class TestPrimBatchNorm3(TestPrimBatchNormNative):
     def setUp(self):
         np.random.seed(2023)
         self.shape_x = [30, 40, 50, 60]
@@ -1069,7 +1110,7 @@ class TestPrimBatchNorm3(TestPrimThree):
         self.tol = 1e-5
 
 
-class TestPrimBatchNorm4(TestPrimThree):
+class TestPrimBatchNorm4(TestPrimBatchNormNative):
     def setUp(self):
         np.random.seed(2023)
         self.shape_x = [30, 40, 50, 60]
