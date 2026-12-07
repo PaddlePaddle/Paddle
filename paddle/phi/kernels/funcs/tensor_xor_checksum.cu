@@ -15,6 +15,7 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 
+#include <algorithm>
 #include <cstdint>
 
 #include "paddle/phi/backends/gpu/gpu_context.h"
@@ -59,12 +60,10 @@ uint32_t XorChecksumGPU(const GPUContext& dev_ctx,
                         const void* data,
                         size_t nbytes) {
   const int64_t nwords = static_cast<int64_t>((nbytes + 3) / 4);
-  // cub::DeviceReduce before 2.x takes an int item count.
-  PADDLE_ENFORCE_LE(
-      nwords,
-      static_cast<int64_t>(INT32_MAX),
-      common::errors::Unimplemented(
-          "XOR checksum supports tensors up to 8GB, got %d bytes", nbytes));
+  // cub::DeviceReduce takes an int item count, so reduce in chunks and XOR
+  // the partial results (XOR is associative).
+  constexpr int64_t kChunk = INT32_MAX;
+  const int first_chunk = static_cast<int>(std::min(nwords, kChunk));
 
   auto stream = dev_ctx.stream();
   // thrust iterators: cub's were removed in CCCL 3.
@@ -72,13 +71,14 @@ uint32_t XorChecksumGPU(const GPUContext& dev_ctx,
       thrust::counting_iterator<int64_t>(0),
       LoadWord{static_cast<const uint8_t*>(data), nbytes});
 
+  // The first chunk is the largest, so its temp size covers every chunk.
   size_t temp_bytes = 0;
   PADDLE_ENFORCE_GPU_SUCCESS(
       cub::DeviceReduce::Reduce(nullptr,
                                 temp_bytes,
                                 words,
                                 static_cast<uint32_t*>(nullptr),
-                                static_cast<int>(nwords),
+                                first_chunk,
                                 BitXor(),
                                 0u,
                                 stream));
@@ -90,18 +90,17 @@ uint32_t XorChecksumGPU(const GPUContext& dev_ctx,
                           phi::Stream(reinterpret_cast<phi::StreamId>(stream)));
   auto* d_out = static_cast<uint32_t*>(buf->ptr());
   void* d_temp = static_cast<uint8_t*>(buf->ptr()) + kOutBytes;
-  PADDLE_ENFORCE_GPU_SUCCESS(cub::DeviceReduce::Reduce(d_temp,
-                                                       temp_bytes,
-                                                       words,
-                                                       d_out,
-                                                       static_cast<int>(nwords),
-                                                       BitXor(),
-                                                       0u,
-                                                       stream));
   uint32_t result = 0;
-  phi::backends::gpu::GpuMemcpyAsync(
-      &result, d_out, sizeof(result), gpuMemcpyDeviceToHost, stream);
-  phi::backends::gpu::GpuStreamSync(stream);
+  for (int64_t start = 0; start < nwords; start += kChunk) {
+    const int n = static_cast<int>(std::min(nwords - start, kChunk));
+    PADDLE_ENFORCE_GPU_SUCCESS(cub::DeviceReduce::Reduce(
+        d_temp, temp_bytes, words + start, d_out, n, BitXor(), 0u, stream));
+    uint32_t part = 0;
+    phi::backends::gpu::GpuMemcpyAsync(
+        &part, d_out, sizeof(part), gpuMemcpyDeviceToHost, stream);
+    phi::backends::gpu::GpuStreamSync(stream);
+    result ^= part;
+  }
   return result;
 }
 
