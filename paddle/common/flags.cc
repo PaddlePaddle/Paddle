@@ -848,15 +848,15 @@ PHI_DEFINE_EXPORTED_string(
 
 /**
  * Debug related FLAG
- * Name: tensor_md5_checksum_output_path
+ * Name: tensor_checksum_output_path
  * Since Version: 3.3
  * Value Range: string, default=""
  * Example:
  * Note: Export all API output tensors to the specified file.
- * If tensor_md5_checksum_output_path is "", this flag will not take effect.
+ * If tensor_checksum_output_path is "", this flag will not take effect.
  */
 PHI_DEFINE_EXPORTED_string(
-    tensor_md5_checksum_output_path,
+    tensor_checksum_output_path,
     "",
     "Export all API output tensors to the specified file.");
 
@@ -911,7 +911,7 @@ PHI_DEFINE_EXPORTED_bool(
  * Since Version: 3.3
  * Value Range: string, default="md5"
  * Example: FLAGS_tensor_checksum_algo=xor
- * Note: Checksum written by FLAGS_tensor_md5_checksum_output_path. "md5"
+ * Note: Checksum written by FLAGS_tensor_checksum_output_path. "md5"
  * hashes the formatted data on CPU. "xor" XORs the raw tensor bytes as
  * little-endian uint32 words (on device for GPU tensors, only 4 bytes are
  * copied back) and is bit exact, like md5 with binary format.

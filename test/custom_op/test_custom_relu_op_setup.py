@@ -339,9 +339,7 @@ class TestNewCustomOpSetUpInstall(unittest.TestCase):
         # Test the debug utils on custom op
         # It is only necessary to test whether any error occur,
         # and there is no need to verify the results
-        paddle.set_flags(
-            {"FLAGS_tensor_md5_checksum_output_path": "./tmp_md5.txt"}
-        )
+        paddle.set_flags({"FLAGS_tensor_checksum_output_path": "./tmp_md5.txt"})
         with (
             paddle.utils.capture_forward_subgraph_guard("./tmp_subgraph"),
             paddle.utils.capture_backward_subgraph_guard("./tmp_debug_info"),

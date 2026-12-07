@@ -77,7 +77,7 @@ typedef SSIZE_T ssize_t;
 COMMON_DECLARE_string(tensor_operants_mode);
 COMMON_DECLARE_bool(check_cuda_error);
 COMMON_DECLARE_bool(enable_unique_name);
-COMMON_DECLARE_string(tensor_md5_checksum_output_path);
+COMMON_DECLARE_string(tensor_checksum_output_path);
 COMMON_DECLARE_bool(enable_compact_mem);
 
 using egr::ConvertAllInputsToDistTensor;
@@ -778,9 +778,9 @@ PyObject* eager_api_run_custom_op(PyObject* self,
                 unique_api_name, "out_" + std::to_string(i), out_tensor);
           }
           // Save the tensors checksum to file_path
-          if (!FLAGS_tensor_md5_checksum_output_path.empty()) {
-            egr::SaveTensorMD5CheckSumToFile(
-                FLAGS_tensor_md5_checksum_output_path, *out_tensor);
+          if (!FLAGS_tensor_checksum_output_path.empty()) {
+            egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path,
+                                             *out_tensor);
           }
         }
       }

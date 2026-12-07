@@ -393,7 +393,7 @@ SET_ATTR_METHOD_TEMPLATE = """  void SetAttribute_{}({} {}) {{
 """
 SAVE_TENSOR_MD5_CHECKSUM_TEMPLATE = """
   // Save the tensors checksum to file_path
-  if(!FLAGS_tensor_md5_checksum_output_path.empty()){{
+  if(!FLAGS_tensor_checksum_output_path.empty()){{
 {}
   }}
 """
@@ -783,7 +783,7 @@ NODE_CC_FILE_TEMPLATE = """
 COMMON_DECLARE_bool(check_nan_inf);
 COMMON_DECLARE_bool(check_cuda_error);
 COMMON_DECLARE_bool(enable_unique_name);
-COMMON_DECLARE_string(tensor_md5_checksum_output_path);
+COMMON_DECLARE_string(tensor_checksum_output_path);
 static std::string separator = "==========================";
 {}
 """
@@ -833,7 +833,7 @@ COMMON_DECLARE_bool(use_stride_kernel);
 COMMON_DECLARE_bool(use_stride_compute_kernel);
 COMMON_DECLARE_bool(check_cuda_error);
 COMMON_DECLARE_bool(enable_unique_name);
-COMMON_DECLARE_string(tensor_md5_checksum_output_path);
+COMMON_DECLARE_string(tensor_checksum_output_path);
 COMMON_DECLARE_string(dump_api_python_stack_path);
 static std::string separator = "==========================";
 {}
@@ -2189,7 +2189,7 @@ class DygraphForwardFunctionGenerator(DygraphFunctionGeneratorBase):
                     f"{indent}auto& {name} = std::get<{pos}>(api_result);\n"
                 )
             set_tensor_name_str += f'{indent}{indent}egr::SetTensorName(unique_api_name, "{name}", &{name});\n'
-            save_md5_checksum_str += f"{indent}{indent}egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path, {name});\n"
+            save_md5_checksum_str += f"{indent}{indent}egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path, {name});\n"
 
         if not is_inplaced:
             get_outputs_str += SET_TENSOR_NAME_TEMPLATE.format(
@@ -3468,7 +3468,7 @@ if (paddle::prim::PrimCommonUtils::IsEagerPrimEnabled() && !need_skip) {{
     }}
 """
             set_tensor_name_str += f"""    egr::SetGradTensorName(&{transformed_tensor_name}, {pos}, out_metas);\n"""
-            save_md5_checksum_str += f"    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path, {transformed_tensor_name});\n"
+            save_md5_checksum_str += f"    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path, {transformed_tensor_name});\n"
             outputs_autograd_meta_list.append(output_autograd_meta)
 
         outputs_autograd_meta_str = "\n".join(outputs_autograd_meta_list)
