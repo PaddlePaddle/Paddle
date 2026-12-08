@@ -648,8 +648,9 @@ void ConvCudnnGradKernel(const Context& dev_ctx,
   CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_output_grad_channel);
 
 #ifdef PADDLE_WITH_CUDNN_FRONTEND
-  if (dynload ::IsCudnnFrontendEnabled() &&
-      (FLAGS_use_accuracy_compatible_kernel || groups == 1))
+  // groups > 1 needs no extra handling here, see the note in conv_kernel.cu:
+  // G is implied by the channel dims of the x / w descriptors.
+  if (dynload ::IsCudnnFrontendEnabled())
     ConvCudnnGradKernelImplV8<T>(&transformed_input,
                                  &transformed_filter_channel,
                                  &transformed_output_grad_channel,
