@@ -974,6 +974,18 @@ std::string GetTensorXorChecksum(const paddle::Tensor& t) {
   return ss.str();
 }
 
+std::vector<uint32_t> GetTensorXorChecksumRegional(const paddle::Tensor& t,
+                                                   int regions) {
+  const phi::DenseTensor* dense = GetAllocatedDenseTensor(t);
+  PADDLE_ENFORCE_NOT_NULL(
+      dense,
+      common::errors::InvalidArgument(
+          "Cannot compute the xor checksum of %s: the tensor is undefined or "
+          "has no allocation.",
+          t.name()));
+  return DenseXorChecksum(*dense, regions);
+}
+
 // JSON string literal; control characters are escaped so that a tensor name
 // containing e.g. '\n' cannot break the one-object-per-line format.
 static std::string JsonString(const std::string& s) {

@@ -186,6 +186,38 @@ class TestTensorXorChecksum(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.dump(lambda: paddle.assign(x), fmt="jsonl", algo="md5")
 
+    def test_eager_api(self):
+        from paddle.base import core
+
+        for place in self.places():
+            paddle.set_device(place)
+            x = paddle.to_tensor(np.arange(1, 38, dtype="uint8"))
+            raw = raw_bytes(x)
+            for regions in [1, 3, 4, 64]:
+                with self.subTest(place=place, r=regions):
+                    self.assertEqual(
+                        core.eager.tensor_xor_checksum(x, regions),
+                        ref_signature(raw, regions),
+                    )
+            # regions defaults to 1
+            self.assertEqual(
+                core.eager.tensor_xor_checksum(x),
+                [ref_signature(raw, 1)[0]],
+            )
+            # a stride view is made contiguous before reducing
+            m = paddle.arange(24, dtype="float32").reshape([4, 6])
+            view = paddle.transpose(m, [1, 0])
+            self.assertEqual(
+                core.eager.tensor_xor_checksum(view, 4),
+                ref_signature(raw_bytes(view), 4),
+            )
+            empty = paddle.zeros([0, 2], dtype="float32")
+            self.assertEqual(
+                core.eager.tensor_xor_checksum(empty, 4), [0, 0, 0, 0]
+            )
+            with self.assertRaises(ValueError):
+                core.eager.tensor_xor_checksum(x, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
