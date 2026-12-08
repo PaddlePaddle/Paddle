@@ -2395,7 +2395,8 @@ class TestHfsdpFullyShardFusion(unittest.TestCase):
     def test_step_waits_for_broadcasts_then_marks_stale(self):
         fsdp = self._fsdp([])
         fsdp.model = paddle.nn.Layer()
-        fsdp.comm_sync_and_reset_status()
+        with mock.patch.object(paddle.device, "synchronize"):
+            fsdp.comm_sync_and_reset_status()
         names = [c[0] for c in fsdp.comm_manager.method_calls]
         self.assertEqual(names[0], "wait_outer_params")
         self.assertEqual(names[-1], "mark_outer_stale")
