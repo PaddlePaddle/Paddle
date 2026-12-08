@@ -30,6 +30,9 @@ distributed launch:
 * ``full`` -- export through CPU copies of the released params.
 * summing sequence-parallel grads over tensor parallel.
 * converting gradient layouts once per gradient lifecycle.
+* HSDP replicas and HFSDP (``hsdp_outer="optim"``): outer owner choice,
+  the owners' param broadcast, and the replica skips in step, clip and
+  checkpoint.
 """
 
 import contextlib
@@ -800,6 +803,9 @@ class _GatherParamsBuffer:
         self._issued.append(self.gid)
         return _FakeTask(self._waited, self.gid)
 
+    def wait_outer(self):
+        pass
+
     def clear_tmp_buffer(self):
         self.tmp_data_buffer = None
 
@@ -1162,7 +1168,7 @@ class TestClipParamsGrads(unittest.TestCase):
             data_buffer=buf,
             param_shard=lambda p: (0, 4, None) if p is w else None,
         )
-        group = ns(
+        group = fsf.BufferGroup(
             keep_whole=False,
             grads_buffer=grads_buffer,
             params_buffer=ns(data_buffer=ns(stop_gradient=False)),
@@ -1379,7 +1385,7 @@ class _OffsetFusionBuffer(_RecordingFusionBuffer):
         return offset, offset + numel, slice(0, numel)
 
 
-def _build_manager(model, hcg, buffer_cls=_RecordingFusionBuffer):
+def _build_manager(model, hcg, buffer_cls=_RecordingFusionBuffer, **kwargs):
     with contextlib.ExitStack() as stack:
         stack.enter_context(
             mock.patch.object(
@@ -1394,7 +1400,7 @@ def _build_manager(model, hcg, buffer_cls=_RecordingFusionBuffer):
                 fsf.FSDPBufferManager, "_comm_stream", return_value=None
             )
         )
-        return fsf.FSDPBufferManager(model)
+        return fsf.FSDPBufferManager(model, **kwargs)
 
 
 class TestCpGradDiv(unittest.TestCase):
@@ -1945,6 +1951,556 @@ class TestHsdp(unittest.TestCase):
     def test_unshared_param_adds_zero_and_is_kept(self):
         grad = self._clipped_grad(False)
         np.testing.assert_allclose(grad.numpy(), [3.0] * 4)
+
+
+def _hfsdp_outer(rank, ranks):
+    return types.SimpleNamespace(
+        rank=rank, ranks=list(ranks), nranks=len(ranks), id=7
+    )
+
+
+def _hfsdp_group(outer_rank, outer_owner, nranks=2, **kwargs):
+    return fsf.BufferGroup(
+        outer_group=_hfsdp_outer(outer_rank, range(nranks)),
+        outer_owner=outer_owner,
+        **kwargs,
+    )
+
+
+class _GatherSent(Exception):
+    pass
+
+
+def _assign_on_every_rank(world, inner, outer, specs):
+    """Run ``_assign_outer_owners`` once per simulated rank, each with its
+    own inner/outer groups, over the payload every rank would all_gather.
+
+    ``specs``: per buffer group, ``("dense", [numel per rank])`` (0 is a
+    padding-only shard), ``("whole", size, whole_owner_inner_rank)`` or
+    ``("fp8", [numel per rank])``. Returns ``{rank: manager}``."""
+    views = {}
+    for r in world:
+        inn = next(g for g in inner if r in g)
+        out = next(g for g in outer if r in g)
+        groups = []
+        for spec in specs:
+            kind = spec[0]
+            group = fsf.BufferGroup(
+                keep_whole=kind == "whole",
+                fsdp_group=types.SimpleNamespace(
+                    rank=inn.index(r), ranks=inn, nranks=len(inn)
+                ),
+                outer_group=_hfsdp_outer(out.index(r), out),
+                grads_buffer=object(),
+            )
+            if kind == "whole":
+                numel, total = spec[1] // len(inn), spec[1]
+                group.whole_owner_rank = spec[2]
+            else:
+                numel, total = spec[1][r], max(spec[1]) * len(inn)
+            data = paddle.zeros([max(numel, 1)])
+            data.stop_gradient = numel == 0
+            group.params_buffer = types.SimpleNamespace(
+                data_buffer=data,
+                total_buffer_size=total,
+                fp8=object() if kind == "fp8" else None,
+            )
+            groups.append(group)
+        manager = object.__new__(fsf.FSDPBufferManager)
+        manager.hsdp_outer = "optim"
+        manager.buffer_groups = groups
+        manager._fsdp_group = types.SimpleNamespace(
+            rank=world.index(r), ranks=list(world), nranks=len(world)
+        )
+        views[r] = manager
+
+    def capture(out, tensor, group):
+        raise _GatherSent(tensor.numpy())
+
+    sent = {}
+    with mock.patch.object(paddle.distributed, "all_gather", capture):
+        for r in world:
+            try:
+                views[r]._assign_outer_owners()
+            except _GatherSent as e:
+                sent[r] = e.args[0]
+
+    def all_gather(out, tensor, group):
+        assert group is views[r]._fsdp_group
+        out.extend(paddle.to_tensor(sent[q]) for q in world)
+
+    with (
+        mock.patch.object(fsf, "quantize_fp8_shard") as quantize,
+        mock.patch.object(paddle.distributed, "all_gather", all_gather),
+    ):
+        for r in world:
+            quantize.reset_mock()
+            views[r]._assign_outer_owners()
+            views[r].quantized = [c.args[0] for c in quantize.call_args_list]
+    return views
+
+
+class TestHfsdpOwnership(unittest.TestCase):
+    """``hsdp_outer="optim"``: which outer rank steps each buffer group."""
+
+    def test_outer_owned_and_replica(self):
+        # (outer rank, outer owner) -> (outer_owned, outer_replica)
+        cases = {
+            (0, None): (True, False),  # HSDP, outer rank 0 counts clip
+            (1, None): (True, True),  # HSDP replica still steps
+            (1, 1): (True, False),  # HFSDP owner
+            (0, 1): (False, True),  # HFSDP replica
+        }
+        for (rank, owner), (owned, replica) in cases.items():
+            group = _hfsdp_group(rank, owner)
+            self.assertEqual(group.outer_owned, owned, (rank, owner))
+            self.assertEqual(group.outer_replica, replica, (rank, owner))
+        plain = fsf.BufferGroup()
+        self.assertTrue(plain.outer_owned)
+        self.assertFalse(plain.outer_replica)
+
+    def test_outer_load(self):
+        def group(numel, stop_gradient=False, whole_owner=None, rank=0):
+            data = paddle.zeros([numel])
+            data.stop_gradient = stop_gradient
+            return fsf.BufferGroup(
+                whole_owner_rank=whole_owner,
+                fsdp_group=types.SimpleNamespace(rank=rank),
+                params_buffer=types.SimpleNamespace(
+                    data_buffer=data, total_buffer_size=24
+                ),
+            )
+
+        load = fsf.FSDPBufferManager._outer_load
+        self.assertEqual(load(group(6)), 6)
+        self.assertEqual(load(group(6, stop_gradient=True)), 0)
+        self.assertEqual(load(group(6, whole_owner=0, rank=0)), 24)
+        self.assertEqual(load(group(6, whole_owner=1, rank=0)), 0)
+        self.assertEqual(
+            load(group(6, stop_gradient=True, whole_owner=0, rank=0)), 0
+        )
+
+    def test_two_ranks_balance_dense_groups(self):
+        # The 2-card layout: inner 1, outer 2; each rank holds every buffer.
+        loads = [8, 6, 4, 2]
+        views = _assign_on_every_rank(
+            [0, 1], [[0], [1]], [[0, 1]], [("dense", [n, n]) for n in loads]
+        )
+        for r, manager in views.items():
+            self.assertEqual(manager.outer_groups, manager.buffer_groups)
+            owners = [g.outer_owner for g in manager.buffer_groups]
+            self.assertEqual(owners, [0, 1, 1, 0])
+            for group in manager.buffer_groups:
+                # Replicas hold no optimizer state for the group.
+                self.assertEqual(
+                    group.params_buffer.data_buffer.stop_gradient,
+                    group.outer_owner != r,
+                )
+        stepped = [
+            sum(
+                n
+                for n, g in zip(loads, views[r].buffer_groups)
+                if g.outer_owned
+            )
+            for r in (0, 1)
+        ]
+        self.assertEqual(stepped, [10, 10])
+
+    def test_padding_only_shard_does_not_load_its_rank(self):
+        # Ranks 1 and 3 hold only padding of the large group.
+        views = _assign_on_every_rank(
+            [0, 1, 2, 3],
+            [[0, 1], [2, 3]],
+            [[0, 2], [1, 3]],
+            [("dense", [9, 0, 9, 0]), ("dense", [5, 5, 5, 5])],
+        )
+        # The large group goes to outer rank 0, the small one to 1.
+        for r in (0, 2):
+            big, small = views[r].buffer_groups
+            self.assertEqual((big.outer_owner, small.outer_owner), (0, 1))
+        for r in (1, 3):
+            big, _ = views[r].buffer_groups
+            self.assertTrue(big.params_buffer.data_buffer.stop_gradient)
+
+    def test_keep_whole_owner_agrees_within_inner_group(self):
+        # Keep-whole groups gather on the inner group: inner peers must agree.
+        world, inner = [0, 1, 2, 3], [[0, 1], [2, 3]]
+        views = _assign_on_every_rank(
+            world,
+            inner,
+            [[0, 2], [1, 3]],
+            [("dense", [20, 20, 20, 20]), ("whole", 20, 0)],
+        )
+        for peers in inner:
+            owned = {views[r].buffer_groups[1].outer_owned for r in peers}
+            self.assertEqual(len(owned), 1, f"inner group {peers}: {owned}")
+        for r in world:
+            whole = views[r].buffer_groups[1]
+            # Keep-whole replicas keep their params trainable.
+            self.assertFalse(whole.params_buffer.data_buffer.stop_gradient)
+
+    def test_fp8_replica_drops_main_and_keeps_caches(self):
+        views = _assign_on_every_rank(
+            [0, 1], [[0], [1]], [[0, 1]], [("fp8", [4, 4])]
+        )
+        for r, manager in views.items():
+            (group,) = manager.buffer_groups
+            data = group.params_buffer.data_buffer
+            if group.outer_owned:
+                self.assertEqual(manager.quantized, [])
+                self.assertTrue(data._is_initialized())
+            else:
+                self.assertEqual(manager.quantized, [group.params_buffer])
+                self.assertFalse(data._is_initialized())
+
+    def test_only_optim_groups_with_grads(self):
+        manager = object.__new__(fsf.FSDPBufferManager)
+        frozen = _hfsdp_group(0, None)
+        hsdp = _hfsdp_group(0, None, grads_buffer=object())
+        manager.buffer_groups = [frozen, hsdp, fsf.BufferGroup()]
+        with mock.patch.object(paddle.distributed, "all_gather") as gather:
+            manager.hsdp_outer = "no_shard"
+            manager._assign_outer_owners()
+            self.assertEqual(manager.outer_groups, [])
+            manager.hsdp_outer = "optim"
+            manager.buffer_groups = [frozen]
+            manager._assign_outer_owners()
+            self.assertEqual(manager.outer_groups, [])
+        gather.assert_not_called()
+        self.assertIsNone(hsdp.outer_owner)
+
+    def test_hsdp_outer_is_validated(self):
+        model = paddle.nn.Layer()
+        model.w = model.create_parameter([4])
+        with self.assertRaisesRegex(ValueError, "must be 'no_shard' or"):
+            _build_manager(model, _FakeHcg(2, 1), hsdp_outer="opt")
+        with self.assertRaisesRegex(ValueError, "fsdp_outer_degree > 1"):
+            _build_manager(model, _FakeHcg(2, 1), hsdp_outer="optim")
+        manager = _build_manager(model, _FakeHcg(2, 1))
+        self.assertEqual(manager.hsdp_outer, "no_shard")
+        self.assertEqual(manager.outer_groups, [])
+
+
+class TestHfsdpParamSync(unittest.TestCase):
+    """The owners broadcast their stepped params to the outer replicas."""
+
+    def test_wait_outer_waits_once(self):
+        log = []
+        buf = types.SimpleNamespace(outer_task=_FakeTask(log, "outer"))
+        fsf.TensorFusionBuffer.wait_outer(buf)
+        fsf.TensorFusionBuffer.wait_outer(buf)
+        self.assertEqual(log, ["outer"])
+        self.assertIsNone(buf.outer_task)
+
+    def test_all_gather_waits_for_the_outer_broadcast(self):
+        log = []
+        buf = object.__new__(fsf.TensorFusionBuffer)
+        buf.outer_task = _FakeTask(log, "outer")
+        buf.fp8 = None
+        buf.data_buffer = paddle.zeros([2])
+        buf.get_tmp_buffer = lambda: paddle.zeros([4])
+        buf.comm_stream = None
+        buf.fsdp_group = None
+        with mock.patch.object(
+            fsf, "run_on_stream", lambda *a: log.append("gather")
+        ):
+            buf.do_all_gather()
+        self.assertEqual(log, ["outer", "gather"])
+
+    def _sync(self, groups):
+        bm = types.SimpleNamespace(
+            buffer_groups=groups,
+            outer_groups=groups,
+            _comm_stream=lambda group: ("stream", group.id),
+        )
+        cm = fsf.FSDPCommManager(bm)
+        sent, prepared = [], []
+
+        def run_on_stream(stream, tensors, collective):
+            self.assertEqual(stream, ("stream", 7))
+            collective()
+            return ("task", tensors)
+
+        def broadcast(tensor, src, group, use_calc_stream):
+            self.assertTrue(use_calc_stream)
+            sent.append((tensor, src, group))
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(fsf, "run_on_stream", run_on_stream)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    paddle.distributed.stream, "broadcast", broadcast
+                )
+            )
+            for name in ("sync_ckpt_weight_to_main", "quantize_fp8_shard"):
+                stack.enter_context(
+                    mock.patch.object(
+                        fsf,
+                        name,
+                        lambda b, name=name: prepared.append((name, b)),
+                    )
+                )
+            yield cm, sent, prepared
+
+    def _groups(self):
+        def group(rank, owner, fp8):
+            g = _hfsdp_group(rank, owner)
+            g.outer_group.ranks = [4, 6]
+            g.params_buffer = types.SimpleNamespace(
+                is_sharded=False,
+                data_buffer=paddle.zeros([2]),
+                fp8=types.SimpleNamespace(shards=[paddle.zeros([2])] * 2)
+                if fp8
+                else None,
+                outer_task=None,
+            )
+            g.params_buffer.wait_outer = lambda: (
+                fsf.TensorFusionBuffer.wait_outer(g.params_buffer)
+            )
+            return g
+
+        # This rank is outer rank 0: it owns `mine` and `fp8_mine`.
+        return [
+            group(0, 0, False),
+            group(0, 1, False),
+            group(0, 0, True),
+            group(0, 1, True),
+        ]
+
+    def test_mark_outer_stale_only_with_outer_groups(self):
+        cm = fsf.FSDPCommManager(
+            types.SimpleNamespace(buffer_groups=[], outer_groups=[])
+        )
+        cm.mark_outer_stale()
+        self.assertFalse(cm.outer_params_stale)
+        cm.buffer_manager.outer_groups = self._groups()
+        cm.mark_outer_stale()
+        self.assertTrue(cm.outer_params_stale)
+
+    def test_sync_broadcasts_from_each_owner_once(self):
+        groups = self._groups()
+        mine, other, fp8_mine, fp8_other = groups
+        for cm, sent, prepared in self._sync(groups):
+            cm.sync_outer_params()  # not stale: nothing to send
+            self.assertEqual(sent, [])
+            cm.mark_outer_stale()
+            cm.sync_outer_params()
+            self.assertFalse(cm.outer_params_stale)
+            cm.sync_outer_params()  # once per step
+        expected = [
+            (mine.params_buffer.data_buffer, 4),
+            (other.params_buffer.data_buffer, 6),
+            *((b, 4) for b in fp8_mine.params_buffer.fp8.shards),
+            *((b, 6) for b in fp8_other.params_buffer.fp8.shards),
+        ]
+        self.assertEqual(len(sent), len(expected))
+        for (tensor, src, group), (want, want_src) in zip(sent, expected):
+            self.assertIs(tensor, want)
+            self.assertEqual(src, want_src)
+            self.assertEqual(group.ranks, [4, 6])
+        # Only the fp8 owner requantizes.
+        self.assertEqual(
+            prepared,
+            [
+                ("sync_ckpt_weight_to_main", fp8_mine.params_buffer),
+                ("quantize_fp8_shard", fp8_mine.params_buffer),
+            ],
+        )
+        for group in groups:
+            self.assertEqual(group.params_buffer.outer_task[0], "task")
+
+    def test_wait_outer_params_syncs_then_waits(self):
+        groups = self._groups()
+        for cm, sent, _ in self._sync(groups):
+            cm.mark_outer_stale()
+            log = []
+            for i, group in enumerate(groups):
+                group.params_buffer.wait_outer = lambda i=i: log.append(
+                    ("wait", i, len(sent))
+                )
+            cm.wait_outer_params()
+        self.assertEqual(log, [("wait", i, 6) for i in range(4)])
+
+    def test_fp8_replica_keeps_received_caches_after_step(self):
+        groups = self._groups()
+        for g in groups:
+            g.params_buffer.status = fsf.BufferState.FREED
+        cm = fsf.FSDPCommManager(types.SimpleNamespace(buffer_groups=groups))
+        with mock.patch.object(fsf, "clear_fp8_tmp_buffer") as clear:
+            cm.reset_params_buffer_status()
+        _, _, fp8_mine, fp8_other = groups
+        self.assertFalse(fp8_mine.params_buffer.fp8.quantized)
+        self.assertTrue(fp8_other.params_buffer.fp8.quantized)
+        self.assertEqual(clear.call_count, 2)
+
+
+class TestHfsdpFullyShardFusion(unittest.TestCase):
+    """Replica skips in the step, checkpoint and forward hooks."""
+
+    def _fsdp(self, groups):
+        fsdp = object.__new__(fsf.FullyShardFusion)
+        fsdp.buffer_manager = types.SimpleNamespace(
+            buffer_groups=groups, hcg=None, is_fsdp_unit=lambda layer: True
+        )
+        fsdp.comm_manager = mock.Mock()
+        return fsdp
+
+    def _whole_groups(self):
+        def group(owner):
+            return _hfsdp_group(
+                0,
+                owner,
+                keep_whole=True,
+                whole_shard_numel=1,
+                grads_buffer=object(),
+                params_buffer=object(),
+                params=[
+                    types.SimpleNamespace(trainable=True, _whole_full_shape=[2])
+                ],
+            )
+
+        return group(0), group(1)
+
+    def test_whole_params_grads_skips_replicas(self):
+        owner, replica = self._whole_groups()
+        fsdp = self._fsdp([owner, replica])
+        fsdp._whole_sharded_params_grads = lambda group: [group]
+        with mock.patch.object(paddle.distributed, "get_rank", return_value=0):
+            self.assertEqual(fsdp.whole_params_grads(), [owner])
+
+    def test_broadcast_whole_params_skips_replicas(self):
+        owner, replica = self._whole_groups()
+        fsdp = self._fsdp([owner, replica])
+        fsdp._unbind_whole_shard_view = mock.Mock()
+        fsdp.broadcast_whole_params()
+        fsdp._unbind_whole_shard_view.assert_called_once_with(
+            owner.params[0], owner
+        )
+
+    def test_whole_optimizer_state_only_on_owner(self):
+        owner, replica = self._whole_groups()
+        fsdp = self._fsdp([owner, replica])
+        fsdp._bind_whole_shard_view = mock.Mock(return_value="view")
+        fsdp._unbind_whole_shard_view = mock.Mock()
+        optimizer = mock.Mock()
+        with mock.patch.object(paddle.distributed, "get_rank", return_value=0):
+            fsdp._init_whole_optimizer_state(optimizer)
+        ((_, params),) = [
+            c.args for c in optimizer._create_accumulators.call_args_list
+        ]
+        self.assertEqual(params, owner.params)
+
+    def test_step_waits_for_broadcasts_then_marks_stale(self):
+        fsdp = self._fsdp([])
+        fsdp.model = paddle.nn.Layer()
+        fsdp.comm_sync_and_reset_status()
+        names = [c[0] for c in fsdp.comm_manager.method_calls]
+        self.assertEqual(names[0], "wait_outer_params")
+        self.assertEqual(names[-1], "mark_outer_stale")
+        self.assertLess(
+            names.index("finish_grads_sync"), names.index("mark_outer_stale")
+        )
+
+    def test_sharded_state_dict_saves_fp8_on_owner_only(self):
+        def group(name, owner, fp8):
+            param = types.SimpleNamespace(name=name)
+            data = types.SimpleNamespace(name=f"{name}_buf")
+            return _hfsdp_group(
+                0,
+                owner,
+                params=[param],
+                params_buffer=types.SimpleNamespace(
+                    data_buffer=data,
+                    fp8=object() if fp8 else None,
+                    param_shard=lambda p: (0, 4, slice(0, 4)),
+                ),
+            )
+
+        groups = [
+            group("a", 1, False),  # replica of a bf16 group still saves
+            group("b", 0, True),
+            group("c", 1, True),
+        ]
+        fsdp = self._fsdp(groups)
+        fsdp._base_sharded_state_dict = lambda prefix: {
+            f"{g.params[0].name}.w": types.SimpleNamespace(
+                local_tensor=g.params[0],
+                local_shape=[4],
+                global_shape=[4],
+                global_offset=[0],
+            )
+            for g in groups
+        }
+        fsdp._create_sharded_weight = lambda key, weight, info: weight
+        ckpt = object()
+        with mock.patch.object(fsf, "build_ckpt_weight", return_value=ckpt):
+            result = fsdp.sharded_state_dict()
+        self.assertEqual(sorted(result), ["a.w", "b.w"])
+        self.assertIs(result["a.w"], groups[0].params_buffer.data_buffer)
+        self.assertIs(result["b.w"], ckpt)
+        names = [c[0] for c in fsdp.comm_manager.method_calls]
+        self.assertEqual(names, ["wait_outer_params", "mark_outer_stale"])
+
+    def test_pre_forward_syncs_before_fp8_quantize(self):
+        log = []
+        fp8 = fsf.BufferGroup(
+            params_buffer=types.SimpleNamespace(
+                fp8=object(), wait_outer=lambda: log.append("wait")
+            )
+        )
+        plain = fsf.BufferGroup(
+            params_buffer=types.SimpleNamespace(
+                fp8=None, wait_outer=lambda: log.append("wait plain")
+            )
+        )
+        fsdp = self._fsdp([fp8, plain])
+        fsdp.comm_manager.sync_outer_params.side_effect = lambda: log.append(
+            "sync"
+        )
+        fsdp.comm_manager.all_gather_params.side_effect = lambda params: (
+            log.append("gather")
+        )
+        fsdp._bind_expert_main_grads = mock.Mock()
+        layer = _FakeLayer([])
+        with (
+            mock.patch.object(
+                fsf, "sync_ckpt_weight_to_main", lambda b: log.append("main")
+            ),
+            mock.patch.object(
+                fsf, "quantize_fp8_shard", lambda b: log.append("quantize")
+            ),
+        ):
+            fsdp.register_tensor_fusion_hooks(layer)
+            layer.pre_hook(layer, ())
+        self.assertEqual(log, ["sync", "wait", "main", "quantize", "gather"])
+
+
+class TestFullyShardHsdpOuter(unittest.TestCase):
+    def test_auto_parallel_rejects_hsdp_outer(self):
+        import importlib
+
+        fs = importlib.import_module("paddle.distributed.fsdp.fully_shard")
+        with (
+            mock.patch.object(fs, "in_auto_parallel_mode", return_value=True),
+            mock.patch.object(fs, "_fully_shard_auto_parallel") as auto,
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "manual parallel"):
+                fs.fully_shard(paddle.nn.Linear(2, 2), hsdp_outer="optim")
+            fs.fully_shard(paddle.nn.Linear(2, 2))
+        auto.assert_called_once()
+
+    def test_manual_parallel_forwards_hsdp_outer(self):
+        import importlib
+
+        fs = importlib.import_module("paddle.distributed.fsdp.fully_shard")
+        with (
+            mock.patch.object(fs, "in_auto_parallel_mode", return_value=False),
+            mock.patch.object(fs, "_fully_shard_manual_parallel") as manual,
+        ):
+            fs.fully_shard(paddle.nn.Linear(2, 2), hsdp_outer="optim")
+        self.assertEqual(manual.call_args.kwargs["hsdp_outer"], "optim")
 
 
 if __name__ == "__main__":
