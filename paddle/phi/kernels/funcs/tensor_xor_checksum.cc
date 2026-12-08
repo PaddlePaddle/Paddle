@@ -48,6 +48,12 @@ std::vector<uint32_t> TensorXorChecksumRegional(const DenseTensor& tensor,
       true,
       common::errors::InvalidArgument(
           "XOR checksum regions must be in [1, 64], but got %d.", regions));
+  PADDLE_ENFORCE_EQ(
+      tensor.meta().is_contiguous(),
+      true,
+      common::errors::InvalidArgument(
+          "XOR checksum expects a contiguous tensor; call Trans2Contiguous "
+          "before TensorXorChecksumRegional."));
   const size_t nbytes =
       static_cast<size_t>(tensor.numel()) * SizeOf(tensor.dtype());
   if (nbytes == 0) return std::vector<uint32_t>(regions, 0);

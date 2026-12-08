@@ -14,6 +14,7 @@
 
 #include "paddle/fluid/eager/utils.h"
 #include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <iomanip>
 #include <ostream>
@@ -889,13 +890,23 @@ std::string FormatData(const phi::DenseTensor& print_tensor,
   return data_stream.str();
 }
 
-// The local DenseTensor of a dense or dist tensor; nullptr for other kinds.
+// The local DenseTensor of a dense or dist tensor. Unsupported impl kinds
+// (e.g. sparse tensors) are reported instead of returning nullptr, so that
+// they cannot be mistaken for a tensor without data.
 static phi::DenseTensor* GetDenseTensorPtr(const paddle::Tensor& t) {
   if (t.is_dist_tensor()) {
     return std::static_pointer_cast<phi::distributed::DistTensor>(t.impl())
         ->unsafe_mutable_value();
   }
-  return dynamic_cast<phi::DenseTensor*>(t.impl().get());
+  auto* dense = dynamic_cast<phi::DenseTensor*>(t.impl().get());
+  PADDLE_ENFORCE_NOT_NULL(
+      dense,
+      common::errors::Unimplemented(
+          "Tensor checksum only supports dense or dist tensors, but %s has "
+          "impl type %s.",
+          t.name(),
+          t.impl()->type_info().name()));
+  return dense;
 }
 
 std::string GetTensorMD5Checksum(const paddle::Tensor& t) {
@@ -963,11 +974,42 @@ std::string GetTensorXorChecksum(const paddle::Tensor& t) {
   return ss.str();
 }
 
+// JSON string literal; control characters are escaped so that a tensor name
+// containing e.g. '\n' cannot break the one-object-per-line format.
 static std::string JsonString(const std::string& s) {
   std::string out = "\"";
-  for (char c : s) {
-    if (c == '"' || c == '\\') out += '\\';
-    out += c;
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (c < 0x20) {
+          char buf[7];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out += static_cast<char>(c);
+        }
+    }
   }
   return out + "\"";
 }
@@ -1545,6 +1587,9 @@ void SaveStringToFile(const std::string& file_path,
   return;
 }
 
+// Entry point of the checksum dump. The name is kept for the generated call
+// sites; it writes an md5 or xor value according to FLAGS_tensor_checksum_algo
+// (and FLAGS_tensor_checksum_output_format).
 TEST_API void SaveTensorMD5CheckSumToFile(const std::string& file_path,
                                           const paddle::Tensor& t) {
   const std::string& algo = FLAGS_tensor_checksum_algo;

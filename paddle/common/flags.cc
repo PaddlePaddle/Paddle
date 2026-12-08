@@ -854,6 +854,8 @@ PHI_DEFINE_EXPORTED_string(
  * Example:
  * Note: Export all API output tensors to the specified file.
  * If tensor_checksum_output_path is "", this flag will not take effect.
+ * Renamed from tensor_md5_checksum_output_path in 3.5.0; the old name is no
+ * longer registered, so existing scripts must be updated to this name.
  */
 PHI_DEFINE_EXPORTED_string(
     tensor_checksum_output_path,
@@ -915,6 +917,8 @@ PHI_DEFINE_EXPORTED_bool(
  * hashes the formatted data on CPU. "xor" XORs the raw tensor bytes as
  * little-endian uint32 words (on device for GPU tensors, only the results
  * are copied back); equal byte sequences always give equal values.
+ * Default changed from md5 to xor in 3.5.0; set "md5" to restore the
+ * previous output.
  */
 PHI_DEFINE_EXPORTED_string(tensor_checksum_algo,
                            "xor",
@@ -929,6 +933,8 @@ PHI_DEFINE_EXPORTED_string(tensor_checksum_algo,
  * Note: "text" writes "<name>:<checksum>" lines. "jsonl" (xor only) writes one
  * JSON object per tensor with shape/dtype/device/numel and the regional
  * xor_signature/xor_sig_layout of OpGuard's "flat-u32-le-v1" scheme.
+ * Undefined or unallocated tensors use a separate short record,
+ * {"name":...,"type":"undef"}, without a signature.
  */
 PHI_DEFINE_EXPORTED_string(tensor_checksum_output_format,
                            "text",
