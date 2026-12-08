@@ -14,11 +14,13 @@
 
 from __future__ import annotations
 
+import builtins
 import enum
 import importlib
 import importlib.abc
 import importlib.util
 import inspect
+import os
 import sys
 import threading
 import types
@@ -139,6 +141,15 @@ GLOBAL_OVERRIDES: dict[str, OverriddenAttribute] = {
     ),
 }
 
+# Holds two kinds of entries, matched by the same prefix rule but consumed by
+# different call sites:
+#   * a consumer package name (e.g. `tvm_ffi`): the scoped finder refuses to
+#     inject scoped builtins into it, so it loads normally and its internal
+#     `import torch` keeps resolving to the real torch.
+#   * a `torch.*` target name (e.g. `torch.utils.hipify`): a module that *is*
+#     in scope still gets the real submodule for that name instead of a proxy,
+#     which is how callers work around `torch.*` names that have no `paddle.*`
+#     counterpart.
 TORCH_PROXY_BLOCKED_MODULES = {
     "tvm_ffi",
 }
@@ -151,10 +162,31 @@ def _extend_torch_proxy_overrides(
     overrides: dict[str, OverriddenAttribute],
 ) -> None:
     GLOBAL_OVERRIDES.update(overrides)
+    # Each proxy snapshots ``GLOBAL_OVERRIDES`` when it is created and the
+    # scoped finder caches built proxies in its private table, so an overrides
+    # update is invisible to any proxy already built. Drop that cache so the
+    # next in-scope ``import torch*`` rebuilds against the updated overrides;
+    # modules that already bound a proxy keep the old one, mirroring the global
+    # finder's "take effect at import time" behavior. This is load-bearing for
+    # callers that extend overrides after proxies exist (e.g. registering a new
+    # alias), which would otherwise silently serve stale cached proxies.
+    finder = globals().get("SCOPED_TORCH_PROXY_FINDER")
+    if finder is not None:
+        finder.drop_proxy_table()
 
 
 @cache
 def _register_compat_override():
+    """Populate ``GLOBAL_OVERRIDES`` with the ``paddle.compat.torch.*`` aliases.
+
+    This is a generic "fill the override table" step, independent of how
+    ``enable_compat`` is implemented: it reads the static set of compat modules
+    and feeds them to ``_extend_torch_proxy_overrides`` (which updates
+    ``GLOBAL_OVERRIDES`` and invalidates the scoped proxy cache). Both proxy
+    builders -- the global finder and the scoped finder -- read the same table,
+    so each path only needs to ensure this has run before the first proxy is
+    created.
+    """
     compat_overrides = {}
     for module in _iter_compat_modules():
         torch_module_name = module.__name__.replace("paddle.compat", "torch", 1)
@@ -177,7 +209,9 @@ def _is_torch_module(name: str) -> bool:
     return _is_specific_module_or_its_submodule(name, "torch")
 
 
-def _is_torch_proxy_local_enabled_module(name: str, scope: set[str]) -> bool:
+def _is_torch_proxy_local_enabled_module(
+    name: str, scope: Iterable[str]
+) -> bool:
     for enabled_module in scope:
         if _is_specific_module_or_its_submodule(name, enabled_module):
             return True
@@ -369,69 +403,308 @@ class TorchProxyMetaFinder:
         return spec
 
     def _find_spec_for_torch_module(self, fullname: str):
-        # Map the requested torch fullname to the corresponding paddle fullname.
-        module_name = fullname.replace("torch", "paddle", 1)
+        return _make_torch_proxy_spec(fullname)
+
+
+def _make_torch_proxy_spec(fullname: str):
+    """Build the spec whose loader turns ``fullname`` into a ``ProxyModule``.
+
+    Shared by the global-mode finder, which registers the resulting module in
+    ``sys.modules``, and by the scoped finder, which keeps it in a private
+    proxy table instead.
+    """
+    # Map the requested torch fullname to the corresponding paddle fullname.
+    module_name = fullname.replace("torch", "paddle", 1)
+    try:
         source_module = importlib.import_module(module_name)
-        overrides = {
-            k.removeprefix(f"{fullname}."): v
-            for k, v in GLOBAL_OVERRIDES.items()
-            if k.startswith(f"{fullname}.")
-        }
+    except ModuleNotFoundError as e:
+        # Report the name that was asked for, not the paddle name it maps to.
+        # A failure deeper inside the paddle module is a real error and is
+        # propagated as is.
+        if e.name is not None and _is_specific_module_or_its_submodule(
+            module_name, e.name
+        ):
+            raise ModuleNotFoundError(
+                f"No module named {fullname!r}", name=fullname
+            ) from None
+        raise
+    overrides = {
+        k.removeprefix(f"{fullname}."): v
+        for k, v in GLOBAL_OVERRIDES.items()
+        if k.startswith(f"{fullname}.")
+    }
 
-        is_pkg = hasattr(source_module, "__path__")
+    is_pkg = hasattr(source_module, "__path__")
 
-        class TorchProxyLoader(importlib.abc.Loader):
-            def __init__(self, source, target_name):
-                self._source = source
-                self._target_name = target_name
+    class TorchProxyLoader(importlib.abc.Loader):
+        def __init__(self, source, target_name):
+            self._source = source
+            self._target_name = target_name
 
-            def create_module(self, spec):
-                # Create a new module object that will act as the "torch..." module.
-                mod = _create_proxy_module(
-                    self._source, self._target_name, overrides
-                )
-                # Preserve file/path information for tooling/debugging.
-                mod.__file__ = getattr(self._source, "__file__", None)
-                if is_pkg:
-                    # package must expose __path__ so import machinery can find submodules
-                    mod.__path__ = list(getattr(self._source, "__path__", []))
-                    mod.__package__ = self._target_name
-                else:
-                    mod.__package__ = self._target_name.rpartition('.')[0]
-                return mod
+        def create_module(self, spec):
+            # Create a new module object that will act as the "torch..." module.
+            mod = _create_proxy_module(
+                self._source, self._target_name, overrides
+            )
+            # Preserve file/path information for tooling/debugging.
+            mod.__file__ = getattr(self._source, "__file__", None)
+            if is_pkg:
+                # package must expose __path__ so import machinery can find submodules
+                mod.__path__ = list(getattr(self._source, "__path__", []))
+                mod.__package__ = self._target_name
+            else:
+                mod.__package__ = self._target_name.rpartition('.')[0]
+            return mod
 
-            def exec_module(self, module):
-                # Populate the new module with attributes from the source paddle module.
-                # Skip a few special attributes that should reflect the new module name.
-                for k, v in self._source.__dict__.items():
-                    if k in ("__name__", "__package__", "__path__", "__spec__"):
-                        continue
-                    if k in overrides:
-                        continue
-                    if isinstance(v, types.ModuleType):
-                        v = _create_proxy_module(
-                            v,
-                            f"{self._target_name}.{k}",
-                            {
-                                kk.removeprefix(f"{k}."): vv
-                                for kk, vv in overrides.items()
-                                if kk.startswith(f"{k}.")
-                            },
-                        )
-                    module.__dict__[k] = v
+        def exec_module(self, module):
+            # Populate the new module with attributes from the source paddle module.
+            # Skip a few special attributes that should reflect the new module name.
+            for k, v in self._source.__dict__.items():
+                if k in ("__name__", "__package__", "__path__", "__spec__"):
+                    continue
+                if k in overrides:
+                    continue
+                if isinstance(v, types.ModuleType):
+                    v = _create_proxy_module(
+                        v,
+                        f"{self._target_name}.{k}",
+                        {
+                            kk.removeprefix(f"{k}."): vv
+                            for kk, vv in overrides.items()
+                            if kk.startswith(f"{k}.")
+                        },
+                    )
+                module.__dict__[k] = v
 
-        # Use fullname for the spec name and mark as package when appropriate so that
-        # statements like `import torch.nn.functional` work correctly.
-        return importlib.util.spec_from_loader(
-            fullname,
-            TorchProxyLoader(source_module, fullname),
-            is_package=is_pkg,
-            origin=getattr(source_module, "__file__", None),
-        )
+    # Use fullname for the spec name and mark as package when appropriate so that
+    # statements like `import torch.nn.functional` work correctly.
+    return importlib.util.spec_from_loader(
+        fullname,
+        TorchProxyLoader(source_module, fullname),
+        is_package=is_pkg,
+        origin=getattr(source_module, "__file__", None),
+    )
 
 
 TORCH_PROXY_FINDER = TorchProxyMetaFinder()
 TORCH_MODULES_CACHE: dict[str, types.ModuleType] = {}
+
+
+class ScopedTorchProxyFinder:
+    """Meta path finder for scoped ``torch -> paddle`` proxy loading.
+
+    For modules matching the enabled scope, this finder wraps their loader with
+    :class:`ScopedTorchProxyFinder._ScopedLoader` so each module executes with a
+    private ``__builtins__`` whose ``__import__`` redirects ``import torch*`` to
+    a private ``ProxyModule`` table instead of ``sys.modules``.
+    Real ``torch`` modules remain untouched in ``sys.modules``, and whether a
+    module sees the proxy or real ``torch`` depends solely on whether that
+    module was loaded in scope, independent of import order or runtime call
+    stack.
+    """
+
+    class _ScopedLoader(importlib.abc.Loader):
+        """Load an in-scope module with a private ``__builtins__``.
+
+        Everything else is delegated to the loader the real finder handed out,
+        so source/code/resource access keeps working.
+        """
+
+        def __init__(self, inner, finder: ScopedTorchProxyFinder):
+            self._inner = inner
+            self._finder = finder
+
+        def create_module(self, spec):
+            if hasattr(self._inner, "create_module"):
+                return self._inner.create_module(spec)
+            return None
+
+        def exec_module(self, module):
+            self._finder._refresh_scoped_builtins()
+            # Must be written before the module body runs: the frame reads
+            # `f_builtins` from `globals["__builtins__"]` when it is created,
+            # so replacing it later has no effect on the code being executed.
+            module.__dict__["__builtins__"] = self._finder._scoped_builtins
+            module.__dict__[MAGIC_ENABLED_MODULE_ATTR] = True
+            self._inner.exec_module(module)
+
+        def __getattr__(self, name):
+            # get_source / get_code / get_resource_reader / is_package ...
+            return getattr(self._inner, name)
+
+    def __init__(self) -> None:
+        self._scope: frozenset[str] = frozenset()
+        # Private proxy table shared by all in-scope modules (maps `torch*`
+        # fullnames to ProxyModule instances, never touching `sys.modules`).
+        self._proxy_table: dict[str, ProxyModule] = {}
+        # Guards scope replacement (copy-on-write) and proxy table writes:
+        # imports from different threads build the same table.
+        self._lock = threading.RLock()
+        self._scoped_builtins: dict[str, Any] = {}
+
+    # ------------------------------------------------------------------
+    # scope bookkeeping
+    # ------------------------------------------------------------------
+    def extend_scope(self, scope: set[str]) -> None:
+        with self._lock:
+            self._scope = self._scope | frozenset(scope)
+
+    @property
+    def scope(self) -> frozenset[str]:
+        return self._scope
+
+    def _is_in_scope(self, name: str) -> bool:
+        """Whether ``name`` is declared in scope or its parent package is."""
+        if _is_torch_proxy_local_enabled_module(name, self._scope):
+            return True
+        # A package may move its submodules to another name (as
+        # `paddlefleet_ops` does); their parent still carries the mark.
+        parent = sys.modules.get(name.rpartition(".")[0])
+        return parent is not None and bool(
+            parent.__dict__.get(MAGIC_ENABLED_MODULE_ATTR)
+        )
+
+    # ------------------------------------------------------------------
+    # finder protocol
+    # ------------------------------------------------------------------
+    def find_spec(self, fullname, path, target=None):
+        if _is_torch_proxy_blocked_module(fullname):
+            return None
+        if not self._is_in_scope(fullname):
+            return None
+        spec = self._find_real_spec(fullname, path, target)
+        if spec is None:
+            return None
+        if spec.loader is not None and hasattr(spec.loader, "exec_module"):
+            spec.loader = self._ScopedLoader(spec.loader, self)
+        return spec
+
+    def _find_real_spec(self, fullname, path, target):
+        """Ask only the finders registered after this one.
+
+        No need to disable the proxy or guard against reentrancy: this finder
+        is never asked again for the same name.
+        """
+        finders = sys.meta_path
+        try:
+            start = finders.index(self) + 1
+        except ValueError:
+            start = 0
+        for finder in finders[start:]:
+            find_spec = getattr(finder, "find_spec", None)
+            if find_spec is None:
+                continue
+            spec = find_spec(fullname, path, target)
+            if spec is not None:
+                return spec
+        return None
+
+    def _build_scoped_proxy(
+        self, fullname: str, table: dict[str, ProxyModule]
+    ) -> ProxyModule:
+        module = table.get(fullname)
+        if module is not None:
+            return module
+        parent_name, _, child_name = fullname.rpartition(".")
+        parent = (
+            self._build_scoped_proxy(parent_name, table)
+            if parent_name
+            else None
+        )
+        spec = _make_torch_proxy_spec(fullname)
+        module = spec.loader.create_module(spec)
+        module.__spec__ = spec
+        module.__loader__ = spec.loader
+        spec.loader.exec_module(module)
+        table[fullname] = module
+        if parent is not None:
+            setattr(parent, child_name, module)
+        return module
+
+    def drop_proxy_table(self) -> None:
+        """Clear the cached proxy table.
+
+        Already-bound modules keep their existing proxy objects; subsequent
+        imports rebuild proxies lazily against the current ``GLOBAL_OVERRIDES``.
+        """
+        with self._lock:
+            self._proxy_table.clear()
+
+    # ------------------------------------------------------------------
+    # private `__builtins__` and `__import__`
+    # ------------------------------------------------------------------
+    def _refresh_scoped_builtins(self) -> None:
+        # Refresh in place so both newly loaded and already loaded in-scope
+        # modules (which share this dict reference) can see names injected into
+        # `builtins` after enable_compat() (e.g. IPython/gettext/test hooks).
+        # Skip `__import__` and only write missing/changed entries so we never
+        # transiently overwrite `__import__` with the real builtins.__import__
+        # while another thread is importing inside an in-scope module.
+        with self._lock:
+            for k, v in list(builtins.__dict__.items()):
+                if k != "__import__" and self._scoped_builtins.get(k) is not v:
+                    self._scoped_builtins[k] = v
+            self._scoped_builtins.setdefault("__import__", self._scoped_import)
+
+    def _scoped_import(
+        self, name, globals=None, locals=None, fromlist=(), level=0
+    ):
+        """``__import__`` for in-scope modules: ``torch*`` resolves to proxies."""
+        if (
+            level != 0
+            or not _is_torch_module(name)
+            or _is_torch_proxy_blocked_module(name)
+        ):
+            # Call through the current `builtins.__import__` so that other
+            # import hooks keep working.
+            return builtins.__import__(name, globals, locals, fromlist, level)
+
+        with self._lock:
+            table = self._proxy_table
+            leaf = self._build_scoped_proxy(name, table)
+            if not fromlist:
+                # `import torch.nn.functional [as F]` binds the root and then
+                # walks the attribute chain.
+                return table["torch"]
+            for item in fromlist:
+                if item == "*":
+                    continue
+                if _is_torch_proxy_blocked_module(f"{name}.{item}"):
+                    # `name` is proxied but this child is blocked: resolve it
+                    # as an out-of-scope module would and bind the real object
+                    # on the proxy, which is where `IMPORT_FROM` reads it.
+                    # Checked before `hasattr` so that a same-named paddle
+                    # attribute does not shadow the blocked name.
+                    real_parent = builtins.__import__(
+                        name, globals, locals, (item,), 0
+                    )
+                    if not hasattr(real_parent, item):
+                        raise ImportError(
+                            f"cannot import name {item!r} from {name!r}",
+                            name=name,
+                        )
+                    setattr(leaf, item, getattr(real_parent, item))
+                    continue
+                if hasattr(leaf, item):
+                    continue
+                try:
+                    self._build_scoped_proxy(f"{name}.{item}", table)
+                except ModuleNotFoundError as e:
+                    # Without this, `IMPORT_FROM` falls back to
+                    # `sys.modules[f"{name}.{item}"]` and hands out the real
+                    # torch submodule. Only rewrite the error when the missing
+                    # module is the requested one; a failure deeper inside the
+                    # paddle module is a real error and is propagated as is.
+                    if e.name != f"{name}.{item}":
+                        raise
+                    raise ImportError(
+                        f"cannot import name {item!r} from {name!r}",
+                        name=name,
+                    ) from None
+            return leaf
+
+
+SCOPED_TORCH_PROXY_FINDER = ScopedTorchProxyFinder()
 
 
 def _clear_torch_proxy_modules():
@@ -496,6 +769,23 @@ def _parse_scope(scope: str | Iterable[str] | None) -> set[str] | None:
     return set(scope)
 
 
+def _use_legacy_scoped_proxy() -> bool:
+    """Fallback switch for the pre-lexical scoped implementation."""
+    return os.environ.get("PADDLE_COMPAT_LEGACY_SCOPED_PROXY") == "1"
+
+
+def _enable_scoped_compat(scope: set[str]) -> None:
+    """Declare a lexical scope: in-scope modules import ``torch`` as a proxy.
+
+    The real torch is left where it is -- no ``sys.modules`` sweep -- and the
+    global-mode finder is not registered.
+    """
+    _register_compat_override()
+    SCOPED_TORCH_PROXY_FINDER.extend_scope(scope)
+    if SCOPED_TORCH_PROXY_FINDER not in sys.meta_path:
+        sys.meta_path.insert(0, SCOPED_TORCH_PROXY_FINDER)
+
+
 class _CompatLevel(enum.Flag):
     """The mechanisms behind the numeric ``level`` of ``enable_compat``:
     ``1`` = module proxy, ``2`` = API alias, ``3`` = both."""
@@ -527,7 +817,12 @@ def enable_compat(
 
     Args:
         scope (str or Iterable[str], optional): Specific module or modules to enable
-            the torch proxy for at level 1 or 3. If None, enables the torch proxy
+            the torch proxy for at level 1 or 3. Must be declared *before* importing
+            the target package; in-scope modules resolve ``import torch*`` through a
+            lexically bound private proxy table without modifying ``sys.modules["torch*"]``
+            (note that ``importlib.import_module("torch")`` and ``sys.modules["torch"]``
+            still refer to the real torch if installed). Scope declarations persist
+            across ``disable_compat()`` calls. If None, enables the torch proxy
             globally. Defaults to None.
         blocked_modules (str or Iterable[str], optional): Specific module or modules to
             exclude from the torch proxy at level 1 or 3. Defaults to None.
@@ -575,10 +870,13 @@ def enable_compat(
         if blocked_modules is not None:
             extend_torch_proxy_blocked_modules(blocked_modules)
         scope = _parse_scope(scope)
-        _register_compat_override()
-        _swap_torch_modules_to_cache()
-        _modify_scope_of_torch_proxy(scope, silent=silent)
-        sys.meta_path.insert(0, TORCH_PROXY_FINDER)
+        if scope is not None and not _use_legacy_scoped_proxy():
+            _enable_scoped_compat(scope)
+        else:
+            _register_compat_override()
+            _swap_torch_modules_to_cache()
+            _modify_scope_of_torch_proxy(scope, silent=silent)
+            sys.meta_path.insert(0, TORCH_PROXY_FINDER)
         if _CompatLevel.API_ALIAS in compat_level:
             _apply_paddle_namespace_aliases()
     else:
@@ -603,7 +901,8 @@ def disable_compat() -> None:
             ...     print("PyTorch compat is disabled.")
     """
     if TORCH_PROXY_FINDER not in sys.meta_path and not _PADDLE_NAMESPACE_SAVED:
-        warnings.warn("torch compat is not installed.")
+        if SCOPED_TORCH_PROXY_FINDER not in sys.meta_path:
+            warnings.warn("torch compat is not installed.")
         return
 
     if TORCH_PROXY_FINDER in sys.meta_path:
@@ -659,6 +958,12 @@ def use_compat_guard(
             ...     assert torch.sin is paddle.sin
     """
     scope = _parse_scope(scope)
+    if enable and scope is not None and not _use_legacy_scoped_proxy():
+        # Lexical scope declaration stays installed; leaving the guard touches
+        # neither sys.modules nor sys.meta_path.
+        _enable_scoped_compat(scope)
+        yield
+        return
     already_has_torch_proxy = TORCH_PROXY_FINDER in sys.meta_path
     original_local_enabled_scope = set(TORCH_PROXY_FINDER._local_enabled_scope)
     original_globally_enabled = TORCH_PROXY_FINDER._globally_enabled
@@ -693,10 +998,19 @@ def use_compat_guard(
 def extend_torch_proxy_blocked_modules(modules: Iterable[str]) -> None:
     """Add modules to the PyTorch proxy blocked list.
 
-    Modules in the blocked list will not use PyTorch compat when imported,
-    and their functions will not trigger PyTorch compat when called.
+    Two kinds of names are accepted:
 
-    By default, some modules are already in the blocked list, such as 'tvm_ffi'.
+    - A consumer package name. The package will not use PyTorch compat when
+      imported, and its functions will not trigger PyTorch compat when called.
+      By default, some modules are already in the blocked list, such as
+      'tvm_ffi'.
+    - A ``torch.*`` name. Modules that *are* under PyTorch compat still get the
+      real submodule for that name instead of a proxy. Use this for ``torch.*``
+      names that have no ``paddle.*`` counterpart, which would otherwise fail
+      the proxy lookup with ``ModuleNotFoundError``.
+
+    A name also covers its submodules, so blocking ``torch.utils.hipify`` also
+    blocks ``torch.utils.hipify.hipify_python``.
 
     Args:
         modules(Iterable[str]): An iterable of module names to block from PyTorch compat.
@@ -710,6 +1024,16 @@ def extend_torch_proxy_blocked_modules(modules: Iterable[str]) -> None:
             >>> paddle.compat.extend_torch_proxy_blocked_modules(['my_custom_module'])
             >>> # doctest: +SKIP('my_custom_module is not available')
             >>> import my_custom_module  # type: ignore[import-not-found] # This import will not use torch compat
+
+        Blocking a ``torch.*`` name instead: ``torch.utils.cpp_extension``
+        internally runs ``from .hipify import hipify_python``, which resolves to
+        ``torch.utils.hipify``. There is no ``paddle.utils.hipify``, so the
+        proxy lookup fails; blocking the name sends it to the real torch.
+
+        .. code-block:: pycon
+
+            >>> import paddle
+            >>> paddle.compat.extend_torch_proxy_blocked_modules({'torch.utils.hipify'})
     """
     TORCH_PROXY_BLOCKED_MODULES.update(modules)
 

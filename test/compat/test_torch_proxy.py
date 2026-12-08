@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import os
 import pathlib
 import sys
 import unittest
@@ -25,6 +26,15 @@ import paddle
 from paddle.compat.proxy import create_fake_class, create_fake_function
 
 sys.path.append(str(pathlib.Path(__file__).parent / "fake_modules"))
+
+
+def _reset_scoped_torch_proxy():
+    finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+    while finder in sys.meta_path:
+        sys.meta_path.remove(finder)
+    with finder._lock:
+        finder._scope = frozenset()
+        finder._proxy_table.clear()
 
 
 def use_torch_inside_inner_function():
@@ -113,6 +123,9 @@ class TestTorchProxyBlockedModule(unittest.TestCase):
 
 
 class TestTorchProxyLocalEnabledModule(unittest.TestCase):
+    def tearDown(self):
+        _reset_scoped_torch_proxy()
+
     def test_local_enabled_module(self):
         with self.assertRaises(ModuleNotFoundError):
             import torch_proxy_local_enabled_module
@@ -124,9 +137,11 @@ class TestTorchProxyLocalEnabledModule(unittest.TestCase):
         import torch_proxy_local_enabled_module
 
         torch_proxy_local_enabled_module.use_torch_compat_api()
+        _reset_scoped_torch_proxy()
         paddle.compat.proxy.TORCH_PROXY_FINDER._globally_enabled = False
         paddle.compat.proxy.TORCH_PROXY_FINDER._local_enabled_scope = set()
-        paddle.disable_compat()
+        if paddle.compat.proxy.TORCH_PROXY_FINDER in sys.meta_path:
+            paddle.disable_compat()
 
     def test_local_enabled_package_submodule(self):
         with paddle.use_compat_guard(scope="torch_proxy_local_enabled_package"):
@@ -135,21 +150,16 @@ class TestTorchProxyLocalEnabledModule(unittest.TestCase):
             self.assertIs(submodule.use_torch_compat_api(), paddle.randn)
 
 
+@unittest.mock.patch.dict(
+    os.environ, {"PADDLE_COMPAT_LEGACY_SCOPED_PROXY": "1"}
+)
 class TestTorchProxySpecLookupReentrancy(unittest.TestCase):
-    """A name in the enabled scope must be resolved by a single lookup.
-
-    ``_find_spec_for_specific_module`` looks up the real spec with
-    ``importlib.util.find_spec`` while the proxy is disabled, which is what is
-    meant to keep the finder out of its own lookup. That only holds while the
-    finder is registered once: ``enable_compat`` appends it to ``sys.meta_path``
-    unconditionally, so nested guards leave duplicates behind, while
-    ``disable_compat`` drops a single occurrence. With a duplicate left in place
-    the lookup re-enters the finder for the very same name and starts over, and
-    a name that has no spec at all never converges, so the lookups fan out --
-    each one sweeping all of ``sys.modules`` to toggle the proxy.
-    """
+    """A name in the enabled scope must be resolved by a single lookup."""
 
     PACKAGE = "torch_proxy_local_enabled_package"
+
+    def tearDown(self):
+        self._forget_package()
 
     def _forget_package(self):
         for name in list(sys.modules):
@@ -190,10 +200,6 @@ class TestTorchProxySpecLookupReentrancy(unittest.TestCase):
                 importlib.import_module(missing)
 
         lookups, registrations = self._count_lookups(missing, importer)
-        # Every registered copy of the finder is asked once and none of them
-        # restarts the resolution. Without the reentrancy guard the lookups
-        # compound instead: 2 registrations were measured to cost 4 lookups,
-        # 3 cost 15 and 4 cost 64.
         self.assertEqual(lookups, registrations)
 
     def test_existing_submodule_is_looked_up_once_and_still_proxied(self):
@@ -206,8 +212,6 @@ class TestTorchProxySpecLookupReentrancy(unittest.TestCase):
 
         try:
             lookups, _ = self._count_lookups(name, importer)
-            # The first registration resolves it, so the duplicate is never
-            # reached and the module is still loaded through the proxy loader.
             self.assertEqual(lookups, 1)
             module = imported["module"]
             self.assertTrue(
@@ -305,6 +309,217 @@ class TestDeviceAsTypeHints(unittest.TestCase):
             torch.device.is_compiled_with_xpu(),
             paddle.device.is_compiled_with_xpu(),
         )
+
+
+class TestLexicalScopedTorchProxy(unittest.TestCase):
+    """Invariants for the lexically bound scoped proxy."""
+
+    def setUp(self):
+        if paddle.compat.proxy._use_legacy_scoped_proxy():
+            self.skipTest("Lexical scoped proxy invariant")
+
+    def tearDown(self):
+        _reset_scoped_torch_proxy()
+
+    def _make_scoped_globals(self, name="fake_scoped_mod", scope=None, **extra):
+        P = paddle.compat.proxy
+        finder = P.SCOPED_TORCH_PROXY_FINDER
+        P._register_compat_override()
+        finder.extend_scope({scope or name})
+        finder._refresh_scoped_builtins()
+        return {
+            "__name__": name,
+            "__builtins__": finder._scoped_builtins,
+            **extra,
+        }
+
+    # Repeated enable_compat(scope=...) is idempotent with one scoped finder,
+    # and global disable_compat() keeps lexical scopes intact.
+    def test_enable_and_disable_compat_lifecycle(self):
+        P = paddle.compat.proxy
+        finder = P.SCOPED_TORCH_PROXY_FINDER
+        paddle.enable_compat(scope={"pkg_a"})
+        paddle.enable_compat(scope={"pkg_b"})
+        paddle.enable_compat(scope={"pkg_a"})
+        self.assertEqual(sys.meta_path.count(finder), 1)
+        self.assertNotIn(P.TORCH_PROXY_FINDER, sys.meta_path)
+        self.assertEqual(finder.scope, {"pkg_a", "pkg_b"})
+
+        paddle.enable_compat()
+        paddle.disable_compat()
+        self.assertNotIn(P.TORCH_PROXY_FINDER, sys.meta_path)
+        self.assertIn(finder, sys.meta_path)
+        self.assertEqual(finder.scope, {"pkg_a", "pkg_b"})
+
+    # Verify missing-submodule ImportError raising, error rewriting, and
+    # propagation of unrelated ModuleNotFoundError during `from torch import`.
+    def test_from_torch_import_missing_submodule_errors(self):
+        finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+        g = self._make_scoped_globals()
+
+        # 1. Missing paddle counterpart (`backends`) raises ImportError.
+        with self.assertRaises(ImportError):
+            exec("from torch import backends", g)
+
+        # 2. ModuleNotFoundError for the requested submodule is rewritten.
+        def fake_build_missing(fullname, table):
+            if fullname == "torch.missing_submodule":
+                raise ModuleNotFoundError(
+                    f"No module named {fullname!r}", name=fullname
+                )
+            return object()
+
+        with (
+            unittest.mock.patch.object(
+                finder, "_build_scoped_proxy", fake_build_missing
+            ),
+            self.assertRaises(ImportError) as cm,
+        ):
+            exec("from torch import missing_submodule", g)
+        self.assertEqual(
+            str(cm.exception),
+            "cannot import name 'missing_submodule' from 'torch'",
+        )
+
+        # 3. Unrelated ModuleNotFoundError inside paddle propagates as-is.
+        def fake_build_unrelated(fullname, table):
+            if fullname == "torch.missing_submodule":
+                raise ModuleNotFoundError(
+                    "No module named 'unrelated_dependency'",
+                    name="unrelated_dependency",
+                )
+            return object()
+
+        with (
+            unittest.mock.patch.object(
+                finder, "_build_scoped_proxy", fake_build_unrelated
+            ),
+            self.assertRaises(ModuleNotFoundError) as cm,
+        ):
+            exec("from torch import missing_submodule", g)
+        self.assertEqual(cm.exception.name, "unrelated_dependency")
+
+    # Updating GLOBAL_OVERRIDES invalidates cached scoped proxies so later
+    # imports pick up the new override while earlier bindings stay unchanged.
+    def test_override_generation_sync(self):
+        P = paddle.compat.proxy
+        finder = P.SCOPED_TORCH_PROXY_FINDER
+        g_a = self._make_scoped_globals("gen_pkg.a", scope="gen_pkg")
+        exec("import torch", g_a)
+        sentinel = object()
+        key = "torch._test_lexical_override_sentinel"
+        try:
+            P._extend_torch_proxy_overrides(
+                {key: P.RawOverriddenAttribute(sentinel)}
+            )
+            g_b = {
+                "__name__": "gen_pkg.b",
+                "__builtins__": finder._scoped_builtins,
+            }
+            exec("import torch", g_b)
+            self.assertIs(
+                g_b["torch"]._test_lexical_override_sentinel, sentinel
+            )
+            self.assertIsNot(g_a["torch"], g_b["torch"])
+        finally:
+            P.GLOBAL_OVERRIDES.pop(key, None)
+            finder.drop_proxy_table()
+
+    # Verify dotted, from, and star torch imports resolve through scoped
+    # proxies (overridden and pass-through) without touching sys.modules.
+    def test_import_forms_resolve_proxies(self):
+        P = paddle.compat.proxy
+        g = self._make_scoped_globals()
+        exec(
+            "import torch.nn.functional as F\n"
+            "import torch.nn.functional\n"
+            "from torch.nn import functional as nn_f\n"
+            "from torch.nn.functional import linear, relu, softmax\n",
+            g,
+        )
+        self.assertIsInstance(g["torch"], P.ProxyModule)
+        self.assertIsInstance(g["F"], P.ProxyModule)
+        self.assertIs(g["torch"].nn.functional, g["F"])
+        self.assertIs(g["F"].softmax, paddle.compat.nn.functional.softmax)
+        self.assertIs(g["F"].sigmoid, paddle.nn.functional.sigmoid)
+        self.assertIsInstance(g["nn_f"], P.ProxyModule)
+        self.assertIs(g["nn_f"].softmax, paddle.compat.nn.functional.softmax)
+        self.assertIs(g["linear"], paddle.compat.nn.functional.linear)
+        self.assertIs(g["softmax"], paddle.compat.nn.functional.softmax)
+        self.assertIs(g["relu"], paddle.nn.functional.relu)
+
+        g_star = self._make_scoped_globals()
+        exec("from torch import *", g_star)
+        self.assertIs(g_star["sin"], paddle.sin)
+        self.assertNotIsInstance(sys.modules.get("torch"), P.ProxyModule)
+
+    # Non-torch and relative imports (including `from .torch import ...`)
+    # bypass the proxy and delegate to builtins.__import__.
+    def test_non_torch_and_relative_imports_delegate_to_builtins(self):
+        import math
+        import types
+
+        fake_pkg = types.ModuleType("fake_rel_pkg")
+        fake_pkg.__path__ = []
+        fake_sibling = types.ModuleType("fake_rel_pkg.torch")
+        marker = object()
+        fake_sibling.marker = marker
+
+        sys.modules["fake_rel_pkg"] = fake_pkg
+        sys.modules["fake_rel_pkg.torch"] = fake_sibling
+        try:
+            g = self._make_scoped_globals(
+                "fake_rel_pkg.mod",
+                scope="fake_rel_pkg",
+                __package__="fake_rel_pkg",
+            )
+            exec(
+                "import math\n"
+                "from . import torch as rel_torch\n"
+                "from .torch import marker\n",
+                g,
+            )
+            self.assertIs(g["math"], math)
+            self.assertIs(g["rel_torch"], fake_sibling)
+            self.assertIs(g["marker"], marker)
+        finally:
+            sys.modules.pop("fake_rel_pkg.torch", None)
+            sys.modules.pop("fake_rel_pkg", None)
+
+    # In find_spec, a blocked consumer submodule is not wrapped even when its
+    # parent is in scope, and a missing submodule raises ModuleNotFoundError.
+    def test_find_spec_blocked_consumer_and_missing_submodule(self):
+        P = paddle.compat.proxy
+        finder = P.SCOPED_TORCH_PROXY_FINDER
+        pkg_name = "torch_proxy_local_enabled_package"
+        sub_name = f"{pkg_name}.submodule"
+        blocked_modules = set(P.TORCH_PROXY_BLOCKED_MODULES)
+
+        def _forget():
+            for name in list(sys.modules):
+                if name == pkg_name or name.startswith(f"{pkg_name}."):
+                    del sys.modules[name]
+
+        _forget()
+        try:
+            paddle.enable_compat(
+                scope={pkg_name},
+                blocked_modules={sub_name},
+            )
+            # 1. Blocked consumer submodule stays unwrapped in parent scope.
+            pkg = importlib.import_module(pkg_name)
+            sub = sys.modules[sub_name]
+            self.assertIs(pkg.__builtins__, finder._scoped_builtins)
+            self.assertIsNot(sub.__builtins__, finder._scoped_builtins)
+            self.assertNotIn(P.MAGIC_ENABLED_MODULE_ATTR, sub.__dict__)
+
+            # 2. Missing submodule in scope raises ModuleNotFoundError.
+            with self.assertRaises(ModuleNotFoundError):
+                importlib.import_module(f"{pkg_name}.no_such_submodule")
+        finally:
+            _forget()
+            P.TORCH_PROXY_BLOCKED_MODULES.clear()
+            P.TORCH_PROXY_BLOCKED_MODULES.update(blocked_modules)
 
 
 if __name__ == "__main__":

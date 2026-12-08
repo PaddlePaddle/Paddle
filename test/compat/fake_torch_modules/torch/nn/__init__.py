@@ -13,3 +13,15 @@
 # limitations under the License.
 
 from . import functional as functional
+
+
+class Module:
+    """Minimal fake torch.nn.Module for CI testing.
+
+    This class only exists to satisfy type hint extraction in
+    test_lexical_scope_preserves_real_torch_and_type_hints when
+    real torch is not installed.
+    """
+
+    def __init__(self) -> None:
+        pass
