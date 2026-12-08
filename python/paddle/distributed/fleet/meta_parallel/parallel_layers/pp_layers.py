@@ -1350,15 +1350,20 @@ class PipelineLayer(nn.Layer):
             # NOTE(shenliang03): need set different seeds for pipeline parameters initialization.
             # Since the parameters of model_parallel are controlled by its own RNG_STATE_TRACKER,
             # only non-mp parameters in pp are controlled here.
-            # With seg_padding, `layer_index` is a UNIT index and the seed
-            # base uses the unit index (R2: initialization follows the
-            # empty-layer-free numbering). Without it, it is the legacy descs
-            # index and the behavior is unchanged.
-            paddle.seed(self._base_seed + layer_index)
+            # With seg_padding, `layer_index` is a UNIT index; the seed base
+            # uses the corresponding SLOT position so that every real layer
+            # is initialized exactly as in a layers list that materializes
+            # the empty layers. Without seg_padding, slot == unit and the
+            # behavior is unchanged.
+            seed_index = (
+                self._slot_layout.slot_of_unit(layer_index)
+                if self._slot_layout is not None
+                else layer_index
+            )
+            paddle.seed(self._base_seed + seed_index)
 
-            # Sublayer name: always the UNIT index (R2: seeding and naming
-            # follow the empty-layer-free numbering; padding slots never
-            # participate in registration names).
+            # Sublayer name: always the UNIT index, so padding slots never
+            # take part in registration names or state_dict keys.
             layer_name = str(layer_index)
 
             if isinstance(layer, nn.Layer):

@@ -428,7 +428,7 @@ class TestSegmentationEquivalence(unittest.TestCase):
         (result[0].sum() + result[1].sum()).backward()
         self.assertEqual(x.grad.numpy().tolist(), [1.0, 1.0])
         self.assertEqual(z.grad.numpy().tolist(), [1.0, 1.0])
-        # E4: overlap scheduling on a padding-only chunk yields one identity
+        # Overlap scheduling on a padding-only chunk yields one identity
         # schedule node, matching the materialized EmptyLayer it replaces.
         schedule = model.get_schedule_chunk(0)
         self.assertEqual(len(schedule.nodes), 1)
@@ -555,7 +555,9 @@ class TestPipelineSegmentation(unittest.TestCase):
             },
         )
 
-    def test_unit_seed_and_names(self):
+    def test_slot_seed_and_unit_names(self):
+        # Seeds follow the SLOT position (identical to a list that
+        # materializes the empty layers), names follow the UNIT index.
         units = (
             [LayerDesc(Emb)]
             + [LayerDesc(nn.Linear, 2, 2) for _ in range(4)]
@@ -569,7 +571,10 @@ class TestPipelineSegmentation(unittest.TestCase):
         )
         self.assertIn('1.weight', model.state_dict())
         self.assertNotIn('8.weight', model.state_dict())
-        paddle.seed(model._base_seed + 1)
+        # unit 1 is the first Linear; slots 1 and 2 are padding, so it
+        # sits at slot 3.
+        self.assertEqual(model._slot_layout.slot_of_unit(1), 3)
+        paddle.seed(model._base_seed + 3)
         expected = nn.Linear(2, 2)
         self.assertTrue(
             bool(
