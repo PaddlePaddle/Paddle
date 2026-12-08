@@ -210,11 +210,13 @@ void ConvTransposeCudnnKernelImplV8(const DenseTensor* transformed_x,
       handle,
       alpha,
       beta);
-  if (plan_cache.FindPlan(op_graph, handle)) {
+  auto feature_vector = helper::GetConvFeatureVector(
+      op_graph, transformed_out, transformed_x, filter);
+  if (plan_cache.FindPlan(feature_vector, handle)) {
     const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
     int64_t workspace_size = 0;
     plan_cache.GetPlanAndWorkspaceSize(
-        op_graph, &cached_plan, &workspace_size, handle);
+        feature_vector, &cached_plan, &workspace_size, handle);
     helper::ExecutePlan(handle,
                         &workspace_handle,
                         output_data,
@@ -242,7 +244,7 @@ void ConvTransposeCudnnKernelImplV8(const DenseTensor* transformed_x,
                                filter_data,
                                &plans,
                                exhaustive_search,
-                               op_graph,
+                               feature_vector,
                                &plan_cache);
 }
 #endif
