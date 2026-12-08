@@ -614,6 +614,30 @@ class TestPipelineSegmentation(unittest.TestCase):
             model._model_chunks[1].run_function[0].weight,
         )
 
+    def test_dualpipev_bound_counts_padding_slots(self):
+        # One real unit plus one padding slot meets the DualPipeV lower bound
+        # (two chunks for one stage), exactly like a legacy list holding one
+        # real layer and one empty layer; a single slot must still be rejected.
+        local = [pp_layers.LocalSharedLayerDesc('tie', SharedLinear)]
+        model = pp_layers.PipelineLayer(
+            local,
+            num_stages=1,
+            seg_method='layer:SharedLinear',
+            seg_padding=[(1, 1)],
+            use_dualpipev=True,
+        )
+        self.assertEqual(len(model._model_chunks), 2)
+        self.assertEqual(len(model._model_chunks[0].run_function), 1)
+        self.assertEqual(len(model._model_chunks[1].run_function), 0)
+        if __debug__:
+            with self.assertRaises(AssertionError):
+                pp_layers.PipelineLayer(
+                    local,
+                    num_stages=1,
+                    seg_method='layer:SharedLinear',
+                    use_dualpipev=True,
+                )
+
     def test_shared_alias_branch(self):
         class AliasLayer(nn.Layer):
             def __init__(self):

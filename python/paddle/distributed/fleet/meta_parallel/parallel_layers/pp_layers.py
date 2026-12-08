@@ -1161,9 +1161,16 @@ class PipelineLayer(nn.Layer):
     def _segment_network_for_dualpipev(self, seg_method):
         logger.info("start segment network for dualpipev")
         # NOTE(zhangyuqin1998): Due to the V schedule, each device has two chunks.
-        assert len(self._layers_desc) >= self._num_stages * 2, (
+        # Padding slots count towards the bound, exactly as materialized
+        # empty layers do in a legacy layers list.
+        num_items = (
+            self._slot_layout.num_slots()
+            if self._slot_layout is not None
+            else len(self._layers_desc)
+        )
+        assert num_items >= self._num_stages * 2, (
             f"In dualpipev, layer number must be at least twice "
-            f"of the stage number, but got layer number={len(self._layers_desc)} "
+            f"of the stage number, but got layer number={num_items} "
             f"and stage number={self._num_stages}."
         )
         self.segment_parts = self._segment_layers(
