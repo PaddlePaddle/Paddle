@@ -315,6 +315,9 @@ def create_dct(
     Returns:
         Tensor: The DCT matrix with shape `(n_mels, n_mfcc)`.
 
+    Raises:
+        ValueError: If n_mels is zero or negative.
+
     Examples:
         .. code-block:: pycon
 
