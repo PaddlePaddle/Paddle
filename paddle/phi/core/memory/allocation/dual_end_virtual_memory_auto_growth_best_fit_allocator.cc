@@ -19,10 +19,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>  // NOLINT
 #include <cstdint>
 #include <mutex>  // NOLINT
 #include <set>
-#include <utility>
+#include <string>
 #include <vector>
 
 #include "glog/logging.h"
@@ -60,6 +61,85 @@ DualEndEvictHook& EvictHook() {
 uintptr_t AlignDown(uintptr_t v, size_t a) { return v / a * a; }
 uintptr_t AlignUp(uintptr_t v, size_t a) { return (v + a - 1) / a * a; }
 
+// Adds the scope's wall time (ns) to `acc` and bumps `calls`.
+class ScopedNs {
+ public:
+  ScopedNs(std::atomic<uint64_t>* acc, std::atomic<uint64_t>* calls)
+      : acc_(acc), t0_(std::chrono::steady_clock::now()) {
+    calls->fetch_add(1, std::memory_order_relaxed);
+  }
+  ~ScopedNs() {
+    acc_->fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0_)
+                        .count(),
+                    std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<uint64_t>* acc_;
+  std::chrono::steady_clock::time_point t0_;
+};
+
+using TimerSlot = DualEndVirtualMemoryAutoGrowthBestFitAllocator::TimerSlot;
+using Pool = DualEndVirtualMemoryAutoGrowthBestFitAllocator;
+// Names of Pool::TimerId, in order.
+const char* const kTimerNames[Pool::kNumTimers] = {"hook", "slow_alloc"};
+
+uint64_t NowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+void AddTime(TimerSlot* s, uint64_t ns) {
+  s->ns.fetch_add(ns, std::memory_order_relaxed);
+  s->calls.fetch_add(1, std::memory_order_relaxed);
+  uint64_t m = s->max_ns.load(std::memory_order_relaxed);
+  while (ns > m &&
+         !s->max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {
+  }
+}
+// Adds the scope's wall time to a timer slot.
+class ScopedPhase {
+ public:
+  explicit ScopedPhase(TimerSlot* s) : s_(s), t0_(NowNs()) {}
+  ~ScopedPhase() { AddTime(s_, NowNs() - t0_); }
+
+ private:
+  TimerSlot* s_;
+  uint64_t t0_;
+};
+void ReadTimer(TimerSlot* s,
+               const std::string& name,
+               bool reset,
+               std::map<std::string, double>* g) {
+  const uint64_t ns = reset ? s->ns.exchange(0) : s->ns.load();
+  const uint64_t calls = reset ? s->calls.exchange(0) : s->calls.load();
+  const uint64_t mx = reset ? s->max_ns.exchange(0) : s->max_ns.load();
+  if (calls == 0) return;
+  (*g)["t_" + name + "_ms"] += static_cast<double>(ns) / 1e6;
+  (*g)["t_" + name + "_calls"] += static_cast<double>(calls);
+  double& m = (*g)["t_" + name + "_max_ms"];
+  m = std::max(m, static_cast<double>(mx) / 1e6);
+}
+// Python evict hook: GIL acquisition and the call itself (all pools).
+TimerSlot g_hook_gil, g_hook_py;
+// Set when the current AllocateImpl evicted (slow path).
+thread_local bool tls_alloc_slow = false;
+class SlowAllocTimer {
+ public:
+  explicit SlowAllocTimer(TimerSlot* s) : s_(s), t0_(NowNs()) {
+    tls_alloc_slow = false;
+  }
+  ~SlowAllocTimer() {
+    if (tls_alloc_slow) AddTime(s_, NowNs() - t0_);
+    tls_alloc_slow = false;
+  }
+
+ private:
+  TimerSlot* s_;
+  uint64_t t0_;
+};
+
 std::mutex& RegistryMutex() {
   static std::mutex mu;
   return mu;
@@ -70,11 +150,26 @@ std::set<DualEndVirtualMemoryAutoGrowthBestFitAllocator*>& Registry() {
 }
 }  // namespace
 
+std::map<std::string, double> DualEndStats(bool reset) {
+  std::map<std::string, double> out;
+  std::lock_guard<std::mutex> guard(RegistryMutex());
+  for (auto* pool : Registry()) pool->CollectStats(&out, reset);
+  out["pools"] = static_cast<double>(Registry().size());
+  ReadTimer(&g_hook_gil, "hook_gil", reset, &out);
+  ReadTimer(&g_hook_py, "hook_py", reset, &out);
+  return out;
+}
+
 std::vector<bool> DualEndLive(const std::vector<uintptr_t>& ptrs) {
   std::vector<bool> out(ptrs.size(), false);
   std::lock_guard<std::mutex> guard(RegistryMutex());
   for (auto* pool : Registry()) pool->MarkLive(ptrs, &out);
   return out;
+}
+
+void DualEndRecordHookNs(uint64_t gil_ns, uint64_t call_ns) {
+  AddTime(&g_hook_gil, gil_ns);
+  AddTime(&g_hook_py, call_ns);
 }
 
 void SetDualEndEvictHook(DualEndEvictHook hook) {
@@ -152,7 +247,25 @@ uintptr_t DualEndVirtualMemoryAutoGrowthBestFitAllocator::EvictableStart()
 phi::Allocation* DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocateImpl(
     size_t size) {
   InitOnce();
+  ScopedNs timer(&alloc_ns_, &alloc_calls_);
+  SlowAllocTimer slow_timer(&timers_[kTSlowAlloc]);
   size = AlignedSize(size, alignment_);
+  // How the requests that reach this pool are sized. 360k allocations a step
+  // at ~3 us each is the whole training walking the VMM path, and whether that
+  // is a handful of large blocks or a flood of small ones decides what the
+  // fix is (a sub-block layer, or this path). Atomics, not the counters_ map:
+  // this is on every allocation and the map needs spinlock_.
+  {
+    const size_t mib = size >> 20;
+    const int bucket = mib < 1     ? 0
+                       : mib < 8   ? 1
+                       : mib < 32  ? 2
+                       : mib < 128 ? 3
+                       : mib < 512 ? 4
+                                   : 5;
+    req_hist_[bucket].fetch_add(1, std::memory_order_relaxed);
+    req_bytes_.fetch_add(size, std::memory_order_relaxed);
+  }
   return AllocatePlaced(size);
 }
 
@@ -162,11 +275,17 @@ phi::Allocation* DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocatePlaced(
     std::lock_guard<SpinLock> guard(spinlock_);
     phi::Allocation* a = AllocateEvictable(size);
     if (a != nullptr) return a;
-    // The evictable end is full: fall back to the stable end instead of
-    // evicting another evictable block to make room.
+    // The end is full: serve the request stable instead of evicting another
+    // evictable block to make room, and record the fallback in DualEndStats so
+    // the caller/planner can tighten its evictable budget.
+    counters_["evictable_fail_count"] += 1;
+    counters_["evictable_fail_bytes"] += static_cast<double>(size);
+    counters_["evictable_fallback_count"] += 1;
+    counters_["evictable_fallback_bytes"] += static_cast<double>(size);
   }
 
   // Stable: reuse a hole below s, else grow at s, evicting bottom-up.
+  bool evicted_in_window = false;
   while (true) {
     void* victim = nullptr;
     uintptr_t borrow_from = 0;
@@ -175,6 +294,7 @@ phi::Allocation* DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocatePlaced(
       const uintptr_t s = StableEnd();
       auto it = FindFreeBlock(size, base_, s);
       if (it != all_blocks_.end()) {
+        counters_["stable_hole"] += 1;
         return Carve(
             it, reinterpret_cast<uintptr_t>(it->ptr_), size, Kind::kStable);
       }
@@ -191,6 +311,9 @@ phi::Allocation* DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocatePlaced(
       const uintptr_t c = EvictableStart();
       if (c >= end) {
         MapGaps(AlignDown(s, granularity_), AlignUp(end, granularity_));
+        // contig: the evicted blocks (if any) were all reused in place.
+        counters_[evicted_in_window ? "stable_grow_contig"
+                                    : "stable_grow_free"] += 1;
         return Carve(FreeBlockContaining(s, end), s, size, Kind::kStable);
       }
       if (!live_borrowed_.empty() && live_borrowed_.begin()->first == c) {
@@ -206,6 +329,7 @@ phi::Allocation* DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocatePlaced(
       return AllocateBorrowed(size, borrow_from);
     }
     if (Evict(victim)) {
+      evicted_in_window = true;
       continue;
     }
     // The bottom evictable block is in use: growing at s is impossible.
@@ -215,6 +339,7 @@ phi::Allocation* DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocatePlaced(
       auto i = live_evictable_.find(pinned_end);
       if (i == live_evictable_.end()) continue;  // freed meanwhile: retry
       pinned_end += i->second;
+      counters_["borrow_pinned_count"] += 1;  // a block in use in the way
     }
     VLOG(4) << "Dual-end: bottom evictable block " << victim
             << " is in use; borrowing above it for " << size << " bytes";
@@ -230,17 +355,25 @@ DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocateEvictable(size_t size) {
   // evictable blocks stay packed against the top of the pool.
   auto it = FindFreeBlock(size, c, limit_);
   if (it != all_blocks_.end()) {
+    counters_["evictable_hole_count"] += 1;
     auto addr = reinterpret_cast<uintptr_t>(it->ptr_) + it->size_ - size;
     return Carve(it, addr, size, Kind::kEvictable);
   }
   if (c < s || c - s < size) return nullptr;
   const uintptr_t lo = c - size;
   MapGaps(AlignDown(lo, granularity_), AlignUp(c, granularity_));
+  counters_["evictable_grow_count"] += 1;
   return Carve(FreeBlockContaining(lo, c), lo, size, Kind::kEvictable);
 }
 
 bool DualEndVirtualMemoryAutoGrowthBestFitAllocator::Evict(void* victim) {
   const auto addr = reinterpret_cast<uintptr_t>(victim);
+  size_t vsize = 0;
+  {
+    std::lock_guard<SpinLock> guard(spinlock_);
+    auto i = live_evictable_.find(addr);
+    if (i != live_evictable_.end()) vsize = i->second;
+  }
   // Evict without holding spinlock_: the hook frees through the full
   // allocator chain and re-enters FreeImpl.
   DualEndEvictHook hook;
@@ -248,12 +381,22 @@ bool DualEndVirtualMemoryAutoGrowthBestFitAllocator::Evict(void* victim) {
     std::lock_guard<std::mutex> guard(EvictHookMutex());
     hook = EvictHook();
   }
+  tls_alloc_slow = true;
   bool evicted = false;
   if (hook) {
+    ScopedPhase t(&timers_[kTHook]);
     evicted = hook(victim);
   }
   std::lock_guard<SpinLock> guard(spinlock_);
   const bool gone = live_evictable_.count(addr) == 0;
+  if (evicted && gone && vsize > 0) {
+    counters_["evict_count"] += 1;
+    counters_["evict_bytes"] += static_cast<double>(vsize);
+  }
+  if (!gone) {
+    // In use (the hook declined it, or it is still referenced elsewhere).
+    counters_["evict_declined_count"] += 1;
+  }
   VLOG(4) << "Dual-end evict " << victim << ": hook=" << evicted
           << " gone=" << gone;
   return gone;
@@ -270,6 +413,7 @@ DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocateBorrowed(
       std::lock_guard<SpinLock> guard(spinlock_);
       auto it = FindFreeBlock(size, w, limit_);
       if (it != all_blocks_.end()) {
+        counters_["stable_borrowed"] += 1;
         return Carve(
             it, reinterpret_cast<uintptr_t>(it->ptr_), size, Kind::kBorrowed);
       }
@@ -300,6 +444,7 @@ DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocateBorrowed(
       }
       if (ob == 0) {
         MapGaps(AlignDown(w, granularity_), AlignUp(end, granularity_));
+        counters_["stable_borrowed"] += 1;
         return Carve(FreeBlockContaining(w, end), w, size, Kind::kBorrowed);
       }
       if (ob_borrowed) {
@@ -311,12 +456,15 @@ DualEndVirtualMemoryAutoGrowthBestFitAllocator::AllocateBorrowed(
     }
     if (!Evict(victim)) {
       w = victim_end;  // in use too: slide the window past it
+      std::lock_guard<SpinLock> guard(spinlock_);
+      counters_["borrow_slide_count"] += 1;
     }
   }
 }
 
 void DualEndVirtualMemoryAutoGrowthBestFitAllocator::FreeImpl(
     phi::Allocation* allocation) {
+  ScopedNs timer(&free_ns_, &free_calls_);
   std::lock_guard<SpinLock> guard(spinlock_);
   auto block_it = static_cast<BlockAllocation*>(allocation)->block_it_;
   const auto addr = reinterpret_cast<uintptr_t>(block_it->ptr_);
@@ -342,6 +490,67 @@ DualEndVirtualMemoryAutoGrowthBestFitAllocator::SnapshotBlockInfo() const {
         block.size_, reinterpret_cast<uintptr_t>(block.ptr_), block.is_free_);
   }
   return info;
+}
+
+void DualEndVirtualMemoryAutoGrowthBestFitAllocator::CollectStats(
+    std::map<std::string, double>* out, bool reset) {
+  std::lock_guard<SpinLock> guard(spinlock_);
+  if (base_ == 0) return;  // not initialized yet
+  auto& g = *out;
+  g["budget_bytes"] += static_cast<double>(budget_);
+  g["mapped_bytes"] += static_cast<double>(mapped_);
+  g["mapped_peak_bytes"] += static_cast<double>(mapped_peak_);
+  double stable = 0, evictable = 0, borrowed = 0;
+  for (const auto& b : live_stable_) stable += static_cast<double>(b.second);
+  for (const auto& b : live_evictable_) {
+    evictable += static_cast<double>(b.second);
+  }
+  for (const auto& b : live_borrowed_) {
+    borrowed += static_cast<double>(b.second);
+  }
+  g["stable_bytes"] += stable;
+  g["evictable_bytes"] += evictable;
+  g["evictable_blocks"] += static_cast<double>(live_evictable_.size());
+  g["borrowed_bytes"] += borrowed;
+  g["blocks"] += static_cast<double>(all_blocks_.size());
+  g["free_blocks"] += static_cast<double>(free_blocks_.size());
+  g["alloc_ms"] +=
+      static_cast<double>(reset ? alloc_ns_.exchange(0) : alloc_ns_.load()) /
+      1e6;
+  g["free_ms"] +=
+      static_cast<double>(reset ? free_ns_.exchange(0) : free_ns_.load()) / 1e6;
+  {
+    static const char* const kReqNames[6] = {"req_lt1mib",
+                                             "req_1to8mib",
+                                             "req_8to32mib",
+                                             "req_32to128mib",
+                                             "req_128to512mib",
+                                             "req_gt512mib"};
+    for (int i = 0; i < 6; ++i) {
+      g[kReqNames[i]] += static_cast<double>(reset ? req_hist_[i].exchange(0)
+                                                   : req_hist_[i].load());
+    }
+    g["req_bytes"] +=
+        static_cast<double>(reset ? req_bytes_.exchange(0) : req_bytes_.load());
+  }
+  g["alloc_calls"] += static_cast<double>(reset ? alloc_calls_.exchange(0)
+                                                : alloc_calls_.load());
+  g["free_calls"] +=
+      static_cast<double>(reset ? free_calls_.exchange(0) : free_calls_.load());
+  for (int i = 0; i < kNumTimers; ++i) {
+    ReadTimer(&timers_[i], kTimerNames[i], reset, &g);
+  }
+  // Sum across pools: every other field above is summed, and each pool has
+  // its own base_, so a max here reports one pool's high-water mark as if it
+  // were the whole process's -- measured 17-23 GiB low with 14 pools.
+  g["stable_end_offset"] += static_cast<double>(StableEnd() - base_);
+  g["stable_end_peak"] += static_cast<double>(stable_end_peak_);
+  for (const auto& kv : counters_) g[kv.first] += kv.second;
+  if (reset) {
+    counters_.clear();
+    mapped_peak_ = mapped_;
+    stable_end_peak_ = StableEnd() - base_;
+  }
 }
 
 void DualEndVirtualMemoryAutoGrowthBestFitAllocator::MarkLive(
@@ -451,6 +660,10 @@ void DualEndVirtualMemoryAutoGrowthBestFitAllocator::MapGaps(uintptr_t lo,
     phi::Allocation* backing =
         cuda_vmm_->MapAt(static_cast<CUdeviceptr>(g0), g1 - g0);
     backings_.emplace(g0, backing);
+    mapped_ += g1 - g0;
+    mapped_peak_ = std::max(mapped_peak_, mapped_);
+    counters_["map_new_count"] += 1;
+    counters_["map_new_bytes"] += static_cast<double>(g1 - g0);
     VLOG(9) << "Dual-end map offset " << (g0 - base_) << " size " << (g1 - g0);
     InsertMappingSorted(reinterpret_cast<void*>(g0), g1 - g0);
   }
@@ -484,6 +697,8 @@ phi::Allocation* DualEndVirtualMemoryAutoGrowthBestFitAllocator::Carve(
     live_evictable_[addr] = size;
   } else {
     (kind == Kind::kStable ? live_stable_ : live_borrowed_)[addr] = size;
+    // Highest end of a stable / borrowed block since the last stats reset.
+    stable_end_peak_ = std::max(stable_end_peak_, addr + size - base_);
   }
   return new BlockAllocation(it, place_);
 }

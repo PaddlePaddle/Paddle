@@ -77,6 +77,11 @@ void AllocatorVisitor::Visit(VMMAutoGrowthBestFitAllocatorV2* allocator) {
 
 void AllocatorVisitor::Visit(
     DualEndVirtualMemoryAutoGrowthBestFitAllocator* allocator) {
+  // Default: no-op. The dual-end allocator owns its shared block list directly;
+  // only visitors that specifically inspect block layout (e.g.
+  // AllBlocksInfoVisitor) override this. Recursing into the low-end underlying
+  // AlignedAllocator would not expose the shared blocks, so we skip it here to
+  // keep other visitors' behavior identical to the plain-Allocator fallback.
   (void)allocator;
 }
 
@@ -85,8 +90,8 @@ void AllocatorVisitor::Visit(
   if (allocator->small_allocator()) {
     allocator->small_allocator()->Accept(this);
   }
-  if (allocator->large_allocator()) {
-    allocator->large_allocator()->Accept(this);
+  if (allocator->large_pool_allocator()) {
+    allocator->large_pool_allocator()->Accept(this);
   }
 }
 
@@ -172,8 +177,9 @@ void AllBlocksInfoVisitor::Visit(
   if (pool_filter_ != PoolFilter::kLargeOnly && allocator->small_allocator()) {
     allocator->small_allocator()->Accept(this);
   }
-  if (pool_filter_ != PoolFilter::kSmallOnly && allocator->large_allocator()) {
-    allocator->large_allocator()->Accept(this);
+  if (pool_filter_ != PoolFilter::kSmallOnly &&
+      allocator->large_pool_allocator()) {
+    allocator->large_pool_allocator()->Accept(this);
   }
 }
 
@@ -267,8 +273,8 @@ void VmmTensorPartsVisitor::Visit(
   if (found_) {
     return;
   }
-  if (allocator->large_allocator()) {
-    allocator->large_allocator()->Accept(this);
+  if (allocator->large_pool_allocator()) {
+    allocator->large_pool_allocator()->Accept(this);
   }
 }
 #endif

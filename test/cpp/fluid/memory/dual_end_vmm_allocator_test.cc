@@ -28,8 +28,11 @@
 #include "paddle/common/flags.h"
 #include "paddle/phi/core/memory/allocation/allocator.h"
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator.h"
+#include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator_v2.h"
 #include "paddle/phi/core/memory/allocation/dual_end_virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/virtual_memory_auto_growth_best_fit_allocator.h"
+#include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_allocator_v2.h"
+#include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_multi_pool_allocator_v2.h"
 #include "paddle/phi/core/memory/allocation/vmm_placement_tag.h"
 #include "paddle/phi/core/memory/mem_visitor.h"
 #include "paddle/phi/core/memory/memory.h"
@@ -304,6 +307,16 @@ TEST(DualEndVMMAllocator, EvictableFullFallsBackToStableAndVisitor) {
   AllBlocksInfoVisitor visitor;
   dual->Accept(&visitor);
   ASSERT_FALSE(visitor.GetAllBlocksInfo().empty());
+
+  // Verify DualEndStats fallback counters and DualEndRecordHookNs reporting.
+  DualEndRecordHookNs(1000, 2000);
+  auto stats = DualEndStats(/*reset=*/true);
+  EXPECT_GE(stats["evictable_fallback_count"], 1.0);
+  EXPECT_GE(stats["evictable_fallback_bytes"], static_cast<double>(16 * kMB));
+  EXPECT_GE(stats["t_hook_gil_calls"], 1.0);
+  EXPECT_GE(stats["t_hook_py_calls"], 1.0);
+  auto stats_after_reset = DualEndStats(/*reset=*/false);
+  EXPECT_EQ(stats_after_reset["evictable_fallback_count"], 0.0);
 }
 
 // Reusing a freed hole above c packs new evictable blocks against the top of
@@ -364,6 +377,77 @@ TEST(DualEndVMMAllocator, EvictableHoleReuseAndBorrowedBoundary) {
   // Another 16 MiB stable request crosses b1 and borrows the top 16 MiB.
   auto b2 = dual->Allocate(16 * kMB);
   EXPECT_EQ(Ptr(b2), Ptr(b1) + 16 * kMB);
+}
+
+// VMM V2 multi-pool integration: keep the V2 2 MiB small pool while plugging
+// the dual-end allocator into the large pool slot.
+TEST(DualEndVMMAllocator, VMMV2MultiPoolWithDualEndLargePool) {
+  BudgetFlag budget(64);
+  auto place = phi::GPUPlace();
+  const size_t small_threshold = 2 * kMB;
+  auto cuda_small = std::make_shared<CUDAVirtualMemAllocatorV2>(
+      place, small_threshold, PoolType::kSmall);
+  auto small_pool = std::make_shared<VMMAutoGrowthBestFitAllocatorV2>(
+      cuda_small, platform::GpuMinChunkSize(), place, PoolType::kSmall);
+  std::shared_ptr<Allocator> dual_large = MakeDualEnd(place);
+
+  auto multi = std::make_shared<VMMAutoGrowthBestFitMultiPoolAllocatorV2>(
+      small_pool, dual_large, small_threshold, place);
+  EXPECT_EQ(multi->large_allocator(), nullptr);
+  EXPECT_EQ(multi->large_pool_allocator(), dual_large);
+
+  // Small allocations route to the V2 small pool.
+  auto small_alloc = multi->Allocate(4096);
+  ASSERT_NE(small_alloc, nullptr);
+  EXPECT_FALSE(DualEndLive({Ptr(small_alloc)})[0]);
+
+  // Large allocations route to the dual-end large pool with eviction support.
+  EvictRegistry reg;
+  reg.Install();
+  auto s = multi->Allocate(8 * kMB);
+  EXPECT_TRUE(DualEndLive({Ptr(s)})[0]);
+
+  std::vector<uintptr_t> ev_order;
+  for (int i = 0; i < 3; ++i) {
+    EvictableScopeGuard g;
+    auto e = multi->Allocate(16 * kMB);
+    EXPECT_TRUE(DualEndLive({Ptr(e)})[0]);
+    ev_order.push_back(Ptr(e));
+    reg.live.emplace(Ptr(e), std::move(e));
+  }
+  // Growing stable across evictable blocks evicts bottom-up in place.
+  auto big = multi->Allocate(48 * kMB);
+  EXPECT_EQ(Ptr(big), Ptr(s) + 8 * kMB);
+  std::vector<uintptr_t> expect_evicted(ev_order.rbegin(), ev_order.rend());
+  EXPECT_EQ(reg.evicted, expect_evicted);
+
+  // V2-specific remap/release/event/stats methods safely skip the dual-end
+  // large pool without crashing.
+  VMMRemapAttemptResult attempt_res;
+  EXPECT_EQ(multi->RemapForAllocation(place, 8 * kMB, nullptr, &attempt_res),
+            0u);
+  EXPECT_EQ(multi->RemapForAllocation(place, 0, nullptr, &attempt_res), 0u);
+  EXPECT_FALSE(multi->SetBlockRemapEvent(big->ptr(), nullptr, nullptr));
+
+  big.reset();
+  size_t total_free = 0;
+  size_t max_free = 0;
+  multi->GetFreeBlockStats(&total_free, &max_free, 8 * kMB);
+  EXPECT_GE(total_free, 48 * kMB);
+  EXPECT_GE(max_free, 48 * kMB);
+
+  size_t agg_total = 0;
+  size_t agg_max = 0;
+  multi->GetFreeBlockStats(&agg_total, &agg_max, 0);
+  EXPECT_GE(agg_total, total_free);
+
+  AllBlocksInfoVisitor visitor;
+  multi->Accept(&visitor);
+  EXPECT_GE(visitor.GetAllBlocksInfo().size(), 2u);
+
+  small_alloc.reset();
+  (void)multi->PrepareBackingRelease();
+  (void)multi->ReleaseAfterDeviceSynchronize(place);
 }
 
 }  // namespace allocation

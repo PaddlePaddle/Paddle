@@ -48,6 +48,7 @@
 #include <unistd.h>
 #endif
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator.h"
+#include "paddle/phi/core/memory/allocation/dual_end_virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_multi_pool_allocator_v2.h"
 #endif
 namespace paddle {
@@ -589,21 +590,27 @@ std::string BuildOOMMemoryDiagnostics(
     std::vector<std::string> group_names;
     // Match all_block_info's pool grouping, but inspect the failing allocator
     // directly rather than the default compute-stream allocator.
-    const std::pair<
-        const char*,
-        std::shared_ptr<allocation::VMMAutoGrowthBestFitAllocatorV2>>
-        pools[] = {{"small", allocator->small_allocator()},
-                   {"large", allocator->large_allocator()}};
-    for (const auto& [pool_name, pool] : pools) {
-      if (pool) {
-        auto snapshot = pool->SnapshotBlockInfo();
-        if (!snapshot.empty()) {
-          group_names.push_back(
-              string::Sprintf("group %d=%s pool", blocks.size(), pool_name));
-          blocks.push_back(std::move(snapshot));
-        }
-      }
-    }
+    auto append_pool_snapshot =
+        [&](const char* pool_name,
+            const std::shared_ptr<allocation::Allocator>& pool) {
+          std::vector<std::tuple<size_t, uintptr_t, bool>> snapshot;
+          if (auto v2 = std::dynamic_pointer_cast<
+                  allocation::VMMAutoGrowthBestFitAllocatorV2>(pool)) {
+            snapshot = v2->SnapshotBlockInfo();
+          } else if (auto dual = std::dynamic_pointer_cast<
+                         allocation::
+                             DualEndVirtualMemoryAutoGrowthBestFitAllocator>(
+                         pool)) {
+            snapshot = dual->SnapshotBlockInfo();
+          }
+          if (!snapshot.empty()) {
+            group_names.push_back(
+                string::Sprintf("group %d=%s pool", blocks.size(), pool_name));
+            blocks.push_back(std::move(snapshot));
+          }
+        };
+    append_pool_snapshot("small", allocator->small_allocator());
+    append_pool_snapshot("large", allocator->large_pool_allocator());
     const std::string dump_result =
         DumpAllBlockInfoToFile(blocks, place.device);
     LOG(WARNING) << "VMM V2 final OOM on GPU " << static_cast<int>(place.device)
