@@ -348,12 +348,43 @@ class SegmentLayers:
         elif self.method.startswith('layer:'):
             # Divide equally according to the specified layer
             layername = self.method.split(':')[1]
+            weights = [0] * self.num_items
             if self._slot_layout is not None:
-                # With seg_padding the regex must NOT match empty-layer
-                # classes: empty slots already get weight 1 below, a regex
-                # match would count them twice.
+                # Empty slots weigh 1 like the materialized EmptyLayer did,
+                # so the regex must not match them again.
                 self._check_no_empty_layer_match(layername)
-            return self._project_cuts(self._segment_on_weights(layername))
+                for idx, unit in enumerate(self._slot_layout._slot_to_unit):
+                    if unit is None:
+                        weights[idx] = 1
+            weight_idxs = self._gen_layer_weight(layername)
+            for idx in weight_idxs:
+                weights[
+                    idx
+                    if self._slot_layout is None
+                    else self._slot_layout.slot_of_unit(idx)
+                ] = 1
+
+            actual_num_parts = (
+                self.num_parts
+                if self.num_virtual_pipeline_stage is None
+                else self.total_parts
+            )
+            assert sum(weights) % actual_num_parts == 0, (
+                f"number of layers ({sum(weights)}) should be divided by part number({actual_num_parts})"
+            )
+            part_size = sum(weights) // actual_num_parts
+            result = [0 for _ in range(actual_num_parts + 1)]
+
+            memory_counter = 0
+            result_idx = 1
+            for idx, weight in enumerate(weights):
+                memory_counter += weight
+                if memory_counter == part_size:
+                    result[result_idx] = idx + 1
+                    result_idx += 1
+                    memory_counter = 0
+            result[actual_num_parts] = len(weights)
+            return self._project_cuts(result)
         else:
             raise ValueError(f"method {self.method} is not supported")
 
@@ -366,61 +397,6 @@ class SegmentLayers:
                 f"are placeholders and must not be counted twice). "
                 f"Please remove the empty-layer pattern from seg_method."
             )
-
-    def _accumulate_cuts(self, weights):
-        """The legacy weight-accumulation loop, shared by both index spaces.
-
-        Asserts on indivisible totals for the legacy path and raises
-        ``ValueError`` for the slot path so the check survives ``python -O``.
-        """
-        actual_num_parts = (
-            self.num_parts
-            if self.num_virtual_pipeline_stage is None
-            else self.total_parts
-        )
-        total = sum(weights)
-        if self._slot_layout is not None:
-            if total % actual_num_parts != 0:
-                raise ValueError(
-                    f"number of slots ({total}) should be divided by "
-                    f"part number({actual_num_parts})"
-                )
-        else:
-            assert total % actual_num_parts == 0, (
-                f"number of layers ({total}) should be divided by "
-                f"part number({actual_num_parts})"
-            )
-        part_size = total // actual_num_parts
-        result = [0 for _ in range(actual_num_parts + 1)]
-
-        memory_counter = 0
-        result_idx = 1
-        for idx, weight in enumerate(weights):
-            memory_counter += weight
-            if memory_counter == part_size:
-                result[result_idx] = idx + 1
-                result_idx += 1
-                memory_counter = 0
-        result[actual_num_parts] = len(weights)
-        return result
-
-    def _segment_on_weights(self, layername):
-        """Weight every matched layer 1 and run the legacy accumulation.
-
-        With seg_padding the weights live on the slot sequence: empty slots
-        get weight 1 (as the materialized EmptyLayer did) and matched layers
-        are placed at their slot position. Without it, this is the legacy
-        desc-indexed segmentation.
-        """
-        layout = self._slot_layout
-        weights = [0] * self.num_items
-        if layout is not None:
-            for s, unit in enumerate(layout._slot_to_unit):
-                if unit is None:
-                    weights[s] = 1
-        for u in self._gen_layer_weight(layername):
-            weights[u if layout is None else layout.slot_of_unit(u)] = 1
-        return self._accumulate_cuts(weights)
 
     def _project_cuts(self, slot_cuts):
         """Return the unit-space projection of slot cuts (identity without

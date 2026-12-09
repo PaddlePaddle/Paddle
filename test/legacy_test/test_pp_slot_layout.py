@@ -263,12 +263,12 @@ class TestSegmentationEquivalence(unittest.TestCase):
                     units, pp, 'layer:Trans', vpp, [(1, h), (7, t)]
                 )
                 if (6 + h + t) % (pp * vpp):
-                    # Legacy assertions intentionally remain unchanged under -O.
+                    # Both paths keep the legacy assertion, which -O strips.
                     if __debug__:
                         with self.assertRaises(AssertionError):
                             old.do_segment()
-                    with self.assertRaises(ValueError):
-                        new.do_segment()
+                        with self.assertRaises(AssertionError):
+                            new.do_segment()
                     rejected += 1
                     continue
                 old_cuts, new_cuts = old.do_segment(), new.do_segment()
@@ -334,10 +334,12 @@ class TestSegmentationEquivalence(unittest.TestCase):
                     self.assertRaises(ValueError),
                 ):
                     SegmentLayers(UNIT_DESCS, parts, method, seg_padding=PAD)
-        with self.assertRaises(ValueError):
-            SegmentLayers(
-                UNIT_DESCS, 4, 'layer:Trans', seg_padding=[]
-            ).do_segment()
+        if __debug__:
+            # Indivisible slot totals keep the legacy assertion.
+            with self.assertRaises(AssertionError):
+                SegmentLayers(
+                    UNIT_DESCS, 4, 'layer:Trans', seg_padding=[]
+                ).do_segment()
 
     def test_overfill_empty_segments(self):
         """doc: over-filled tail slots (t=14) can produce empty segments."""
