@@ -110,6 +110,10 @@ if(WITH_GPU)
       cuda_virtual_mem_allocator_v2_test
       SRCS cuda_virtual_mem_allocator_v2_test.cu
       DEPS phi common)
+    nv_test(
+      dual_end_vmm_allocator_test
+      SRCS dual_end_vmm_allocator_test.cc
+      DEPS phi common)
   endif()
 endif()
 
