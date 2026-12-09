@@ -248,10 +248,6 @@ class SlotLayout:
         """Return the total number of slots."""
         return len(self._slot_to_unit)
 
-    def slot_is_empty(self, slot_pos):
-        """Return whether the specified slot is empty."""
-        return self._slot_to_unit[slot_pos] is None
-
     def unit_cut_of(self, slot_pos):
         """Return the number of real units before a slot cut."""
         if not 0 <= slot_pos <= self.num_slots():
@@ -278,24 +274,10 @@ class SegmentLayers:
         self._layers_desc = layers_desc
         self.method = method
         self.num_parts = num_parts
-        self.seg_padding = seg_padding
         self._slot_layout = None
         if type(num_parts) is not int or num_parts <= 0:
             raise ValueError("num_parts must be a positive integer")
-        if num_virtual_pipeline_stage is not None and (
-            type(num_virtual_pipeline_stage) is not int
-            or num_virtual_pipeline_stage <= 0
-        ):
-            raise ValueError(
-                "num_virtual_pipeline_stage must be a positive integer"
-            )
         if slot_layout is not None:
-            if not isinstance(slot_layout, SlotLayout):
-                raise ValueError("slot_layout must be a SlotLayout")
-            if slot_layout._num_units != len(layers_desc):
-                raise ValueError(
-                    "slot_layout must match the number of layer descriptions"
-                )
             self._slot_layout = slot_layout
         elif seg_padding is not None:
             self._slot_layout = SlotLayout(len(layers_desc), seg_padding)
@@ -304,8 +286,6 @@ class SegmentLayers:
             if self._slot_layout is None
             else self._slot_layout.num_slots()
         )
-        self.slot_segment_parts = None
-        self.unit_segment_parts = None
         self.num_virtual_pipeline_stage = num_virtual_pipeline_stage
         if self.num_virtual_pipeline_stage is not None:
             self.total_parts = num_parts * self.num_virtual_pipeline_stage
@@ -322,17 +302,16 @@ class SegmentLayers:
                 if self._slot_layout is not None:
                     if not seg_method or seg_method[0] != 0:
                         raise ValueError("slot cuts must start at zero")
-                    previous = -1
+                    previous = 0
                     for part in seg_method:
                         if (
                             type(part) is not int
-                            or not 0 <= part <= self.num_items
+                            or not previous <= part <= self.num_items
                         ):
                             raise ValueError(
-                                "slot cuts must be integers within the layout"
+                                "slot cuts must be nondecreasing integers "
+                                "within the layout"
                             )
-                        if part < previous:
-                            raise ValueError("slot cuts must be nondecreasing")
                         previous = part
                     return
                 assert seg_method[0] == 0, "seg_method[0] should be 0"
@@ -369,16 +348,12 @@ class SegmentLayers:
         elif self.method.startswith('layer:'):
             # Divide equally according to the specified layer
             layername = self.method.split(':')[1]
-            if self._slot_layout is None:
-                # Legacy path: segment directly on the (possibly empty-layer
-                # materialized) descs sequence, exactly as before.
-                return self._segment_on_descs(layername)
-            # With seg_padding, the regex must NOT match empty-layer classes
-            # anymore: empty slots are given weight 1 by the slot expansion,
-            # a regex match would count them twice.
-            self._check_no_empty_layer_match(layername)
-            slot_cuts = self._segment_on_slots(layername)
-            return self._project_cuts(slot_cuts)
+            if self._slot_layout is not None:
+                # With seg_padding the regex must NOT match empty-layer
+                # classes: empty slots already get weight 1 below, a regex
+                # match would count them twice.
+                self._check_no_empty_layer_match(layername)
+            return self._project_cuts(self._segment_on_weights(layername))
         else:
             raise ValueError(f"method {self.method} is not supported")
 
@@ -429,38 +404,30 @@ class SegmentLayers:
         result[actual_num_parts] = len(weights)
         return result
 
-    def _segment_on_descs(self, layername):
-        """Legacy segmentation on the descs sequence (no seg_padding)."""
-        weights = [0] * len(self._layers_desc)
-        for idx in self._gen_layer_weight(layername):
-            weights[idx] = 1
-        self.unit_segment_parts = None
-        return self._accumulate_cuts(weights)
+    def _segment_on_weights(self, layername):
+        """Weight every matched layer 1 and run the legacy accumulation.
 
-    def _segment_on_slots(self, layername):
-        """Run the legacy weight-accumulation segmentation on the SLOT
-        sequence: empty slots get weight 1 (equal to the legacy EmptyLayer),
-        real units keep the class-name regex logic."""
+        With seg_padding the weights live on the slot sequence: empty slots
+        get weight 1 (as the materialized EmptyLayer did) and matched layers
+        are placed at their slot position. Without it, this is the legacy
+        desc-indexed segmentation.
+        """
         layout = self._slot_layout
-        weights = [0] * layout.num_slots()
-        for s in range(layout.num_slots()):
-            if layout.slot_is_empty(s):
-                weights[s] = 1
+        weights = [0] * self.num_items
+        if layout is not None:
+            for s, unit in enumerate(layout._slot_to_unit):
+                if unit is None:
+                    weights[s] = 1
         for u in self._gen_layer_weight(layername):
-            weights[layout.slot_of_unit(u)] = 1
+            weights[u if layout is None else layout.slot_of_unit(u)] = 1
         return self._accumulate_cuts(weights)
 
     def _project_cuts(self, slot_cuts):
-        """Store slot cuts in `slot_segment_parts` and return the unit-space
-        projection (identity when seg_padding is None)."""
+        """Return the unit-space projection of slot cuts (identity without
+        seg_padding)."""
         if self._slot_layout is None:
-            self.unit_segment_parts = None
             return slot_cuts
-        self.slot_segment_parts = slot_cuts
-        self.unit_segment_parts = [
-            self._slot_layout.unit_cut_of(pos) for pos in slot_cuts
-        ]
-        return self.unit_segment_parts
+        return [self._slot_layout.unit_cut_of(pos) for pos in slot_cuts]
 
     def _gen_layer_weight(self, layername):
         weight_idxs = []
@@ -486,8 +453,6 @@ class SegmentLayers:
             if regex.search(name):
                 weight_idxs.append(idx)
 
-        if self._slot_layout is not None and not weight_idxs:
-            raise ValueError("seg_method must match at least one real unit")
         assert len(weight_idxs) > 0, (
             "weight_idxs' length should be greater than 0"
         )
@@ -779,18 +744,6 @@ class PipelineLayer(nn.Layer):
 
     def get_stage_from_index(self, layer_idx):
         assert 0 <= layer_idx < self._num_layers, "layer_idx is out of bound"
-        if self._slot_layout is not None and self._use_dualpipev:
-            for part in range(self._num_stages * 2):
-                if (
-                    self.segment_parts[part]
-                    <= layer_idx
-                    < self.segment_parts[part + 1]
-                ):
-                    return (
-                        part
-                        if part < self._num_stages
-                        else self._num_stages * 2 - part - 1
-                    )
         # With seg_padding, indices are UNIT indexes and segment_parts are
         # UNIT cuts; without it, both are the legacy descs positions.
         for virtual_pp_rank in range(self._num_virtual_pipeline_stages):
@@ -1495,47 +1448,25 @@ class PipelineLayer(nn.Layer):
                 run_function.append(layer)
 
         flush_into_run_function()
-        if self._slot_layout is not None and not self.use_cudagraph:
-            indices = [self._slot_of_unit(u) for u in range(start, end)]
-            functions = (
-                run_function.get_run_function()
-                if isinstance(run_function, PipelineLayerChunk)
-                else run_function
-            )
-            if len(indices) != len(functions):
-                raise ValueError(
-                    "padded archive mapping must match execution entries"
-                )
-            if isinstance(run_function, PipelineLayerChunk):
-                run_function._archive_indices = indices
-            else:
-                self._archive_indices = indices
         return run_function
 
     def _archive_index(self, local_idx, chunk_id=None):
-        if self._slot_layout is not None and self.use_cudagraph:
+        """Legacy ``layer_NN`` position of a run entry, empty slots included."""
+        if self._slot_layout is None:
+            if self._num_virtual_pipeline_stages > 1:
+                return self._start_poss[chunk_id] + local_idx
+            return self._start_pos + local_idx
+        if self.use_cudagraph:
+            # CUDA Graph merges several units into one run entry, so the
+            # per-entry position cannot be derived.
             raise ValueError(
                 "padded CUDA Graph legacy checkpoints are not supported"
             )
-        chunked = self._num_virtual_pipeline_stages > 1 or (
-            self._slot_layout is not None and self._use_dualpipev
-        )
-        if chunked:
-            if type(chunk_id) is not int or not 0 <= chunk_id < len(
-                self._model_chunks
-            ):
-                raise ValueError("archive chunk id is out of bounds")
-            if self._slot_layout is not None:
-                indices = self._model_chunks[chunk_id]._archive_indices
-            else:
-                return self._start_poss[chunk_id] + local_idx
-        elif self._slot_layout is not None:
-            indices = self._archive_indices
+        if self._num_virtual_pipeline_stages > 1:
+            start = self._start_poss[chunk_id]
         else:
-            return self._start_pos + local_idx
-        if type(local_idx) is not int or not 0 <= local_idx < len(indices):
-            raise ValueError("archive entry index is out of bounds")
-        return indices[local_idx]
+            start = self._start_pos
+        return self._slot_of_unit(start + local_idx)
 
     def build_schedule_nodes(self, start, end):
         run_function = self.run_function
@@ -1704,10 +1635,6 @@ class PipelineLayer(nn.Layer):
         logger.info("save model state successfully...")
 
     def set_state_dir(self, path):
-        if self._slot_layout is not None and self.use_cudagraph:
-            raise ValueError(
-                "padded CUDA Graph legacy checkpoints are not supported"
-            )
         assert os.path.exists(path), f"{path} not found, please check the path"
 
         def _load_model(run_functions, local_chunk_id=None):

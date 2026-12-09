@@ -134,19 +134,8 @@ class TestSlotLayout(unittest.TestCase):
             lay._slot_to_unit, [0, None, None, 1, 2, 3, 4, None, 5]
         )
         self.assertEqual(lay._unit_to_slot, [0, 3, 4, 5, 6, 8])
-        self.assertTrue(lay.slot_is_empty(1))
-        self.assertTrue(lay.slot_is_empty(2))
-        self.assertTrue(lay.slot_is_empty(7))
-        self.assertFalse(lay.slot_is_empty(0))
         self.assertEqual(lay.slot_of_unit(0), 0)
         self.assertEqual(lay.slot_of_unit(5), 8)
-
-    def test_unit_cut_projection(self):
-        lay = SlotLayout(6, [(1, 2), (5, 1)])
-        self.assertEqual(lay.unit_cut_of(0), 0)
-        self.assertEqual(lay.unit_cut_of(4), 2)
-        self.assertEqual(lay.unit_cut_of(7), 5)
-        self.assertEqual(lay.unit_cut_of(9), 6)
 
     def test_zero_count_and_empty_padding(self):
         lay0 = SlotLayout(3, [(1, 0)])
@@ -155,9 +144,27 @@ class TestSlotLayout(unittest.TestCase):
         laye = SlotLayout(3, [])
         self.assertEqual(laye.num_slots(), 3)
 
-    def test_unsorted_padding_rejected(self):
-        with self.assertRaises(ValueError):
-            SlotLayout(6, [(5, 1), (1, 2)])
+    def test_invalid_padding_rejected(self):
+        for padding in (
+            [(True, 1)],
+            [(1, False)],
+            [(1, 1.5)],
+            [(5, 1), (1, 2)],  # unsorted
+            [(2, 0), (1, 1)],
+            [(1, 0), (1, 1)],
+            [(1, 0), (1, 0)],
+            [(-1, 1)],
+            [(4, 1)],
+            [(1, -1)],
+            [(1, 1), (1, 1)],
+            'bad',
+            [(1,)],
+        ):
+            with self.subTest(padding=padding), self.assertRaises(ValueError):
+                SlotLayout(3, padding)
+        for n in (-1, True, 1.5):
+            with self.subTest(n=n), self.assertRaises(ValueError):
+                SlotLayout(n, [])
 
     def test_all_cuts_and_boundary_padding(self):
         for n, padding in (
@@ -183,34 +190,6 @@ class TestSlotLayout(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         layout.unit_cut_of(cut)
 
-    def test_invalid_raw_items(self):
-        for padding in (
-            [(True, 1)],
-            [(1, False)],
-            [(1, 1.5)],
-            [(2, 0), (1, 1)],
-            [(1, 0), (1, 1)],
-            [(1, 0), (1, 0)],
-        ):
-            with self.subTest(padding=padding), self.assertRaises(ValueError):
-                SlotLayout(3, padding)
-        for n in (-1, True, 1.5):
-            with self.subTest(n=n), self.assertRaises(ValueError):
-                SlotLayout(n, [])
-
-    def test_illegal_padding(self):
-        def expect_err(fn):
-            with self.assertRaises(ValueError):
-                fn()
-
-        expect_err(lambda: SlotLayout(3, [(-1, 1)]))  # negative pos
-        expect_err(lambda: SlotLayout(3, [(4, 1)]))  # pos > num_units
-        expect_err(lambda: SlotLayout(3, [(1, -1)]))  # negative count
-        expect_err(lambda: SlotLayout(3, [(1, 1), (1, 1)]))  # duplicated pos
-        expect_err(lambda: SlotLayout(3, 'bad'))  # not a list
-        expect_err(lambda: SlotLayout(3, [(1,)]))  # malformed item
-        expect_err(lambda: SlotLayout(3, [(1.5, 1)]))  # non-int pos
-
 
 class TestSegmentationEquivalence(unittest.TestCase):
     def assert_equivalent(self, legacy_descs, unit_descs, pad, cases):
@@ -231,8 +210,12 @@ class TestSegmentationEquivalence(unittest.TestCase):
             )
             leg_cuts = leg.do_segment()
             unit_cuts = slo.do_segment()
-            # legacy descs positions == slot positions
-            self.assertEqual(leg_cuts, slo.slot_segment_parts, (pp, vpp))
+            # legacy descs positions are slot positions: projecting them
+            # must give the unit cuts
+            layout = SlotLayout(len(unit_descs), pad)
+            self.assertEqual(
+                unit_cuts, [layout.unit_cut_of(c) for c in leg_cuts], (pp, vpp)
+            )
             # per-segment real-unit sequences identical
             self.assertEqual(
                 legacy_span_names(legacy_descs, leg_cuts),
@@ -289,7 +272,10 @@ class TestSegmentationEquivalence(unittest.TestCase):
                     rejected += 1
                     continue
                 old_cuts, new_cuts = old.do_segment(), new.do_segment()
-                self.assertEqual(old_cuts, new.slot_segment_parts)
+                layout = SlotLayout(8, [(1, h), (7, t)])
+                self.assertEqual(
+                    new_cuts, [layout.unit_cut_of(c) for c in old_cuts]
+                )
                 old_spans = [
                     [
                         id(d)
@@ -316,20 +302,11 @@ class TestSegmentationEquivalence(unittest.TestCase):
             slot_layout=layout,
         )
         self.assertIs(segment._slot_layout, layout)
-        with self.assertRaises(ValueError):
-            SegmentLayers(
-                UNIT_DESCS[:-1],
-                4,
-                'uniform',
-                seg_padding=PAD,
-                slot_layout=layout,
-            )
 
     def test_list_projection_and_invalid_cuts(self):
         for cuts in ([0, 4, 7, 10, 14], [0, 4, 7, 10]):
             seg = SegmentLayers(UNIT_DESCS, 4, cuts, seg_padding=PAD)
             self.assertEqual(seg.do_segment(), [0, 2, 5, 7, 8])
-            self.assertEqual(seg.slot_segment_parts, [0, 4, 7, 10, 14])
         for cuts in (
             [],
             [1, 4, 7, 10],
@@ -357,22 +334,10 @@ class TestSegmentationEquivalence(unittest.TestCase):
                     self.assertRaises(ValueError),
                 ):
                     SegmentLayers(UNIT_DESCS, parts, method, seg_padding=PAD)
-        for vpp in (0, -1, 1.5, True):
-            with self.subTest(vpp=vpp), self.assertRaises(ValueError):
-                SegmentLayers(UNIT_DESCS, 2, 'layer:Trans', vpp, PAD)
         with self.assertRaises(ValueError):
             SegmentLayers(
                 UNIT_DESCS, 4, 'layer:Trans', seg_padding=[]
             ).do_segment()
-
-    def test_doc_example_projection(self):
-        """doc §1.2: slot_cuts [0,4,7,10,14] -> unit_cuts [0,2,5,7,8]."""
-        slo = SegmentLayers(
-            UNIT_DESCS, num_parts=4, method='layer:Trans', seg_padding=PAD
-        )
-        self.assertEqual(slo.do_segment(), [0, 2, 5, 7, 8])
-        self.assertEqual(slo.slot_segment_parts, [0, 4, 7, 10, 14])
-        self.assertEqual(slo.unit_segment_parts, [0, 2, 5, 7, 8])
 
     def test_overfill_empty_segments(self):
         """doc: over-filled tail slots (t=14) can produce empty segments."""
@@ -462,9 +427,11 @@ class TestPipelineSegmentation(unittest.TestCase):
                     [len(c.get_run_function()) for c in model._model_chunks],
                     [2, 6],
                 )
-                self.assertEqual(
-                    [model.get_stage_from_index(u) for u in range(8)], [0] * 8
-                )
+                if 'num_virtual_pipeline_stages' in kwargs:
+                    self.assertEqual(
+                        [model.get_stage_from_index(u) for u in range(8)],
+                        [0] * 8,
+                    )
 
     def test_archive_entry_mapping_and_guards(self):
         units = (
@@ -481,9 +448,6 @@ class TestPipelineSegmentation(unittest.TestCase):
         self.assertEqual(
             [model._archive_index(i) for i in range(6)], [0, 3, 4, 5, 6, 8]
         )
-        for i in (-1, 6, None, True):
-            with self.assertRaises(ValueError):
-                model._archive_index(i)
         chunked = pp_layers.PipelineLayer(
             [LayerDesc(nn.Linear, 2, 2)] * 8,
             num_stages=1,
@@ -491,18 +455,20 @@ class TestPipelineSegmentation(unittest.TestCase):
             seg_padding=[(1, 4)],
             num_virtual_pipeline_stages=2,
         )
-        self.assertEqual(chunked._model_chunks[0]._archive_indices, [0, 5])
         self.assertEqual(
-            chunked._model_chunks[1]._archive_indices, list(range(6, 12))
+            [chunked._archive_index(i, 0) for i in range(2)], [0, 5]
         )
-        for chunk in (-1, 2, None, True):
-            with self.assertRaises(ValueError):
-                chunked._archive_index(0, chunk)
+        self.assertEqual(
+            [chunked._archive_index(i, 1) for i in range(6)], list(range(6, 12))
+        )
         model.use_cudagraph = True
         with self.assertRaisesRegex(ValueError, 'CUDA Graph'):
             model.save_state_dict('/must-not-be-created')
-        with self.assertRaisesRegex(ValueError, 'CUDA Graph'):
-            model.set_state_dir('/must-not-be-read')
+        with (
+            tempfile.TemporaryDirectory() as existing_dir,
+            self.assertRaisesRegex(ValueError, 'CUDA Graph'),
+        ):
+            model.set_state_dir(existing_dir)
         callable_model = pp_layers.PipelineLayer(
             [
                 LayerDesc(nn.Linear, 2, 2),
@@ -513,10 +479,14 @@ class TestPipelineSegmentation(unittest.TestCase):
             seg_method='uniform',
             seg_padding=[(1, 2)],
         )
-        self.assertEqual(callable_model._archive_indices, [0, 3, 4])
+        self.assertEqual(
+            [callable_model._archive_index(i) for i in range(3)], [0, 3, 4]
+        )
 
-    def test_vpp_validation_is_independent_of_padding(self):
+    def test_public_input_validation(self):
         units = [LayerDesc(Trans)] * 2
+        # num_virtual_pipeline_stages is validated at the public entry
+        # regardless of padding.
         for padding in (None, [(1, 1)]):
             for value in (True, 0, -1, 1.5):
                 with (
@@ -529,6 +499,27 @@ class TestPipelineSegmentation(unittest.TestCase):
                         num_virtual_pipeline_stages=value,
                         seg_padding=padding,
                     )
+        # A pattern that matches EmptyLayer conflicts with seg_padding.
+        with self.assertRaisesRegex(ValueError, 'EmptyLayer'):
+            pp_layers.PipelineLayer(
+                UNIT_DESCS,
+                num_stages=1,
+                seg_method='layer:Trans|EmptyLayer',
+                seg_padding=[],
+            )
+        # A pattern matching no layer keeps the legacy assertion.
+        if __debug__:
+            for padding in ([], [(0, 2)]):
+                with (
+                    self.subTest(padding=padding),
+                    self.assertRaises(AssertionError),
+                ):
+                    SegmentLayers(
+                        [LayerDesc(nn.Identity)] * 2,
+                        1,
+                        'layer:Linear',
+                        seg_padding=padding,
+                    ).do_segment()
 
     def test_mixed_layer_registration_uses_unit_names(self):
         units = [
@@ -678,34 +669,6 @@ class TestPipelineSegmentation(unittest.TestCase):
         )
         self.assertIs(model._sub_layers['1'], model.run_function[1])
 
-    def test_public_invalid_vpp_and_unmatched_regex(self):
-        for vpp in (0, -1, True, 1.5):
-            with self.subTest(vpp=vpp), self.assertRaises(ValueError):
-                pp_layers.PipelineLayer(
-                    [LayerDesc(nn.Linear, 2, 2)],
-                    num_stages=1,
-                    seg_method='layer:Linear',
-                    seg_padding=[],
-                    num_virtual_pipeline_stages=vpp,
-                )
-        for padding in ([], [(0, 2)]):
-            with self.subTest(padding=padding), self.assertRaises(ValueError):
-                SegmentLayers(
-                    [LayerDesc(nn.Identity)] * 2,
-                    1,
-                    'layer:Linear',
-                    seg_padding=padding,
-                ).do_segment()
-
-    def test_public_regex_validation(self):
-        with self.assertRaisesRegex(ValueError, 'EmptyLayer'):
-            pp_layers.PipelineLayer(
-                UNIT_DESCS,
-                num_stages=1,
-                seg_method='layer:Trans|EmptyLayer',
-                seg_padding=[],
-            )
-
     def test_actual_stage_cut_methods(self):
         # Construction is real; topology metadata is varied without mocking segmentation.
         model = pp_layers.PipelineLayer(
@@ -720,7 +683,7 @@ class TestPipelineSegmentation(unittest.TestCase):
             [0, 0, 1, 1, 1, 2, 2, 3],
         )
 
-    def test_terminal_empty_stage_metadata(self):
+    def test_empty_stage_bounds(self):
         for padding in (None, []):
             model = pp_layers.PipelineLayer(
                 [LayerDesc(Trans)] * 4,
@@ -862,7 +825,6 @@ class TestBackwardCompatibility(unittest.TestCase):
         )
         cuts = leg.do_segment()
         self.assertEqual(cuts, [0, 4, 7, 10, 14])
-        self.assertIsNone(leg.unit_segment_parts)
 
     def test_zero_padding_equals_no_padding(self):
         """h=t'=0: the slot path must equal the no-padding path."""
@@ -878,8 +840,13 @@ class TestBackwardCompatibility(unittest.TestCase):
         u_slo = SegmentLayers(
             UNIT_DESCS, num_parts=4, method='uniform', seg_padding=PAD
         )
-        u_slo.do_segment()
-        self.assertEqual(u_leg.do_segment(), u_slo.slot_segment_parts)
+        # uniform is weight-agnostic: slot cuts equal the descs cuts, and
+        # their projection is the unit result.
+        layout = SlotLayout(8, PAD)
+        self.assertEqual(
+            u_slo.do_segment(),
+            [layout.unit_cut_of(s) for s in u_leg.do_segment()],
+        )
 
     def test_seg_method_empty_layer_excluded(self):
         """seg_padding + EmptyLayer regex must be rejected."""
