@@ -186,6 +186,29 @@ class TestTensorXorChecksum(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.dump(lambda: paddle.assign(x), fmt="jsonl", algo="md5")
 
+    def test_json_name_escaping(self):
+        # assign(x, output=y) is in-place, so the dumped record keeps y's name.
+        src = paddle.ones([2], dtype="float32")
+        weird = 'a"b\\c\n\b\f\r\t\x01\x1f'
+        y = paddle.ones([2], dtype="float32")
+        y.name = weird
+        _, lines = self.dump(lambda: paddle.assign(src, output=y))
+        recs = [json.loads(line) for line in lines]  # every line must parse
+        self.assertEqual(len([r for r in recs if r["name"] == weird]), 1, lines)
+
+    def test_api_rejects_undefined_and_sparse(self):
+        from paddle.base import core
+
+        with self.assertRaises(ValueError):
+            core.eager.tensor_xor_checksum(core.eager.Tensor(), 4)
+        sp = paddle.sparse.sparse_coo_tensor(
+            paddle.to_tensor([[0, 1], [1, 0]], dtype="int64"),
+            paddle.to_tensor([1.0, 2.0]),
+            [2, 2],
+        )
+        with self.assertRaises(NotImplementedError):
+            core.eager.tensor_xor_checksum(sp, 4)
+
     def test_eager_api(self):
         from paddle.base import core
 
