@@ -685,6 +685,14 @@ class PipelineLayer(nn.Layer):
             if seg_padding is None
             else SlotLayout(self._num_layers, seg_padding)
         )
+        if (
+            self._slot_layout is not None
+            and self._slot_layout.num_slots() == self._num_layers
+        ):
+            # No empty slot is inserted (empty list or all-zero counts):
+            # behave exactly like a model without seg_padding.
+            self._seg_padding = None
+            self._slot_layout = None
         self.shared_layers = paddle.nn.LayerDict()
         self.local_shared_layers = paddle.nn.LayerDict()
         self.local_shared_weight_attrs = {}

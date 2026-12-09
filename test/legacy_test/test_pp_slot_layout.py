@@ -451,14 +451,21 @@ class TestPipelineSegmentation(unittest.TestCase):
                         num_virtual_pipeline_stages=value,
                         seg_padding=padding,
                     )
-        # A pattern that matches EmptyLayer conflicts with seg_padding.
+        # A pattern that matches EmptyLayer conflicts with seg_padding that
+        # really inserts slots; an empty seg_padding is plain legacy.
         with self.assertRaisesRegex(ValueError, 'EmptyLayer'):
             pp_layers.PipelineLayer(
                 UNIT_DESCS,
                 num_stages=1,
                 seg_method='layer:Trans|EmptyLayer',
-                seg_padding=[],
+                seg_padding=PAD,
             )
+        pp_layers.PipelineLayer(
+            UNIT_DESCS,
+            num_stages=1,
+            seg_method='layer:Trans|EmptyLayer',
+            seg_padding=[],
+        )
         # A pattern matching no layer keeps the legacy assertion.
         if __debug__:
             for padding in ([], [(0, 2)]):
@@ -714,6 +721,23 @@ class TestLegacyCheckpoint(unittest.TestCase):
                     new.save_state_dict('/must-not-be-created')
                 with self.assertRaisesRegex(ValueError, 'seg_padding'):
                     new.set_state_dir('.')
+
+                # Padding that inserts no empty slot behaves as no padding,
+                # including for the directory archive.
+                zero = pp_layers.PipelineLayer(
+                    units,
+                    num_stages=1,
+                    seg_method='layer:Linear',
+                    seg_padding=[(1, 0)],
+                    num_virtual_pipeline_stages=vpp,
+                )
+                self.assertIsNone(zero._slot_layout)
+                zero.global_rank = 0
+                with tempfile.TemporaryDirectory(
+                    dir=Path(__file__).parent
+                ) as directory:
+                    zero.save_state_dict(directory)
+                    zero.set_state_dir(directory)
 
                 # Legacy directory round trip is unchanged.
                 with tempfile.TemporaryDirectory(
