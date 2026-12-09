@@ -196,15 +196,23 @@ class TestKLDivLossDygraph(unittest.TestCase):
         with paddle.base.dygraph.guard():
             x = paddle.zeros([2, 3])
             label = paddle.full([2, 3], 0.5)
-            with self.assertRaisesRegex(ValueError, "reduction"):
-                kl_div(x, label, reduction='unsupported')
+            for reduction in ('unsupported', 1):
+                with (
+                    self.subTest(reduction=reduction),
+                    self.assertRaisesRegex(ValueError, "reduction"),
+                ):
+                    kl_div(x, label, reduction=reduction)
 
     def test_invalid_reduction_static(self):
         with paddle_static_guard():
             x = paddle.static.data(name='x', shape=[2, 3])
             label = paddle.static.data(name='label', shape=[2, 3])
-            with self.assertRaisesRegex(ValueError, "reduction"):
-                kl_div(x, label, reduction='unsupported')
+            for reduction in ('unsupported', 1):
+                with (
+                    self.subTest(reduction=reduction),
+                    self.assertRaisesRegex(ValueError, "reduction"),
+                ):
+                    kl_div(x, label, reduction=reduction)
 
     def test_kl_loss_static_api(self):
         with paddle_static_guard():
