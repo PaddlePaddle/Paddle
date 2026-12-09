@@ -433,56 +433,6 @@ class TestPipelineSegmentation(unittest.TestCase):
                         [0] * 8,
                     )
 
-    def test_archive_entry_mapping_and_guards(self):
-        units = (
-            [LayerDesc(Emb)]
-            + [LayerDesc(nn.Linear, 2, 2) for _ in range(4)]
-            + [LayerDesc(Head)]
-        )
-        model = pp_layers.PipelineLayer(
-            units,
-            num_stages=1,
-            seg_method='layer:Linear',
-            seg_padding=[(1, 2), (5, 1)],
-        )
-        self.assertEqual(
-            [model._archive_index(i) for i in range(6)], [0, 3, 4, 5, 6, 8]
-        )
-        chunked = pp_layers.PipelineLayer(
-            [LayerDesc(nn.Linear, 2, 2)] * 8,
-            num_stages=1,
-            seg_method='layer:Linear',
-            seg_padding=[(1, 4)],
-            num_virtual_pipeline_stages=2,
-        )
-        self.assertEqual(
-            [chunked._archive_index(i, 0) for i in range(2)], [0, 5]
-        )
-        self.assertEqual(
-            [chunked._archive_index(i, 1) for i in range(6)], list(range(6, 12))
-        )
-        model.use_cudagraph = True
-        with self.assertRaisesRegex(ValueError, 'CUDA Graph'):
-            model.save_state_dict('/must-not-be-created')
-        with (
-            tempfile.TemporaryDirectory() as existing_dir,
-            self.assertRaisesRegex(ValueError, 'CUDA Graph'),
-        ):
-            model.set_state_dir(existing_dir)
-        callable_model = pp_layers.PipelineLayer(
-            [
-                LayerDesc(nn.Linear, 2, 2),
-                lambda x: x,
-                LayerDesc(nn.Linear, 2, 2),
-            ],
-            num_stages=1,
-            seg_method='uniform',
-            seg_padding=[(1, 2)],
-        )
-        self.assertEqual(
-            [callable_model._archive_index(i) for i in range(3)], [0, 3, 4]
-        )
-
     def test_public_input_validation(self):
         units = [LayerDesc(Trans)] * 2
         # num_virtual_pipeline_stages is validated at the public entry
@@ -713,7 +663,7 @@ class TestLegacyCheckpoint(unittest.TestCase):
         paddle.set_device('cpu')
         pp_layers.logger.setLevel(50)
 
-    def test_disk_hot_start_and_training(self):
+    def test_directory_archive_and_training(self):
         for vpp in (1, 2):
             with self.subTest(vpp=vpp):
                 units = [LayerDesc(nn.Linear, 2, 2) for _ in range(8)]
@@ -737,84 +687,77 @@ class TestLegacyCheckpoint(unittest.TestCase):
                     seg_padding=[(1, 2), (7, 2)],
                     num_virtual_pipeline_stages=vpp,
                 )
-                # Single-process checkpoint fixture must use the saving data rank.
+                # Single-process checkpoint fixture must use the saving rank.
                 old.global_rank = new.global_rank = 0
-                old_runs = (
-                    old.run_function
-                    if vpp == 1
-                    else [
+
+                def runs(model):
+                    if vpp == 1:
+                        return model.run_function
+                    return [
                         f
-                        for c in old._model_chunks
+                        for c in model._model_chunks
                         for f in c.get_run_function()
                     ]
-                )
-                new_runs = (
-                    new.run_function
-                    if vpp == 1
-                    else [
-                        f
-                        for c in new._model_chunks
-                        for f in c.get_run_function()
-                    ]
-                )
-                old_real = [f for f in old_runs if isinstance(f, nn.Linear)]
+
+                old_real = [f for f in runs(old) if isinstance(f, nn.Linear)]
+                new_real = [f for f in runs(new) if isinstance(f, nn.Linear)]
                 for i, layer in enumerate(old_real):
                     for p in layer.parameters():
                         p.set_value(
                             paddle.full(p.shape, (i + 1) / 20, dtype=p.dtype)
                         )
+
+                # The directory archive is legacy-only: padded models reject it.
+                with self.assertRaisesRegex(ValueError, 'seg_padding'):
+                    new.save_state_dict('/must-not-be-created')
+                with self.assertRaisesRegex(ValueError, 'seg_padding'):
+                    new.set_state_dir('.')
+
+                # Legacy directory round trip is unchanged.
                 with tempfile.TemporaryDirectory(
                     dir=Path(__file__).parent
                 ) as directory:
                     old.save_state_dict(directory)
-                    new.set_state_dir(directory)
-                    for a, b in zip(old_real, new_runs):
-                        self.assertEqual(
-                            list(a.state_dict()), list(b.state_dict())
-                        )
-                        for key in a.state_dict():
-                            np.testing.assert_array_equal(
-                                a.state_dict()[key].numpy(),
-                                b.state_dict()[key].numpy(),
-                            )
-                    new.save_state_dict(directory)
-                    # Reverse load into the existing legacy directory, retaining empty files.
                     for layer in old_real:
                         for p in layer.parameters():
                             p.set_value(paddle.zeros_like(p))
                     old.set_state_dir(directory)
-                    for left, right in zip(old_real, new_runs):
-                        for p, q in zip(left.parameters(), right.parameters()):
-                            np.testing.assert_array_equal(p.numpy(), q.numpy())
-                    x = paddle.to_tensor([[0.2, -0.3], [0.5, 0.7]])
-                    a = x
-                    b = x
-                    for chunk in range(vpp):
-                        a = old(a, chunk_id=chunk if vpp > 1 else None)
-                        b = new(b, chunk_id=chunk if vpp > 1 else None)
-                    np.testing.assert_array_equal(a.numpy(), b.numpy())
-                    loss_a, loss_b = a.square().mean(), b.square().mean()
-                    np.testing.assert_array_equal(
-                        loss_a.numpy(), loss_b.numpy()
-                    )
-                    loss_a.backward()
-                    loss_b.backward()
-                    for left, right in zip(old_real, new_runs):
-                        for p, q in zip(left.parameters(), right.parameters()):
+                    for i, layer in enumerate(old_real):
+                        for p in layer.parameters():
                             np.testing.assert_array_equal(
-                                p.grad.numpy(), q.grad.numpy()
+                                p.numpy(),
+                                paddle.full(
+                                    p.shape, (i + 1) / 20, dtype=p.dtype
+                                ).numpy(),
                             )
-                    opt_a = paddle.optimizer.SGD(
-                        0.01, parameters=old.parameters()
-                    )
-                    opt_b = paddle.optimizer.SGD(
-                        0.01, parameters=new.parameters()
-                    )
-                    opt_a.step()
-                    opt_b.step()
-                    for left, right in zip(old_real, new_runs):
-                        for p, q in zip(left.parameters(), right.parameters()):
-                            np.testing.assert_array_equal(p.numpy(), q.numpy())
+
+                # Hot start by position: legacy weights into the padded model,
+                # then one optimizer step must agree.
+                for a, b in zip(old_real, new_real):
+                    for p, q in zip(a.parameters(), b.parameters()):
+                        q.set_value(p)
+                x = paddle.to_tensor([[0.2, -0.3], [0.5, 0.7]])
+                a = x
+                b = x
+                for chunk in range(vpp):
+                    a = old(a, chunk_id=chunk if vpp > 1 else None)
+                    b = new(b, chunk_id=chunk if vpp > 1 else None)
+                np.testing.assert_array_equal(a.numpy(), b.numpy())
+                loss_a, loss_b = a.square().mean(), b.square().mean()
+                loss_a.backward()
+                loss_b.backward()
+                for left, right in zip(old_real, new_real):
+                    for p, q in zip(left.parameters(), right.parameters()):
+                        np.testing.assert_array_equal(
+                            p.grad.numpy(), q.grad.numpy()
+                        )
+                opt_a = paddle.optimizer.SGD(0.01, parameters=old.parameters())
+                opt_b = paddle.optimizer.SGD(0.01, parameters=new.parameters())
+                opt_a.step()
+                opt_b.step()
+                for left, right in zip(old_real, new_real):
+                    for p, q in zip(left.parameters(), right.parameters()):
+                        np.testing.assert_array_equal(p.numpy(), q.numpy())
 
 
 class TestBackwardCompatibility(unittest.TestCase):

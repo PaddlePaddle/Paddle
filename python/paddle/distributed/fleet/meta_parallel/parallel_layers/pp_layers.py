@@ -1450,24 +1450,6 @@ class PipelineLayer(nn.Layer):
         flush_into_run_function()
         return run_function
 
-    def _archive_index(self, local_idx, chunk_id=None):
-        """Legacy ``layer_NN`` position of a run entry, empty slots included."""
-        if self._slot_layout is None:
-            if self._num_virtual_pipeline_stages > 1:
-                return self._start_poss[chunk_id] + local_idx
-            return self._start_pos + local_idx
-        if self.use_cudagraph:
-            # CUDA Graph merges several units into one run entry, so the
-            # per-entry position cannot be derived.
-            raise ValueError(
-                "padded CUDA Graph legacy checkpoints are not supported"
-            )
-        if self._num_virtual_pipeline_stages > 1:
-            start = self._start_poss[chunk_id]
-        else:
-            start = self._start_pos
-        return self._slot_of_unit(start + local_idx)
-
     def build_schedule_nodes(self, start, end):
         run_function = self.run_function
         # An empty (padding-only) chunk keeps the overlap scheduler running by
@@ -1589,15 +1571,23 @@ class PipelineLayer(nn.Layer):
         return any(len(list(p)) > 0 for p in params)
 
     def save_state_dict(self, path):
-        if self._slot_layout is not None and self.use_cudagraph:
+        if self._slot_layout is not None:
+            # layer_NN numbering follows the materialized-empty-layer layout.
             raise ValueError(
-                "padded CUDA Graph legacy checkpoints are not supported"
+                "save_state_dict does not support seg_padding; use "
+                "state_dict() with the pipeline name mapping instead"
             )
         if self._topo.get_coord(self.global_rank).data != 0:
             return
 
         def _offset_dirname(ckpt_dir, local_layer_idx, local_chunk_id=None):
-            idx = self._archive_index(local_layer_idx, local_chunk_id)
+            if self._num_virtual_pipeline_stages == 1:
+                pos_offset = self._start_pos
+            else:
+                assert hasattr(self, '_start_poss')
+                assert local_chunk_id < len(self._start_poss)
+                pos_offset = self._start_poss[local_chunk_id]
+            idx = local_layer_idx + pos_offset
             model_rank = self._topo.get_coord(self.global_rank).model
             rank_message = "-tensor_" + f"{model_rank:0>2d}"
             virtual_pipeline_stage_message = ""
@@ -1636,12 +1626,23 @@ class PipelineLayer(nn.Layer):
 
     def set_state_dir(self, path):
         assert os.path.exists(path), f"{path} not found, please check the path"
+        if self._slot_layout is not None:
+            raise ValueError(
+                "set_state_dir does not support seg_padding; use "
+                "set_state_dict() with the pipeline name mapping instead"
+            )
 
         def _load_model(run_functions, local_chunk_id=None):
             for idx, layer in enumerate(run_functions):
                 if not hasattr(layer, 'set_state_dict'):
                     continue
-                layer_idx = self._archive_index(idx, local_chunk_id)
+                if self._num_virtual_pipeline_stages == 1:
+                    pos_offset = self._start_pos
+                else:
+                    assert hasattr(self, '_start_poss')
+                    assert local_chunk_id < len(self._start_poss)
+                    pos_offset = self._start_poss[local_chunk_id]
+                layer_idx = idx + pos_offset
                 layer_save_path = os.path.join(path, f'layer_{layer_idx:0>2d}')
                 if self._num_virtual_pipeline_stages > 1:
                     # add virtual pipeline info to the path
