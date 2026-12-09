@@ -175,11 +175,9 @@ void RoiAlignKernel(const Context& dev_ctx,
 
   int64_t output_size = out->numel();
   uint32_t blocks = NumBlocks(output_size);
-  uint32_t threads = kNumCUDAThreads;
+  int threads = kNumCUDAThreads;
 #ifdef WITH_NV_JETSON
-  int jetson_threads = static_cast<int>(threads);
-  backends::gpu::ChangeThreadNum(dev_ctx, &jetson_threads, 256);
-  threads = static_cast<uint32_t>(jetson_threads);
+  backends::gpu::ChangeThreadNum(dev_ctx, &threads, 256);
 #endif
   DenseTensor roi_batch_id_list;
   roi_batch_id_list.Resize({rois_num});
