@@ -494,10 +494,7 @@ void ConvCudnnKernel(const Context& dev_ctx,
   CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_filter_channel);
   CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_output);
 #ifdef PADDLE_WITH_CUDNN_FRONTEND
-  // Grouped convolution needs no group attribute in the cuDNN backend API:
-  // x is [N, G*C, ...] and w is [G*K, C, ...], so G is implied by the channel
-  // dims of the descriptors built in CudnnFrontendConvHelper.
-  if (dynload ::IsCudnnFrontendEnabled())
+  if (dynload ::IsCudnnFrontendEnabled() && groups == 1)
     ConvCudnnKernelImplV8<T>(&transformed_input,
                              &transformed_filter_channel,
                              dev_ctx,
