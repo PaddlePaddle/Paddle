@@ -44,11 +44,42 @@ class CUDAVirtualMemAllocator : public Allocator {
 
   static CUmemGenericAllocationHandle GetHandleFromBasePtr(void* base_ptr);
 
+  // Reserve the VA range if not yet initialized. When `reservation_size > 0`,
+  // overrides the default reservation (physical total *
+  // kVirtualAddressSpaceSizeMultiplier) for higher-level pools (such as a
+  // follow-up dual-end pool) that size the VA reservation to an explicit
+  // physical budget. Calling with `reservation_size == 0` after initialization
+  // is idempotent; passing a non-zero override after initialization fails.
+  void EnsureInitialized(size_t reservation_size = 0);
+
+  // Accessors exposing the reserved VA range and mapping granularity for
+  // higher-level pools managing custom layouts within this reservation.
+  // Require EnsureInitialized() to have run.
+  CUdeviceptr virtual_mem_base() const { return virtual_mem_base_; }
+  size_t virtual_mem_size() const { return virtual_mem_size_; }
+  size_t granularity() const { return granularity_; }
+
+  // Map fresh physical backing at `[va, va + size)` inside the reservation.
+  // `va` and `size` must be granularity-aligned and the range must currently
+  // be unmapped; the bump cursor is not touched. Returns a raw Allocation*
+  // owned by the caller: normal pool free paths do not unmap it automatically,
+  // and the caller releases it explicitly via UnmapAt() on teardown.
+  phi::Allocation* MapAt(CUdeviceptr va, size_t size);
+
+  // Explicitly unmap and release a backing returned by MapAt() and delete it.
+  // The caller must ensure no GPU work still uses the range (cuMemUnmap does
+  // not synchronize).
+  void UnmapAt(phi::Allocation* backing);
+
  protected:
   void FreeImpl(phi::Allocation* allocation) override;
   phi::Allocation* AllocateImpl(size_t size) override;
 
  private:
+  void FreeImplUnlocked(phi::Allocation* allocation);
+  // Create + map + set-access at an already-validated, granularity-aligned VA.
+  // Caller must hold mu_ and pass an aligned size. Does not touch cursors.
+  phi::Allocation* MapPhysicalUnlocked(CUdeviceptr va, size_t aligned_size);
   GPUPlace place_;
   std::once_flag init_flag_;
 
@@ -56,6 +87,11 @@ class CUDAVirtualMemAllocator : public Allocator {
   size_t virtual_mem_size_;
   size_t virtual_mem_alloced_offset_;
   size_t granularity_;
+  // Guards the VA cursor and virtual_2_physical_map_. IsAllocThreadSafe()
+  // stays false so outer allocators keep serializing AllocateImpl / FreeImpl
+  // as before; mu_ synchronizes MapAt() / UnmapAt() when called from
+  // thread-safe higher-level pools.
+  std::mutex mu_;
 
   CUmemAllocationProp prop_;
   std::vector<CUmemAccessDesc> access_desc_;
@@ -66,7 +102,6 @@ class CUDAVirtualMemAllocator : public Allocator {
   static std::unordered_map<void*, CUmemGenericAllocationHandle>
       base_ptr_handle_map_;
 
-  void InitOnce();
   static void RegisterHandle(void* base_ptr, CUmemGenericAllocationHandle h);
   static void UnregisterHandle(void* base_ptr);
 };
