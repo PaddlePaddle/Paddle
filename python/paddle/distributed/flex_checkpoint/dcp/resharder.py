@@ -197,10 +197,11 @@ def _check_same_global_shape(tensor_name, src_global_shape, dst_global_shape):
     """
     if src_global_shape is None or dst_global_shape is None:
         return
-    assert tuple(src_global_shape) == tuple(dst_global_shape), (
-        f"Shape mismatch for '{tensor_name}': the global shape in the checkpoint is "
-        f"{tuple(src_global_shape)}, but the global shape of the target is {tuple(dst_global_shape)}."
-    )
+    if tuple(src_global_shape) != tuple(dst_global_shape):
+        raise ValueError(
+            f"Shape mismatch for '{tensor_name}': the global shape in the checkpoint is "
+            f"{tuple(src_global_shape)}, but the global shape of the target is {tuple(dst_global_shape)}."
+        )
 
 
 def get_read_items(

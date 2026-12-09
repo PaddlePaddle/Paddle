@@ -314,7 +314,7 @@ class TestShapeMismatchIsAnError(_CkptCase):
                 )
             with (
                 self.subTest(shape=shape, path="assign_sharded_weight"),
-                self.assertRaisesRegex(AssertionError, "Shape mismatch"),
+                self.assertRaisesRegex(ValueError, "Shape mismatch"),
             ):
                 assign_sharded_weight(sharded("w", [4, 8]), sharded("w", shape))
 
@@ -347,6 +347,26 @@ class TestShapeMismatchIsAnError(_CkptCase):
     def test_unrecorded_global_shape_is_not_checked(self):
         _check_same_global_shape("w", None, (4, 8))
         _check_same_global_shape("w", (4, 8), None)
+
+    def test_manager_is_cleared_after_a_mismatch(self):
+        for name, aoa_config in (
+            ("standard", None),
+            ("aoa", {"aoa_statements": []}),
+        ):
+            with self.subTest(path=name):
+                target = (
+                    {"w": sharded("w", [4, 6])}
+                    if aoa_config is not None
+                    else {"w": paddle.zeros([4, 6], dtype="float32")}
+                )
+                with self.assertRaisesRegex(ValueError, "differ in shape"):
+                    load_state_dict(target, self.path, aoa_config=aoa_config)
+                self.assertTrue(_metadata_manager.is_metadata_list_empty())
+                # The next load reads the metadata again instead of reusing
+                # the one cached by the failed call.
+                target = {"w": paddle.zeros([4, 8], dtype="float32")}
+                load_state_dict(target, self.path)
+                self.assertEqual(float(target["w"].sum()), 32.0)
 
     def test_engine_reports_the_states_that_differ(self):
         src = {

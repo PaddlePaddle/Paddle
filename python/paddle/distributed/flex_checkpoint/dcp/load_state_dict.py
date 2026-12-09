@@ -81,6 +81,25 @@ _UNINIT_TENSOR_MODES = ["send_recv", "grouped_send_recv"]
 _metadata_manager = MetadataManager()
 
 
+def _clear_metadata_after_load(fn):
+    """Drop the cached checkpoint metadata even when the load raises.
+
+    The manager is a process-wide singleton. Without this, a load that fails
+    after the metadata was cached (e.g. on a shape mismatch) would make the
+    next load_state_dict call reuse that stale metadata - and with it the old
+    keys and shapes - instead of reading the checkpoint at the new path.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _metadata_manager.clear()
+
+    return wrapper
+
+
 def _is_pinned_target(tensor) -> bool:
     return (
         isinstance(tensor, paddle.Tensor)
@@ -1175,6 +1194,7 @@ def local_load_state_dict(
         paddle.assign(source_tensor, local_tensor)
 
 
+@_clear_metadata_after_load
 @_keep_pinned_targets
 def load_state_dict(
     state_dict: dict[str, Tensor] | dict[str, ShardedWeight],
