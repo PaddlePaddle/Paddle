@@ -40,7 +40,8 @@ if(WITH_GPU AND CUDA_VERSION VERSION_GREATER_EQUAL 10.2)
     remap_transaction.cc
     free_block_remap_compactor.cc
     vmm_auto_growth_best_fit_allocator_v2.cc
-    vmm_auto_growth_best_fit_multi_pool_allocator_v2.cc)
+    vmm_auto_growth_best_fit_multi_pool_allocator_v2.cc
+    dual_end_virtual_memory_auto_growth_best_fit_allocator.cc)
 endif()
 
 if(NOT WIN32)
