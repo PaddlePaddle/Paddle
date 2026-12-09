@@ -275,8 +275,10 @@ class AOAShardInfoContext:
 
         if reverse:
             mapping_dict = self.right_var_from_left_var_mapping
+            opposite_dict = self.left_var_to_right_var_mapping
         else:
             mapping_dict = self.left_var_to_right_var_mapping
+            opposite_dict = self.right_var_from_left_var_mapping
 
         while current_key in mapping_dict:
             assert current_key not in visited, (
@@ -296,7 +298,18 @@ class AOAShardInfoContext:
                     f"because a many-to-one mapping was found in the mapping relationship. "
                     f"The many-to-one mapping is {current_key} : {mapped_vars}."
                 )
-                current_key = mapped_vars[0]
+                # Shard info only propagates through one-to-one statements,
+                # so the next variable must map back to this one alone: a
+                # piece of a split, or one input of a concat, is not sharded
+                # the way the whole tensor is.
+                next_key = mapped_vars[0]
+                assert opposite_dict.get(next_key) == [current_key], (
+                    f"Reference chain resolution failed: "
+                    f"Unable to infer the shard info of the intermediate node '{key}', "
+                    f"because a one-to-many / many-to-one mapping was found in the mapping relationship. "
+                    f"'{current_key}' is mapped to '{next_key}', but '{next_key}' is mapped to {opposite_dict.get(next_key)}."
+                )
+                current_key = next_key
             else:
                 break
 
@@ -870,6 +883,34 @@ class AOAEngine:
             for name, ref_t in self.intermediate_vars.items():
                 if name not in self.output_vars and ref_t.out_degree == 0:
                     self.output_vars[name] = self.identity(ref_t)
+
+    def destination_shape_mismatches(
+        self,
+    ) -> list[tuple[str, tuple[int, ...], tuple[int, ...]]]:
+        """The destination states whose shape differs from the shape the
+        statements give them, as (key, produced_shape, destination_shape).
+
+        ``find_shard_sources`` intersects a destination shard with the
+        produced tensor, so a state of another shape would be loaded only
+        where the two overlap, silently. A randomly initialized state
+        (``_ -> key``) and the scalar optimizer states have no produced shape
+        to compare with.
+        """
+        if self.destination_state_shard_info is None:
+            return []
+        mismatches = []
+        for key, shards in sorted(self.destination_state_shard_info.items()):
+            model_state_key, opt_state_name = split_optimizer_state_key(key)
+            if opt_state_name in _SCALAR_OPTIMIZER_STATES or not shards:
+                continue
+            tensor = self.output_vars.get(model_state_key)
+            if tensor is None:
+                continue
+            produced = tuple(tensor.shape)
+            destination = tuple(shards[0].global_shape)
+            if produced != destination:
+                mismatches.append((key, produced, destination))
+        return mismatches
 
     def find_source_slices(
         self, key: str, local_slice: tuple[slice, ...]

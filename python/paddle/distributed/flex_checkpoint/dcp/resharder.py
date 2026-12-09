@@ -189,6 +189,20 @@ def build_storage_state_dict_metadata(metadata_list):
     return result
 
 
+def _check_same_global_shape(tensor_name, src_global_shape, dst_global_shape):
+    """A tensor is only resharded into a target of the same global shape.
+
+    Otherwise just the region the two shapes have in common would be copied.
+    A shape that is not recorded (None) cannot be checked.
+    """
+    if src_global_shape is None or dst_global_shape is None:
+        return
+    assert tuple(src_global_shape) == tuple(dst_global_shape), (
+        f"Shape mismatch for '{tensor_name}': the global shape in the checkpoint is "
+        f"{tuple(src_global_shape)}, but the global shape of the target is {tuple(dst_global_shape)}."
+    )
+
+
 def get_read_items(
     metadata_list, state_dict, process_group, use_dist, load_infos
 ):
@@ -233,6 +247,7 @@ def get_read_items(
                 if len(val.global_shape) > 0
                 else ((), ())
             )
+            global_shape = tuple(val.global_shape)
             dtype = str(val.local_tensor.dtype).split(".")[1]
             tensor_name = (
                 tensor_key[0] if isinstance(tensor_key, tuple) else tensor_key
@@ -249,6 +264,11 @@ def get_read_items(
         for storage_local_tensor_metadata in storage_state_dict_metadata[
             tensor_name
         ]:
+            _check_same_global_shape(
+                tensor_name,
+                storage_local_tensor_metadata.global_shape,
+                global_shape,
+            )
             if not_overlap(cur_chunk_metadata, storage_local_tensor_metadata):
                 continue
             cur_offsets, storage_offsets, lengths = compute_overlap(
@@ -395,9 +415,7 @@ class StateDictResharder:
 
 
 def assign_sharded_weight(src, dst):
-    assert src.global_shape == dst.global_shape, (
-        "Global shapes must be the same"
-    )
+    _check_same_global_shape(src.key, src.global_shape, dst.global_shape)
     ndim = len(src.global_shape)
     starts, ends = [], []
     dst_starts, dst_ends = [], []

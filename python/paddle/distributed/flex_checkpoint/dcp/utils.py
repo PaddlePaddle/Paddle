@@ -527,6 +527,13 @@ def create_hf_ckpt_metadata(
     ckpt_path: str,
     process_group=None,
 ):
+    """Build the metadata of a HuggingFace-format (safetensors) checkpoint.
+
+    Only the safetensors headers are read. The metadata is returned and never
+    written into ``ckpt_path``: the checkpoint directory may be read-only or
+    shared, and a file left there would go stale once the checkpoint changes.
+    In distributed mode every rank of ``process_group`` must call this.
+    """
     use_dist = (
         paddle.distributed.is_initialized()
         and paddle.distributed.get_world_size() > 1
@@ -634,14 +641,6 @@ def create_hf_ckpt_metadata(
         state_dict_metadata=state_dict_metadata,
         storage_metadata=storage_metadata,
     )
-
-    METADATA_FILE_NAME = "flex-ckpt.auto_generated.metadata"
-    write_to_file_if_empty(
-        metadata, os.path.join(ckpt_path, METADATA_FILE_NAME)
-    )
-
-    if use_dist:
-        paddle.distributed.barrier(process_group)
 
     return metadata
 
