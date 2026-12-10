@@ -199,5 +199,30 @@ class TestMainClassFP64(TestMainClassBase):
         self.dtype = paddle.float64
 
 
+@unittest.skipIf(
+    not paddle.is_compiled_with_cuda() or get_cuda_version() < 11060,
+    "fused_linear_param_grad_add requires CUDA >= 11.6",
+)
+class TestFusedLinearParamGradAddZeroDim(unittest.TestCase):
+    """K=0/N=0 必须报 InvalidArgument，而不是 SIGFPE/CUBLAS error。"""
+
+    def _run(self, k, n):
+        x = paddle.randn([2, k], dtype="float32")
+        dout = paddle.randn([2, n], dtype="float32")
+        dweight = paddle.zeros([k, n], dtype="float32")
+        dbias = paddle.zeros([n], dtype="float32")
+        return _C_ops.fused_linear_param_grad_add(
+            x, dout, dweight, dbias, False, True
+        )
+
+    def test_zero_k_raises_invalid_argument(self):
+        with self.assertRaises(ValueError):
+            self._run(0, 8)
+
+    def test_zero_n_raises_invalid_argument(self):
+        with self.assertRaises(ValueError):
+            self._run(4, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2806,6 +2806,25 @@ void FusedLinearParamGradAddInferMeta(const MetaTensor& x,
   }
 
   const DDim& weight_dims = {x_dims[rank - 1], dout_dims[rank - 1]};
+  // 融合 kernel 不支持 K=0 或 N=0：K=0 会在 GEMM epilogue 中触发 SIGFPE，
+  // N=0 会把非法尺寸交给 cuBLAS（CUBLAS_STATUS_INVALID_VALUE）。这里提前给出
+  // 明确的 InvalidArgument，避免进程崩溃或底层库错误。
+  PADDLE_ENFORCE_GT(
+      weight_dims[0],
+      0,
+      common::errors::InvalidArgument(
+          "The K dimension of fused_linear_param_grad_add must be greater than "
+          "0; received x shape: %s, dout shape: %s.",
+          x_dims,
+          dout_dims));
+  PADDLE_ENFORCE_GT(
+      weight_dims[1],
+      0,
+      common::errors::InvalidArgument(
+          "The N dimension of fused_linear_param_grad_add must be greater than "
+          "0; received x shape: %s, dout shape: %s.",
+          x_dims,
+          dout_dims));
   if (dweight) {
     PADDLE_ENFORCE_EQ(
         weight_dims,
