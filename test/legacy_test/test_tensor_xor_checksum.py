@@ -199,8 +199,13 @@ class TestTensorXorChecksum(unittest.TestCase):
     def test_api_rejects_undefined_and_sparse(self):
         from paddle.base import core
 
+        # A default Tensor() is a valid empty tensor (holder present, like
+        # zeros([0, n])) and is checksummed as zeros; the undefined state is
+        # the one with no impl, which _clear() produces.
+        undefined = paddle.ones([2], dtype="float32")
+        undefined._clear()
         with self.assertRaises(ValueError):
-            core.eager.tensor_xor_checksum(core.eager.Tensor(), 4)
+            core.eager.tensor_xor_checksum(undefined, 4)
         sp = paddle.sparse.sparse_coo_tensor(
             paddle.to_tensor([[0, 1], [1, 0]], dtype="int64"),
             paddle.to_tensor([1.0, 2.0]),
