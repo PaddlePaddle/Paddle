@@ -14,11 +14,13 @@
 
 #include "paddle/phi/core/memory/allocation/retry_allocator.h"
 
+#include <chrono>  // NOLINT
 #include <thread>  // NOLINT
 
 #include "gtest/gtest.h"
 #include "paddle/phi/core/memory/allocation/best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/cpu_allocator.h"
+#include "paddle/phi/core/memory/allocation/vmm_placement_tag.h"
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 #include "paddle/phi/core/memory/allocation/cuda_allocator.h"
 #endif
@@ -132,6 +134,55 @@ TEST(RetryAllocator, RetryAllocatorLastAllocFailure) {
     }
   }
 #endif
+}
+
+class CountingFailAllocator : public Allocator {
+ public:
+  bool IsAllocThreadSafe() const override { return true; }
+  int alloc_calls() const { return alloc_calls_; }
+
+ protected:
+  phi::Allocation *AllocateImpl(size_t size) override {
+    ++alloc_calls_;
+    PADDLE_THROW_BAD_ALLOC(common::errors::ResourceExhausted(
+        "Here is a test exception, always BadAlloc."));
+  }
+
+  void FreeImpl(phi::Allocation *) override {}
+
+ private:
+  int alloc_calls_{0};
+};
+
+TEST(RetryAllocator, EvictableRequestRethrowsImmediately) {
+  ASSERT_FALSE(tls_prefer_evictable);
+  const size_t long_retry_ms = 5000;
+  auto counting = std::make_shared<CountingFailAllocator>();
+  RetryAllocator allocator(counting, phi::CPUPlace(), long_retry_ms);
+  {
+    EvictableScopeGuard outer;
+    EXPECT_TRUE(tls_prefer_evictable);
+    {
+      EvictableScopeGuard inner;
+      EXPECT_TRUE(tls_prefer_evictable);
+    }
+    EXPECT_TRUE(tls_prefer_evictable);
+
+    auto start = std::chrono::steady_clock::now();
+    EXPECT_THROW(allocator.Allocate(100), BadAlloc);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - start)
+                          .count();
+    EXPECT_EQ(counting->alloc_calls(), 1);
+    EXPECT_LT(elapsed_ms, 1000);
+  }
+  EXPECT_FALSE(tls_prefer_evictable);
+
+  // After exiting EvictableScopeGuard, normal retry behavior is restored.
+  auto counting_after = std::make_shared<CountingFailAllocator>();
+  RetryAllocator normal_allocator(counting_after, phi::CPUPlace(), 10);
+  EXPECT_THROW(normal_allocator.Allocate(100), BadAlloc);
+  EXPECT_GE(counting_after->alloc_calls(), 2);
 }
 
 }  // namespace allocation
