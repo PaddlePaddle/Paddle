@@ -39,6 +39,11 @@ env:
   WITH_TENSORRT: "OFF"
   GENERATOR: "Ninja"
   WITH_SHARED_PHI: "ON"
+  # cmake's file(DOWNLOAD) honors http_proxy env vars exported by the runner
+  # (e.g. from ~/.zshrc); without no_proxy the BOS downloads in configure
+  # (lapack, test/cpp/pir/core models, ...) fail through the proxy.
+  no_proxy: "localhost,127.0.0.1,paddlepaddledeps.bj.bcebos.com,paddle-ci.gz.bcebos.com,bcebos.com,.baidu.com"
+  NO_PROXY: "localhost,127.0.0.1,paddlepaddledeps.bj.bcebos.com,paddle-ci.gz.bcebos.com,bcebos.com,.baidu.com"
 
 defaults:
   run:
