@@ -94,6 +94,8 @@ limitations under the License. */
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 #include "paddle/phi/core/memory/allocation/auto_growth_best_fit_allocator_v2.h"
 #include "paddle/phi/core/memory/allocation/cuda_ipc_allocator.h"
+#include "paddle/phi/core/memory/allocation/dual_end_virtual_memory_auto_growth_best_fit_allocator.h"
+#include "paddle/phi/core/memory/allocation/vmm_routing_allocator.h"
 #endif
 #include "paddle/common/macros.h"
 #include "paddle/fluid/operators/ops_extra_info.h"
@@ -3980,6 +3982,98 @@ All parameter, weight, gradient are variables in Paddle.
     result["segments"] = segments;
     result["device_traces"] = device_traces;
     return result;
+  });
+
+  // Dual-end (evictable) VMM allocator: routing tag + context manager.
+  py::class_<paddle::memory::allocation::VmmEvictableScope>(
+      m, "_VmmEvictableScope")
+      .def(py::init<>())
+      .def("__enter__",
+           [](paddle::memory::allocation::VmmEvictableScope &self) {
+             self.Enter();
+           })
+      .def("__exit__",
+           [](paddle::memory::allocation::VmmEvictableScope &self,
+              const py::object &,
+              const py::object &,
+              const py::object &) {
+             self.Exit();
+             return false;  // do not suppress exceptions
+           });
+  // Context manager: inside it, allocations served by the dual-end large pool
+  // go to the evictable end. vmm_evictable(False) turns the tag off again for
+  // the scope (e.g. for a cache that must outlive an evictable scope).
+  m.def(
+      "vmm_evictable",
+      [](bool enable) {
+        return paddle::memory::allocation::VmmEvictableScope(enable);
+      },
+      py::arg("enable") = true);
+  m.def("vmm_prefer_evictable",
+        []() { return paddle::memory::allocation::tls_prefer_evictable; });
+  // Dual-end pool counters and gauges, summed over pools. reset=True zeroes
+  // the counters (not the gauges).
+  m.def(
+      "_dual_end_stats",
+      [](bool reset) {
+        return paddle::memory::allocation::DualEndStats(reset);
+      },
+      py::arg("reset") = false);
+  // Liveness of each address in `ptrs`: true if it is the base address of a
+  // live block of any dual-end pool (stable, evictable or borrowed). Lets a
+  // caller tell the tensors a code region still holds from the temporaries it
+  // already released, without touching device memory.
+  m.def(
+      "_dual_end_live",
+      [](const std::vector<uintptr_t> &ptrs) {
+        return paddle::memory::allocation::DualEndLive(ptrs);
+      },
+      py::arg("ptrs"));
+  // Allocation routing on this thread (see DualEndRouteBegin): requests
+  // without the evictable tag get ordinals 0, 1, ...; those listed are served
+  // as evictable requests, as are the k-th requests of the sizes in size_occ
+  // [(size, k)]. _dual_end_route_end() returns [(ordinal, address, size,
+  // placed)] (placed 1: evictable end, 2: routed but served stable, 0:
+  // stable).
+  m.def(
+      "_dual_end_route_begin",
+      [](const std::vector<int64_t> &ordinals,
+         const std::vector<std::pair<uint64_t, int64_t>> &size_occ) {
+        paddle::memory::allocation::DualEndRouteBegin(ordinals, size_occ);
+      },
+      py::arg("ordinals"),
+      py::arg("size_occ") = std::vector<std::pair<uint64_t, int64_t>>());
+  m.def("_dual_end_route_end",
+        []() { return paddle::memory::allocation::DualEndRouteEnd(); });
+  // Eviction hook for the dual-end pool: fn(ptr: int) -> bool, called when a
+  // stable request needs the evictable block starting at `ptr`. None clears.
+  m.def("_set_dual_end_evict_hook", [](py::object fn) {
+    if (fn.is_none()) {
+      paddle::memory::allocation::SetDualEndEvictHook(nullptr);
+      return;
+    }
+    // Intentionally leaked: the hook may outlive the interpreter's teardown
+    // order, and dropping a py::object without the GIL would crash.
+    auto *holder = new py::object(fn);
+    paddle::memory::allocation::SetDualEndEvictHook([holder](void *ptr) {
+      using Clock = std::chrono::steady_clock;
+      const auto t0 = Clock::now();
+      py::gil_scoped_acquire gil;
+      const auto t1 = Clock::now();
+      bool ok = false;
+      try {
+        ok = (*holder)(reinterpret_cast<uintptr_t>(ptr)).cast<bool>();
+      } catch (py::error_already_set &e) {
+        LOG(WARNING) << "dual-end evict hook raised: " << e.what();
+      }
+      const auto ns = [](Clock::duration d) {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+      };
+      paddle::memory::allocation::DualEndRecordHookNs(ns(t1 - t0),
+                                                      ns(Clock::now() - t1));
+      return ok;
+    });
   });
 #endif
 #ifdef PADDLE_WITH_CUSTOM_DEVICE

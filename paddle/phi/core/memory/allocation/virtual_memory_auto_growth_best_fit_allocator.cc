@@ -66,30 +66,6 @@ namespace paddle {
 namespace memory {
 namespace allocation {
 
-bool NeedSplit(size_t block_size, size_t alignment, size_t alloc_size) {
-  return block_size > (alloc_size * 2) || (block_size - alloc_size) > alignment;
-}
-
-static BlockPart MakeBlockPart(void *ptr, size_t size, int device) {
-  auto chunk = std::make_shared<VmmChunkMeta>();
-  chunk->base = reinterpret_cast<VmmDevicePtr>(ptr);
-  chunk->size = size;
-#ifdef PADDLE_WITH_CUDA
-  auto handle = CUDAVirtualMemAllocator::GetHandleFromBasePtr(ptr);
-  PADDLE_ENFORCE_NE(
-      handle,
-      0,
-      common::errors::InvalidArgument(
-          "Allocation returned by underlying allocator is not VMM allocation"));
-  chunk->handle = handle;
-#else
-  PADDLE_THROW(common::errors::Unavailable(
-      "Virtual memory auto-growth allocator requires CUDA support."));
-#endif
-  chunk->device = device;
-  return BlockPart{chunk, 0, size};
-}
-
 VirtualMemoryAutoGrowthBestFitAllocator::
     VirtualMemoryAutoGrowthBestFitAllocator(
         const std::shared_ptr<Allocator> &underlying_allocator,
@@ -571,6 +547,13 @@ size_t VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator::CompactImpl(
   auto large_allocator =
       std::dynamic_pointer_cast<VirtualMemoryAutoGrowthBestFitAllocator>(
           GetLargeAllocator());
+  if (!large_allocator) {
+    // The large pool is not a plain best-fit allocator (e.g. the dual-end
+    // allocator, which never unmaps and does not support compaction).
+    VLOG(1) << "Skip Memory Compact: large pool does not support compaction";
+    compact_size_.emplace_back(0);
+    return 0;
+  }
   VLOG(1) << "Do Memory Compact Large Pool Manual";
   size_t compact_free_size = large_allocator->Compact(place);
   VLOG(1) << "Memory Compact Large Pool Manual Finish Compact size: "

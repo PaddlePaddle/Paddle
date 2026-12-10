@@ -25,6 +25,7 @@
 #include "glog/logging.h"
 
 #ifdef PADDLE_WITH_CUDA
+#include "paddle/phi/core/memory/allocation/dual_end_virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/stream_safe_cuda_allocator.h"
 #include "paddle/phi/core/memory/allocation/virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_allocator_v2.h"
@@ -71,6 +72,16 @@ void AllocatorVisitor::Visit(
 }
 
 void AllocatorVisitor::Visit(VMMAutoGrowthBestFitAllocatorV2* allocator) {
+  (void)allocator;
+}
+
+void AllocatorVisitor::Visit(
+    DualEndVirtualMemoryAutoGrowthBestFitAllocator* allocator) {
+  // Default: no-op. The dual-end allocator owns its shared block list directly;
+  // only visitors that specifically inspect block layout (e.g.
+  // AllBlocksInfoVisitor) override this. Recursing into the low-end underlying
+  // AlignedAllocator would not expose the shared blocks, so we skip it here to
+  // keep other visitors' behavior identical to the plain-Allocator fallback.
   (void)allocator;
 }
 
@@ -186,6 +197,14 @@ void AllBlocksInfoVisitor::Visit(
 }
 
 void AllBlocksInfoVisitor::Visit(VMMAutoGrowthBestFitAllocatorV2* allocator) {
+  auto info = allocator->SnapshotBlockInfo();
+  if (!info.empty()) {
+    all_blocks_info_.push_back(std::move(info));
+  }
+}
+
+void AllBlocksInfoVisitor::Visit(
+    DualEndVirtualMemoryAutoGrowthBestFitAllocator* allocator) {
   auto info = allocator->SnapshotBlockInfo();
   if (!info.empty()) {
     all_blocks_info_.push_back(std::move(info));
