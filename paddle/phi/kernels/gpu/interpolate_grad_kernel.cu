@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <type_traits>
+
 #include "paddle/phi/kernels/interpolate_grad_kernel.h"
 
 #include "paddle/common/flags.h"
@@ -118,6 +120,30 @@ __global__ void KeLinearInterpBw(T* in,
       CudaAtomicAdd(&in_pos[w_id * num_channels],
                     static_cast<T>(w1lambda * static_cast<MT>(out_pos[0])));
     }
+  }
+}
+
+// Each input pixel owns its four output gradients in the 2x mapping.
+__global__ void KeNearestNeighborInterp2xNCHWBw(
+    const float* out_grad,
+    int64_t in_h,
+    int64_t in_w,
+    int64_t out_w,
+    int64_t input_size,
+    float* in_grad) {
+  const int64_t start =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = start; i < input_size; i += stride) {
+    const int64_t row = i / in_w;
+    const int64_t nc = row / in_h;
+    const int64_t h = row % in_h;
+    const int64_t w = i % in_w;
+    const int64_t top = (nc * (2 * in_h) + 2 * h) * out_w + 2 * w;
+    const int64_t bottom = top + out_w;
+    in_grad[i] =
+        ((out_grad[top] + out_grad[top + 1]) + out_grad[bottom]) +
+        out_grad[bottom + 1];
   }
 }
 
@@ -1437,6 +1463,25 @@ static void Interpolate2DCUDABwd(
 
   if ("nearest" == interp_method) {
     if (data_layout == DataLayout::NCHW) {
+      if constexpr (std::is_same<T, float>::value) {
+        // The original FP32 mapping must represent every output index exactly.
+        constexpr int64_t kMaxExactFloatIndex = int64_t{1} << 24;
+        if (!align_corners && ratio_h == 0.5f && ratio_w == 0.5f &&
+            out_h <= kMaxExactFloatIndex && out_w <= kMaxExactFloatIndex &&
+            out_h == 2 * static_cast<int64_t>(in_h) &&
+            out_w == 2 * static_cast<int64_t>(in_w) &&
+            input_grad->numel() > 0) {
+          const int64_t input_size = input_grad->numel();
+          const auto input_config =
+              backends::gpu::GetGpuLaunchConfig1D(dev_ctx, input_size);
+          KeNearestNeighborInterp2xNCHWBw<<<input_config.block_per_grid,
+                                           input_config.thread_per_block,
+                                           0,
+                                           dev_ctx.stream()>>>(
+              output_grad_data, in_h, in_w, out_w, input_size, input_grad_data);
+          return;
+        }
+      }
       // get launch 3D config
       int64_t nc = n * c;
       backends::gpu::GpuLaunchConfig config_3d =
