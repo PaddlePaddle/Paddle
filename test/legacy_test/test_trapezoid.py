@@ -153,6 +153,35 @@ class TestTrapezoidBroadcast(TestTrapezoidAPI):
         self.axis = 1
 
 
+class TestTrapezoidBroadcastDim(TestTrapezoidAPI):
+    # x has fewer dimensions than y and is broadcast along the last axis
+    def set_args(self):
+        self.y = np.random.random((3, 2, 4)).astype('float32')
+        self.x = np.random.random((2, 4)).astype('float32')
+        self.dx = None
+        self.axis = -1
+
+    def get_output(self):
+        x = np.broadcast_to(
+            self.x.reshape((1,) * (self.y.ndim - self.x.ndim) + self.x.shape),
+            self.y.shape,
+        )
+        self.output = self.ref_api(y=self.y, x=x, dx=self.dx, axis=self.axis)
+
+
+class TestTrapezoidBroadcastableDim(TestTrapezoidAPI):
+    # x has the same rank as y and broadcasts along a size-1 dimension
+    def set_args(self):
+        self.y = np.random.random((3, 2, 4)).astype('float32')
+        self.x = np.random.random((3, 1, 4)).astype('float32')
+        self.dx = None
+        self.axis = -1
+
+    def get_output(self):
+        x = np.broadcast_to(self.x, self.y.shape)
+        self.output = self.ref_api(y=self.y, x=x, dx=self.dx, axis=self.axis)
+
+
 class TestTrapezoidAxis1(TestTrapezoidAPI):
     def set_args(self):
         self.y = np.random.random((3, 3, 4)).astype('float32')

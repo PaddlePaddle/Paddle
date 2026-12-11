@@ -6395,7 +6395,7 @@ def _trapezoid(
     Args:
         y (Tensor): Input tensor to integrate. It's data type should be float16, float32, float64.
         x (Tensor|None, optional): The sample points corresponding to the :attr:`y` values, the same type as :attr:`y`.
-            It is known that the size of :attr:`y` is `[d_1, d_2, ... , d_n]` and :math:`axis=k`, then the size of :attr:`x` can only be `[d_k]` or `[d_1, d_2, ... , d_n ]`.
+            It is known that the size of :attr:`y` is `[d_1, d_2, ... , d_n]` and :math:`axis=k`, then the size of :attr:`x` can only be `[d_k]` or `[d_1, d_2, ... , d_n ]`. If :attr:`x` has fewer dimensions than :attr:`y`, it is padded with leading singleton dimensions and broadcast to the shape of :attr:`y`.
             If :attr:`x` is None, the sample points are assumed to be evenly spaced :attr:`dx` apart. The default is None.
         dx (float|None, optional): The spacing between sample points when :attr:`x` is None. If neither :attr:`x` nor :attr:`dx` is provided then the default is :math:`dx = 1`.
         axis (int, optional): The axis along which to integrate. The default is -1.
@@ -6453,6 +6453,10 @@ def _trapezoid(
             shape[axis] = dx.shape[0]
             dx = dx.reshape(shape)
         else:
+            # Pad leading singleton dims so a lower-rank x broadcasts
+            # against y before the differentiation.
+            if x.dim() < y.dim():
+                x = x.reshape([1] * (y.dim() - x.dim()) + list(x.shape))
             dx = paddle.diff(x, axis=axis)
     return 0.5 * sum_mode(
         (
@@ -6480,7 +6484,7 @@ def trapezoid(
     Args:
         y (Tensor): Input tensor to integrate. It's data type should be float16, float32, float64.
         x (Tensor|None, optional): The sample points corresponding to the :attr:`y` values, the same type as :attr:`y`.
-            It is known that the size of :attr:`y` is `[d_1, d_2, ... , d_n]` and :math:`axis=k`, then the size of :attr:`x` can only be `[d_k]` or `[d_1, d_2, ... , d_n ]`.
+            It is known that the size of :attr:`y` is `[d_1, d_2, ... , d_n]` and :math:`axis=k`, then the size of :attr:`x` can only be `[d_k]` or `[d_1, d_2, ... , d_n ]`. If :attr:`x` has fewer dimensions than :attr:`y`, it is padded with leading singleton dimensions and broadcast to the shape of :attr:`y`.
             If :attr:`x` is None, the sample points are assumed to be evenly spaced :attr:`dx` apart. The default is None.
         dx (float|None, optional): The spacing between sample points when :attr:`x` is None. If neither :attr:`x` nor :attr:`dx` is provided then the default is :math:`dx = 1`.
         axis (int, optional): The axis along which to integrate. The default is -1.
@@ -6554,7 +6558,7 @@ def cumulative_trapezoid(
     Args:
         y (Tensor): Input tensor to integrate. It's data type should be float16, float32, float64.
         x (Tensor|None, optional): The sample points corresponding to the :attr:`y` values, the same type as :attr:`y`.
-            It is known that the size of :attr:`y` is `[d_1, d_2, ... , d_n]` and :math:`axis=k`, then the size of :attr:`x` can only be `[d_k]` or `[d_1, d_2, ... , d_n ]`.
+            It is known that the size of :attr:`y` is `[d_1, d_2, ... , d_n]` and :math:`axis=k`, then the size of :attr:`x` can only be `[d_k]` or `[d_1, d_2, ... , d_n ]`. If :attr:`x` has fewer dimensions than :attr:`y`, it is padded with leading singleton dimensions and broadcast to the shape of :attr:`y`.
             If :attr:`x` is None, the sample points are assumed to be evenly spaced :attr:`dx` apart. The default is None.
         dx (float|None, optional): The spacing between sample points when :attr:`x` is None. If neither :attr:`x` nor :attr:`dx` is provided then the default is :math:`dx = 1`.
         axis (int, optional): The axis along which to integrate. The default is -1.
