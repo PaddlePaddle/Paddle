@@ -82,7 +82,7 @@ download_and_verify() {
     done
 
     echo "Failed to download and verify after ${MAX_RETRIES} attempts."
-    exit 1
+    return 1
 }
 
 check_file_with_checksum() {
@@ -182,6 +182,40 @@ else
 fi
 mkdir -p ${TARGET_DIR}/lapack/Linux/
 cp ${PREDOWNLOAD_DIR}/${filename} ${TARGET_DIR}/lapack/Linux/${filename}
+
+# openvino.cmake: OpenVINO's ov_download_tbb fetches oneTBB from
+# storage.openvinotoolkit.org at configure time, which is not reachable
+# through the CI runner proxy. Pre-seed the extracted TBB at OpenVINO's
+# expected location (third_party/openvino/temp/tbb, together with the
+# ie_dependency.info version file holding the exact download URL) so that
+# CheckOrDownloadAndExtract finds it and skips the download.
+# NOTE: the tarball is the official one from that URL, sha256-verified.
+if [ "${WITH_OPENVINO:-OFF}" == "ON" ]; then
+    filename=oneapi-tbb-2021.13.0-lin-release.tgz
+    filepath="${PREDOWNLOAD_DIR}/${filename}"
+    URL=https://storage.openvinotoolkit.org/dependencies/thirdparty/linux/${filename}
+    EXPECTED_SHA256=fd2e889323cd5458be750eefdc026ce6791c723fae60b146c2511a5caeaf01c5
+    echo "check ${filename}"
+    TBB_SEEDED=false
+    if check_file_with_checksum "${filepath}" "${EXPECTED_SHA256}" sha256; then
+        echo "use cfs cache"
+        TBB_SEEDED=true
+    else
+        echo "NO valid ${filename} in cache, try to download"
+        if download_and_verify ${URL} ${EXPECTED_SHA256} ${filename} 3 sha256; then
+            TBB_SEEDED=true
+        else
+            echo "WARN: pre-download of ${filename} failed, fallback to OpenVINO built-in TBB download"
+        fi
+    fi
+    if [ "${TBB_SEEDED}" == "true" ]; then
+        mkdir -p ${TARGET_DIR}/openvino/temp/tbb
+        tar -xzf ${PREDOWNLOAD_DIR}/${filename} -C ${TARGET_DIR}/openvino/temp
+        # ie_dependency.info must match the URL OpenVINO computes; write it
+        # WITHOUT a trailing newline or the resolver treats it as outdated.
+        printf '%s' "${URL}" > ${TARGET_DIR}/openvino/temp/tbb/ie_dependency.info
+    fi
+fi
 
 # magma.cmake
 if command -v nvidia-smi &>/dev/null; then
