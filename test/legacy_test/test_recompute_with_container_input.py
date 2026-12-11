@@ -233,19 +233,28 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIsNotNone(x.grad)
         self.assertIsNone(rope.grad)
 
-    def test_unread_tensor_in_container_grad_none(self):
-        """A stop_gradient=False tensor inside a dataclass / dict that the
-        segment never reads still occupies a gradient slot in the flattened
-        call. Backward must complete (the unused slot returns None instead of
-        crashing), the read inputs must match the eager baseline elementwise,
-        and the unread tensor's own grad must stay None."""
+    def test_unread_tensor_in_container_requires_stop_gradient(self):
+        """A ``stop_gradient=False`` tensor inside a dataclass / dict that the
+        segment never reads cannot receive a gradient; recompute must reject it
+        in backward instead of silently dropping it. Marking the unused tensor
+        ``stop_gradient=True`` lets the call complete with read-input gradients
+        matching the eager baseline and no grad on the unused tensor's
+        producer."""
 
         @dataclasses.dataclass
         class _Ctx:
             read: paddle.Tensor
             unused: paddle.Tensor
 
-        def run(use_recompute):
+        def seg(qq, cctx, extra):
+            # only the `read` fields are consumed; `unused` never read
+            return (
+                qq.sum(-1, keepdim=True)
+                + cctx.read.sum(-1, keepdim=True)
+                + extra["read"].sum(-1, keepdim=True)
+            )
+
+        def run(use_recompute, unused_sg):
             paddle.seed(0)
             q_src = paddle.rand([2, 4, 8])
             q_src.stop_gradient = False
@@ -254,21 +263,13 @@ class TestRecomputeContainerInput(unittest.TestCase):
             u_src = paddle.rand([2, 4, 8])
             u_src.stop_gradient = False
             # Producer ops so a grad at the source proves it crossed the
-            # segment; `u_src` feeds only unread leaves.
+            # segment; `u_src` feeds only the unread leaf.
             q = q_src * 1.0
             r = r_src * 2.0
             u = u_src * 3.0
+            u.stop_gradient = unused_sg
             ctx = _Ctx(read=r, unused=u)
-            extra = {"read": r * 4.0, "unused": u * 5.0}
-
-            def seg(qq, cctx, extra):
-                # only the `read` fields are consumed; `unused` never read
-                return (
-                    qq.sum(-1, keepdim=True)
-                    + cctx.read.sum(-1, keepdim=True)
-                    + extra["read"].sum(-1, keepdim=True)
-                )
-
+            extra = {"read": r * 4.0}
             if use_recompute:
                 out = recompute(lambda *a: seg(*a), q, ctx, extra)
             else:
@@ -280,8 +281,28 @@ class TestRecomputeContainerInput(unittest.TestCase):
                 "u_src": u_src.grad,
             }
 
-        eager = run(False)
-        rc = run(True)
+        # stop_gradient=False + never read -> recompute rejects it in backward
+        paddle.seed(0)
+        q_src = paddle.rand([2, 4, 8])
+        q_src.stop_gradient = False
+        r_src = paddle.rand([2, 4, 8])
+        r_src.stop_gradient = False
+        u_src = paddle.rand([2, 4, 8])
+        u_src.stop_gradient = False
+        q = q_src * 1.0
+        r = r_src * 2.0
+        u = u_src * 3.0
+        ctx = _Ctx(read=r, unused=u)
+        extra = {"read": r * 4.0}
+        out = recompute(lambda *a: seg(*a), q, ctx, extra)
+        # PyLayer surfaces exceptions raised in backward as OSError
+        with self.assertRaisesRegex(OSError, "never used by the segment"):
+            out.sum().backward()
+
+        # stop_gradient=True on the unused leaf: works, read grads match eager,
+        # and the unused tensor's producer gets no grad
+        eager = run(use_recompute=False, unused_sg=True)
+        rc = run(use_recompute=True, unused_sg=True)
         for name in ("q_src", "r_src"):
             np.testing.assert_allclose(
                 rc[name],
@@ -300,7 +321,9 @@ class TestRecomputeContainerInput(unittest.TestCase):
         q.stop_gradient = False
         const = _ByRef(paddle.ones([2, 4, 8]))  # by reference, no leaf
         out = recompute(
-            lambda qq, kk, vv, c: qq + c.t[..., : qq.shape[-1]] * 0.0,
+            lambda qq, kk, vv, c: (
+                qq + kk * 0.0 + vv * 0.0 + c.t[..., : qq.shape[-1]] * 0.0
+            ),
             q,
             q,
             q,

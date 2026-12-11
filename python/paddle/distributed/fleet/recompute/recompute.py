@@ -682,14 +682,22 @@ class RecomputeFunction(PyLayer):
             # One gradient slot per flattened leaf, in the same order.
             # A leaf the segment never reads (common once whole containers are
             # flattened) -- or reads only through an internal detach -- has no
-            # replay grad; return None so the outer graph sees no contribution
-            # (matching the eager semantics where the leaf's grad stays None).
+            # replay grad. Requiring such a leaf to be stop_gradient=True keeps
+            # the contract explicit: returning None would silently drop its
+            # gradient in the outer graph, so reject it instead.
             grads = []
-            for leaf in detached:
+            for i, leaf in enumerate(detached):
                 if leaf.stop_gradient:
                     grads.append(None)
                     continue
-                grads.append(leaf._grad_ivar())
+                leaf_grad = leaf._grad_ivar()
+                assert leaf_grad is not None, (
+                    f"recompute: flattened input leaf #{i} is never used by "
+                    "the segment but has stop_gradient=False, so no gradient "
+                    "can be produced for it; mark it stop_gradient=True or "
+                    "pass .detach() before recompute()."
+                )
+                grads.append(leaf_grad)
 
             if in_dynamic_mode():
                 grads = tuple(grads)
@@ -865,9 +873,10 @@ def recompute(function, *args, **kwargs):
             every Tensor its own gradient slot. Non-tensor values (``int`` /
             ``str`` / ``None`` / handles / layers) are kept by reference.
             ``stop_gradient=True`` inputs occupy a slot but return ``None`` in
-            backward, so they neither produce gradients nor crash. Callers that
-            want a Tensor to be treated as a constant inside the segment should
-            pass ``.detach()`` before the call.
+            backward, so they neither produce gradients nor crash. A
+            ``stop_gradient=False`` input the segment never reads raises in
+            backward (no gradient can be produced for it); mark it
+            ``stop_gradient=True`` or pass ``.detach()`` before the call.
         **kwargs(Dict): Kwargs should only contain two kinds of key-value params, the one is part of function's key-value params,
             and the other contains 'preserve_rng_state', 'preserve_external_rng_state', 'use_reentrant' and 'offload_indices'.
             The key-value pair of preserve_rng_state is used to indicate whether to save the forward rng. If it is True,
