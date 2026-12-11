@@ -82,7 +82,7 @@ download_and_verify() {
     done
 
     echo "Failed to download and verify after ${MAX_RETRIES} attempts."
-    exit 1
+    return 1
 }
 
 check_file_with_checksum() {
