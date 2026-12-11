@@ -848,15 +848,17 @@ PHI_DEFINE_EXPORTED_string(
 
 /**
  * Debug related FLAG
- * Name: tensor_md5_checksum_output_path
+ * Name: tensor_checksum_output_path
  * Since Version: 3.3
  * Value Range: string, default=""
  * Example:
  * Note: Export all API output tensors to the specified file.
- * If tensor_md5_checksum_output_path is "", this flag will not take effect.
+ * If tensor_checksum_output_path is "", this flag will not take effect.
+ * Renamed from tensor_md5_checksum_output_path in 3.5.0; the old name is no
+ * longer registered, so existing scripts must be updated to this name.
  */
 PHI_DEFINE_EXPORTED_string(
-    tensor_md5_checksum_output_path,
+    tensor_checksum_output_path,
     "",
     "Export all API output tensors to the specified file.");
 
@@ -904,6 +906,52 @@ PHI_DEFINE_EXPORTED_bool(
     tensor_md5_checksum_use_binary_format,
     false,
     "Whether to use binary format when computing tensor md5 checksum.");
+
+/**
+ * Debug related FLAG
+ * Name: tensor_checksum_algo
+ * Since Version: 3.5.0
+ * Value Range: string, default="xor"
+ * Example: FLAGS_tensor_checksum_algo=xor
+ * Note: Checksum written by FLAGS_tensor_checksum_output_path. "md5"
+ * hashes the formatted data on CPU. "xor" XORs the raw tensor bytes as
+ * little-endian uint32 words (on device for GPU tensors, only the results
+ * are copied back); equal byte sequences always give equal values.
+ * Default changed from md5 to xor in 3.5.0; set "md5" to restore the
+ * previous output.
+ */
+PHI_DEFINE_EXPORTED_string(tensor_checksum_algo,
+                           "xor",
+                           "Tensor checksum algorithm, md5 or xor.");
+
+/**
+ * Debug related FLAG
+ * Name: tensor_checksum_output_format
+ * Since Version: 3.5.0
+ * Value Range: string, default="text"
+ * Example: FLAGS_tensor_checksum_output_format=jsonl
+ * Note: "text" writes "<name>:<checksum>" lines. "jsonl" (xor only) writes one
+ * JSON object per tensor with shape/dtype/device/numel and the regional
+ * xor_signature/xor_sig_layout of OpGuard's "flat-u32-le-v1" scheme.
+ * Undefined or unallocated tensors use a separate short record,
+ * {"name":...,"type":"undef"}, without a signature.
+ */
+PHI_DEFINE_EXPORTED_string(tensor_checksum_output_format,
+                           "text",
+                           "Tensor checksum output format, text or jsonl.");
+
+/**
+ * Debug related FLAG
+ * Name: tensor_checksum_regions
+ * Since Version: 3.5.0
+ * Value Range: int32, default=4, [1, 64]
+ * Example: FLAGS_tensor_checksum_regions=4
+ * Note: Number of xor regions per tensor. Only used when
+ * FLAGS_tensor_checksum_output_format=jsonl; "text" writes one value.
+ */
+PHI_DEFINE_EXPORTED_int32(tensor_checksum_regions,
+                          4,
+                          "Number of xor checksum regions, 1 to 64.");
 
 /**
  * Debug related FLAG
