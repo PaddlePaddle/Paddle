@@ -206,6 +206,14 @@ def _is_cudnn_supported(
     return True
 
 
+def _check_bias_dtype(x: Tensor, bias: Tensor | None) -> None:
+    if bias is not None and bias.dtype != x.dtype:
+        raise ValueError(
+            "Input type and bias type should be the same, but got "
+            f"input type {x.dtype} and bias type {bias.dtype}."
+        )
+
+
 def _conv_nd(
     x: Tensor,
     weight: Tensor,
@@ -221,6 +229,7 @@ def _conv_nd(
     use_cudnn: bool = True,
     name: str | None = None,
 ) -> Tensor:
+    _check_bias_dtype(x, bias)
     use_accuracy_compatible = paddle.get_flags(
         ["FLAGS_use_accuracy_compatible_kernel"]
     ).get(
@@ -500,7 +509,7 @@ def conv1d(
             Alias: ``input``.
         weight (Tensor): The convolution kernel with shape [M, C/g, K], where M is
             the number of output channels, g is the number of groups, K is the kernel's size.
-        bias (Tensor, optional): The bias with shape [M,]. Default: None.
+        bias (Tensor, optional): The bias with shape [M,]. Its dtype must match ``x``; otherwise, a ``ValueError`` is raised. On CPU, a float16 bias is first cast to ``x.dtype``. Default: None.
         stride (int|list|tuple, optional): The stride size. If stride is a list/tuple, it must
             contain one integers, (stride_size). Default: 1.
         padding (int|str|tuple|list, optional): The padding size.
@@ -635,6 +644,9 @@ def conv1d(
         if bias is not None and bias.dtype == paddle.float16:
             float16_convert = True
             bias = bias.astype(x.dtype)
+    # CPU normalizes a float16 bias to x.dtype above; validate after that so
+    # the normalized combination is accepted, while other devices stay strict.
+    _check_bias_dtype(x, bias)
     weight = paddle_assign(weight)
     weight = unsqueeze(weight, axis=[-2])
 
@@ -785,7 +797,7 @@ def conv2d(
         weight (Tensor): The convolution kernel with shape [M, C/g, kH, kW], where M is
             the number of output channels, g is the number of groups, kH is the filter's
             height, kW is the filter's width.
-        bias (Tensor, optional): The bias with shape [M,].
+        bias (Tensor, optional): The bias with shape [M,]. Its dtype must match ``x``; otherwise, a ``ValueError`` is raised.
         stride (int|list|tuple, optional): The stride size. It means the stride in convolution.
             If stride is a list/tuple, it must contain two integers, (stride_height, stride_width).
             Otherwise, stride_height = stride_width = stride. Default: stride = 1.
@@ -839,6 +851,8 @@ def conv2d(
             "Attr(data_format) should be 'NCHW' or 'NHWC'. "
             f"Received Attr(data_format): {data_format}."
         )
+
+    _check_bias_dtype(x, bias)
 
     channel_last = data_format == "NHWC"
     channel_dim = -1 if channel_last else 1
@@ -1027,7 +1041,7 @@ def conv1d_transpose(
         weight(Tensor): The convolution kernel, a Tensor with shape [C, M/g, K],
             where M is the number of output channels(filters), g is the number of groups,
             K is the size of the kernel.
-        bias(Tensor, optional): The bias, a Tensor with shape [M, ].
+        bias(Tensor, optional): The bias, a Tensor with shape [M, ]. Its dtype must match ``x``; otherwise, a ``ValueError`` is raised.
         stride(int|tuple|list, optional): The stride size. It means the stride in transposed convolution.
             If stride is a list/tuple, it must contain one integer, `(stride_size)`.
             Default: stride = 1.
@@ -1177,6 +1191,7 @@ def conv1d_transpose(
 
     x = unsqueeze(x, axis=[squeeze_axis])
     weight = unsqueeze(weight, axis=[-1])
+    _check_bias_dtype(x, bias)
 
     if in_dynamic_or_pir_mode():
         out = getattr(_C_ops, op_type)(
@@ -1303,7 +1318,7 @@ def conv2d_transpose(
         weight(Tensor): The convolution kernel, a Tensor with shape [C, M/g, kH, kW],
             where M is the number of output channels(filters), g is the number of groups,
             kH is the height of the kernel, and kW is the width of the kernel.
-        bias(Tensor, optional): The bias, a Tensor with shape [M, ].
+        bias(Tensor, optional): The bias, a Tensor with shape [M, ]. Its dtype must match ``x``; otherwise, a ``ValueError`` is raised.
         stride(int|list|tuple, optional): The stride size. It means the stride in transposed convolution.
             If stride is a list/tuple, it must contain two integers, (stride_height, stride_width).
             Otherwise, stride_height = stride_width = stride. Default: stride = 1.
@@ -1455,6 +1470,7 @@ def conv2d_transpose(
         op_type = 'depthwise_conv2d_transpose'
         use_cudnn = False
 
+    _check_bias_dtype(x, bias)
     if in_dynamic_or_pir_mode():
         op = (
             _C_ops.conv2d_transpose
@@ -1601,7 +1617,7 @@ def conv3d(
         weight (Tensor): The convolution kernel, a Tensor with shape [M, C/g, kD, kH, kW],
             where M is the number of filters(output channels), g is the number of groups,
             kD, kH, kW are the filter's depth, height and width respectively.
-        bias (Tensor, optional): The bias, a Tensor of shape [M, ].
+        bias (Tensor, optional): The bias, a Tensor of shape [M, ]. Its dtype must match ``x``; otherwise, a ``ValueError`` is raised.
         stride (int|list|tuple, optional): The stride size. It means the stride in convolution. If stride is a
             list/tuple, it must contain three integers, (stride_depth, stride_height, stride_width).
             Otherwise, stride_depth = stride_height = stride_width = stride. Default: stride = 1.
@@ -1810,7 +1826,7 @@ def conv3d_transpose(
         weight (Tensor): The convolution kernel, a Tensor with shape [C, M/g, kD, kH, kW],
             where M is the number of filters (output channels), g is the number of groups,
             kD, kH, kW are the filter's depth, height and width respectively.
-        bias (Tensor, optional): The bias, a Tensor of shape [M, ]. Default: None.
+        bias (Tensor, optional): The bias, a Tensor of shape [M, ]. Its dtype must match ``x``; otherwise, a ``ValueError`` is raised. Default: None.
         stride (int|list|tuple, optional): The stride size. It means the stride in transposed convolution.
             If stride is a list/tuple, it must contain three integers, (stride_depth, stride_height,
             stride_width). Otherwise, stride_depth = stride_height = stride_width = stride.
@@ -1932,6 +1948,7 @@ def conv3d_transpose(
     op_type = 'conv3d_transpose'
     data_format_ = "NHWC" if channel_last else "NCHW"
 
+    _check_bias_dtype(x, bias)
     if in_dynamic_or_pir_mode():
         pre_bias = _C_ops.conv3d_transpose(
             x,
