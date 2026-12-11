@@ -112,6 +112,45 @@ class AOAMappingEntry:
 # ---------------------------------------------------------------------------
 
 
+def raise_on_shape_mismatches(
+    mismatches: list[ShapeMismatchInfo],
+    checkpoint_path: str,
+    reported: bool = False,
+) -> None:
+    """Refuse to load when a state and its checkpoint tensor differ in shape.
+
+    Every communication method would otherwise copy just the region the two
+    shapes have in common and leave the rest of the state as it was.
+
+    The states are listed once, in the load report: pass ``reported=True``
+    when the report already lists them (the standard report does), otherwise
+    they are added to it here.
+    """
+    if not mismatches:
+        return
+    if not reported and _get_rank() == 0:
+        lines = [
+            _C.red(
+                f"[ERROR] Shape mismatches ({len(mismatches)} total), "
+                "ckpt is the shape aoa_statements give the state:"
+            )
+        ]
+        for m in mismatches[:_MAX_SHAPE_MISMATCHES]:
+            lines.append(
+                f"    {m.key}: ckpt={list(m.src_global_shape)} vs model={list(m.dst_global_shape)}"
+            )
+        remaining = len(mismatches) - _MAX_SHAPE_MISMATCHES
+        if remaining > 0:
+            lines.append(f"    ... and {remaining} more")
+        _emit(lines)
+    raise ValueError(
+        f"{len(mismatches)} state(s) differ in shape from the checkpoint "
+        f"'{checkpoint_path}' (listed in the load report above).\n"
+        "If the difference is intended, state it in aoa_statements "
+        "(split, concat, reshape, ...) so that the shapes match."
+    )
+
+
 def validate_and_report_keys_standard(
     metadata_list: list[Metadata],
     state_dict_param_names: set[str],
@@ -372,8 +411,8 @@ def _print_standard_report(
         if result.shape_mismatches:
             lines.append("")
             lines.append(
-                _C.yellow(
-                    f"[WARNING] Shape mismatches ({len(result.shape_mismatches)} total):"
+                _C.red(
+                    f"[ERROR] Shape mismatches ({len(result.shape_mismatches)} total):"
                 )
             )
             for m in result.shape_mismatches[:_MAX_SHAPE_MISMATCHES]:

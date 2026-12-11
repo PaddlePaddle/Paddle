@@ -852,14 +852,15 @@ def get_var_mapping_chain_macro(tokens, expression, context):
     assert len(left_var_list) == 1 or len(right_var_list) == 1, (
         "Left or right variable must have the only one element,the aoa_statements not support 'multiple var -> multiple var' pattern."
     )
-    if len(left_var_list) == 1:
-        context.left_var_to_right_var_mapping[left_var_list[0]] = right_var_list
-        for right_var in right_var_list:
-            context.right_var_from_left_var_mapping[right_var] = left_var_list
-    else:
-        context.right_var_from_left_var_mapping[right_var_list[0]] = (
-            left_var_list
+    # A variable may appear in several statements; keep all of them instead of
+    # letting the last one overwrite the others, so that resolve_mapping_chain
+    # sees the fan-out and refuses it.
+    for left_var in left_var_list:
+        context.left_var_to_right_var_mapping.setdefault(left_var, []).extend(
+            right_var_list
         )
-        for left_var in left_var_list:
-            context.left_var_to_right_var_mapping[left_var] = right_var_list
+    for right_var in right_var_list:
+        context.right_var_from_left_var_mapping.setdefault(
+            right_var, []
+        ).extend(left_var_list)
     return expression
