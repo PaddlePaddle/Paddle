@@ -78,7 +78,7 @@ class TestCumulativeTrapezoidBroadcast(TestCumulativeTrapezoidAPI):
         self.axis = 1
 
 
-class TestCumulativeTrapezoidBroadcastDim(TestCumulativeTrapezoidAPI):
+class TestCumulativeTrapezoidLowerRankX(TestCumulativeTrapezoidAPI):
     # x has fewer dimensions than y and is broadcast along the last axis
     def set_args(self):
         self.y = np.random.random((3, 2, 4)).astype('float32')
@@ -94,7 +94,7 @@ class TestCumulativeTrapezoidBroadcastDim(TestCumulativeTrapezoidAPI):
         self.output = self.ref_api(y=self.y, x=x, dx=self.dx, axis=self.axis)
 
 
-class TestCumulativeTrapezoidBroadcastableDim(TestCumulativeTrapezoidAPI):
+class TestCumulativeTrapezoidSingletonDimX(TestCumulativeTrapezoidAPI):
     # x has the same rank as y and broadcasts along a size-1 dimension
     def set_args(self):
         self.y = np.random.random((3, 2, 4)).astype('float32')
@@ -105,6 +105,30 @@ class TestCumulativeTrapezoidBroadcastableDim(TestCumulativeTrapezoidAPI):
     def get_output(self):
         x = np.broadcast_to(self.x, self.y.shape)
         self.output = self.ref_api(y=self.y, x=x, dx=self.dx, axis=self.axis)
+
+
+class TestCumulativeTrapezoidLowerRankXAxis1(TestCumulativeTrapezoidAPI):
+    # lower-rank x broadcast along a middle axis (pads then diffs along axis=1)
+    def set_args(self):
+        self.y = np.random.random((3, 2, 4)).astype('float32')
+        self.x = np.random.random((2, 4)).astype('float32')
+        self.dx = None
+        self.axis = 1
+
+    def get_output(self):
+        x = np.broadcast_to(
+            self.x.reshape((1,) * (self.y.ndim - self.x.ndim) + self.x.shape),
+            self.y.shape,
+        )
+        self.output = self.ref_api(y=self.y, x=x, dx=self.dx, axis=self.axis)
+
+
+class TestCumulativeTrapezoidInvalidXAxisLength(unittest.TestCase):
+    def test_mismatch(self):
+        y = paddle.to_tensor(np.random.random((3, 3, 4)).astype('float32'))
+        x = paddle.to_tensor(np.random.random((2, 4)).astype('float32'))
+        with self.assertRaises(ValueError):
+            paddle.cumulative_trapezoid(y, x=x, axis=1)
 
 
 class TestCumulativeTrapezoidAxis1(TestCumulativeTrapezoidAPI):
