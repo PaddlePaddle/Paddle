@@ -4019,7 +4019,7 @@ def cosine_embedding_loss(
     If label = -1, then the loss value can be calculated as follow:
 
     .. math::
-        Out = max(0, cos(input1, input2)) - margin
+        Out = max(0, cos(input1, input2) - margin)
 
     The operator cos can be described as follow:
      .. math::
