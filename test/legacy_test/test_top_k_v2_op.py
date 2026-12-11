@@ -523,9 +523,10 @@ class TestTopKAPI(unittest.TestCase):
                 paddle.topk(x, k=0)
 
         # Cover the empty-reduction-axis path on every compiled backend. The
-        # per-backend kernel branch is only reached when running on that
-        # backend's place, so force CPU (always available) plus GPU/XPU when
-        # compiled instead of relying on the default place.
+        # static int k case is rejected by InferMeta before reaching a kernel,
+        # so also use Tensor k (which bypasses InferMeta) to exercise the
+        # per-backend size-0 kernel branch. Force CPU plus GPU/XPU when compiled
+        # instead of relying on the default place.
         places = [paddle.CPUPlace()]
         if core.is_compiled_with_cuda():
             places.append(paddle.CUDAPlace(0))
@@ -540,6 +541,10 @@ class TestTopKAPI(unittest.TestCase):
                 empty_axis = paddle.empty([1024, 0], dtype="float32")
                 with self.assertRaisesRegex(ValueError, "axis of size 0"):
                     paddle.topk(empty_axis, k=10, axis=-1)
+                # Tensor k bypasses InferMeta and must reach the kernel guard.
+                k_empty = paddle.full([], 10, dtype="int32")
+                with self.assertRaisesRegex(ValueError, "axis of size 0"):
+                    paddle.topk(empty_axis, k=k_empty, axis=-1)
 
                 # A legit empty output (empty batch, non-empty reduction axis)
                 # still returns an empty tensor of the expected shape and must
@@ -547,6 +552,60 @@ class TestTopKAPI(unittest.TestCase):
                 empty_batch = paddle.empty([0, 5], dtype="float32")
                 values, _ = paddle.topk(empty_batch, k=3, axis=-1)
                 self.assertEqual(list(values.shape), [0, 3])
+
+                # Empty batch + Tensor k over the axis bound must raise on every
+                # backend (the check is before the empty-output early return).
+                empty_batch_over = paddle.empty([0, 3], dtype="float32")
+                k_over = paddle.full([], 5, dtype="int32")
+                with self.assertRaises(ValueError):
+                    paddle.topk(empty_batch_over, k=k_over, axis=-1)
+
+                # k > reduction-axis size (non-empty axis) must raise instead of
+                # silently leaving the tail of the output uninitialized.
+                nonempty = paddle.empty([4, 3], dtype="float32")
+                with self.assertRaisesRegex(ValueError, "out of range"):
+                    paddle.topk(nonempty, k=5, axis=-1)
+
+                # k == dim is the valid boundary and must not be rejected.
+                values, _ = paddle.topk(nonempty, k=3, axis=-1)
+                self.assertEqual(list(values.shape), [4, 3])
+
+                # Non-last axis and negative axis normalization must bound the
+                # correct dimension (axis=1 and axis=-2 both map to size 3).
+                x3d = paddle.empty([4, 3, 2], dtype="float32")
+                with self.assertRaisesRegex(ValueError, "out of range"):
+                    paddle.topk(x3d, k=4, axis=1)
+                with self.assertRaisesRegex(ValueError, "out of range"):
+                    paddle.topk(x3d, k=4, axis=-2)
+                values, _ = paddle.topk(x3d, k=3, axis=1)
+                self.assertEqual(list(values.shape), [4, 3, 2])
+
+                # Tensor k bypasses InferMeta; CPU/RoCM/HIP raise with
+                # backend-specific wording, so only assert the exception type.
+                k_tensor = paddle.full([], 5, dtype="int32")
+                with self.assertRaises(ValueError):
+                    paddle.topk(nonempty, k=k_tensor, axis=-1)
+
+    def test_dynamic_shape_bound(self):
+        # InferMeta must skip the unknown dim (-1) at compile time; the runtime
+        # kernel still rejects k > actual axis size.
+        paddle.enable_static()
+        try:
+            main = paddle.static.Program()
+            startup = paddle.static.Program()
+            with paddle.static.program_guard(main, startup):
+                x = paddle.static.data(name="x", shape=[-1, 3], dtype="float32")
+                values, _ = paddle.topk(x, k=5, axis=-1)
+            exe = paddle.static.Executor(paddle.CPUPlace())
+            exe.run(startup)
+            with self.assertRaises((ValueError, RuntimeError)):
+                exe.run(
+                    main,
+                    feed={"x": np.zeros([4, 3], dtype="float32")},
+                    fetch_list=[values],
+                )
+        finally:
+            paddle.disable_static()
 
 
 if __name__ == "__main__":
