@@ -970,7 +970,8 @@ class LSTMCell(RNNCellBase):
             `bias_hh`. Default: None.
         proj_size (int, optional): If specified, the output hidden state
             will be projected to `proj_size`. `proj_size` must be smaller than
-            `hidden_size`. Default: None.
+            `hidden_size`, where a positive value enables the projection and
+            `0` disables it. Default: 0.
         bias (bool, optional): If False, then the layer does not use bias weights `bias_ih` and `bias_hh`. Default: True.
         device (str, optional): The device to execute the layer. Default: None.
         dtype (str, optional): The data type of the layer. Default: None.
