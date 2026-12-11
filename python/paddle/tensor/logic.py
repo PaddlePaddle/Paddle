@@ -58,6 +58,24 @@ if TYPE_CHECKING:
 __all__ = []
 
 
+def _promote_compare_dtypes(x, y):
+    """Promote an integer operand to the floating operand's dtype.
+
+    Comparisons between an integer tensor and a floating-point tensor follow
+    PyTorch/NumPy promotion: the integer operand is cast to the floating dtype.
+    Same-dtype and complex pairs are returned unchanged.
+    """
+    if not (hasattr(x, "dtype") and hasattr(y, "dtype")):
+        return x, y
+    if x.dtype == y.dtype:
+        return x, y
+    if paddle.is_floating_point(x) and not paddle.is_floating_point(y):
+        return x, y.astype(x.dtype)
+    if paddle.is_floating_point(y) and not paddle.is_floating_point(x):
+        return x.astype(y.dtype), y
+    return x, y
+
+
 @inplace_apis_in_dygraph_only
 def logical_and_(x: Tensor, y: Tensor, name: str | None = None) -> Tensor:
     r"""
@@ -252,6 +270,7 @@ def equal(
         y = paddle.to_tensor(y)
 
     if in_dynamic_or_pir_mode():
+        x, y = _promote_compare_dtypes(x, y)
         return _C_ops.equal(x, y, out=out)
     else:
         check_variable_and_dtype(
@@ -352,6 +371,7 @@ def greater_equal(
             [True , False, True ])
     """
     if in_dynamic_or_pir_mode():
+        x, y = _promote_compare_dtypes(x, y)
         return _C_ops.greater_equal(x, y, out=out)
     else:
         check_variable_and_dtype(
@@ -471,6 +491,7 @@ def less_equal(
             [True , True , False])
     """
     if in_dynamic_or_pir_mode():
+        x, y = _promote_compare_dtypes(x, y)
         return _C_ops.less_equal(x, y, out=out)
     else:
         check_variable_and_dtype(
@@ -572,6 +593,7 @@ def less_than(
             [False, True , False])
     """
     if in_dynamic_or_pir_mode():
+        x, y = _promote_compare_dtypes(x, y)
         return _C_ops.less_than(x, y, out=out)
     else:
         check_variable_and_dtype(
@@ -685,6 +707,7 @@ def not_equal(
             [False, True , True ])
     """
     if in_dynamic_or_pir_mode():
+        x, y = _promote_compare_dtypes(x, y)
         return _C_ops.not_equal(x, y, out=out)
     else:
         check_variable_and_dtype(
