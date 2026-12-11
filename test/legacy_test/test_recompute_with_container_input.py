@@ -286,9 +286,10 @@ class TestRecomputeContainerInput(unittest.TestCase):
             qr.clear_gradient()
 
     def test_namedtuple_list_tuple_kwargs_match_eager(self):
-        """namedtuple / list / tuple / **kwargs（含 keyword-only 参数）真正作为
-        recompute 入参，与 eager 基线逐元素比较梯度。旧代码对 KEYWORD_ONLY
-        直接 raise，本用例同时验证该承诺已生效。"""
+        """namedtuple / list / tuple / **kwargs (including keyword-only params)
+        are actually passed as recompute inputs, and gradients are compared
+        elementwise against the eager baseline. Old code used to raise directly
+        on KEYWORD_ONLY; this case also verifies that promise now holds."""
 
         def run(use_recompute):
             paddle.seed(0)
@@ -308,7 +309,8 @@ class TestRecomputeContainerInput(unittest.TestCase):
             l0.stop_gradient = False
             kw = paddle.rand([2, 4, 8])
             kw.stop_gradient = False
-            # 每个 tensor 都过一个 producer op，源梯度非零才能证明穿过段
+            # One producer op each, so a non-zero grad at the source proves the
+            # gradient actually crossed the segment.
             pair = _Pair(nt_a * 2.0, nt_b * 3.0)
             tup = (t0 * 4.0, t1 * 5.0)
             lst = [l0 * 6.0]
@@ -346,9 +348,10 @@ class TestRecomputeContainerInput(unittest.TestCase):
             )
 
     def test_dict_subclass_rebuild(self):
-        """defaultdict / Counter 作为 recompute 入参：``type(node)(generator)``
-        会抛 TypeError / 错当普通元素，copy+clear+逐键重建必须保留
-        ``default_factory`` 与计数。"""
+        """defaultdict / Counter as recompute inputs: ``type(node)(generator)``
+        would raise TypeError / mis-treat them as plain elements; the
+        copy+clear+rebuild-by-key path must preserve ``default_factory`` and
+        the counts."""
         from collections import Counter, defaultdict
 
         paddle.seed(0)
@@ -368,8 +371,9 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIsNotNone(e.grad)
 
     def test_recompute_tree_with_tensors(self):
-        """``__recompute_tree__`` 返回真实 tensor：leaf 提取与重建路径，
-        梯度穿过 wrapper 内的 tensor 到达生产者。"""
+        """``__recompute_tree__`` returning a real Tensor: the leaf extraction
+        and rebuild path, gradients flow through the tensor inside the wrapper
+        to the producer."""
         paddle.seed(0)
         q = paddle.rand([2, 4, 8])
         q.stop_gradient = False
@@ -386,21 +390,22 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIsNotNone(t_src.grad)
 
     def test_recompute_tree_validation(self):
-        """hook 返回值形状校验：非二元组 / 含非 Tensor / rebuild 不可调用，
-        在 recompute() 入口就抛带对象名的 TypeError，而不是在 backward 深处
-        报难以理解的错误。"""
+        """Hook return value shape validation: not a 2-tuple / contains a
+        non-Tensor / rebuild not callable must raise a TypeError naming the
+        object at the recompute() entry, instead of an obscure error deep
+        inside backward."""
 
         class _BadShape:
             def __recompute_tree__(self):
-                return [1]  # 非 (tensors, rebuild) 二元组
+                return [1]  # not a (tensors, rebuild) 2-tuple
 
         class _BadMember:
             def __recompute_tree__(self):
-                return ["not a tensor"], lambda ts: None  # sub 含非 Tensor
+                return ["not a tensor"], lambda ts: None  # sub has a non-Tensor
 
         class _BadRebuild:
             def __recompute_tree__(self):
-                return [], None  # rebuild 不可调用
+                return [], None  # rebuild not callable
 
         q = paddle.rand([2, 4, 8])
         q.stop_gradient = False
@@ -410,16 +415,19 @@ class TestRecomputeContainerInput(unittest.TestCase):
             self.assertIn(type(bad).__name__, str(cm.exception))
 
     def test_offload_indices_nested_leaf(self):
-        """``offload_indices`` 按扁平叶子编号（见 docstring 示例
-        ``recompute(fn, x, [y, z], w)`` -> leaves ``[x, y, z, w]``）：指向容器内
-        叶子（此处 ``[2]`` = ``pair[1]``）时，梯度与 eager 逐元素一致；被 offload
-        的叶子 ``stop_gradient=False`` 在 backward 回迁后必须恢复，否则其槽会
-        返回 None、梯度丢失。"""
+        """``offload_indices`` are numbered by flattened leaf (see the
+        docstring example ``recompute(fn, x, [y, z], w)`` -> leaves
+        ``[x, y, z, w]``): when pointing at a leaf inside a container (here
+        ``[2]`` = ``pair[1]``), the gradients match eager elementwise; an
+        offloaded leaf with ``stop_gradient=False`` must be restored after
+        being moved back in backward, otherwise its slot would return None and
+        the gradient would be lost."""
         if (
             paddle.device.is_compiled_with_cuda()
             and paddle.device.cuda.device_count() == 0
         ):
-            # offload forward 走 pin_memory()（CUDA 构建下），需要真实设备
+            # offload forward uses pin_memory() (under CUDA builds), needs a
+            # real device
             self.skipTest("offload pin_memory needs a CUDA device")
 
         def run(use_recompute, offload=False):
@@ -445,7 +453,7 @@ class TestRecomputeContainerInput(unittest.TestCase):
         eager = run(use_recompute=False)
         rc_off = run(use_recompute=True, offload=True)
         for name in ("q", "a", "b", "w"):
-            self.assertIsNotNone(rc_off[name], f"{name} 的梯度丢失")
+            self.assertIsNotNone(rc_off[name], f"{name} gradient lost")
             np.testing.assert_allclose(
                 rc_off[name].numpy(),
                 eager[name].numpy(),

@@ -74,8 +74,9 @@ class TestPyLayer(unittest.TestCase):
         x1.stop_gradient = False
         y = paddle.rand(shape=[10, 10])
         y.stop_gradient = False
-        # 新契约：混合 tuple（tensor + 非 tensor 常量）合法——tensor 进 leaf、
-        # 非 tensor（int）进常量槽，不再抛 ValueError。
+        # New contract: a mixed tuple (tensor + non-tensor constant) is legal
+        # — the tensor goes to a leaf slot, the non-tensor (int) to a constant
+        # slot; no ValueError is raised.
         o = recompute(layer, (x1, 2), y)
         loss = paddle.mean(o, keepdim=True)
         loss.backward()
@@ -86,11 +87,12 @@ class TestPyLayer(unittest.TestCase):
         layer = Layer()
         x1 = paddle.rand(shape=[10, 10])
         x1.stop_gradient = False
-        x2 = paddle.rand(shape=[10, 10])  # stop_gradient=True（默认）
+        x2 = paddle.rand(shape=[10, 10])  # stop_gradient=True (default)
         y = paddle.rand(shape=[10, 10])
         y.stop_gradient = False
-        # 新契约：tuple 内不同 stop_gradient 合法——每个 tensor 独立梯度槽，
-        # stop_gradient=True 的叶子槽返回 None，不再抛 ValueError。
+        # New contract: mixed stop_gradient inside a tuple is legal — each
+        # tensor gets its own gradient slot, and a leaf slot with
+        # stop_gradient=True returns None; no ValueError is raised.
         o = recompute(layer, (x1, x2), y)
         loss = paddle.mean(o, keepdim=True)
         loss.backward()
