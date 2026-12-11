@@ -204,6 +204,25 @@ class TestPairwiseDistance(unittest.TestCase):
 
             dynamic_and_pir_mode_test()
 
+    def test_pairwise_distance_broadcast_multiple_batch_dims(self):
+        x = np.array([[[0, 3, 4]], [[0, 5, 12]]], dtype='float32')
+        y = np.zeros([3], dtype='float32')
+        expected = np.array([[5], [13]], dtype='float32')
+        place = paddle.CPUPlace()
+        for functional, keepdim in itertools.product([False, True], repeat=2):
+            with self.subTest(functional=functional, keepdim=keepdim):
+                wanted = expected[..., None] if keepdim else expected
+                for run in (test_dygraph, test_static):
+                    actual = run(
+                        place,
+                        x,
+                        y,
+                        epsilon=0.0,
+                        keepdim=keepdim,
+                        functional=functional,
+                    )
+                    np.testing.assert_array_equal(actual, wanted)
+
     def test_pairwise_distance_broadcast_1(self):
         shape_x = [100, 100]
         shape_y = [100, 1]
