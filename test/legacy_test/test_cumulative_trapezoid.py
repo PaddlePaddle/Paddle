@@ -131,6 +131,12 @@ class TestCumulativeTrapezoidInvalidXAxisLength(unittest.TestCase):
             paddle.cumulative_trapezoid(y, x=x, axis=1)
 
 
+    def test_1d_mismatch(self):
+        y = paddle.to_tensor(np.random.random((3, 4)).astype('float32'))
+        x = paddle.to_tensor(np.random.random(2).astype('float32'))
+        with self.assertRaises(ValueError):
+            paddle.cumulative_trapezoid(y, x=x, axis=-1)
+
 class TestCumulativeTrapezoidAxis1(TestCumulativeTrapezoidAPI):
     def set_args(self):
         self.y = np.random.random((3, 3, 4)).astype('float32')
