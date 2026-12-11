@@ -402,6 +402,25 @@ void TopkKernelCuda(const Context& dev_ctx,
                     DenseTensor* indices) {
   const auto& in_dims = x.dims();
 
+  // Tensor k bypasses the static check in TopKInferMeta, so enforce the
+  // reduction-axis bound before the empty-output early return below. Otherwise
+  // multiblock kernels underflow k_to_find and leave the output tail
+  // uninitialized (torch raises "selected index k out of range").
+  if (in_dims.size() > 0) {
+    int bound_axis = axis < 0 ? axis + in_dims.size() : axis;
+    if (bound_axis >= 0 && in_dims[bound_axis] > 0) {
+      int bound_k = k_scalar.to<int>();
+      PADDLE_ENFORCE_LE(
+          bound_k,
+          in_dims[bound_axis],
+          errors::InvalidArgument(
+              "topk cannot select k = %d elements from an axis of size %d "
+              "(selected index k out of range).",
+              bound_k,
+              in_dims[bound_axis]));
+    }
+  }
+
   // Handle empty output (e.g. when k comes from tensor, dims may contain -1)
   if (out && out->numel() == 0) {
     dev_ctx.template Alloc<T>(out);

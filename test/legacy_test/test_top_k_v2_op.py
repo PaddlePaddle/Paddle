@@ -548,6 +548,16 @@ class TestTopKAPI(unittest.TestCase):
                 values, _ = paddle.topk(empty_batch, k=3, axis=-1)
                 self.assertEqual(list(values.shape), [0, 3])
 
+                # k > reduction-axis size (non-empty axis) must raise instead of
+                # silently leaving the tail of the output uninitialized. Cover
+                # both the static int k (InferMeta) and Tensor k (GPU kernel).
+                nonempty = paddle.empty([4, 3], dtype="float32")
+                with self.assertRaisesRegex(ValueError, "out of range"):
+                    paddle.topk(nonempty, k=5, axis=-1)
+                k_tensor = paddle.full([], 5, dtype="int32")
+                with self.assertRaisesRegex(ValueError, "out of range"):
+                    paddle.topk(nonempty, k=k_tensor, axis=-1)
+
 
 if __name__ == "__main__":
     paddle.enable_static()
