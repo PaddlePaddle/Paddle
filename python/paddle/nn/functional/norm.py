@@ -559,6 +559,20 @@ def instance_norm(
                [ 0.74275863, -0.11246002,  1.73788261]]]])
 
     """
+    # 2-D 'NC' inputs have no spatial dimensions and stay valid; only 3-D and
+    # above must have more than one spatial element.
+    if x.dim() > 2 and all(
+        isinstance(d, int) and d > 0 for d in x.shape[2:]
+    ):
+        spatial = 1
+        for d in x.shape[2:]:
+            spatial *= d
+        if spatial <= 1:
+            raise ValueError(
+                "Expected more than 1 spatial element when training, "
+                f"got input size {list(x.shape)}"
+            )
+
     if in_dynamic_or_pir_mode():
         out = _C_ops.instance_norm(x, weight, bias, eps)
         return out
@@ -870,6 +884,16 @@ def _group_norm_wrapper(
         raise ValueError("unsupported data layout:" + data_format)
 
     data_format = 'NCHW' if data_format[1] == 'C' else 'NHWC'
+
+    if all(isinstance(d, int) and d > 0 for d in x.shape):
+        numel = 1
+        for d in x.shape:
+            numel *= d
+        if numel <= num_groups:
+            raise ValueError(
+                "Expected more than 1 value per channel when training, "
+                f"got input size {list(x.shape)}"
+            )
 
     if in_dynamic_or_pir_mode():
         return _C_ops.group_norm(
