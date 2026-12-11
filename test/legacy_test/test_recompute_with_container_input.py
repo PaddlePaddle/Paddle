@@ -233,6 +233,66 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIsNotNone(x.grad)
         self.assertIsNone(rope.grad)
 
+    def test_unread_tensor_in_container_grad_none(self):
+        """A stop_gradient=False tensor inside a dataclass / dict that the
+        segment never reads still occupies a gradient slot in the flattened
+        call. Backward must complete (the unused slot returns None instead of
+        crashing), the read inputs must match the eager baseline elementwise,
+        and the unread tensor's own grad must stay None."""
+
+        @dataclasses.dataclass
+        class _Ctx:
+            read: paddle.Tensor
+            unused: paddle.Tensor
+
+        def run(use_recompute):
+            paddle.seed(0)
+            q_src = paddle.rand([2, 4, 8])
+            q_src.stop_gradient = False
+            r_src = paddle.rand([2, 4, 8])
+            r_src.stop_gradient = False
+            u_src = paddle.rand([2, 4, 8])
+            u_src.stop_gradient = False
+            # Producer ops so a grad at the source proves it crossed the
+            # segment; `u_src` feeds only unread leaves.
+            q = q_src * 1.0
+            r = r_src * 2.0
+            u = u_src * 3.0
+            ctx = _Ctx(read=r, unused=u)
+            extra = {"read": r * 4.0, "unused": u * 5.0}
+
+            def seg(qq, cctx, extra):
+                # only the `read` fields are consumed; `unused` never read
+                return (
+                    qq.sum(-1, keepdim=True)
+                    + cctx.read.sum(-1, keepdim=True)
+                    + extra["read"].sum(-1, keepdim=True)
+                )
+
+            if use_recompute:
+                out = recompute(lambda *a: seg(*a), q, ctx, extra)
+            else:
+                out = seg(q, ctx, extra)
+            out.sum().backward()
+            return {
+                "q_src": q_src.grad.numpy(),
+                "r_src": r_src.grad.numpy(),
+                "u_src": u_src.grad,
+            }
+
+        eager = run(False)
+        rc = run(True)
+        for name in ("q_src", "r_src"):
+            np.testing.assert_allclose(
+                rc[name],
+                eager[name],
+                rtol=1e-5,
+                atol=1e-7,
+                err_msg=f"{name} recompute != eager",
+            )
+        self.assertIsNone(rc["u_src"])
+        self.assertIsNone(eager["u_src"])
+
     def test_recompute_tree_byref(self):
         """A ``__recompute_tree__`` object with no leaves is a constant slot."""
         paddle.seed(0)

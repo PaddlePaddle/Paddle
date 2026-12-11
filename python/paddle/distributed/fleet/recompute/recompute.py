@@ -253,10 +253,6 @@ def detach_variable(inputs):
 
 
 def check_recompute_necessary(inputs):
-    # Top-level Tensors and Tensors inside tuples are counted; anything else
-    # (containers, ints, ...) is ignored. Callers differ in what they pass:
-    # the reentrant path passes the flattened leaves (all Tensors), the hybrid
-    # and non-reentrant paths pass the raw ``args`` which may contain tuples.
     necessary_for_each_input = []
     for input_ in inputs:
         if isinstance(input_, paddle.Tensor):
@@ -991,6 +987,7 @@ def recompute(function, *args, **kwargs):
 
     # whether to use reentrant method to implement recompute
     use_reentrant = kwargs.pop('use_reentrant', True)
+    offload_indices = kwargs.pop('offload_indices', [])
 
     if custom_state_manager.custom_get_state_func is None:
         assert custom_state_manager.custom_set_state_func is None
@@ -1008,7 +1005,6 @@ def recompute(function, *args, **kwargs):
         return static_auto_recompute(function)(*args, **kwargs)
 
     if use_reentrant:
-        offload_indices = kwargs.pop('offload_indices', [])
         # Flatten the whole call (args + kwargs, nested containers included) so
         # that every Tensor reaches the PyLayer as a top-level positional
         # argument and therefore gets its own gradient slot. `spec` carries the
