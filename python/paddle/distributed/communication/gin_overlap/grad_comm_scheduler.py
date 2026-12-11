@@ -40,6 +40,9 @@ from collections import Counter
 import paddle
 import paddle.distributed as dist
 from paddle.base import core
+from paddle.distributed.fleet.utils import (
+    unexecuted_param_report,  # [unused-param 1206]
+)
 from paddle.distributed.fleet.utils.log_util import logger
 from paddle.utils import strtobool
 
@@ -1087,9 +1090,12 @@ def build_grad_comm_scheduler(opt):
         b._gin_scheduler = new_scheduler
         b._gin_reported = False
         for param in b._params:
-            param._register_backward_hook(
-                opt._create_backward_hook(b, param, **hook_kw)
-            )
+            hook = opt._create_backward_hook(
+                b, param, **hook_kw
+            )  # [unused-param 1206]
+            param._register_backward_hook(hook)  # [unused-param 1206]
+            # [unused-param 1206] a forward that skips param runs the same hook
+            unexecuted_param_report.register(param, hook)  # [unused-param 1206]
     opt._gin_scheduler = new_scheduler
     opt._gin_scheduler_state = scheduler_state
     opt._gin_buckets = dense + expert

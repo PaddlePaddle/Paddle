@@ -60,7 +60,10 @@ from paddle.distributed.communication.reduce import (
     ReduceOp,
     is_avg_reduce_op_supported,
 )
-from paddle.distributed.fleet.utils import timer_helper as timer
+from paddle.distributed.fleet.utils import (
+    timer_helper as timer,
+    unexecuted_param_report,  # [unused-param 1206]
+)
 from paddle.distributed.fleet.utils.log_util import logger
 from paddle.distributed.fleet.utils.tensor_fusion_helper import (
     HOOK_ACTION,
@@ -1284,9 +1287,14 @@ class MixedShardingOptimizer:
         """
         for buffer in self._overlap_comm_buffers:
             for param in buffer.params:
-                param._register_backward_hook(
-                    self._create_backward_hook(buffer, param)
-                )
+                hook = self._create_backward_hook(
+                    buffer, param
+                )  # [unused-param 1206]
+                param._register_backward_hook(hook)  # [unused-param 1206]
+                # [unused-param 1206] a forward that skips param runs the same hook
+                unexecuted_param_report.register(
+                    param, hook
+                )  # [unused-param 1206]
 
     def _create_backward_hook(self, buffer, param):
         """Create a backward hook that feeds a param's grad into its buffer."""
