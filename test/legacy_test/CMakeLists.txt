@@ -676,6 +676,7 @@ if((NOT WITH_GPU)
 endif()
 
 list(REMOVE_ITEM TEST_OPS "test_stride")
+list(REMOVE_ITEM TEST_OPS "test_tensor_copy_rows")
 list(REMOVE_ITEM TEST_OPS "test_graph_reindex")
 if(WITH_COVERAGE)
   list(REMOVE_ITEM TEST_OPS test_weight_decay)
@@ -1288,6 +1289,10 @@ set_tests_properties(test_imperative_optimizer_static_build PROPERTIES TIMEOUT
 
 set_tests_properties(test_bicubic_interp_v2_op PROPERTIES TIMEOUT 120)
 py_test_modules(test_stride MODULES test_stride ENVS
+                FLAGS_use_stride_kernel=true)
+# test_tensor_copy_rows builds its non-contiguous input with transpose, which
+# returns a view only with the stride kernels on; the XPU CI turns them off.
+py_test_modules(test_tensor_copy_rows MODULES test_tensor_copy_rows ENVS
                 FLAGS_use_stride_kernel=true)
 
 set_pir_tests_properties()
