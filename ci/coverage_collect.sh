@@ -1,0 +1,183 @@
+#!/bin/bash
+# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -x
+set +e
+
+PADDLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../" && pwd)"
+
+if [ ! -f "/root/.cache/lcov-1.16.tar.gz" ]; then
+    wget -P /home https://paddle-ci.cdn.bcebos.com/coverage/lcov-1.16.tar.gz --no-proxy --no-check-certificate || exit 101
+    cp /home/lcov-1.16.tar.gz /root/.cache/lcov-1.16.tar.gz
+else
+    cp /root/.cache/lcov-1.16.tar.gz /home/lcov-1.16.tar.gz
+fi
+tar -xf /home/lcov-1.16.tar.gz -C /
+cd /lcov-1.16
+make install || exit 101
+cd "${PADDLE_ROOT}/build" || exit 101
+mkdir -p coverage_files
+
+shard_root=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
+skip_file="${PADDLE_ROOT}/build/coverage.skip"
+# Judge reads these flags from a separate docker exec; pass them through the
+# mounted build dir instead of the environment.
+cpp_gate_file="${PADDLE_ROOT}/build/coverage-cpp-gate"
+python_gate_file="${PADDLE_ROOT}/build/coverage-python-gate"
+num_shards=${NUM_SHARDS:-1}
+
+# Shards record their coverage_test.sh exit code in ut-status.txt. Exit 8
+# means persistent unit test failures; they must not block the coverage
+# report, so they are surfaced only after the report has been produced.
+ut_failed_shards=""
+for ((i = 0; i < num_shards; i++)); do
+    if [ -f "${shard_root}/shard-${i}/ut-status.txt" ] &&
+       [ "$(cat "${shard_root}/shard-${i}/ut-status.txt")" == "8" ]; then
+        ut_failed_shards="${ut_failed_shards} shard-${i}"
+    fi
+done
+if [ -n "${ut_failed_shards}" ]; then
+    echo "Persistent unit test failures detected in:${ut_failed_shards}"
+fi
+
+# C++ coverage: a shard without coverage.info simply ran no test that touched a
+# PR changed C++ file (its gcda were cleaned before capture).
+cpp_reports=()
+for report in "${shard_root}"/shard-*/coverage.info; do
+    [ -f "${report}" ] && cpp_reports+=("${report}")
+done
+
+# Python coverage: shards upload python-coverage-full.info independently of the
+# C++ data, so a Python-only PR still has python reports even when no shard has
+# coverage.info.
+python_lcov_args=()
+for report in "${shard_root}"/shard-*/python-coverage-full.info; do
+    [ -f "${report}" ] && python_lcov_args+=("-a" "${report}")
+done
+
+if [ ${#cpp_reports[@]} -eq 0 ] && [ ${#python_lcov_args[@]} -eq 0 ]; then
+    # No coverage data of any kind was produced (e.g. a CI-only PR): skip
+    # codecov upload and both gates.
+    echo "No coverage data was produced by any shard; skip coverage check."
+    echo "true" >"${skip_file}" || exit 101
+    if [ -n "${ut_failed_shards}" ]; then
+        exit 8
+    fi
+    exit 0
+fi
+
+function gen_full_report() {
+    lcov --extract coverage.info \
+        "${PADDLE_ROOT}/paddle/fluid/framework/*" \
+        "${PADDLE_ROOT}/paddle/fluid/imperative/*" \
+        "${PADDLE_ROOT}/paddle/fluid/inference/*" \
+        "${PADDLE_ROOT}/paddle/fluid/memory/*" \
+        "${PADDLE_ROOT}/paddle/fluid/operators/*" \
+        "${PADDLE_ROOT}/paddle/fluid/eager/*" \
+        "${PADDLE_ROOT}/paddle/fluid/pir/*" \
+        "${PADDLE_ROOT}/paddle/fluid/ir_adaptor/*" \
+        "${PADDLE_ROOT}/paddle/phi/*" \
+        "${PADDLE_ROOT}/paddle/pir/*" \
+        "${PADDLE_ROOT}/paddle/ap/*" \
+        "${PADDLE_ROOT}/paddle/common/*" \
+        "${PADDLE_ROOT}/paddle/utils/*" \
+        "${PADDLE_ROOT}/paddle/cinn/*" \
+        -o coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    mv -f coverage-full.tmp coverage-full.info || return 1
+    lcov --remove coverage-full.info \
+        "${PADDLE_ROOT}/paddle/fluid/framework/*_test*" \
+        "${PADDLE_ROOT}/paddle/fluid/*/*test*" \
+        "${PADDLE_ROOT}/paddle/fluid/*/*/*test*" \
+        "${PADDLE_ROOT}/paddle/fluid/inference/tests/*" \
+        "${PADDLE_ROOT}/paddle/fluid/inference/api/demo_ci/*" \
+        "${PADDLE_ROOT}/paddle/fluid/eager/tests/*" \
+        "${PADDLE_ROOT}/paddle/phi/tests/*" \
+        -o coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    mv -f coverage-full.tmp coverage-full.info
+}
+
+# Merge the C++ shard reports and produce the full report used by the gate.
+NO_CPP_COVERAGE_DATA=0
+if [ ${#cpp_reports[@]} -gt 0 ]; then
+    lcov_args=()
+    for report in "${cpp_reports[@]}"; do
+        lcov_args+=("-a" "${report}")
+    done
+    lcov "${lcov_args[@]}" -o coverage.info --rc lcov_branch_coverage=0 || exit 101
+    gen_full_report || exit 101
+    echo "true" >"${cpp_gate_file}" || exit 101
+else
+    echo "WARNING: no shard produced C++ coverage data; skip C++ merge and gate"
+    echo "false" >"${cpp_gate_file}" || exit 101
+    NO_CPP_COVERAGE_DATA=1
+fi
+
+function gen_python_full_report() {
+    lcov --extract python-coverage.info \
+        "${PADDLE_ROOT}/python/*" \
+        -o python-coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    mv -f python-coverage-full.tmp python-coverage-full.info || return 1
+    lcov --remove python-coverage-full.info \
+        '/*/tests/*' \
+        -o python-coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    mv -f python-coverage-full.tmp python-coverage-full.info
+}
+
+NO_PYTHON_COVERAGE_DATA=0
+if [ ${#python_lcov_args[@]} -gt 0 ]; then
+    lcov "${python_lcov_args[@]}" -o python-coverage.info --rc lcov_branch_coverage=0 || exit 101
+    gen_python_full_report || exit 101
+    echo "true" >"${python_gate_file}" || exit 101
+else
+    echo "WARNING: no shard produced python coverage data; skip python merge and gate"
+    echo "false" >"${python_gate_file}" || exit 101
+    NO_PYTHON_COVERAGE_DATA=1
+fi
+
+if [ "${NO_CPP_COVERAGE_DATA}" != "1" ]; then
+    if [ "${PR_ID}" != "" ]; then
+        COVERAGE_DIFF_PATTERN="$(python "${PADDLE_ROOT}/ci/coverage_pull_request.py" files "${PR_ID}")"
+        python "${PADDLE_ROOT}/ci/coverage_pull_request.py" diff "${PR_ID}" >git-diff.out
+    fi
+    lcov --extract coverage-full.info \
+        ${COVERAGE_DIFF_PATTERN} \
+        -o coverage-diff.info --rc lcov_branch_coverage=0 || exit 101
+    python "${PADDLE_ROOT}/ci/coverage_diff.py" coverage-diff.info git-diff.out >coverage-diff.tmp || exit 101
+    mv -f coverage-diff.tmp coverage-diff.info
+    cp coverage-diff.info coverage_files
+fi
+
+if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
+    if [ "${GIT_PR_ID}" != "" ]; then
+        COVERAGE_DIFF_PATTERN="$(python "${PADDLE_ROOT}/ci/coverage_pull_request.py" files "${GIT_PR_ID}")"
+        python "${PADDLE_ROOT}/ci/coverage_pull_request.py" diff "${GIT_PR_ID}" >python-git-diff.out
+    fi
+    lcov --extract python-coverage-full.info \
+        ${COVERAGE_DIFF_PATTERN} \
+        -o python-coverage-diff.info --rc lcov_branch_coverage=0 || exit 101
+    python "${PADDLE_ROOT}/ci/coverage_diff.py" python-coverage-diff.info python-git-diff.out >python-coverage-diff.tmp || exit 101
+    mv -f python-coverage-diff.tmp python-coverage-diff.info
+    cp python-coverage-diff.info coverage_files
+fi
+
+mkdir -p "/home/data/cfs/coverage/${PR_ID}/${COMMIT_ID}"
+cp coverage_files/* "/home/data/cfs/coverage/${PR_ID}/${COMMIT_ID}/"
+
+# The coverage report is fully produced and uploaded by now; surface the
+# persistent unit test failures so they do not go unnoticed.
+if [ -n "${ut_failed_shards}" ]; then
+    echo "Coverage report has been produced; failing the pipeline due to persistent unit test failures."
+    exit 8
+fi

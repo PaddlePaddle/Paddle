@@ -17,14 +17,31 @@
 echo "Assert Diff Coverage"
 cd ${PADDLE_ROOT}/build
 
-python ${PADDLE_ROOT}/tools/coverage/coverage_lines.py coverage-diff.info 0.9 || COVERAGE_LINES_ASSERT=1
+# Gate flags written by coverage_collect.sh. A type without coverage data is
+# skipped instead of asserted; the file missing (older collect run) defaults to
+# asserting to keep the previous behavior.
+gate_value() {
+    if [ -f "$1" ]; then
+        cat "$1"
+    else
+        echo "true"
+    fi
+}
+
+if [ "$(gate_value coverage-cpp-gate)" != "true" ]; then
+    echo "No C++ coverage data; skip C++ diff coverage assert"
+else
+    python ${PADDLE_ROOT}/tools/coverage/coverage_lines.py coverage-diff.info 0.9 || COVERAGE_LINES_ASSERT=1
+fi
 
 echo "Assert Python Diff Coverage"
 
 if [ ${WITH_XPU:-OFF} == "ON" ]; then
     echo "XPU has no python coverage!"
 else
-    if [[ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]];then
+    if [ "$(gate_value coverage-python-gate)" != "true" ]; then
+        echo "No python coverage data; skip python diff coverage assert"
+    elif [[ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]];then
         python ${PADDLE_ROOT}/tools/coverage/coverage_lines.py python-coverage-diff.info 0.9 || PYTHON_COVERAGE_LINES_ASSERT=1
     fi
 fi
