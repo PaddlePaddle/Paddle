@@ -259,12 +259,14 @@ void ConvCudnnKernelImplV8(const DenseTensor* input_tensor,
       handle,
       alpha,
       beta);
+  auto feature_vector = helper::GetConvFeatureVector(
+      op_graph, input_tensor, output_tensor, filter_channel_tensor);
 
-  if (plan_cache.FindPlan(op_graph, handle)) {
+  if (plan_cache.FindPlan(feature_vector, handle)) {
     const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
     int64_t workspace_size = 0;
     plan_cache.GetPlanAndWorkspaceSize(
-        op_graph, &cached_plan, &workspace_size, handle);
+        feature_vector, &cached_plan, &workspace_size, handle);
     helper::ExecutePlan(handle,
                         &workspace_handle,
                         input_data,
@@ -292,7 +294,7 @@ void ConvCudnnKernelImplV8(const DenseTensor* input_tensor,
                                filter_data,
                                &plans,
                                exhaustive_search,
-                               op_graph,
+                               feature_vector,
                                &plan_cache);
 }
 #endif
@@ -492,8 +494,10 @@ void ConvCudnnKernel(const Context& dev_ctx,
   CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_filter_channel);
   CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_output);
 #ifdef PADDLE_WITH_CUDNN_FRONTEND
-  if (dynload ::IsCudnnFrontendEnabled() &&
-      (FLAGS_use_accuracy_compatible_kernel || groups == 1))
+  // Grouped convolution needs no group attribute in the cuDNN backend API:
+  // x is [N, G*C, ...] and w is [G*K, C, ...], so G is implied by the channel
+  // dims of the descriptors built in CudnnFrontendConvHelper.
+  if (dynload ::IsCudnnFrontendEnabled())
     ConvCudnnKernelImplV8<T>(&transformed_input,
                              &transformed_filter_channel,
                              dev_ctx,

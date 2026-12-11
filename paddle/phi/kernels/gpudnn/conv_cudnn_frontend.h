@@ -49,7 +49,7 @@ class CudnnFrontendConvHelper {
     // alignment are in bytes
     uint8_t alignment = 1;
     uint64_t address = reinterpret_cast<uint64_t>(tensor->data());
-    while (address % alignment == 0 && alignment < 16) alignment *= 2;
+    while (alignment < 16 && address % (alignment * 2) == 0) alignment *= 2;
     return alignment;
   }
 
@@ -183,6 +183,22 @@ class CudnnFrontendConvHelper {
         .setHandle(handle)
         .setOperationGraph(1, ops.data())
         .build();
+  }
+
+  // The op_graph feature vector does not encode tensor alignment, but the
+  // execution plan is built against it. Append the alignments to the plan
+  // cache key so that a plan built for 16B-aligned pointers is never reused
+  // for less-aligned pointers (CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER).
+  static cudnn_frontend::feature_vector_t GetConvFeatureVector(
+      const cudnn_frontend::OperationGraph& op_graph,
+      const DenseTensor* x_tensor,
+      const DenseTensor* y_tensor,
+      const DenseTensor* w_tensor) {
+    auto feature_vector = op_graph.getFeatureVector();
+    feature_vector.push_back(GetAlignment(x_tensor));
+    feature_vector.push_back(GetAlignment(y_tensor));
+    feature_vector.push_back(GetAlignment(w_tensor));
+    return feature_vector;
   }
 
   static cudnn_frontend::executionPlans_t FindExecutionPlans(
@@ -425,7 +441,7 @@ class CudnnFrontendConvHelper {
       void* w_data,
       cudnn_frontend::executionPlans_t* plans,
       bool exhaustive_search,
-      const cudnn_frontend::OperationGraph& op_graph,
+      const cudnn_frontend::feature_vector_t& feature_vector,
       phi::autotune::CudnnFrontendPlanCache* plan_cache) {
     std::vector<void*> data_ptrs({x_data, y_data, w_data});
     std::vector<int64_t> uids({'x', 'y', 'w'});
@@ -435,7 +451,7 @@ class CudnnFrontendConvHelper {
                          &uids,
                          plans,
                          exhaustive_search,
-                         op_graph.getFeatureVector(),
+                         feature_vector,
                          plan_cache);
   }
 
@@ -545,12 +561,14 @@ void CudnnConvBwdDataV8(const DenseTensor* dy_tensor,
       handle,
       alpha,
       beta);
+  auto feature_vector =
+      helper::GetConvFeatureVector(op_graph, dx_tensor, dy_tensor, w_tensor);
 
-  if (plan_cache_bwd_data.FindPlan(op_graph, handle)) {
+  if (plan_cache_bwd_data.FindPlan(feature_vector, handle)) {
     const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
     int64_t workspace_size = 0;
     plan_cache_bwd_data.GetPlanAndWorkspaceSize(
-        op_graph, &cached_plan, &workspace_size, handle);
+        feature_vector, &cached_plan, &workspace_size, handle);
     helper::ExecutePlan(handle,
                         workspace_handle,
                         dx_tensor_data,
@@ -578,7 +596,7 @@ void CudnnConvBwdDataV8(const DenseTensor* dy_tensor,
                                w_tensor_data,
                                &plans,
                                exhaustive_search,
-                               op_graph,
+                               feature_vector,
                                &plan_cache_bwd_data);
 }
 
@@ -620,12 +638,14 @@ void CudnnConvBwdFilterV8(const DenseTensor* x_tensor,
       handle,
       alpha,
       beta);
+  auto feature_vector =
+      helper::GetConvFeatureVector(op_graph, x_tensor, dy_tensor, dw_tensor);
 
-  if (plan_cache_bwd_filter.FindPlan(op_graph, handle)) {
+  if (plan_cache_bwd_filter.FindPlan(feature_vector, handle)) {
     const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
     int64_t workspace_size = 0;
     plan_cache_bwd_filter.GetPlanAndWorkspaceSize(
-        op_graph, &cached_plan, &workspace_size, handle);
+        feature_vector, &cached_plan, &workspace_size, handle);
     helper::ExecutePlan(handle,
                         workspace_handle,
                         x_tensor_data,
@@ -653,7 +673,7 @@ void CudnnConvBwdFilterV8(const DenseTensor* x_tensor,
                                dw_tensor_data,
                                &plans,
                                exhaustive_search,
-                               op_graph,
+                               feature_vector,
                                &plan_cache_bwd_filter);
 }
 

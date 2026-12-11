@@ -481,23 +481,6 @@ fi
 
 # flashattn.cmake
 
-# cudnn-frontend.cmake
-# distribute
-CUDNN_FRONTEND_VER=v1.5.2
-filename=${CUDNN_FRONTEND_VER}.tar.gz
-filepath="${PREDOWNLOAD_DIR}/${filename}"
-URL=https://github.com/NVIDIA/cudnn-frontend/archive/refs/tags/v1.5.2.tar.gz
-EXPECTED_MD5=5ccb6e50a534670b2af7b30de50e7641
-echo "check ${filename}"
-if check_file_with_md5 "${filepath}" "${EXPECTED_MD5}"; then
-    echo "use cfs cache"
-else
-    echo "NO valid ${filename} in cache, try to download"
-    download_and_verify ${URL} ${EXPECTED_MD5} ${filename} || exit 1
-fi
-mkdir -p ${TARGET_DIR}/cudnn-frontend
-cp ${PREDOWNLOAD_DIR}/${filename} ${TARGET_DIR}/cudnn-frontend/${filename}
-
 # test/cpp/pir/core
 filename=resnet50_main.prog
 filepath="${PREDOWNLOAD_DIR}/${filename}"
