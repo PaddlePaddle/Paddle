@@ -549,13 +549,29 @@ class TestTopKAPI(unittest.TestCase):
                 self.assertEqual(list(values.shape), [0, 3])
 
                 # k > reduction-axis size (non-empty axis) must raise instead of
-                # silently leaving the tail of the output uninitialized. Cover
-                # both the static int k (InferMeta) and Tensor k (GPU kernel).
+                # silently leaving the tail of the output uninitialized.
                 nonempty = paddle.empty([4, 3], dtype="float32")
                 with self.assertRaisesRegex(ValueError, "out of range"):
                     paddle.topk(nonempty, k=5, axis=-1)
-                k_tensor = paddle.full([], 5, dtype="int32")
+
+                # k == dim is the valid boundary and must not be rejected.
+                values, _ = paddle.topk(nonempty, k=3, axis=-1)
+                self.assertEqual(list(values.shape), [4, 3])
+
+                # Non-last axis and negative axis normalization must bound the
+                # correct dimension (axis=1 and axis=-2 both map to size 3).
+                x3d = paddle.empty([4, 3, 2], dtype="float32")
                 with self.assertRaisesRegex(ValueError, "out of range"):
+                    paddle.topk(x3d, k=4, axis=1)
+                with self.assertRaisesRegex(ValueError, "out of range"):
+                    paddle.topk(x3d, k=4, axis=-2)
+                values, _ = paddle.topk(x3d, k=3, axis=1)
+                self.assertEqual(list(values.shape), [4, 3, 2])
+
+                # Tensor k bypasses InferMeta; CPU/RoCM/HIP raise with
+                # backend-specific wording, so only assert the exception type.
+                k_tensor = paddle.full([], 5, dtype="int32")
+                with self.assertRaises(ValueError):
                     paddle.topk(nonempty, k=k_tensor, axis=-1)
 
 

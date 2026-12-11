@@ -128,9 +128,14 @@ void TopkKernel(const Context& dev_ctx,
         common::product(slice_ddim(in_dims, 0, in_dims.size() - 1));
     const int64_t& input_width = in_dims[in_dims.size() - 1];
 
-    if (k > input_width) {
-      k = input_width;
-    }
+    PADDLE_ENFORCE_LE(
+        k,
+        input_width,
+        errors::InvalidArgument(
+            "topk cannot select k = %d elements from an axis of size %d "
+            "(selected index k out of range).",
+            k,
+            input_width));
 
     // The conclusion is drawn from the data through multiple sets of
     // statistics
@@ -299,7 +304,14 @@ void TopkKernel(const Context& dev_ctx,
         common::product(slice_ddim(trans_dims, 0, trans_dims.size() - 1));
     const int64_t input_width = trans_dims[trans_dims.size() - 1];
 
-    if (k > input_width) k = input_width;
+    PADDLE_ENFORCE_LE(
+        k,
+        input_width,
+        errors::InvalidArgument(
+            "topk cannot select k = %d elements from an axis of size %d "
+            "(selected index k out of range).",
+            k,
+            input_width));
 
     // The conclusion is drawn from the data through multiple sets of
     // statistics
@@ -402,22 +414,27 @@ void TopkKernelCuda(const Context& dev_ctx,
                     DenseTensor* indices) {
   const auto& in_dims = x.dims();
 
-  // Tensor k bypasses the static check in TopKInferMeta, so enforce the
-  // reduction-axis bound before the empty-output early return below. Otherwise
-  // multiblock kernels underflow k_to_find and leave the output tail
-  // uninitialized (torch raises "selected index k out of range").
-  if (in_dims.size() > 0) {
-    int bound_axis = axis < 0 ? axis + in_dims.size() : axis;
-    if (bound_axis >= 0 && in_dims[bound_axis] > 0) {
-      int bound_k = k_scalar.to<int>();
+  // Normalize axis and read k once, then enforce the reduction-axis bound
+  // before the empty-output early return. Tensor k bypasses TopKInferMeta, and
+  // unknown dims (-1, dynamic shape) must be skipped. Otherwise multiblock
+  // kernels underflow k_to_find and leave the output tail uninitialized.
+  int normalized_axis = axis;
+  if (in_dims.size() > 0 && normalized_axis < 0) {
+    normalized_axis += in_dims.size();
+  }
+  int k = k_scalar.to<int>();
+  if (in_dims.size() > 0 && normalized_axis >= 0 &&
+      normalized_axis < in_dims.size()) {
+    const int64_t axis_size = in_dims[normalized_axis];
+    if (axis_size >= 0) {
       PADDLE_ENFORCE_LE(
-          bound_k,
-          in_dims[bound_axis],
+          k,
+          axis_size,
           errors::InvalidArgument(
               "topk cannot select k = %d elements from an axis of size %d "
               "(selected index k out of range).",
-              bound_k,
-              in_dims[bound_axis]));
+              k,
+              axis_size));
     }
   }
 
@@ -436,8 +453,7 @@ void TopkKernelCuda(const Context& dev_ctx,
     return;
   }
 
-  if (axis < 0) axis += in_dims.size();
-  int k = k_scalar.to<int>();
+  axis = normalized_axis;
 
   // For k=1, call TopkKernel
   if (k == 1) {
