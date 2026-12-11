@@ -41,6 +41,20 @@ class Layer(paddle.nn.Layer):
         return o
 
 
+class _NonTensorTupleLayer(paddle.nn.Layer):
+    """Consumes a mixed tuple: ``x[0]`` is a Tensor, ``x[1]`` a non-tensor
+    constant used as a scale."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear1 = paddle.nn.Linear(10, 10)
+        self.linear3 = paddle.nn.Linear(10, 10)
+
+    def forward(self, x, y):
+        assert type(x) is tuple and len(x) == 2
+        return self.linear1(x[0]) * x[1] + self.linear3(y)
+
+
 class TestPyLayer(unittest.TestCase):
     def test_tuple_input(self):
         layer = Layer()
@@ -55,27 +69,36 @@ class TestPyLayer(unittest.TestCase):
         loss.backward()
 
     def test_tuple_input_with_non_tensor(self):
-        layer = Layer()
+        layer = _NonTensorTupleLayer()
         x1 = paddle.rand(shape=[10, 10])
         x1.stop_gradient = False
         y = paddle.rand(shape=[10, 10])
         y.stop_gradient = False
-        try:
-            o = recompute(layer, (x1, True), y)
-        except ValueError:
-            pass
+        # New contract: a mixed tuple (tensor + non-tensor constant) is legal
+        # — the tensor goes to a leaf slot, the non-tensor (int) to a constant
+        # slot; no ValueError is raised.
+        o = recompute(layer, (x1, 2), y)
+        loss = paddle.mean(o, keepdim=True)
+        loss.backward()
+        self.assertIsNotNone(x1.grad)
+        self.assertIsNotNone(y.grad)
 
     def test_tuple_input_with_different_stop_gradient(self):
         layer = Layer()
         x1 = paddle.rand(shape=[10, 10])
         x1.stop_gradient = False
-        x2 = paddle.rand(shape=[10, 10])
+        x2 = paddle.rand(shape=[10, 10])  # stop_gradient=True (default)
         y = paddle.rand(shape=[10, 10])
         y.stop_gradient = False
-        try:
-            o = recompute(layer, (x1, True), y)
-        except ValueError:
-            pass
+        # New contract: mixed stop_gradient inside a tuple is legal — each
+        # tensor gets its own gradient slot, and a leaf slot with
+        # stop_gradient=True returns None; no ValueError is raised.
+        o = recompute(layer, (x1, x2), y)
+        loss = paddle.mean(o, keepdim=True)
+        loss.backward()
+        self.assertIsNotNone(x1.grad)
+        self.assertIsNone(x2.grad)
+        self.assertIsNotNone(y.grad)
 
     def test_tuple_input_all_no_gradient(self):
         layer = Layer()

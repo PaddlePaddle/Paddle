@@ -1,0 +1,527 @@
+# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Recompute parameter-scan regression: containers in the segment call.
+
+``recompute`` (reentrant) flattens the whole call -- dataclasses, dicts,
+nested tuples, namedtuples and ``__recompute_tree__`` objects -- and gives every
+Tensor its own gradient slot (see ``_rc_flatten``). These tests assert that the
+flattened path is elementwise identical to the eager (no-recompute) baseline for
+every container shape, including the residual shape where a container Tensor is
+consumed both inside the segment and directly in the outer loss.
+"""
+
+import dataclasses
+import unittest
+from collections import namedtuple
+
+import numpy as np
+
+import paddle
+from paddle.distributed.fleet.utils import recompute
+
+
+@dataclasses.dataclass
+class _IndexerCtx:
+    x: paddle.Tensor
+    qr: paddle.Tensor
+    input_ids: paddle.Tensor | None = None
+
+
+@dataclasses.dataclass
+class _CoreCtx:
+    layer_number: int
+    indexer: _IndexerCtx | None = None
+    rope: paddle.Tensor | None = None  # constant buffer, stop_gradient=True
+
+
+@dataclasses.dataclass
+class _CtxWithInitFalse:
+    """``init=False`` field set in ``__post_init__``: ``dataclasses.replace``
+    raises on it ("cannot be specified with replace()"), the copy+setattr
+    rebuild must not."""
+
+    layer_number: int
+    indexer: _IndexerCtx | None = None
+    cache: dict = dataclasses.field(init=False, default_factory=dict)
+
+    def __post_init__(self):
+        self.cache["n"] = self.layer_number
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _FrozenCtx:
+    layer_number: int
+    indexer: _IndexerCtx | None = None
+
+
+@dataclasses.dataclass
+class _CtxWithInitVar:
+    layer_number: int
+    indexer: _IndexerCtx | None = None
+    factor: dataclasses.InitVar[int] = 1
+    doubled: int = dataclasses.field(init=False)
+
+    def __post_init__(self, factor):
+        self.doubled = self.layer_number * factor
+
+
+class _ByRef:
+    """``__recompute_tree__`` demo: expose no leaves, rebuild by reference."""
+
+    def __init__(self, t):
+        self.t = t
+
+    def __recompute_tree__(self):
+        # No tensors exposed: the node is a constant slot and the replay
+        # receives the same wrapper object (its tensor by reference).
+        return [], lambda ts: self
+
+
+class _TensorHolder:
+    """``__recompute_tree__`` with a real Tensor: extract it as a leaf and
+    rebuild the wrapper from the replacement tensor."""
+
+    def __init__(self, t):
+        self.t = t
+
+    def __recompute_tree__(self):
+        return [self.t], lambda ts: _TensorHolder(ts[0])
+
+
+_Pair = namedtuple("_Pair", "a b")
+
+
+def _seg_containers(q, k, pair, tup, lst, *, mykw):
+    """Takes a namedtuple, a plain tuple, a list and a keyword-only kwarg, so
+    the namedtuple / list / tuple flatten branches and the kwargs (KEYWORD_ONLY)
+    path of ``_rc_flatten`` are all exercised."""
+    return (
+        q.sum(-1, keepdim=True)
+        + k.sum(-1, keepdim=True)
+        + pair.a.sum(-1, keepdim=True)
+        + pair.b.sum(-1, keepdim=True)
+        + tup[0].sum(-1, keepdim=True)
+        + tup[1].sum(-1, keepdim=True)
+        + lst[0].sum(-1, keepdim=True)
+        + mykw.sum(-1, keepdim=True)
+    )
+
+
+def _seg_offload(q, pair, w):
+    """``pair`` is a list; the flattened leaves of the call are
+    ``[q, pair[0], pair[1], w]``."""
+    return (
+        q.sum(-1, keepdim=True)
+        + pair[0].sum(-1, keepdim=True)
+        + pair[1].sum(-1, keepdim=True)
+        + w.sum(-1, keepdim=True)
+    )
+
+
+def _seg(q, k, v, core_ctx, extra, const):
+    """Consumes q/k/v, container tensors (``x`` / ``qr``), a dict value and a
+    namedtuple value; ``rope`` is a stop_gradient=True constant slot."""
+    ic = core_ctx.indexer
+    out = (
+        (ic.x * q).sum(-1, keepdim=True)
+        + (ic.qr * k).sum(-1, keepdim=True)
+        + v
+        + extra["e"] * const
+    )
+    out = out + _Pair(out, out).b * 0.0
+    if core_ctx.rope is not None:
+        out = out + core_ctx.rope[..., : out.shape[-1]] * 0.0
+    return out
+
+
+class TestRecomputeContainerInput(unittest.TestCase):
+    def _run(self, use_recompute, dual_consumer=False):
+        paddle.seed(0)
+        x_src = paddle.rand([2, 4, 8])
+        x_src.stop_gradient = False
+        qr_src = paddle.rand([2, 4, 8])
+        qr_src.stop_gradient = False
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        k = paddle.rand([2, 4, 8])
+        k.stop_gradient = False
+        e = paddle.rand([2, 4, 8])
+        e.stop_gradient = False
+        # One producer op each, so a grad at the source proves the gradient
+        # actually crossed the segment.
+        x = x_src * 2.0
+        qr = qr_src * 3.0
+        rope = paddle.ones([2, 4, 8])  # stop_gradient=True
+        core_ctx = _CoreCtx(
+            layer_number=3,
+            indexer=_IndexerCtx(x=x, qr=qr, input_ids=None),
+            rope=rope,
+        )
+        extra = {"e": e, "n": 2}
+        if use_recompute:
+            out = recompute(lambda *a: _seg(*a), q, k, k, core_ctx, extra, 1)
+        else:
+            out = _seg(q, k, k, core_ctx, extra, 1)
+        loss = out.sum()
+        if dual_consumer:
+            # residual shape: x / qr also consumed directly in the outer loss
+            loss = loss + (x * q).sum() + (qr * q).sum()
+        loss.backward()
+        return {
+            "x_src": x_src.grad.numpy(),
+            "qr_src": qr_src.grad.numpy(),
+            "q": q.grad.numpy(),
+            "k": k.grad.numpy(),
+            "e": e.grad.numpy(),
+        }
+
+    def _assert_matches_eager(self, dual_consumer):
+        eager = self._run(False, dual_consumer)
+        rc = self._run(True, dual_consumer)
+        for name in ("x_src", "qr_src", "q", "k", "e"):
+            np.testing.assert_allclose(
+                rc[name],
+                eager[name],
+                rtol=1e-5,
+                atol=1e-7,
+                err_msg=f"{name} recompute != eager",
+            )
+
+    def test_dataclass_dict_namedtuple_flat_matches_eager(self):
+        self._assert_matches_eager(dual_consumer=False)
+
+    def test_residual_dual_consumer_matches_eager(self):
+        self._assert_matches_eager(dual_consumer=True)
+
+    def test_stop_gradient_leaf_returns_none(self):
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        x = paddle.rand([2, 4, 8])
+        x.stop_gradient = False
+        rope = paddle.ones([2, 4, 8])  # stop_gradient=True -> slot returns None
+        ctx = _CoreCtx(
+            layer_number=0,
+            indexer=_IndexerCtx(x=x, qr=rope, input_ids=None),
+            rope=rope,
+        )
+        out = recompute(
+            lambda qq, kk, vv, cctx: (
+                (cctx.indexer.x * qq).sum(-1, keepdim=True)
+                + (cctx.indexer.qr * kk).sum(-1, keepdim=True)
+                + vv
+            ),
+            q,
+            q,
+            q,
+            ctx,
+        )
+        out.sum().backward()
+        self.assertIsNotNone(q.grad)
+        self.assertIsNotNone(x.grad)
+        self.assertIsNone(rope.grad)
+
+    def test_unread_tensor_in_container_grad_none(self):
+        """A stop_gradient=False tensor inside a dataclass / dict that the
+        segment never reads still occupies a gradient slot in the flattened
+        call. Backward must complete (the unused slot returns None instead of
+        crashing), the read inputs must match the eager baseline elementwise,
+        and the unread tensor's own grad must stay None."""
+
+        @dataclasses.dataclass
+        class _Ctx:
+            read: paddle.Tensor
+            unused: paddle.Tensor
+
+        def run(use_recompute):
+            paddle.seed(0)
+            q_src = paddle.rand([2, 4, 8])
+            q_src.stop_gradient = False
+            r_src = paddle.rand([2, 4, 8])
+            r_src.stop_gradient = False
+            u_src = paddle.rand([2, 4, 8])
+            u_src.stop_gradient = False
+            # Producer ops so a grad at the source proves it crossed the
+            # segment; `u_src` feeds only unread leaves.
+            q = q_src * 1.0
+            r = r_src * 2.0
+            u = u_src * 3.0
+            ctx = _Ctx(read=r, unused=u)
+            extra = {"read": r * 4.0, "unused": u * 5.0}
+
+            def seg(qq, cctx, extra):
+                # only the `read` fields are consumed; `unused` never read
+                return (
+                    qq.sum(-1, keepdim=True)
+                    + cctx.read.sum(-1, keepdim=True)
+                    + extra["read"].sum(-1, keepdim=True)
+                )
+
+            if use_recompute:
+                out = recompute(lambda *a: seg(*a), q, ctx, extra)
+            else:
+                out = seg(q, ctx, extra)
+            out.sum().backward()
+            return {
+                "q_src": q_src.grad.numpy(),
+                "r_src": r_src.grad.numpy(),
+                "u_src": u_src.grad,
+            }
+
+        eager = run(False)
+        rc = run(True)
+        for name in ("q_src", "r_src"):
+            np.testing.assert_allclose(
+                rc[name],
+                eager[name],
+                rtol=1e-5,
+                atol=1e-7,
+                err_msg=f"{name} recompute != eager",
+            )
+        self.assertIsNone(rc["u_src"])
+        self.assertIsNone(eager["u_src"])
+
+    def test_recompute_tree_byref(self):
+        """A ``__recompute_tree__`` object with no leaves is a constant slot."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        const = _ByRef(paddle.ones([2, 4, 8]))  # by reference, no leaf
+        out = recompute(
+            lambda qq, kk, vv, c: qq + c.t[..., : qq.shape[-1]] * 0.0,
+            q,
+            q,
+            q,
+            const,
+        )
+        out.sum().backward()
+        self.assertIsNotNone(q.grad)
+        self.assertIsNone(const.t.grad)
+
+    def test_init_false_frozen_slots_initvar_dataclass(self):
+        """Rebuild must survive ``init=False`` / frozen / slots / InitVar
+        dataclasses: ``dataclasses.replace`` would raise on ``init=False``
+        fields and re-run ``__post_init__``; the copy+setattr rebuild must
+        not."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        x = paddle.rand([2, 4, 8])
+        x.stop_gradient = False
+        qr = paddle.rand([2, 4, 8])
+        qr.stop_gradient = False
+        idx = _IndexerCtx(x=x, qr=qr, input_ids=None)
+
+        def seg(qq, kk, vv, cctx):
+            return (
+                (cctx.indexer.x * qq).sum(-1, keepdim=True)
+                + (cctx.indexer.qr * kk).sum(-1, keepdim=True)
+                + vv
+            )
+
+        for ctx in (
+            _CtxWithInitFalse(layer_number=3, indexer=idx),
+            _FrozenCtx(layer_number=3, indexer=idx),
+            _CtxWithInitVar(layer_number=3, indexer=idx),
+        ):
+            out = recompute(lambda *a: seg(*a), q, q, q, ctx)
+            out.sum().backward()
+            self.assertIsNotNone(q.grad)
+            self.assertIsNotNone(x.grad)
+            self.assertIsNotNone(qr.grad)
+            q.clear_gradient()
+            x.clear_gradient()
+            qr.clear_gradient()
+
+    def test_namedtuple_list_tuple_kwargs_match_eager(self):
+        """namedtuple / list / tuple / **kwargs (including keyword-only params)
+        are actually passed as recompute inputs, and gradients are compared
+        elementwise against the eager baseline. Old code used to raise directly
+        on KEYWORD_ONLY; this case also verifies that promise now holds."""
+
+        def run(use_recompute):
+            paddle.seed(0)
+            q_src = paddle.rand([2, 4, 8])
+            q_src.stop_gradient = False
+            k_src = paddle.rand([2, 4, 8])
+            k_src.stop_gradient = False
+            nt_a = paddle.rand([2, 4, 8])
+            nt_a.stop_gradient = False
+            nt_b = paddle.rand([2, 4, 8])
+            nt_b.stop_gradient = False
+            t0 = paddle.rand([2, 4, 8])
+            t0.stop_gradient = False
+            t1 = paddle.rand([2, 4, 8])
+            t1.stop_gradient = False
+            l0 = paddle.rand([2, 4, 8])
+            l0.stop_gradient = False
+            kw = paddle.rand([2, 4, 8])
+            kw.stop_gradient = False
+            # One producer op each, so a non-zero grad at the source proves the
+            # gradient actually crossed the segment.
+            pair = _Pair(nt_a * 2.0, nt_b * 3.0)
+            tup = (t0 * 4.0, t1 * 5.0)
+            lst = [l0 * 6.0]
+            mkw = kw * 7.0
+            if use_recompute:
+                out = recompute(
+                    _seg_containers, q_src, k_src, pair, tup, lst, mykw=mkw
+                )
+            else:
+                out = _seg_containers(q_src, k_src, pair, tup, lst, mykw=mkw)
+            out.sum().backward()
+            return {
+                name: t.grad.numpy()
+                for name, t in (
+                    ("q", q_src),
+                    ("k", k_src),
+                    ("nt_a", nt_a),
+                    ("nt_b", nt_b),
+                    ("t0", t0),
+                    ("t1", t1),
+                    ("l0", l0),
+                    ("kw", kw),
+                )
+            }
+
+        eager = run(use_recompute=False)
+        rc = run(use_recompute=True)
+        for name, eager_grad in eager.items():
+            np.testing.assert_allclose(
+                rc[name],
+                eager_grad,
+                rtol=1e-5,
+                atol=1e-7,
+                err_msg=f"{name} recompute != eager",
+            )
+
+    def test_dict_subclass_rebuild(self):
+        """defaultdict / Counter as recompute inputs: ``type(node)(generator)``
+        would raise TypeError / mis-treat them as plain elements; the
+        copy+clear+rebuild-by-key path must preserve ``default_factory`` and
+        the counts."""
+        from collections import Counter, defaultdict
+
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        e = paddle.rand([2, 4, 8])
+        e.stop_gradient = False
+        dd = defaultdict(float, {"e": e, "n": 2})
+        cnt = Counter({"scale": 3})
+
+        def seg(qq, extra, counter):
+            return qq + extra["e"] * extra["n"] + qq * counter["scale"]
+
+        out = recompute(seg, q, dd, cnt)
+        out.sum().backward()
+        self.assertIsNotNone(q.grad)
+        self.assertIsNotNone(e.grad)
+
+    def test_recompute_tree_with_tensors(self):
+        """``__recompute_tree__`` returning a real Tensor: the leaf extraction
+        and rebuild path, gradients flow through the tensor inside the wrapper
+        to the producer."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        t_src = paddle.rand([2, 4, 8])
+        t_src.stop_gradient = False
+        holder = _TensorHolder(t_src * 2.0)
+
+        def seg(qq, h):
+            return qq + h.t
+
+        out = recompute(seg, q, holder)
+        out.sum().backward()
+        self.assertIsNotNone(q.grad)
+        self.assertIsNotNone(t_src.grad)
+
+    def test_recompute_tree_validation(self):
+        """Hook return value shape validation: not a 2-tuple / contains a
+        non-Tensor / rebuild not callable must raise a TypeError naming the
+        object at the recompute() entry, instead of an obscure error deep
+        inside backward."""
+
+        class _BadShape:
+            def __recompute_tree__(self):
+                return [1]  # not a (tensors, rebuild) 2-tuple
+
+        class _BadMember:
+            def __recompute_tree__(self):
+                return ["not a tensor"], lambda ts: None  # sub has a non-Tensor
+
+        class _BadRebuild:
+            def __recompute_tree__(self):
+                return [], None  # rebuild not callable
+
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        for bad in (_BadShape(), _BadMember(), _BadRebuild()):
+            with self.assertRaises(TypeError) as cm:
+                recompute(lambda qq, b: qq.sum(), q, bad)
+            self.assertIn(type(bad).__name__, str(cm.exception))
+
+    def test_offload_indices_nested_leaf(self):
+        """``offload_indices`` are numbered by flattened leaf (see the
+        docstring example ``recompute(fn, x, [y, z], w)`` -> leaves
+        ``[x, y, z, w]``): when pointing at a leaf inside a container (here
+        ``[2]`` = ``pair[1]``), the gradients match eager elementwise; an
+        offloaded leaf with ``stop_gradient=False`` must be restored after
+        being moved back in backward, otherwise its slot would return None and
+        the gradient would be lost."""
+        if (
+            paddle.device.is_compiled_with_cuda()
+            and paddle.device.cuda.device_count() == 0
+        ):
+            # offload forward uses pin_memory() (under CUDA builds), needs a
+            # real device
+            self.skipTest("offload pin_memory needs a CUDA device")
+
+        def run(use_recompute, offload=False):
+            paddle.seed(0)
+            q = paddle.rand([2, 4, 8])
+            q.stop_gradient = False
+            a = paddle.rand([2, 4, 8])
+            a.stop_gradient = False
+            b = paddle.rand([2, 4, 8])
+            b.stop_gradient = False
+            w = paddle.rand([2, 4, 8])
+            w.stop_gradient = False
+            if use_recompute:
+                kw = {"offload_indices": [2]} if offload else {}
+                out = recompute(_seg_offload, q, [a, b], w, **kw)
+            else:
+                out = _seg_offload(q, [a, b], w)
+            out.sum().backward()
+            return {
+                n: t.grad for n, t in (("q", q), ("a", a), ("b", b), ("w", w))
+            }
+
+        eager = run(use_recompute=False)
+        rc_off = run(use_recompute=True, offload=True)
+        for name in ("q", "a", "b", "w"):
+            self.assertIsNotNone(rc_off[name], f"{name} gradient lost")
+            np.testing.assert_allclose(
+                rc_off[name].numpy(),
+                eager[name].numpy(),
+                rtol=1e-5,
+                atol=1e-7,
+                err_msg=f"{name} offload recompute != eager",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
