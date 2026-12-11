@@ -542,6 +542,21 @@ def scale_(
         return _C_ops.scale_(x, scale, float(bias), bias_after_scale)
 
 
+_INT_DTYPES_FOR_SCALAR_PROMOTION = (
+    paddle.int8,
+    paddle.int16,
+    paddle.int32,
+    paddle.int64,
+    paddle.uint8,
+)
+
+
+def _lift_int_tensor_for_float_scalar(x: Tensor, y) -> Tensor:
+    if isinstance(y, float) and x.dtype in _INT_DTYPES_FOR_SCALAR_PROMOTION:
+        return x.astype(paddle.get_default_dtype())
+    return x
+
+
 @param_two_alias(["x", "input"], ["y", "exponent"])
 def pow(
     x: Tensor,
@@ -568,13 +583,13 @@ def pow(
     Args:
         x (Tensor): An N-D Tensor, the data type is bfloat16, float16, float32, float64, int32, int64, complex64 or complex128.
         input: An alias for ``x`` , with identical behavior.
-        y (float|int|Tensor): If it is an N-D Tensor, its data type should be the same as `x`.
+        y (float|int|Tensor): If it is an N-D Tensor, its data type should be the same as `x`. A Python ``float`` lifts an integer ``x`` to the default float dtype.
         exponent: An alias for ``y`` , with identical behavior.
         name (str|None, optional): Name for the operation (optional, default is None). For more information, please refer to :ref:`api_guide_Name`.
         out (Tensor, optional): The output tensor. If set, the result will be stored in this tensor. Default is None.
 
     Returns:
-        N-D Tensor. A location into which the result is stored. Its dimension and data type are the same as `x`.
+        N-D Tensor. Its shape is the broadcast shape of ``x`` and ``y``. For an integer ``x`` with a float scalar ``y``, the data type is the default float dtype (``paddle.get_default_dtype()``); otherwise it is the same as ``x``.
 
     Examples:
 
@@ -602,6 +617,10 @@ def pow(
             [1., 4., 9.])
 
     """
+
+    # A float scalar lifts an integer tensor to the default float dtype,
+    # matching NumPy and PyTorch; an integer scalar keeps the integer dtype.
+    x = _lift_int_tensor_for_float_scalar(x, y)
 
     # in dynamic graph mode
     if in_dynamic_or_pir_mode():
@@ -1283,7 +1302,11 @@ def floor_divide(
 
 @param_two_alias(["x", "input"], ["y", "other"])
 def remainder(
-    x: Tensor, y: Tensor, name: str | None = None, *, out: Tensor | None = None
+    x: Tensor,
+    y: float | Tensor,
+    name: str | None = None,
+    *,
+    out: Tensor | None = None,
 ) -> Tensor:
     r"""
     Mod two tensors element-wise. The equation is:
@@ -1304,14 +1327,14 @@ def remainder(
 
     Args:
         x (Tensor): the input tensor, it's data type should be bfloat16, float16, float32, float64, int32, int64.
-        y (Tensor): the input tensor, it's data type should be bfloat16, float16, float32, float64, int32, int64.
+        y (float|Tensor): the input tensor or scalar, it's data type should be bfloat16, float16, float32, float64, int32, int64. A Python ``float`` divisor lifts an integer ``x`` to the default float dtype.
         name (str|None, optional): Name for the operation (optional, default is None). For more information, please refer to :ref:`api_guide_Name`.
 
     Keyword Args:
         out (Tensor|None, optional): The output tensor. If set, the result will be stored in this tensor. Default is None.
 
     Returns:
-        N-D Tensor. A location into which the result is stored. If x, y have different shapes and are "broadcastable", the resulting tensor shape is the shape of x and y after broadcasting. If x, y have the same shape,  its shape is the same as x and y.
+        N-D Tensor. A location into which the result is stored. If x, y have different shapes and are "broadcastable", the resulting tensor shape is the shape of x and y after broadcasting. If x, y have the same shape,  its shape is the same as x and y. For an integer ``x`` with a float scalar ``y``, the data type is the default float dtype (``paddle.get_default_dtype()``).
 
     Examples:
 
@@ -1339,6 +1362,7 @@ def remainder(
     """
     if in_dynamic_or_pir_mode():
         if isinstance(y, (int, float)):
+            x = _lift_int_tensor_for_float_scalar(x, y)
             y = paddle.full([], y, dtype=x.dtype)
         return _C_ops.remainder(x, y, out=out)
     else:

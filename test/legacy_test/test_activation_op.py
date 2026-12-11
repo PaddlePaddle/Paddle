@@ -6996,5 +6996,21 @@ class TestActivationCoverageExtended(unittest.TestCase):
         np.testing.assert_allclose(out.numpy(), expected, rtol=1e-05)
 
 
+class TestHardtanhInvalidRange(unittest.TestCase):
+    def test_min_greater_than_max(self):
+        x = paddle.to_tensor([-1.0, 0.0, 1.0])
+        with self.assertRaises(ValueError):
+            paddle.nn.functional.hardtanh(x, min=2.0, max=-2.0)
+
+    def test_min_greater_than_max_inplace(self):
+        paddle.disable_static()
+        try:
+            x = paddle.to_tensor([-1.0, 0.0, 1.0])
+            with self.assertRaises(ValueError):
+                paddle.nn.functional.hardtanh_(x, min=2.0, max=-2.0)
+        finally:
+            paddle.enable_static()
+
+
 if __name__ == "__main__":
     unittest.main()
