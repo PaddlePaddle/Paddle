@@ -38,6 +38,20 @@ cpp_gate_file="${PADDLE_ROOT}/build/coverage-cpp-gate"
 python_gate_file="${PADDLE_ROOT}/build/coverage-python-gate"
 num_shards=${NUM_SHARDS:-1}
 
+# Shards record their coverage_test.sh exit code in ut-status.txt. Exit 8
+# means persistent unit test failures; they must not block the coverage
+# report, so they are surfaced only after the report has been produced.
+ut_failed_shards=""
+for ((i = 0; i < num_shards; i++)); do
+    if [ -f "${shard_root}/shard-${i}/ut-status.txt" ] &&
+       [ "$(cat "${shard_root}/shard-${i}/ut-status.txt")" == "8" ]; then
+        ut_failed_shards="${ut_failed_shards} shard-${i}"
+    fi
+done
+if [ -n "${ut_failed_shards}" ]; then
+    echo "Persistent unit test failures detected in:${ut_failed_shards}"
+fi
+
 # C++ coverage: a shard without coverage.info simply ran no test that touched a
 # PR changed C++ file (its gcda were cleaned before capture).
 cpp_reports=()
@@ -58,6 +72,9 @@ if [ ${#cpp_reports[@]} -eq 0 ] && [ ${#python_lcov_args[@]} -eq 0 ]; then
     # codecov upload and both gates.
     echo "No coverage data was produced by any shard; skip coverage check."
     echo "true" >"${skip_file}" || exit 101
+    if [ -n "${ut_failed_shards}" ]; then
+        exit 8
+    fi
     exit 0
 fi
 
@@ -157,3 +174,10 @@ fi
 
 mkdir -p "/home/data/cfs/coverage/${PR_ID}/${COMMIT_ID}"
 cp coverage_files/* "/home/data/cfs/coverage/${PR_ID}/${COMMIT_ID}/"
+
+# The coverage report is fully produced and uploaded by now; surface the
+# persistent unit test failures so they do not go unnoticed.
+if [ -n "${ut_failed_shards}" ]; then
+    echo "Coverage report has been produced; failing the pipeline due to persistent unit test failures."
+    exit 8
+fi

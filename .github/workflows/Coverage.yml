@@ -407,6 +407,14 @@ jobs:
           bash $ci_scripts/coverage_test.sh
           TEST_EXIT_CODE=$?
           echo "TEST_EXIT_CODE=${TEST_EXIT_CODE}" >> ${{ github.env }}
+          mkdir -p ${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}
+          echo "${TEST_EXIT_CODE}" > ${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}/ut-status.txt
+          # Exit 8 means persistent unit test failures. They must not block
+          # coverage generation: the shard keeps going and the collect job
+          # surfaces the failures after the coverage report is produced.
+          if [ "${TEST_EXIT_CODE}" == "8" ]; then
+              exit 0
+          fi
           if [[ "$TEST_EXIT_CODE" -ne 0 && "$TEST_EXIT_CODE" -ne 9 ]]; then
               exit $TEST_EXIT_CODE
           fi
@@ -493,17 +501,27 @@ jobs:
       - name: Merge coverage information
         id: merge_coverage
         run: |
+          set +e
           docker exec -t ${{ env.container_name }} /bin/bash -c '
           source ~/.bashrc
           unset GREP_OPTIONS
           source ${{ github.workspace }}/../../../proxy
           bash ${ci_scripts}/coverage_collect.sh
           '
+          collect_exit_code=$?
+          echo "collect_exit_code=${collect_exit_code}" >> "$GITHUB_OUTPUT"
           skip=false
           if [ -f build/coverage.skip ]; then
             skip=$(cat build/coverage.skip)
           fi
           echo "skip=${skip}" >> "$GITHUB_OUTPUT"
+          # Exit 8 only flags unit test failures after the coverage report has
+          # been produced; let upload/judge run and fail in the dedicated check
+          # step below. Any other non-zero code is a real error.
+          if [ "${collect_exit_code}" != "0" ] && [ "${collect_exit_code}" != "8" ]; then
+            exit "${collect_exit_code}"
+          fi
+          exit 0
 
       - name: Upload coverage report
         if: steps.merge_coverage.outputs.skip != 'true'
@@ -530,6 +548,15 @@ jobs:
             echo "Coverage passed"
           fi
           '
+
+      - name: Check unit test failures
+        if: >-
+          always() &&
+          steps.merge_coverage.outputs.collect_exit_code == '8'
+        run: |
+          echo "Unit tests failed persistently in the coverage pipeline."
+          echo "The coverage report has been generated and uploaded before this check."
+          exit 8
 
       - name: Terminate and delete the container
         if: always()
