@@ -138,15 +138,37 @@ void TopkKernel(const Context& dev_ctx,
                 bool sorted,
                 DenseTensor* out,
                 DenseTensor* indices) {
+  const auto* input = &x;
+  // Get the top k elements of each row of input tensor
+  const auto& in_dims = input->dims();
+  // Normalize axis and read k once, before the empty-output early return, so
+  // Tensor k gets the same bound check on CPU/CUDA/XPU. Dynamic dims (-1) are
+  // skipped in the same way as TopKInferMeta.
+  int normalized_axis = axis;
+  if (in_dims.size() > 0 && normalized_axis < 0) {
+    normalized_axis += in_dims.size();
+  }
+  int k = k_scalar.to<int>();
+  if (in_dims.size() > 0 && normalized_axis >= 0 &&
+      normalized_axis < in_dims.size()) {
+    const int64_t axis_size = in_dims[normalized_axis];
+    if (axis_size >= 0) {
+      PADDLE_ENFORCE_LE(
+          k,
+          axis_size,
+          errors::InvalidArgument(
+              "topk cannot select k = %d elements from an axis of size %d "
+              "(selected index k out of range).",
+              k,
+              axis_size));
+    }
+  }
   if (out && out->numel() == 0) {
     dev_ctx.template Alloc<T>(out);
     dev_ctx.template Alloc<int64_t>(indices);
     return;
   }
 
-  const auto* input = &x;
-  // Get the top k elements of each row of input tensor
-  const auto& in_dims = input->dims();
   // 0d input x
   if (in_dims.size() == 0) {
     Copy<Context>(dev_ctx, x, dev_ctx.GetPlace(), false, out);
@@ -154,12 +176,8 @@ void TopkKernel(const Context& dev_ctx,
     funcs::set_constant(dev_ctx, indices, static_cast<int64_t>(0));
     return;
   }
-  // axis < 0, calculate the real axis
-  if (axis < 0) {
-    axis += in_dims.size();
-  }
+  axis = normalized_axis;
 
-  int k = k_scalar.to<int>();
   // out shape [-1]
   if (k_scalar.FromTensor()) {
     auto out_dims = out->dims();
