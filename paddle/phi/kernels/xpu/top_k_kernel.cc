@@ -53,6 +53,18 @@ void TopkKernel(const Context& dev_ctx,
   }
 
   int64_t k = k_scalar.to<int64_t>();
+  // Tensor k bypasses the static check in TopKInferMeta; enforce the
+  // reduction-axis bound before resizing output (xdnn does not validate it).
+  if (in_dims[axis] > 0) {
+    PADDLE_ENFORCE_LE(
+        k,
+        static_cast<int64_t>(in_dims[axis]),
+        errors::InvalidArgument(
+            "topk cannot select k = %d elements from an axis of size %d "
+            "(selected index k out of range).",
+            static_cast<int>(k),
+            in_dims[axis]));
+  }
   // out shape [-1]
   if (k_scalar.FromTensor()) {
     auto out_dims_ = out->dims();
