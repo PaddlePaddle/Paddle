@@ -118,6 +118,26 @@ class TestScatterCompatible(unittest.TestCase):
         inputs.scatter_(src=-3, reduce=None, index=index, dim=1)
         np.testing.assert_allclose(inputs.numpy(), gt)
 
+    def test_inplace_scatter_rejects_aliased_src(self):
+        x = paddle.arange(6, dtype=paddle.float32).reshape([3, 2])
+        index = paddle.to_tensor([[0, 1]], dtype=paddle.int64)
+        with self.assertRaises(ValueError):
+            x.scatter_(0, index=index, src=x[0:1])
+
+    def test_inplace_scatter_rejects_aliased_updates(self):
+        x = paddle.arange(6, dtype=paddle.float32).reshape([3, 2])
+        index = paddle.to_tensor([0], dtype=paddle.int64)
+        with self.assertRaises(ValueError):
+            x.scatter_(updates=x[0:1], index=index)
+
+    def test_inplace_scatter_accepts_cloned_src(self):
+        x = paddle.arange(6, dtype=paddle.float32).reshape([3, 2])
+        index = paddle.to_tensor([[0, 1]], dtype=paddle.int64)
+        x.scatter_(0, index=index, src=x[0:1].clone())
+        np.testing.assert_allclose(
+            x.numpy(), np.array([[0.0, 1.0], [2.0, 1.0], [4.0, 5.0]])
+        )
+
     def test_error_handling_and_special_cases(self):
         inplace_too_few_args = (
             "Too few arguments in the function call: {p1}, {p2}. Expect one of: \n"

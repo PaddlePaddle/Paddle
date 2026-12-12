@@ -4539,6 +4539,13 @@ def _put_along_axis_inplace_wrapper(
         raise TypeError(
             f"The data type of index should be one of ['int32', 'int64'], but got {convert_dtype(index.dtype)}"
         )
+    if isinstance(src, paddle.Tensor) and src._is_shared_buffer_with(
+        input
+    ):
+        raise ValueError(
+            "scatter_ does not support `src` sharing memory with the "
+            "written-to tensor; please clone() it before the operation."
+        )
     return _C_ops.put_along_axis_(input, index, src, axis, reduce, True)
 
 
@@ -4550,6 +4557,11 @@ def _scatter_inplace_wrapper(
     name: str | None = None,
 ) -> Tensor:
     """Wrapper for inplace origin scatter"""
+    if updates._is_shared_buffer_with(x):
+        raise ValueError(
+            "scatter_ does not support `updates` sharing memory with the "
+            "written-to tensor; please clone() it before the operation."
+        )
     return _C_ops.scatter_(x, index, updates, overwrite)
 
 
