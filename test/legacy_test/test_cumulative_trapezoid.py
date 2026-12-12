@@ -174,14 +174,14 @@ class TestCumulativeTrapezoidZeroSizeTensorCase2(TestCumulativeTrapezoidAPI):
 
 class TestCumulativeTrapezoidStaticUnknownAxis(unittest.TestCase):
     def test_unknown_integration_axis(self):
-        # With x given and a static -1 on the integration axis, the length
-        # check is skipped; concrete feed data must still match the reference.
+        # y has a known integration-axis length (2) while x stays dynamic
+        # ([-1]): the length check is skipped and the result stays correct.
         paddle.enable_static()
         with paddle.static.program_guard(
             paddle.static.Program(), paddle.static.Program()
         ):
             y = paddle.static.data(
-                name='y_dynamic', shape=[-1, 3, 4], dtype='float32'
+                name='y_fixed_axis', shape=[2, 3, 4], dtype='float32'
             )
             x = paddle.static.data(
                 name='x_dynamic', shape=[-1, 3, 4], dtype='float32'
@@ -192,7 +192,7 @@ class TestCumulativeTrapezoidStaticUnknownAxis(unittest.TestCase):
             x_np = np.random.random((2, 3, 4)).astype('float32')
             res = exe.run(
                 paddle.static.default_main_program(),
-                feed={'y_dynamic': y_np, 'x_dynamic': x_np},
+                feed={'y_fixed_axis': y_np, 'x_dynamic': x_np},
                 fetch_list=[out],
             )[0]
         ref = cumulative_trapezoid(y=y_np, x=x_np, dx=None, axis=0)
