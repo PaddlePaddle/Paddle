@@ -331,6 +331,29 @@ class Testfp16Trapezoid(TestTrapezoidAPI):
         self.func_dygraph()
 
 
+class TestTrapezoidStaticUnknownAxis(unittest.TestCase):
+    def test_unknown_integration_axis(self):
+        # A static -1 on the integration axis skips the length check and must
+        # still run; concrete feed data then matches the reference.
+        paddle.enable_static()
+        with paddle.static.program_guard(
+            paddle.static.Program(), paddle.static.Program()
+        ):
+            y = paddle.static.data(
+                name='y_dynamic', shape=[-1, 3, 4], dtype='float32'
+            )
+            out = paddle.trapezoid(y, dx=1.0, axis=0)
+            exe = paddle.static.Executor(paddle.CPUPlace())
+            y_np = np.random.random((2, 3, 4)).astype('float32')
+            res = exe.run(
+                paddle.static.default_main_program(),
+                feed={'y_dynamic': y_np},
+                fetch_list=[out],
+            )[0]
+        ref = get_ref_api()(y=y_np, dx=1.0, axis=0)
+        np.testing.assert_allclose(res, ref, rtol=1e-05)
+
+
 if __name__ == '__main__':
     paddle.enable_static()
     unittest.main()
