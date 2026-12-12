@@ -43,6 +43,8 @@ from paddle.base import core
 from paddle.distributed.fleet.utils.log_util import logger
 from paddle.utils import strtobool
 
+from . import unexecuted_param_report
+
 _LIB = getattr(core, "gin_overlap", None)
 
 INTRA_COPY = _LIB.INTRA_COPY if _LIB is not None else None
@@ -1083,13 +1085,15 @@ def build_grad_comm_scheduler(opt):
     scheduler_state = (layout, dense_windows, expert_windows)
 
     hook_kw = {"use_comm": True} if is_v2 else {}
+    unexecuted_param_report.reset()
     for b in dense + expert:
         b._gin_scheduler = new_scheduler
         b._gin_reported = False
         for param in b._params:
-            param._register_backward_hook(
-                opt._create_backward_hook(b, param, **hook_kw)
-            )
+            hook = opt._create_backward_hook(b, param, **hook_kw)
+            param._register_backward_hook(hook)
+            # a forward that skips param runs the same hook
+            unexecuted_param_report.register(param, hook)
     opt._gin_scheduler = new_scheduler
     opt._gin_scheduler_state = scheduler_state
     opt._gin_buckets = dense + expert
