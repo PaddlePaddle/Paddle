@@ -138,6 +138,27 @@ class TestScatterCompatible(unittest.TestCase):
             x.numpy(), np.array([[0.0, 1.0], [2.0, 1.0], [4.0, 5.0]])
         )
 
+    def test_put_along_axis_rejects_aliased_values(self):
+        x = paddle.arange(12, dtype=paddle.float64).reshape([3, 4])
+        index = paddle.ones([3, 1], dtype=paddle.int64)
+        with self.assertRaises(ValueError):
+            x.put_along_axis_(index, x[:, 0:1], axis=1)
+
+    def test_put_along_axis_accepts_cloned_values(self):
+        x = paddle.arange(12, dtype=paddle.float64).reshape([3, 4])
+        index = paddle.ones([3, 1], dtype=paddle.int64)
+        x.put_along_axis_(index, x[:, 0:1].clone(), axis=1)
+        np.testing.assert_allclose(
+            x.numpy(),
+            np.array(
+                [
+                    [0.0, 0.0, 2.0, 3.0],
+                    [4.0, 4.0, 6.0, 7.0],
+                    [8.0, 8.0, 10.0, 11.0],
+                ]
+            ),
+        )
+
     def test_error_handling_and_special_cases(self):
         inplace_too_few_args = (
             "Too few arguments in the function call: {p1}, {p2}. Expect one of: \n"

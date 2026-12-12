@@ -4464,6 +4464,16 @@ def unbind(input: Tensor, axis: int = 0) -> list[Tensor]:
         return outs
 
 
+def _check_inplace_alias(target: Tensor, source, arg_name: str) -> None:
+    if isinstance(source, paddle.Tensor) and source._is_shared_buffer_with(
+        target
+    ):
+        raise ValueError(
+            f"{arg_name} is not allowed to share memory with the written-to "
+            "tensor; please clone() it before the operation."
+        )
+
+
 def _put_along_axis_inplace_wrapper(
     input: Tensor,
     dim: int,
@@ -4539,13 +4549,7 @@ def _put_along_axis_inplace_wrapper(
         raise TypeError(
             f"The data type of index should be one of ['int32', 'int64'], but got {convert_dtype(index.dtype)}"
         )
-    if isinstance(src, paddle.Tensor) and src._is_shared_buffer_with(
-        input
-    ):
-        raise ValueError(
-            "scatter_ does not support `src` sharing memory with the "
-            "written-to tensor; please clone() it before the operation."
-        )
+    _check_inplace_alias(input, src, "`src`")
     return _C_ops.put_along_axis_(input, index, src, axis, reduce, True)
 
 
@@ -4557,11 +4561,7 @@ def _scatter_inplace_wrapper(
     name: str | None = None,
 ) -> Tensor:
     """Wrapper for inplace origin scatter"""
-    if updates._is_shared_buffer_with(x):
-        raise ValueError(
-            "scatter_ does not support `updates` sharing memory with the "
-            "written-to tensor; please clone() it before the operation."
-        )
+    _check_inplace_alias(x, updates, "`updates`")
     return _C_ops.scatter_(x, index, updates, overwrite)
 
 
@@ -8059,6 +8059,7 @@ def put_along_axis_(
             raise RuntimeError(
                 f"one of element of indices is out of bounds for dimension {axis} with size {axis_max_size}"
             )
+    _check_inplace_alias(arr, values, "`values`")
     return _C_ops.put_along_axis_(
         arr, indices, values, axis, reduce, include_self
     )
