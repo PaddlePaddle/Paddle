@@ -292,6 +292,9 @@ def hardtanh(
             [-1.       , 0.30000001,  1.       ])
     """
 
+    if min > max:
+        raise ValueError("min_val cannot be greater than max_val")
+
     if in_dynamic_or_pir_mode():
         return _C_ops.hardtanh(x, min, max)
     else:
@@ -318,6 +321,8 @@ def hardtanh_(
     Inplace version of ``hardtanh`` API, the output Tensor will be inplaced with input ``x``.
     Please refer to :ref:`api_paddle_nn_functional_hardtanh`.
     """
+    if min > max:
+        raise ValueError("min_val cannot be greater than max_val")
     if in_dynamic_mode():
         return _C_ops.hardtanh_(x, min, max)
 
