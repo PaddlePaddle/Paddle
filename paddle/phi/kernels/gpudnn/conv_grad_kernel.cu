@@ -66,7 +66,7 @@ void ConvCudnnGradKernelImplV7(
     int groups,
     DenseTensor* transformed_input_grad,
     DenseTensor* transformed_filter_grad_channel) {
-  const T* input_data = transformed_input->data<T>();
+  const T* input_data = filter_grad ? transformed_input->data<T>() : nullptr;
   const T* output_grad_data = transformed_output_grad_channel->data<T>();
   const T* filter_data = transformed_filter_channel->data<T>();
   T* filter_grad_data = nullptr;
@@ -415,6 +415,7 @@ void ConvCudnnGradKernel(const Context& dev_ctx,
                          const std::string& data_format,
                          DenseTensor* input_grad,
                          DenseTensor* filter_grad) {
+  if (!input_grad && !filter_grad) return;
   // 0-size
   if (input.numel() == 0 || filter.numel() == 0) {
     if (input_grad) dev_ctx.template Alloc<T>(input_grad);
@@ -489,13 +490,17 @@ void ConvCudnnGradKernel(const Context& dev_ctx,
   DenseTensor transformed_filter_channel(filter.type());
   DenseTensor transformed_filter_grad_channel(filter.type());
 
+  // Backward-data only needs the input dimensions. Backward-filter reads X.
+  const bool input_shape_only = !filter_grad;
   if (channel_last && compute_format == DataLayout::NCHW) {
     VLOG(3) << "Transform input, output_grad, input_grad and tensor from "
                "NHWC to NCHW.";
-    ResizeToChannelFirst<Context, T>(
-        dev_ctx, &input, &transformed_input_channel);
-    TransToChannelFirst<Context, T>(
-        dev_ctx, &input, &transformed_input_channel);
+    if (!input_shape_only) {
+      ResizeToChannelFirst<Context, T>(
+          dev_ctx, &input, &transformed_input_channel);
+      TransToChannelFirst<Context, T>(
+          dev_ctx, &input, &transformed_input_channel);
+    }
 
     ResizeToChannelFirst<Context, T>(
         dev_ctx, &output_grad, &transformed_output_grad_channel);
@@ -511,6 +516,9 @@ void ConvCudnnGradKernel(const Context& dev_ctx,
         TransToChannelFirst<Context, T>(
             dev_ctx, input_grad, &transformed_input_grad_channel);
       }
+    }
+    if (input_shape_only) {
+      transformed_input_channel.Resize(transformed_input_grad_channel.dims());
     }
   } else {
     transformed_input_channel.ShareDataWith(input);
@@ -595,37 +603,38 @@ void ConvCudnnGradKernel(const Context& dev_ctx,
     }
     DDim new_input_shape(make_ddim(new_input_shape_vec));
     transformed_input.Resize(new_input_shape);
-    dev_ctx.template Alloc<T>(&transformed_input);
-
     transformed_input_grad.Resize(new_input_shape);
 
+    auto pad_input = [&](const DenseTensor& src, DenseTensor* dst) {
+      const int rank = src.dims().size();
+      T pad_value(0.0);
+      switch (rank) {
+        case 4:
+          funcs::PadFunction<Context, T, 4>(
+              dev_ctx, input_pad, src, pad_value, dst);
+          break;
+        case 5:
+          funcs::PadFunction<Context, T, 5>(
+              dev_ctx, input_pad, src, pad_value, dst);
+          break;
+        default:
+          PADDLE_THROW(common::errors::InvalidArgument(
+              "ConvOp only support tensors with 4 or 5 dimensions."));
+      }
+    };
+    if (!input_shape_only) {
+      dev_ctx.template Alloc<T>(&transformed_input);
+      pad_input(transformed_input_channel, &transformed_input);
+    }
     if (input_grad) {
       dev_ctx.template Alloc<T>(&transformed_input_grad);
     }
-    // pad for input
-    const int rank = transformed_input_channel.dims().size();
-    T pad_value(0.0);
-    switch (rank) {
-      case 4: {
-        funcs::PadFunction<Context, T, 4>(dev_ctx,
-                                          input_pad,
-                                          transformed_input_channel,
-                                          pad_value,
-                                          &transformed_input);
-      } break;
-      case 5: {
-        funcs::PadFunction<Context, T, 5>(dev_ctx,
-                                          input_pad,
-                                          transformed_input_channel,
-                                          pad_value,
-                                          &transformed_input);
-      } break;
-      default:
-        PADDLE_THROW(common::errors::InvalidArgument(
-            "ConvOp only support tensors with 4 or 5 dimensions."));
-    }
   } else {
-    transformed_input.ShareDataWith(transformed_input_channel);
+    if (input_shape_only) {
+      transformed_input.Resize(transformed_input_channel.dims());
+    } else {
+      transformed_input.ShareDataWith(transformed_input_channel);
+    }
     if (input_grad) {
       transformed_input_grad.ShareDataWith(transformed_input_grad_channel);
     }
