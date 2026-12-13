@@ -628,6 +628,9 @@ void ConvCudnnGradKernel(const Context& dev_ctx,
     }
     if (input_grad) {
       dev_ctx.template Alloc<T>(&transformed_input_grad);
+      if (use_addto) {
+        pad_input(transformed_input_grad_channel, &transformed_input_grad);
+      }
     }
   } else {
     if (input_shape_only) {
