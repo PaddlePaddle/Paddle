@@ -17,6 +17,8 @@
 
 #include "glog/logging.h"
 
+#include "paddle/common/layout.h"
+
 #include "paddle/phi/backends/context_pool.h"
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/core/dense_tensor.h"
@@ -464,11 +466,11 @@ void ConvCudnnGradKernel(const Context& dev_ctx,
   auto compute_format = DataLayout::NCHW;
 #else
 #if CUDNN_VERSION_MIN(8, 1, 0)
+  // Match Torch's contiguous compute format for FP64 in NHWC data format.
   const bool compute_in_nhwc =
-      FLAGS_use_accuracy_compatible_kernel
-          ? channel_last
-          : ((dtype == CUDNN_DATA_HALF || dtype == CUDNN_DATA_BFLOAT16) &&
-             IsVoltaOrLater(dev_ctx));
+      dtype != CUDNN_DATA_DOUBLE
+          ? true
+          : (FLAGS_use_accuracy_compatible_kernel ? false : true);
 #else
   const bool compute_in_nhwc =
       dtype == CUDNN_DATA_HALF && IsVoltaOrLater(dev_ctx);
