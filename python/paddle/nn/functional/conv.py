@@ -583,12 +583,21 @@ def conv1d(
         )
 
     channel_last = data_format == "NLC"
-    channel_dim = -1 if channel_last else 1
-    conv2d_data_format = "NHWC" if channel_last else "NCHW"
     if len(x.shape) != 3:
         raise ValueError(
             f"Input x should be 3D tensor, but received x with the shape of {x.shape}"
         )
+    use_accuracy_compatible = paddle.get_flags(
+        ["FLAGS_use_accuracy_compatible_kernel"]
+    ).get("FLAGS_use_accuracy_compatible_kernel", False)
+    compute_channel_last = channel_last
+    if channel_last and use_accuracy_compatible:
+        x = x.transpose([0, 2, 1])
+        if in_dynamic_mode():
+            x = x.contiguous()
+        compute_channel_last = False
+    channel_dim = -1 if compute_channel_last else 1
+    conv2d_data_format = "NHWC" if compute_channel_last else "NCHW"
     num_channels = x.shape[channel_dim]
     num_filters = weight.shape[0]
 
@@ -650,7 +659,7 @@ def conv1d(
         l_type = 'depthwise_conv2d'
         use_cudnn = False
 
-    squeeze_axis = -3 if channel_last else -2
+    squeeze_axis = -3 if compute_channel_last else -2
     x = unsqueeze(x, axis=[squeeze_axis])
     if in_dynamic_or_pir_mode():
         if l_type == 'conv2d':
@@ -679,7 +688,7 @@ def conv1d(
                 False,
                 False,
             )
-        if bias is not None:
+        if bias is not None and compute_channel_last == channel_last:
             out = _add_with_axis(out, bias, axis=channel_dim)
     else:
         inputs = {'Input': [x], 'Filter': [weight]}
@@ -703,9 +712,16 @@ def conv1d(
         helper.append_op(
             type=l_type, inputs=inputs, outputs=outputs, attrs=attrs
         )
-        if bias is not None:
+        if bias is not None and compute_channel_last == channel_last:
             out = _add_with_axis(out, bias, axis=channel_dim)
     out = squeeze(out, axis=[squeeze_axis])
+    if compute_channel_last != channel_last:
+        # computed through the NCHW path but data_format is NLC, restore NLC.
+        out = out.transpose([0, 2, 1])
+        if in_dynamic_mode():
+            out = out.contiguous()
+        if bias is not None:
+            out = _add_with_axis(out, bias, axis=-1)
     if float16_convert:
         # out is float16
         out = out.astype(paddle.float16)
@@ -1094,11 +1110,20 @@ def conv1d_transpose(
             f"received {data_format}, but only 'NCL' or 'NLC' are supported."
         )
     channel_last = data_format == "NLC"
-    channel_dim = -1 if channel_last else 1
     if len(x.shape) != 3:
         raise ValueError(
             f"Input x should be 3D tensor, but received x with the shape of {x.shape}"
         )
+    use_accuracy_compatible = paddle.get_flags(
+        ["FLAGS_use_accuracy_compatible_kernel"]
+    ).get("FLAGS_use_accuracy_compatible_kernel", False)
+    compute_channel_last = channel_last
+    if channel_last and use_accuracy_compatible:
+        x = x.transpose([0, 2, 1])
+        if in_dynamic_mode():
+            x = x.contiguous()
+        compute_channel_last = False
+    channel_dim = -1 if compute_channel_last else 1
 
     num_channels = x.shape[channel_dim]
 
@@ -1117,16 +1142,16 @@ def conv1d_transpose(
     padding, padding_algorithm = _update_padding_nd(padding, channel_last, 1)
 
     if len(padding) == 2:
-        padding = [*padding, 0, 0]
+        padding = [0, 0, *padding]
     elif len(padding) == 1:
-        padding = [*padding, 0]
+        padding = [0, *padding]
     else:
         raise ValueError(
             f"The size of padding's dimension should 1 or 2. But got padding={padding}"
         )
 
-    stride = [*convert_to_list(stride, 1, "stride"), 1]
-    dilation = [*convert_to_list(dilation, 1, "dilation"), 1]
+    stride = [1, *convert_to_list(stride, 1, "stride")]
+    dilation = [1, *convert_to_list(dilation, 1, "dilation")]
 
     if output_size is None:
         output_size = []
@@ -1136,7 +1161,7 @@ def conv1d_transpose(
                 'output_padding option is mutually exclusive with output_size'
             )
         if isinstance(output_size, (list, tuple, int)):
-            output_size = [*convert_to_list(output_size, 1, 'output_size'), 1]
+            output_size = [1, *convert_to_list(output_size, 1, 'output_size')]
         else:
             raise ValueError(
                 "output_size should be int, or list, tuple of ints"
@@ -1146,14 +1171,14 @@ def conv1d_transpose(
         output_padding = []
     else:
         output_padding = [
-            *convert_to_list(output_padding, 1, 'output_padding'),
             0,
+            *convert_to_list(output_padding, 1, 'output_padding'),
         ]
 
-    if len(output_padding) > 0 and output_padding[0] > stride[0]:
+    if len(output_padding) > 0 and output_padding[1] > stride[1]:
         raise ValueError(
             "The size of output_padding should not be greater than stride."
-            f"But got output_padding={output_padding[0]} and stride={stride[0]}"
+            f"But got output_padding={output_padding[1]} and stride={stride[1]}"
         )
 
     if len(weight.shape) != 3:
@@ -1172,11 +1197,11 @@ def conv1d_transpose(
         op_type = 'depthwise_conv2d_transpose'
         use_cudnn = False
 
-    squeeze_axis = -2 if channel_last else -1
-    conv2d_data_format = "NHWC" if channel_last else "NCHW"
+    squeeze_axis = -3 if compute_channel_last else -2
+    conv2d_data_format = "NHWC" if compute_channel_last else "NCHW"
 
     x = unsqueeze(x, axis=[squeeze_axis])
-    weight = unsqueeze(weight, axis=[-1])
+    weight = unsqueeze(weight, axis=[-2])
 
     if in_dynamic_or_pir_mode():
         out = getattr(_C_ops, op_type)(
@@ -1191,7 +1216,7 @@ def conv1d_transpose(
             dilation,
             conv2d_data_format,
         )
-        if bias is not None:
+        if bias is not None and compute_channel_last == channel_last:
             out = _add_with_axis(out, bias, axis=channel_dim)
     else:
         inputs = {'Input': [x], 'Filter': [weight]}
@@ -1216,10 +1241,17 @@ def conv1d_transpose(
         helper.append_op(
             type=op_type, inputs=inputs, outputs=outputs, attrs=attrs
         )
-        if bias is not None:
+        if bias is not None and compute_channel_last == channel_last:
             out = _add_with_axis(out, bias, axis=channel_dim)
 
     out = squeeze(out, axis=[squeeze_axis])
+    if compute_channel_last != channel_last:
+        # computed through the NCHW path but data_format is NLC, restore NLC.
+        out = out.transpose([0, 2, 1])
+        if in_dynamic_mode():
+            out = out.contiguous()
+        if bias is not None:
+            out = _add_with_axis(out, bias, axis=-1)
     return out
 
 
