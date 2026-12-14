@@ -242,8 +242,8 @@ GinGradCommScheduler::GinGradCommScheduler(
     entry.gather_desc = gather_desc;
     entry.route = BuildGinGatherRoute(is_dense,
                                       group.rank,
-                                      group.ranks_per_node,
                                       group.num_nodes,
+                                      group.ranks_per_node,
                                       gather_desc.owner);
     if (entry.route.algo == GinGatherAlgo::kHierarchical) ++num_hier_gathers;
     gather_index_[gather_desc.bucket] = static_cast<int>(entry_index);
@@ -899,37 +899,42 @@ void GinGradCommScheduler::SubmitGatherPut(int entry, cudaEvent_t wait_event) {
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const Group& group = GroupOf(bucket);
   const int64_t shard_bytes = bucket_desc.shard_numel * kFloatBytes;
-  const size_t offset =
-      static_cast<size_t>(bucket_desc.send_offset + group.rank * shard_bytes);
-  const int target = gather.route.send_target;
+  const GinGatherTransfer xfer =
+      BuildGinGatherTransfer(gather.route,
+                             group.rank,
+                             group.ranks_per_node,
+                             gather.gather_desc.owner,
+                             bucket_desc.send_offset,
+                             shard_bytes,
+                             gather.gather_desc.arrive_offset,
+                             gather.gather_desc.intra_arrive_offset,
+                             kCounterBytes);
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_gather_put_, wait_event, 0));
-  if (target / group.ranks_per_node == group.node_index) {
+  if (xfer.is_intra) {
     CopyToPeersArgs copy;
     copy.src_window = group.windows.send_window;
-    copy.src_offset = offset;
+    copy.src_offset = static_cast<size_t>(xfer.offset);
     copy.dst_window = group.windows.send_window;
-    copy.dst_offset = offset;
-    copy.peer = target;
-    copy.bytes = static_cast<size_t>(shard_bytes);
+    copy.dst_offset = static_cast<size_t>(xfer.offset);
+    copy.peer = xfer.peer;
+    copy.bytes = static_cast<size_t>(xfer.bytes);
     group.pg->CopyToPeers({copy}, stream_gather_put_);
     IncrementPeerCounterArgs arrival;
-    arrival.peer = target;
+    arrival.peer = xfer.peer;
     arrival.counter_window = group.windows.host_window;
-    arrival.counter_offset =
-        static_cast<size_t>(gather.gather_desc.intra_arrive_offset +
-                            kCounterBytes * group.rank_in_node);
+    arrival.counter_offset = static_cast<size_t>(xfer.counter_offset);
     group.pg->IncrementPeerCounter({arrival}, stream_gather_put_);
   } else {
     PutArgs put;
     put.src_window = group.windows.send_window;
-    put.src_offset = offset;
+    put.src_offset = static_cast<size_t>(xfer.offset);
     put.dst_window = group.windows.send_window;
-    put.dst_offset = offset;
-    put.bytes = static_cast<size_t>(shard_bytes);
-    put.peer = target;
+    put.dst_offset = static_cast<size_t>(xfer.offset);
+    put.bytes = static_cast<size_t>(xfer.bytes);
+    put.peer = xfer.peer;
     put.counter_window = group.windows.host_window;
-    put.counter_offset = static_cast<size_t>(gather.gather_desc.arrive_offset);
+    put.counter_offset = static_cast<size_t>(xfer.counter_offset);
     group.pg->Put({put}, stream_gather_put_, 0, next_gather_put_ctx_offset_++);
   }
   PADDLE_ENFORCE_GPU_SUCCESS(
@@ -948,22 +953,27 @@ void GinGradCommScheduler::SubmitRelayGatherPut(int entry,
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const Group& group = GroupOf(bucket);
   const int64_t shard_bytes = bucket_desc.shard_numel * kFloatBytes;
-  const int64_t node_bytes =
-      static_cast<int64_t>(group.ranks_per_node) * shard_bytes;
-  const size_t offset =
-      static_cast<size_t>(bucket_desc.send_offset +
-                          static_cast<int64_t>(group.node_index) * node_bytes);
+  const GinGatherTransfer xfer =
+      BuildGinGatherTransfer(gather.route,
+                             group.rank,
+                             group.ranks_per_node,
+                             gather.gather_desc.owner,
+                             bucket_desc.send_offset,
+                             shard_bytes,
+                             gather.gather_desc.arrive_offset,
+                             gather.gather_desc.intra_arrive_offset,
+                             kCounterBytes);
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_gather_put_, wait_event, 0));
   PutArgs put;
   put.src_window = group.windows.send_window;
-  put.src_offset = offset;
+  put.src_offset = static_cast<size_t>(xfer.offset);
   put.dst_window = group.windows.send_window;
-  put.dst_offset = offset;
-  put.bytes = static_cast<size_t>(node_bytes);
-  put.peer = gather.gather_desc.owner;
+  put.dst_offset = static_cast<size_t>(xfer.offset);
+  put.bytes = static_cast<size_t>(xfer.bytes);
+  put.peer = xfer.peer;
   put.counter_window = group.windows.host_window;
-  put.counter_offset = static_cast<size_t>(gather.gather_desc.arrive_offset);
+  put.counter_offset = static_cast<size_t>(xfer.counter_offset);
   group.pg->Put({put}, stream_gather_put_, 0, next_gather_put_ctx_offset_++);
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaEventRecord(event_gather_put_[entry], stream_gather_put_));
@@ -1172,32 +1182,19 @@ bool GinGradCommScheduler::BlockedRelayGather(int entry,
   const int bucket = gather.gather_desc.bucket;
   const Group& group = GroupOf(bucket);
   const uint64_t target = static_cast<uint64_t>(step_ + 1);
-  for (const int local_rank : gather.route.intra_senders) {
-    const uint64_t value = HostCounter(
-        group,
-        gather.gather_desc.intra_arrive_offset + kCounterBytes * local_rank);
-    const int peer = group.node_index * group.ranks_per_node + local_rank;
-    PADDLE_ENFORCE_LE(
-        value,
-        target,
-        common::errors::PreconditionNotMet(
-            "gin_overlap: relay of 2D bucket %d in step %d: same-node arrival "
-            "counter of group rank %d is %d, above its target %d; a gather "
-            "was sent twice.",
-            bucket,
-            target,
-            peer,
-            value,
-            target));
-    if (value < target) {
-      if (blocker) {
-        *blocker =
-            Blocker{kCounterIntraArrive, local_rank, peer, value, target};
-      }
-      return true;
-    }
+  const GinIntraArriveCheck check = CheckGinIntraArrivals(
+      gather.route.intra_senders, target, [&](int local_rank) {
+        return HostCounter(group,
+                           gather.gather_desc.intra_arrive_offset +
+                               kCounterBytes * local_rank);
+      });
+  if (check.status == GinArriveStatus::kReady) return false;
+  if (blocker) {
+    const int peer = group.node_index * group.ranks_per_node + check.local_rank;
+    *blocker = Blocker{
+        kCounterIntraArrive, check.local_rank, peer, check.value, check.target};
   }
-  return false;
+  return true;
 }
 
 bool GinGradCommScheduler::ReleaseRelayGathers() {
@@ -1206,7 +1203,22 @@ bool GinGradCommScheduler::ReleaseRelayGathers() {
   std::vector<int> still_pending;
   still_pending.reserve(relay_gather_pending_.size());
   for (const int entry : relay_gather_pending_) {
-    if (BlockedRelayGather(entry, nullptr)) {
+    Blocker blocker;
+    if (BlockedRelayGather(entry, &blocker)) {
+      if (blocker.value > blocker.target) {
+        const int bucket = gather_[entry].gather_desc.bucket;
+        Submit(kGinOpGather, bucket, [&] {
+          PADDLE_THROW(common::errors::PreconditionNotMet(
+              "gin_overlap: relay of 2D bucket %d in step %d: same-node "
+              "arrival counter of group rank %d is %d, above its target %d; "
+              "a gather was sent twice.",
+              bucket,
+              blocker.target,
+              blocker.peer,
+              blocker.value,
+              blocker.target));
+        });
+      }
       still_pending.push_back(entry);
       continue;
     }
@@ -1642,14 +1654,17 @@ bool GinGradCommScheduler::OwnedGatherPending(int entry,
                    -1)) {
     return true;
   }
-  for (const int local_rank : gather.route.intra_senders) {
-    if (below_target(HostCounter(group,
-                                 gather.gather_desc.intra_arrive_offset +
-                                     kCounterBytes * local_rank),
-                     steps,
-                     group.node_index * group.ranks_per_node + local_rank)) {
-      return true;
-    }
+  const GinIntraArriveCheck intra = CheckGinIntraArrivals(
+      gather.route.intra_senders, steps, [&](int local_rank) {
+        return HostCounter(group,
+                           gather.gather_desc.intra_arrive_offset +
+                               kCounterBytes * local_rank);
+      });
+  if (intra.status != GinArriveStatus::kReady) {
+    return below_target(
+        intra.value,
+        intra.target,
+        group.node_index * group.ranks_per_node + intra.local_rank);
   }
   return false;
 }

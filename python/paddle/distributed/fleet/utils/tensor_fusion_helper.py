@@ -596,6 +596,7 @@ class FusedCommBuffer:
         # build_grad_comm_scheduler; None for the collective path.
         self._gin_scheduler = None
         self._gin_reported = False
+        self._gin_extra_grad_scale = 1.0
 
     def _refresh_param_buffer_ipc_meta(self):
         meta_tensor = self._param_buffer_meta_tensor

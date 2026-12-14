@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -56,7 +58,7 @@ TEST(GinGatherRouteTest, HierarchicalRouteExhaustive) {
 
       for (int rank = 0; rank < world_size; ++rank) {
         routes[rank] =
-            BuildGinGatherRoute(/*is_dense=*/true, rank, r, n, owner);
+            BuildGinGatherRoute(/*is_dense=*/true, rank, n, r, owner);
         const GinGatherRoute& route = routes[rank];
         const int node = rank / r;
         const int local = rank % r;
@@ -124,7 +126,7 @@ TEST(GinGatherRouteTest, FlatRouteExhaustive) {
 
       for (int rank = 0; rank < world_size; ++rank) {
         const GinGatherRoute route =
-            BuildGinGatherRoute(c.is_dense, rank, r, n, owner);
+            BuildGinGatherRoute(c.is_dense, rank, n, r, owner);
         EXPECT_EQ(route.algo, GinGatherAlgo::kFlat);
         EXPECT_FALSE(route.is_relay);
         if (rank == owner) {
@@ -146,11 +148,273 @@ TEST(GinGatherRouteTest, FlatRouteExhaustive) {
       }
 
       const GinGatherRoute owner_route =
-          BuildGinGatherRoute(c.is_dense, owner, r, n, owner);
+          BuildGinGatherRoute(c.is_dense, owner, n, r, owner);
       EXPECT_EQ(inter_puts_to_owner, owner_route.num_inter_senders);
       EXPECT_EQ(received_intra, owner_route.intra_senders);
     }
   }
+}
+
+TEST(GinGatherRouteTest, HierarchicalTransferAndRelaySimulation) {
+  struct Topology {
+    int num_nodes;
+    int ranks_per_node;
+  };
+  const Topology topologies[] = {{2, 2}, {2, 4}, {4, 8}};
+  constexpr int64_t kSendBase = 64;
+  constexpr int64_t kShardBytes = 16;
+  constexpr int64_t kCounterBytes = 8;
+  constexpr int64_t kArriveOffset = 16;
+  constexpr int64_t kIntraArriveOffset = 32;
+
+  for (const Topology& topo : topologies) {
+    const int n = topo.num_nodes;
+    const int r = topo.ranks_per_node;
+    const int world_size = n * r;
+    const int64_t send_win_bytes = kSendBase + world_size * kShardBytes;
+    const int64_t host_win_slots = (kIntraArriveOffset / kCounterBytes) + r;
+
+    for (int owner = 0; owner < world_size; ++owner) {
+      std::vector<GinGatherRoute> routes(world_size);
+      for (int rank = 0; rank < world_size; ++rank) {
+        routes[rank] =
+            BuildGinGatherRoute(/*is_dense=*/true, rank, n, r, owner);
+      }
+
+      // Persistent per-rank host counters across steps.
+      std::vector<std::vector<uint64_t>> host_counters(
+          world_size, std::vector<uint64_t>(host_win_slots, 0));
+
+      for (uint64_t step = 1; step <= 2; ++step) {
+        std::vector<std::vector<uint8_t>> send_windows(
+            world_size, std::vector<uint8_t>(send_win_bytes, 0xFF));
+        for (int rank = 0; rank < world_size; ++rank) {
+          const uint8_t tag = static_cast<uint8_t>((step * 37 + rank) & 0x7F);
+          std::memset(send_windows[rank].data() + kSendBase +
+                          static_cast<int64_t>(rank) * kShardBytes,
+                      tag,
+                      kShardBytes);
+        }
+
+        // Before intra-node senders copy, every relay must wait.
+        for (int rank = 0; rank < world_size; ++rank) {
+          if (!routes[rank].is_relay) continue;
+          const GinIntraArriveCheck before = CheckGinIntraArrivals(
+              routes[rank].intra_senders, step, [&](int local_rank) {
+                return host_counters[rank]
+                                    [(kIntraArriveOffset / kCounterBytes) +
+                                     local_rank];
+              });
+          EXPECT_EQ(before.status, GinArriveStatus::kWaiting);
+        }
+
+        // Phase 1: all non-owner, non-relay ranks issue intra-node copies.
+        for (int rank = 0; rank < world_size; ++rank) {
+          if (routes[rank].is_owner || routes[rank].is_relay) continue;
+          const GinGatherTransfer xfer =
+              BuildGinGatherTransfer(routes[rank],
+                                     rank,
+                                     r,
+                                     owner,
+                                     kSendBase,
+                                     kShardBytes,
+                                     kArriveOffset,
+                                     kIntraArriveOffset,
+                                     kCounterBytes);
+          EXPECT_TRUE(xfer.valid);
+          EXPECT_TRUE(xfer.is_intra);
+          EXPECT_EQ(xfer.peer, routes[rank].send_target);
+          EXPECT_EQ(xfer.bytes, kShardBytes);
+          EXPECT_EQ(xfer.offset,
+                    kSendBase + static_cast<int64_t>(rank) * kShardBytes);
+          ASSERT_LE(xfer.offset + xfer.bytes, send_win_bytes);
+          std::memcpy(send_windows[xfer.peer].data() + xfer.offset,
+                      send_windows[rank].data() + xfer.offset,
+                      xfer.bytes);
+          host_counters[xfer.peer][xfer.counter_offset / kCounterBytes] += 1;
+        }
+
+        // Phase 2: every relay is now unblocked and puts its contiguous node
+        // slice (r * kShardBytes) to the owner on the same local rail.
+        for (int rank = 0; rank < world_size; ++rank) {
+          if (!routes[rank].is_relay) continue;
+          const GinIntraArriveCheck ready = CheckGinIntraArrivals(
+              routes[rank].intra_senders, step, [&](int local_rank) {
+                return host_counters[rank]
+                                    [(kIntraArriveOffset / kCounterBytes) +
+                                     local_rank];
+              });
+          EXPECT_EQ(ready.status, GinArriveStatus::kReady);
+
+          const GinGatherTransfer xfer =
+              BuildGinGatherTransfer(routes[rank],
+                                     rank,
+                                     r,
+                                     owner,
+                                     kSendBase,
+                                     kShardBytes,
+                                     kArriveOffset,
+                                     kIntraArriveOffset,
+                                     kCounterBytes);
+          EXPECT_TRUE(xfer.valid);
+          EXPECT_FALSE(xfer.is_intra);
+          EXPECT_EQ(xfer.peer, owner);
+          EXPECT_EQ(rank % r, owner % r);
+          EXPECT_EQ(xfer.bytes, static_cast<int64_t>(r) * kShardBytes);
+          EXPECT_EQ(
+              xfer.offset,
+              kSendBase + static_cast<int64_t>(rank / r) * r * kShardBytes);
+          EXPECT_EQ(xfer.counter_offset, kArriveOffset);
+          ASSERT_LE(xfer.offset + xfer.bytes, send_win_bytes);
+          std::memcpy(send_windows[xfer.peer].data() + xfer.offset,
+                      send_windows[rank].data() + xfer.offset,
+                      xfer.bytes);
+          host_counters[xfer.peer][xfer.counter_offset / kCounterBytes] += 1;
+        }
+
+        // Owner's transfer builder is a no-op.
+        const GinGatherTransfer owner_xfer =
+            BuildGinGatherTransfer(routes[owner],
+                                   owner,
+                                   r,
+                                   owner,
+                                   kSendBase,
+                                   kShardBytes,
+                                   kArriveOffset,
+                                   kIntraArriveOffset,
+                                   kCounterBytes);
+        EXPECT_FALSE(owner_xfer.valid);
+
+        // Phase 3: owner arrival counters and full gathered buffer match.
+        const GinIntraArriveCheck owner_intra = CheckGinIntraArrivals(
+            routes[owner].intra_senders, step, [&](int local_rank) {
+              return host_counters[owner][(kIntraArriveOffset / kCounterBytes) +
+                                          local_rank];
+            });
+        EXPECT_EQ(owner_intra.status, GinArriveStatus::kReady);
+        EXPECT_EQ(
+            host_counters[owner][kArriveOffset / kCounterBytes],
+            step * static_cast<uint64_t>(routes[owner].num_inter_senders));
+
+        for (int rank = 0; rank < world_size; ++rank) {
+          const uint8_t expected =
+              static_cast<uint8_t>((step * 37 + rank) & 0x7F);
+          const int64_t off =
+              kSendBase + static_cast<int64_t>(rank) * kShardBytes;
+          for (int64_t b = 0; b < kShardBytes; ++b) {
+            EXPECT_EQ(send_windows[owner][off + b], expected);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(GinGatherRouteTest, FlatTransferSimulation) {
+  struct Case {
+    bool is_dense;
+    int num_nodes;
+    int ranks_per_node;
+  };
+  const Case cases[] = {
+      {/*is_dense=*/true, 1, 4},
+      {/*is_dense=*/true, 4, 1},
+      {/*is_dense=*/false, 2, 4},
+  };
+  constexpr int64_t kSendBase = 32;
+  constexpr int64_t kShardBytes = 8;
+  constexpr int64_t kCounterBytes = 8;
+  constexpr int64_t kArriveOffset = 8;
+  constexpr int64_t kIntraArriveOffset = 16;
+
+  for (const Case& c : cases) {
+    const int n = c.num_nodes;
+    const int r = c.ranks_per_node;
+    const int world_size = n * r;
+    const int64_t send_win_bytes = kSendBase + world_size * kShardBytes;
+    const int64_t host_win_slots = (kIntraArriveOffset / kCounterBytes) + r;
+
+    for (int owner = 0; owner < world_size; ++owner) {
+      std::vector<uint8_t> owner_window(send_win_bytes, 0xFF);
+      std::vector<uint64_t> owner_counters(host_win_slots, 0);
+      std::memset(owner_window.data() + kSendBase +
+                      static_cast<int64_t>(owner) * kShardBytes,
+                  static_cast<uint8_t>(owner + 1),
+                  kShardBytes);
+
+      for (int rank = 0; rank < world_size; ++rank) {
+        const GinGatherRoute route =
+            BuildGinGatherRoute(c.is_dense, rank, n, r, owner);
+        const GinGatherTransfer xfer =
+            BuildGinGatherTransfer(route,
+                                   rank,
+                                   r,
+                                   owner,
+                                   kSendBase,
+                                   kShardBytes,
+                                   kArriveOffset,
+                                   kIntraArriveOffset,
+                                   kCounterBytes);
+        if (rank == owner) {
+          EXPECT_FALSE(xfer.valid);
+          continue;
+        }
+        EXPECT_TRUE(xfer.valid);
+        EXPECT_EQ(xfer.peer, owner);
+        EXPECT_EQ(xfer.is_intra, rank / r == owner / r);
+        EXPECT_EQ(xfer.bytes, kShardBytes);
+        EXPECT_EQ(xfer.offset,
+                  kSendBase + static_cast<int64_t>(rank) * kShardBytes);
+        std::memset(owner_window.data() + xfer.offset,
+                    static_cast<uint8_t>(rank + 1),
+                    xfer.bytes);
+        owner_counters[xfer.counter_offset / kCounterBytes] += 1;
+      }
+
+      const GinGatherRoute owner_route =
+          BuildGinGatherRoute(c.is_dense, owner, n, r, owner);
+      const GinIntraArriveCheck intra = CheckGinIntraArrivals(
+          owner_route.intra_senders, 1, [&](int local_rank) {
+            return owner_counters[(kIntraArriveOffset / kCounterBytes) +
+                                  local_rank];
+          });
+      EXPECT_EQ(intra.status, GinArriveStatus::kReady);
+      EXPECT_EQ(owner_counters[kArriveOffset / kCounterBytes],
+                static_cast<uint64_t>(owner_route.num_inter_senders));
+      for (int rank = 0; rank < world_size; ++rank) {
+        const int64_t off =
+            kSendBase + static_cast<int64_t>(rank) * kShardBytes;
+        for (int64_t b = 0; b < kShardBytes; ++b) {
+          EXPECT_EQ(owner_window[off + b], static_cast<uint8_t>(rank + 1));
+        }
+      }
+    }
+  }
+}
+
+TEST(GinGatherRouteTest, IntraArrivalOverflowDetection) {
+  const std::vector<int> intra_senders = {0, 2, 3};
+  std::vector<uint64_t> counters = {1, 0, 1, 0};
+
+  const GinIntraArriveCheck waiting = CheckGinIntraArrivals(
+      intra_senders, 1, [&](int local_rank) { return counters[local_rank]; });
+  EXPECT_EQ(waiting.status, GinArriveStatus::kWaiting);
+  EXPECT_EQ(waiting.local_rank, 3);
+  EXPECT_EQ(waiting.value, 0U);
+  EXPECT_EQ(waiting.target, 1U);
+
+  counters[3] = 1;
+  const GinIntraArriveCheck ready = CheckGinIntraArrivals(
+      intra_senders, 1, [&](int local_rank) { return counters[local_rank]; });
+  EXPECT_EQ(ready.status, GinArriveStatus::kReady);
+
+  counters[2] = 2;
+  const GinIntraArriveCheck overflow = CheckGinIntraArrivals(
+      intra_senders, 1, [&](int local_rank) { return counters[local_rank]; });
+  EXPECT_EQ(overflow.status, GinArriveStatus::kOverflow);
+  EXPECT_EQ(overflow.local_rank, 2);
+  EXPECT_EQ(overflow.value, 2U);
+  EXPECT_EQ(overflow.target, 1U);
 }
 
 }  // namespace

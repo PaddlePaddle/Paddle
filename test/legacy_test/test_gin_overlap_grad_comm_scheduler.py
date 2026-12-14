@@ -177,6 +177,7 @@ def bucket(
         recorded_addr=0,
         _gin_scheduler=None,
         _gin_reported=False,
+        _gin_extra_grad_scale=1.0,
     )
     fake.need_reduce_scale_sync = lambda: not frozen
     fake._record_addr = lambda: setattr(
@@ -1523,6 +1524,7 @@ def owned_bucket(nranks=4, **attrs):
         "_gin_bucket_index": 3,
         "_gin_scheduler": RecordingScheduler(),
         "_gin_reported": False,
+        "_gin_extra_grad_scale": 1.0,
         "_comm_group": FakeGroup(range(nranks)),
     }
     fields.update(attrs)
@@ -1548,8 +1550,6 @@ class TestStepCalls(unittest.TestCase):
             (gcs.dist.ReduceOp.SUM, 0.5, 0.5),
             (gcs.dist.ReduceOp.AVG, 1.0, 0.25),
             (gcs.dist.ReduceOp.SUM, 1, 1.0),
-            (gcs.dist.ReduceOp.AVG, None, 0.25),
-            (gcs.dist.ReduceOp.SUM, None, 1.0),
         ):
             with self.subTest(reduce_op=reduce_op, extra_scale=extra_scale):
                 b = owned_bucket(_gin_extra_grad_scale=extra_scale)
@@ -1758,6 +1758,7 @@ class TestFusedCommBufferGinBranch(unittest.TestCase):
         b = real_bucket(FakeGroup(range(4)), frozen, **kwargs)
         self.assertIsNone(b._gin_scheduler)
         self.assertFalse(b._gin_reported)
+        self.assertEqual(b._gin_extra_grad_scale, 1.0)
         b.grad_storage.fill_(1.0)
         b._gin_scheduler, b._gin_bucket_index, b._gin_grad_ptr = (
             RecordingScheduler(),

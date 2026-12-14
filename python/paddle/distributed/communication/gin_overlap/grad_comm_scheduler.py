@@ -1125,8 +1125,7 @@ def bucket_ready(bucket, reduce_op):
         raise RuntimeError(
             f"gin_overlap: grad_storage of bucket {bucket._gin_bucket_index} is no longer its send window range"
         )
-    extra_scale = getattr(bucket, "_gin_extra_grad_scale", None)
-    extra_scale = 1.0 if extra_scale is None else float(extra_scale)
+    extra_scale = float(bucket._gin_extra_grad_scale)
     scale = (
         extra_scale / bucket._comm_group.nranks
         if reduce_op == dist.ReduceOp.AVG
