@@ -76,10 +76,8 @@ jobs:
           container_name=${TASK}-$(date +%Y%m%d-%H%M%S)
           echo  "container_name=${container_name}" >> ${{ github.env }}
           docker run -d -t --name ${container_name} \
-          -v "/home/data/cfs:/home/data/cfs" \
+          -v "/home/data/cfs/inference_bos:/home/data/cfs/inference_bos" \
           -v "/home/data/cfs/.cache:/root/.cache" \
-          -v "/home/data/cfs/.ccache:/root/.ccache" \
-          -v "/home/data/cfs/.ccache/inference:/root/.ccache/inference" \
           -v "/dev/shm:/dev/shm" \
           -v "${{ github.workspace }}/../../..:/action-runner" \
           -e BRANCH \
@@ -226,7 +224,7 @@ jobs:
           echo "container_name=${container_name}" >> ${{ github.env }}
           docker pull $docker_image
           docker run -d -t --gpus all --name ${container_name} \
-          -v "/home/data/cfs:/home/data/cfs" \
+          -v "/home/data/cfs/inference_bos:/home/data/cfs/inference_bos:ro" \
           -v "/home/data/cfs/.cache:/root/.cache" \
           -v "/home/data/shared:/home/data/shared" \
           -v "/dev/shm:/dev/shm" \
