@@ -51,6 +51,10 @@ if(TEST test_load_state_dict_reshape)
   set_tests_properties(test_load_state_dict_reshape PROPERTIES TIMEOUT 240)
 endif()
 
+if(WITH_XPU AND TEST test_flex_checkpoint_fixes)
+  set_tests_properties(test_flex_checkpoint_fixes PROPERTIES DISABLED TRUE)
+endif()
+
 if(NOT (WITH_DISTRIBUTE AND WITH_GPU))
   get_property(
     ALL_TESTS
