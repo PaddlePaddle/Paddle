@@ -36,8 +36,16 @@ PaddlePaddle uses this [Git branching model](http://nvie.com/posts/a-successful-
 
    ```bash
    pip install pre-commit
-   pre-commit install
+   pre-commit install -t pre-commit -t commit-msg
    ```
+
+   If you already installed the pre-commit hook, run `pre-commit install -t commit-msg`.
+   The `commit-msg` hook checks for the local hostname and verifies each
+   `Co-authored-by: login <email>` trailer. Put trailers together at the end of
+   the message, separated from the body by a blank line. Authors, committers
+   and co-authors must use a verified GitHub email, not a noreply address.
+   Use the GitHub login as the name unless the email matches your configured
+   `user.email` and you have set `github.user`.
 
    Our pre-commit configuration requires clang-format 3.8 for auto-formatting C/C++ code and yapf for Python.
 
