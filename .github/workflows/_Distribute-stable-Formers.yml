@@ -81,6 +81,7 @@ jobs:
           container_name=${TASK}-test-$(date +%Y%m%d-%H%M%S)
           echo "container_name=${container_name}" >> ${{ github.env }}
           docker run -d -t --name ${container_name} ${CUDA_SO} ${DEVICES} ${SMI} --runtime=nvidia --shm-size=32G --privileged \
+          -v "/home/data/cfs/proxy:/home/data/cfs/proxy:ro" \
           -v "/home/data/cfs/models:/home/data/cfs/models:ro" \
           -v "/home/data/cfs/.cache/:/root/.cache" \
           -v "/home/data/cfs/.ccache:/root/.ccache" \

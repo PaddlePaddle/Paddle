@@ -100,6 +100,7 @@ jobs:
           echo "container_name=${container_name}" >> ${{ github.env }}
           docker_image=${{ needs.build-docker.outputs.docker_coverage_image }}
           docker run -d -t --name ${container_name} \
+            -v "/home/data/cfs/proxy:/home/data/cfs/proxy:ro" \
             -v "/home/data/cfs/.ccache/l2:/home/data/cfs/.ccache/l2" \
             -v "/home/data/cfs/coverage_bos:/home/data/cfs/coverage_bos" \
             -v "/home/data/cfs/coverage:/home/data/cfs/coverage" \
@@ -335,6 +336,7 @@ jobs:
           echo "container_name=${container_name}" >> ${{ github.env }}
           docker_image=${{ needs.build-docker.outputs.docker_coverage_image }}
           docker run -d -t --gpus all --name ${container_name} \
+            -v "/home/data/cfs/proxy:/home/data/cfs/proxy:ro" \
             -v "/home/data/cfs/coverage_bos:/home/data/cfs/coverage_bos:ro" \
             -v "/home/data/cfs/coverage:/home/data/cfs/coverage" \
             -v "/home/data/cfs/.cache:/root/.cache" \

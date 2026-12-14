@@ -83,6 +83,7 @@ jobs:
           echo "container_name=${container_name}" >> ${{ github.env }}
           docker_image=ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddle:ubuntu24-cuda129-py312-dev
           docker run -d -t --name ${container_name} \
+            -v "/home/data/cfs/proxy:/home/data/cfs/proxy:ro" \
             -v "/home/data/cfs/.ccache/l2:/home/data/cfs/.ccache/l2" \
             -v "/home/data/cfs/preload_file:/home/data/cfs/preload_file:ro" \
             -v "/home/data/cfs/.cache:/root/.cache" \
@@ -270,6 +271,7 @@ jobs:
           echo "container_name=${container_name}" >> ${{ github.env }}
           docker_image=ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddle:ubuntu24-cuda129-py312-dev
           docker run -d -t --gpus "\"device=${GPU_DEVICES}\"" --name ${container_name} \
+            -v "/home/data/cfs/proxy:/home/data/cfs/proxy:ro" \
             -v "/home/data/cfs/.cache:/root/.cache" \
             -v "/home/data/cfs/.ccache:/root/.ccache" \
             -v "/dev/shm:/dev/shm" \
