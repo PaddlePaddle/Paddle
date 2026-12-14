@@ -31,11 +31,90 @@ namespace pybind {
 namespace {
 
 using distributed::GinBucketDesc;
+using distributed::GinBucketProfile;
 using distributed::GinGatherDesc;
 using distributed::GinGradCommScheduler;
 using distributed::GinGradCommSchedulerConfig;
 using distributed::GinGroupWindows;
+using distributed::GinOpProfile;
+using distributed::GinStepProfile;
+using distributed::GinWindowProfile;
+using distributed::kGinProfFinalSum;
+using distributed::kGinProfIntraSum;
+using distributed::kGinProfNumOps;
 using distributed::ProcessGroupNCCL;
+
+py::object StepProfileToPy(const GinStepProfile& prof) {
+  if (!prof.valid) return py::none();
+  static const char* kOpNames[kGinProfNumOps] = {
+      "intra_copy", "intra_sum", "put", "final_sum", "gather"};
+  py::dict d;
+  d["step"] = prof.step;
+  d["num_buckets"] = prof.num_buckets;
+  d["num_dense"] = prof.num_dense;
+  d["num_expert"] = prof.num_expert;
+  d["dense_ranks_per_node"] = prof.dense_ranks_per_node;
+  d["dense_num_nodes"] = prof.dense_num_nodes;
+  d["expert_size"] = prof.expert_size;
+  d["bwd_end_ms"] = prof.has_bwd_end ? py::cast(prof.bwd_end_ms) : py::none();
+  d["finish_end_ms"] = prof.finish_end_ms;
+
+  py::dict finish_cpu;
+  finish_cpu["proxy_wait_ms"] = prof.proxy_wait_cpu_ms;
+  finish_cpu["wait_owned_gathers_ms"] = prof.wait_owned_gathers_cpu_ms;
+  finish_cpu["join_flush_ms"] = prof.join_flush_cpu_ms;
+  finish_cpu["total_ms"] = prof.finish_total_cpu_ms;
+  d["finish_cpu_ms"] = finish_cpu;
+
+  py::list buckets_list;
+  for (const GinBucketProfile& bp : prof.buckets) {
+    py::dict bd;
+    bd["b"] = bp.bucket;
+    bd["kind"] = bp.kind;
+    bd["shard_bytes"] = bp.shard_bytes;
+    bd["total_bytes"] = bp.total_bytes;
+    bd["is_2d"] = bp.is_2d;
+    bd["is_owner"] = bp.is_owner;
+    bd["ready_ms"] = bp.has_ready ? py::cast(bp.ready_ms) : py::none();
+    py::dict ops_d;
+    for (int op = 0; op < kGinProfNumOps; ++op) {
+      const GinOpProfile& opp = bp.ops[op];
+      if (!opp.recorded) continue;
+      if (op == kGinProfIntraSum || op == kGinProfFinalSum) {
+        ops_d[kOpNames[op]] = py::make_tuple(opp.start_ms,
+                                             opp.end_ms,
+                                             opp.in_proxy ? 1 : 0,
+                                             opp.window_id,
+                                             opp.blocks);
+      } else {
+        ops_d[kOpNames[op]] = py::make_tuple(
+            opp.start_ms, opp.end_ms, opp.in_proxy ? 1 : 0, opp.window_id);
+      }
+    }
+    bd["ops"] = ops_d;
+    buckets_list.append(bd);
+  }
+  d["buckets"] = buckets_list;
+
+  py::list windows_list;
+  for (const GinWindowProfile& wp : prof.windows) {
+    py::dict wd;
+    wd["w"] = wp.window_id;
+    wd["gpu_ms"] = wp.has_gpu_ms ? py::cast(wp.gpu_ms) : py::none();
+    wd["ops_mask"] = wp.ops_mask;
+    wd["intra_blocks"] = wp.intra_blocks;
+    wd["final_blocks"] = wp.final_blocks;
+    py::list rel;
+    for (int v : wp.released) rel.append(v);
+    wd["released"] = rel;
+    py::list blk;
+    for (int v : wp.blockers) blk.append(v);
+    wd["blockers"] = blk;
+    windows_list.append(wd);
+  }
+  d["windows"] = windows_list;
+  return d;
+}
 
 // (send_window, recv_window, host_window) handles as ints.
 using WindowsTuple = std::tuple<uint64_t, uint64_t, uint64_t>;
@@ -178,7 +257,21 @@ void BindGinOverlapApi(py::module* m) {
            &GinGradCommScheduler::FinishStep,
            py::arg("timeout_s"),
            py::call_guard<py::gil_scoped_release>())
-      .def("completed_steps", &GinGradCommScheduler::CompletedSteps);
+      .def("completed_steps", &GinGradCommScheduler::CompletedSteps)
+      .def("set_profiling",
+           &GinGradCommScheduler::SetProfiling,
+           py::arg("enabled"))
+      .def("is_profiling", &GinGradCommScheduler::IsProfiling)
+      .def("record_profile_anchor", &GinGradCommScheduler::RecordProfileAnchor)
+      .def("record_profile_bwd_end", &GinGradCommScheduler::RecordProfileBwdEnd)
+      .def("get_step_profile", [](GinGradCommScheduler& self) {
+        GinStepProfile prof;
+        {
+          py::gil_scoped_release release;
+          prof = self.GetStepProfile();
+        }
+        return StepProfileToPy(prof);
+      });
 }
 
 }  // namespace pybind
