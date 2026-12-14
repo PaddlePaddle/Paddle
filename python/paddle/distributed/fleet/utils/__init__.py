@@ -52,10 +52,13 @@ def recompute(
             every Tensor its own gradient slot. Non-tensor values (``int`` /
             ``str`` / ``None`` / handles / layers) are kept by reference.
             ``stop_gradient=True`` inputs occupy a slot but return ``None`` in
-            backward, so they neither produce gradients nor crash. A
-            ``stop_gradient=False`` input the segment never reads raises in
-            backward (no gradient can be produced for it); mark it
-            ``stop_gradient=True`` or pass ``.detach()`` before the call.
+            backward, so they neither produce gradients nor crash. An input the
+            segment produces no gradient for (never used, or only reaching
+            ``stop_gradient=True`` outputs / non-differentiable ops) yields
+            ``None`` when it is a plain leaf; when it has an upstream producer
+            recompute raises instead (its slot cannot be ``None`` in backward)
+            -- mark it ``stop_gradient=True`` or pass ``.detach()`` before the
+            call.
         **kwargs(Dict): Kwargs should only contain two kinds of key-value params, the one is part of function's key-value params,
             and the other contains 'preserve_rng_state', 'preserve_external_rng_state', 'use_reentrant' and 'offload_indices'.
             The key-value pair of preserve_rng_state is used to indicate whether to save the forward rng. If it is True,

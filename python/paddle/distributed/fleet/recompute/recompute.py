@@ -234,7 +234,12 @@ def detach_variable(inputs):
             detach_inp = []
             for i in inp:
                 # detach all tensors in the tuple
-                assert isinstance(i, core.eager.Tensor)
+                if not isinstance(i, core.eager.Tensor):
+                    raise TypeError(
+                        f"recompute: tuple input contains a non-Tensor element "
+                        f"{type(i).__name__}; every element of a tuple passed "
+                        f"into a recompute() segment must be a Tensor"
+                    )
 
                 if isinstance(i, EagerParamBase):
                     detach_inp.append(_varbase_help(i))
@@ -299,17 +304,17 @@ class CustomStatesManager:
         self.custom_set_state_func = None
 
     def set_custom_get_state_func(self, custom_get_state_func):
-        assert_msg = (
-            "The custom_state_manager does not support duplicate settings."
-        )
-        assert self.custom_get_state_func is None, assert_msg
+        if self.custom_get_state_func is not None:
+            raise TypeError(
+                "The custom_state_manager does not support duplicate settings."
+            )
         self.custom_get_state_func = custom_get_state_func
 
     def set_custom_set_state_func(self, custom_set_state_func):
-        assert_msg = (
-            "The custom_state_manager does not support duplicate settings."
-        )
-        assert self.custom_set_state_func is None, assert_msg
+        if self.custom_set_state_func is not None:
+            raise TypeError(
+                "The custom_state_manager does not support duplicate settings."
+            )
         self.custom_set_state_func = custom_set_state_func
 
 
@@ -342,8 +347,16 @@ def switch_rng_state_tracker(
         random.setstate(random_state)
 
     if custom_state is not None:
-        assert custom_get_state_func is not None
-        assert custom_set_state_func is not None
+        if custom_get_state_func is None:
+            raise TypeError(
+                "custom_get_state_func must be provided when custom_state "
+                "is not None"
+            )
+        if custom_set_state_func is None:
+            raise TypeError(
+                "custom_set_state_func must be provided when custom_state "
+                "is not None"
+            )
         orig_custom_state = custom_get_state_func()
         custom_set_state_func(custom_state)
     try:
@@ -607,6 +620,10 @@ class RecomputeFunction(PyLayer):
 
             # Restore inputs
             leaves = list(ctx.saved_tensor())
+            # Capture leaf-ness before the offload restore below: .to()/.cpu()
+            # create fresh tensors that always report is_leaf=True, losing
+            # whether the original input had an upstream producer.
+            leaf_is_leaf = [lf.is_leaf for lf in leaves]
             for i in ctx.offload_indices:
                 restored = leaves[i].to(
                     paddle.base.framework._current_expected_place()
@@ -651,7 +668,11 @@ class RecomputeFunction(PyLayer):
 
             if isinstance(outputs, core.eager.Tensor):
                 outputs = (outputs,)
-            assert len(outputs) == len(args)
+            if len(outputs) != len(args):
+                raise TypeError(
+                    f"recompute: segment returned {len(outputs)} outputs for "
+                    f"{len(args)} inputs"
+                )
 
             # run backward() with only tensor that requires grad
             forward_outputs_with_grad = []
@@ -681,23 +702,35 @@ class RecomputeFunction(PyLayer):
 
             # One gradient slot per flattened leaf, in the same order.
             # A leaf the segment never reads (common once whole containers are
-            # flattened) -- or reads only through an internal detach -- has no
-            # replay grad. Requiring such a leaf to be stop_gradient=True keeps
-            # the contract explicit: returning None would silently drop its
-            # gradient in the outer graph, so reject it instead.
+            # flattened) -- or reads only through an internal detach / a
+            # stop_gradient=True output / a non-differentiable op -- has no
+            # replay grad, matching the eager semantics where the leaf's grad
+            # stays None. Handing None back is safe only for a true leaf of the
+            # outer graph: when the input has an upstream producer, the outer
+            # backward dereferences the None slot and crashes, so reject it
+            # instead and ask the user to mark it stop_gradient=True.
             grads = []
             for i, leaf in enumerate(detached):
                 if leaf.stop_gradient:
                     grads.append(None)
                     continue
                 leaf_grad = leaf._grad_ivar()
-                assert leaf_grad is not None, (
-                    f"recompute: flattened input leaf #{i} is never used by "
-                    "the segment but has stop_gradient=False, so no gradient "
-                    "can be produced for it; mark it stop_gradient=True or "
-                    "pass .detach() before recompute()."
+                if leaf_grad is not None:
+                    grads.append(leaf_grad)
+                    continue
+                if leaf_is_leaf[i]:
+                    grads.append(None)
+                    continue
+                raise TypeError(
+                    f"recompute: flattened input leaf #{i} has "
+                    "stop_gradient=False but the segment produced no "
+                    "gradient for it (it is never used by the segment, or "
+                    "only reaches stop_gradient=True outputs / "
+                    "non-differentiable ops), and it has an upstream "
+                    "producer so its gradient slot cannot be None; mark it "
+                    "stop_gradient=True or pass .detach() before "
+                    "recompute()."
                 )
-                grads.append(leaf_grad)
 
             if in_dynamic_mode():
                 grads = tuple(grads)
@@ -873,10 +906,13 @@ def recompute(function, *args, **kwargs):
             every Tensor its own gradient slot. Non-tensor values (``int`` /
             ``str`` / ``None`` / handles / layers) are kept by reference.
             ``stop_gradient=True`` inputs occupy a slot but return ``None`` in
-            backward, so they neither produce gradients nor crash. A
-            ``stop_gradient=False`` input the segment never reads raises in
-            backward (no gradient can be produced for it); mark it
-            ``stop_gradient=True`` or pass ``.detach()`` before the call.
+            backward, so they neither produce gradients nor crash. An input the
+            segment produces no gradient for (never used, or only reaching
+            ``stop_gradient=True`` outputs / non-differentiable ops) yields
+            ``None`` when it is a plain leaf; when it has an upstream producer
+            recompute raises instead (its slot cannot be ``None`` in backward)
+            -- mark it ``stop_gradient=True`` or pass ``.detach()`` before the
+            call.
         **kwargs(Dict): Kwargs should only contain two kinds of key-value params, the one is part of function's key-value params,
             and the other contains 'preserve_rng_state', 'preserve_external_rng_state', 'use_reentrant' and 'offload_indices'.
             The key-value pair of preserve_rng_state is used to indicate whether to save the forward rng. If it is True,
@@ -999,7 +1035,11 @@ def recompute(function, *args, **kwargs):
     offload_indices = kwargs.pop('offload_indices', [])
 
     if custom_state_manager.custom_get_state_func is None:
-        assert custom_state_manager.custom_set_state_func is None
+        if custom_state_manager.custom_set_state_func is not None:
+            raise TypeError(
+                "custom_get_state_func and custom_set_state_func must be set "
+                "together on custom_state_manager"
+            )
         custom_get_state_func = lambda x=None: None
         custom_set_state_func = lambda x=None: None
     else:

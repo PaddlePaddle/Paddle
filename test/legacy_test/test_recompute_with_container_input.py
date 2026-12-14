@@ -314,6 +314,80 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIsNone(rc["u_src"])
         self.assertIsNone(eager["u_src"])
 
+    def test_gradless_leaf_slot_matches_eager_or_rejects(self):
+        """A ``stop_gradient=False`` leaf the segment produces no gradient for
+        -- never read, read only through an internal ``.detach()`` / a
+        non-differentiable op, or only reaching a ``stop_gradient=True``
+        output -- returns ``None`` like eager when it is a plain leaf; with an
+        upstream producer its slot cannot be ``None`` in backward (the outer
+        graph would crash on it), so recompute rejects it."""
+
+        def seg_unread(qq, pp):
+            return qq.sum(-1, keepdim=True)
+
+        def seg_detach(qq, pp):
+            return (
+                qq.sum(-1, keepdim=True)
+                + pp.detach().sum(-1, keepdim=True) * 0.0
+            )
+
+        def seg_non_diff(qq, pp):
+            return (
+                qq.sum(-1, keepdim=True)
+                + paddle.argmax(pp, axis=-1).sum().astype("float32") * 0.0
+            )
+
+        def seg_sg_output(qq, pp):
+            m = pp * 0.0
+            return (
+                qq.sum(-1, keepdim=True),
+                m.detach().sum(-1, keepdim=True),
+            )
+
+        def run(use_recompute, seg, producer):
+            paddle.seed(0)
+            q = paddle.rand([2, 4, 8])
+            q.stop_gradient = False
+            if producer:
+                p_src = paddle.rand([2, 4, 8])
+                p_src.stop_gradient = False
+                p = p_src * 3.0
+            else:
+                p = paddle.rand([2, 4, 8])
+                p.stop_gradient = False
+            if use_recompute:
+                out = recompute(lambda *a: seg(*a), q, p)
+            else:
+                out = seg(q, p)
+            outs = out if isinstance(out, tuple) else (out,)
+            outs[0].sum().backward()
+            return q.grad, p.grad
+
+        # plain leaf: None slot matches eager, never raises
+        for name, seg in (
+            ("unread", seg_unread),
+            ("detach", seg_detach),
+            ("non-diff", seg_non_diff),
+            ("sg-output", seg_sg_output),
+        ):
+            with self.subTest(name=name, producer=False):
+                eager_q, eager_p = run(False, seg, producer=False)
+                rc_q, rc_p = run(True, seg, producer=False)
+                np.testing.assert_allclose(
+                    rc_q.numpy(), eager_q.numpy(), rtol=1e-5, atol=1e-7
+                )
+                self.assertIsNone(eager_p)
+                self.assertIsNone(rc_p)
+
+        # with an upstream producer the None slot would crash the outer
+        # backward, so recompute rejects it (PyLayer surfaces it as OSError)
+        for name, seg in (("unread", seg_unread), ("detach", seg_detach)):
+            with (
+                self.subTest(name=name, producer=True),
+                self.assertRaisesRegex(OSError, "never used by the segment"),
+            ):
+                run(True, seg, producer=True)
+
     def test_recompute_tree_byref(self):
         """A ``__recompute_tree__`` object with no leaves is a constant slot."""
         paddle.seed(0)
