@@ -84,6 +84,11 @@ cc_test(
   SRCS test_tensor_array.cc
   DEPS phi common)
 
+cc_test(
+  test_repro_output_log
+  SRCS test_repro_output_log.cc
+  DEPS phi common)
+
 if(WITH_GPU)
   if(WIN32)
     nv_test(

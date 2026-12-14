@@ -28,10 +28,30 @@
 
 #include "paddle/phi/core/dense_tensor.h"
 #include "paddle/phi/core/enforce.h"
+#include "paddle/phi/core/memory/allocation/vmm_placement_tag.h"
+#include "paddle/phi/core/repro_output_log.h"
 #include "paddle/phi/core/selected_rows.h"
 #include "paddle/phi/core/string_tensor.h"
 
 namespace phi {
+// RAII for tls_prefer_evictable: only overrides to true when `enable` is true,
+// preserving any outer evictable placement otherwise.
+struct EvictableScope {
+  bool active;
+  bool prev_tag;
+  explicit EvictableScope(bool enable)
+      : active(enable),
+        prev_tag(paddle::memory::allocation::tls_prefer_evictable) {
+    if (active) {
+      paddle::memory::allocation::tls_prefer_evictable = true;
+    }
+  }
+  ~EvictableScope() {
+    if (active) {
+      paddle::memory::allocation::tls_prefer_evictable = prev_tag;
+    }
+  }
+};
 
 struct DeviceContext::Impl {
   Impl() = default;
@@ -210,10 +230,48 @@ struct DeviceContext::Impl {
     }
 #endif
 
-    return tensor->AllocateFrom(const_cast<Allocator*>(allocator),
-                                dtype,
-                                requested_size,
-                                fake_alloc);  // NOLINT
+    // The mark travels no further than this: the allocator sees a size and
+    // nothing else, so hand it the one bit it needs through the tag it
+    // already reads. Restored right after, so only this allocation sees it.
+    const size_t rec_bytes =
+        requested_size
+            ? requested_size
+            : static_cast<size_t>(tensor->numel()) * phi::SizeOf(dtype);
+    bool already_sufficient = false;
+    if (phi::DenseTensor::classof(tensor)) {
+      const auto* dt = static_cast<const DenseTensor*>(tensor);
+      if (dt->Holder() && dt->Holder()->size() >= rec_bytes &&
+          dt->place() == place) {
+        already_sufficient = true;
+      }
+    }
+    const bool marked_gpu = !fake_alloc && !already_sufficient &&
+                            (tensor->numel() != 0 || requested_size != 0) &&
+                            place.GetType() == AllocationType::GPU &&
+                            tensor->is_reproducible_output();
+    bool repro = false;
+    uint32_t repro_k = 0;
+    if (marked_gpu) {
+      auto decision = phi::ShouldPlaceReproEvictable(
+          tensor->reproducible_output_id(), tensor->reproducible_output_slot());
+      repro = decision.first;
+      repro_k = decision.second;
+    }
+    EvictableScope scope(repro);
+    auto* ret = tensor->AllocateFrom(const_cast<Allocator*>(allocator),
+                                     dtype,
+                                     requested_size,
+                                     fake_alloc);  // NOLINT
+    // Observation: pair every marked GPU output's identity with the address it
+    // landed at (even when allowlist kept it in stable during a learning pass).
+    if (marked_gpu && phi::ReproLogEnabled() && ret != nullptr) {
+      phi::RecordReproAlloc(tensor->reproducible_output_id(),
+                            tensor->reproducible_output_slot(),
+                            repro_k,
+                            ret,
+                            rec_bytes);
+    }
+    return ret;
   }
 
   template <typename T>
