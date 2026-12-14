@@ -235,11 +235,10 @@ class TestRecomputeContainerInput(unittest.TestCase):
 
     def test_unread_tensor_in_container_requires_stop_gradient(self):
         """A ``stop_gradient=False`` tensor inside a dataclass / dict that the
-        segment never reads cannot receive a gradient; recompute must reject it
-        in backward instead of silently dropping it. Marking the unused tensor
-        ``stop_gradient=True`` lets the call complete with read-input gradients
-        matching the eager baseline and no grad on the unused tensor's
-        producer."""
+        segment never reads receives a zero gradient in backward (value-wise
+        equivalent to eager's no contribution), and its producer gets zero
+        grad. Marking the unused tensor ``stop_gradient=True`` behaves the same
+        and read-input gradients still match the eager baseline."""
 
         @dataclasses.dataclass
         class _Ctx:
@@ -281,23 +280,27 @@ class TestRecomputeContainerInput(unittest.TestCase):
                 "u_src": u_src.grad,
             }
 
-        # stop_gradient=False + never read -> recompute rejects it in backward
-        paddle.seed(0)
-        q_src = paddle.rand([2, 4, 8])
-        q_src.stop_gradient = False
-        r_src = paddle.rand([2, 4, 8])
-        r_src.stop_gradient = False
-        u_src = paddle.rand([2, 4, 8])
-        u_src.stop_gradient = False
-        q = q_src * 1.0
-        r = r_src * 2.0
-        u = u_src * 3.0
-        ctx = _Ctx(read=r, unused=u)
-        extra = {"read": r * 4.0}
-        out = recompute(lambda *a: seg(*a), q, ctx, extra)
-        # PyLayer surfaces exceptions raised in backward as OSError
-        with self.assertRaisesRegex(OSError, "never used by the segment"):
-            out.sum().backward()
+        # stop_gradient=False + never read -> recompute falls back to a zero
+        # gradient for the unused leaf; its producer gets zero grad, and the
+        # read inputs still get their eager gradients.
+        eager = run(use_recompute=False, unused_sg=False)
+        rc = run(use_recompute=True, unused_sg=False)
+        for name in ("q_src", "r_src"):
+            np.testing.assert_allclose(
+                rc[name],
+                eager[name],
+                rtol=1e-5,
+                err_msg=f"{name} recompute != eager",
+            )
+        np.testing.assert_allclose(
+            rc["u_src"].numpy(),
+            np.zeros_like(eager["u_src"].numpy())
+            if eager["u_src"] is not None
+            else np.zeros([2, 4, 8]),
+            rtol=1e-5,
+            atol=1e-6,
+            err_msg="unread leaf producer should receive zero grad",
+        )
 
         # stop_gradient=True on the unused leaf: works, read grads match eager,
         # and the unused tensor's producer gets no grad
@@ -319,8 +322,8 @@ class TestRecomputeContainerInput(unittest.TestCase):
         -- never read, read only through an internal ``.detach()`` / a
         non-differentiable op, or only reaching a ``stop_gradient=True``
         output -- returns ``None`` like eager when it is a plain leaf; with an
-        upstream producer its slot cannot be ``None`` in backward (the outer
-        graph would crash on it), so recompute rejects it."""
+        upstream producer recompute falls back to a zero gradient
+        (value-equivalent to eager's no contribution)."""
 
         def seg_unread(qq, pp):
             return qq.sum(-1, keepdim=True)
@@ -361,7 +364,7 @@ class TestRecomputeContainerInput(unittest.TestCase):
                 out = seg(q, p)
             outs = out if isinstance(out, tuple) else (out,)
             outs[0].sum().backward()
-            return q.grad, p.grad
+            return q.grad, p.grad, (p_src.grad if producer else None)
 
         # plain leaf: None slot matches eager, never raises
         for name, seg in (
@@ -371,22 +374,38 @@ class TestRecomputeContainerInput(unittest.TestCase):
             ("sg-output", seg_sg_output),
         ):
             with self.subTest(name=name, producer=False):
-                eager_q, eager_p = run(False, seg, producer=False)
-                rc_q, rc_p = run(True, seg, producer=False)
+                eager_q, eager_p, _ = run(False, seg, producer=False)
+                rc_q, rc_p, _ = run(True, seg, producer=False)
                 np.testing.assert_allclose(
                     rc_q.numpy(), eager_q.numpy(), rtol=1e-5, atol=1e-7
                 )
                 self.assertIsNone(eager_p)
                 self.assertIsNone(rc_p)
 
-        # with an upstream producer the None slot would crash the outer
-        # backward, so recompute rejects it (PyLayer surfaces it as OSError)
+        # with an upstream producer the unread non-leaf input gets a zero
+        # gradient (value-equivalent to eager's no contribution) instead of
+        # raising / crashing the outer backward: the input itself is a
+        # non-leaf so its .grad stays unset (like eager), but the zero flows
+        # to its producer.
         for name, seg in (("unread", seg_unread), ("detach", seg_detach)):
-            with (
-                self.subTest(name=name, producer=True),
-                self.assertRaisesRegex(OSError, "never used by the segment"),
-            ):
-                run(True, seg, producer=True)
+            with self.subTest(name=name, producer=True):
+                eager_q, eager_p, eager_ps = run(False, seg, producer=True)
+                rc_q, rc_p, rc_ps = run(True, seg, producer=True)
+                np.testing.assert_allclose(
+                    rc_q.numpy(), eager_q.numpy(), rtol=1e-5, atol=1e-7
+                )
+                self.assertIsNone(eager_p)
+                self.assertIsNone(
+                    rc_p
+                )  # non-leaf .grad stays unset, matching eager
+                self.assertIsNone(eager_ps)  # eager: producer gets no grad
+                self.assertIsNotNone(rc_ps)  # recompute: zero-gradient fallback
+                np.testing.assert_allclose(
+                    rc_ps.numpy(),
+                    np.zeros_like(rc_ps.numpy()),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
 
     def test_recompute_tree_byref(self):
         """A ``__recompute_tree__`` object with no leaves is a constant slot."""

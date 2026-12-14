@@ -623,7 +623,7 @@ class RecomputeFunction(PyLayer):
             # Capture leaf-ness before the offload restore below: .to()/.cpu()
             # create fresh tensors that always report is_leaf=True, losing
             # whether the original input had an upstream producer.
-            leaf_is_leaf = [lf.is_leaf for lf in leaves]
+            is_autograd_leaf = [lf.is_leaf for lf in leaves]
             for i in ctx.offload_indices:
                 restored = leaves[i].to(
                     paddle.base.framework._current_expected_place()
@@ -712,8 +712,8 @@ class RecomputeFunction(PyLayer):
             # dereferenced later with no storage behind it). Handing None back
             # is safe only for a true leaf of the outer graph: when the input
             # has an upstream producer, the outer backward dereferences the
-            # None slot and crashes, so reject it instead and ask the user to
-            # mark it stop_gradient=True.
+            # None slot and crashes, so hand back a zero gradient instead (see
+            # the fallback below).
             grads = []
             for i, leaf in enumerate(detached):
                 if leaf.stop_gradient:
@@ -723,19 +723,16 @@ class RecomputeFunction(PyLayer):
                 if leaf_grad is not None and leaf_grad.numel() != 0:
                     grads.append(leaf_grad)
                     continue
-                if leaf_is_leaf[i]:
+                if is_autograd_leaf[i]:
                     grads.append(None)
                     continue
-                raise TypeError(
-                    f"recompute: flattened input leaf #{i} has "
-                    "stop_gradient=False but the segment produced no "
-                    "gradient for it (it is never used by the segment, or "
-                    "only reaches stop_gradient=True outputs / "
-                    "non-differentiable ops), and it has an upstream "
-                    "producer so its gradient slot cannot be None; mark it "
-                    "stop_gradient=True or pass .detach() before "
-                    "recompute()."
-                )
+                # Non-leaf unconsumed input: zero-gradient fallback. Value-wise
+                # equivalent to eager's "no contribution" (the input does not
+                # participate in the segment), and avoids handing None/empty
+                # slots to outer GradNodes which crash dereferencing them.
+                # The None-ness difference (zeros vs None) has no effect on
+                # training numerics.
+                grads.append(paddle.zeros_like(leaf))
 
             if in_dynamic_mode():
                 grads = tuple(grads)
