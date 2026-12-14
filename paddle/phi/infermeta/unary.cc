@@ -5796,6 +5796,21 @@ void TopKInferMeta(const MetaTensor& x,
                           "the attribute of k in the topk must >= 1 or be a "
                           "Tensor, but received %d .",
                           k));
+    // topk can not select more elements than the reduction axis provides.
+    // Without this check the GPU kernel silently leaves the tail of the
+    // output uninitialized (torch raises "selected index k out of range"),
+    // so align the static-shape path with torch/CPU semantics here. Unknown
+    // dims are -1 in PIR/dynamic-shape InferMeta calls and must be skipped.
+    if (dim_size > 0 && input_dims[axis] >= 0) {
+      PADDLE_ENFORCE_LE(
+          k,
+          input_dims[axis],
+          common::errors::InvalidArgument(
+              "topk cannot select k = %d elements from an axis of size %d "
+              "(selected index k out of range).",
+              k,
+              input_dims[axis]));
+    }
   }
 
   PADDLE_ENFORCE_GE(

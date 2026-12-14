@@ -1245,14 +1245,34 @@ def _all_gather_chunk(chunk, group, nranks, rank):
     total = send._numel()
     recv = paddle.empty([nranks * total], dtype=send.dtype)
     group.process_group.all_gather(send, recv).wait()
+    # recv is [nranks, total] and a bucket's param_storage is [nranks, part_numel], both row-major: the bucket is
+    # the columns [column, column + part_numel) of every row of recv, so one strided row copy moves it.
+    # _copy_rows_from (phi::CopyRows) is implemented for CPU and CUDA GPU tensors only; on other devices (XPU, NPU)
+    # copy the rows of a bucket one rank at a time, as the sharding optimizer used to.
+    use_copy_rows = send.place.is_cpu_place() or (
+        send.place.is_gpu_place() and not core.is_compiled_with_rocm()
+    )
     column = 0
     for b, part_numel in zip(chunk, part_numels):
         if part_numel:
-            for src_rank in range(nranks):
-                row = src_rank * total + column
-                b.param_storage._slice(
-                    src_rank * part_numel, (src_rank + 1) * part_numel
-                ).copy_(recv._slice(row, row + part_numel), False)
+            if use_copy_rows:
+                b.param_storage._copy_rows_from(
+                    recv._slice(column, nranks * total),
+                    src_row_stride=total,
+                    dst_row_stride=part_numel,
+                    row_numel=part_numel,
+                    num_rows=nranks,
+                )
+            else:
+                for i in range(nranks):
+                    b.param_storage._slice(
+                        i * part_numel, (i + 1) * part_numel
+                    ).copy_(
+                        recv._slice(
+                            column + i * total,
+                            column + i * total + part_numel,
+                        )
+                    )
         column += part_numel
     del send, recv
 

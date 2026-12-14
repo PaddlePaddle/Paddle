@@ -1644,6 +1644,46 @@ class TestFusedAllGather(unittest.TestCase):
             filled.param_storage.numpy().tolist(), [2, 3, 1002, 1003]
         )
 
+    def test_scatter_back_matches_per_part_copies(self):
+        """4 ranks, buckets of different part sizes with an empty one in the middle, in fp32 / bf16 / fp16: after one
+        fused batch every param_storage holds, bit for bit, what copying each rank's part of each bucket out of the
+        gathered buffer one by one gives."""
+        nranks, rank = 4, 2
+        part_numels = [5, 0, 1, 12, 3]
+        for dtype in ("float32", "bfloat16", "float16"):
+            with self.subTest(dtype):
+                group = FakeGroup(range(nranks), rank=rank)
+                buckets = [
+                    param_storage_bucket(f"b{i}", group, nranks * part_numel, dtype)
+                    for i, part_numel in enumerate(part_numels)
+                ]  # fmt: skip
+                # the batch this rank sends, as the fake all_gather sees it; rank r's row is the same + 1000 x r
+                send = paddle.concat(
+                    [
+                        b.param_storage._slice(part_numel * rank, part_numel * (rank + 1))
+                        for b, part_numel in zip(buckets, part_numels)
+                        if part_numel
+                    ]
+                )  # fmt: skip
+                expected, column = [], 0
+                for part_numel in part_numels:
+                    per_part = paddle.zeros([nranks * part_numel], dtype)
+                    for src_rank in range(nranks if part_numel else 0):
+                        per_part._slice(
+                            src_rank * part_numel, (src_rank + 1) * part_numel
+                        ).copy_(
+                            (send + 1000.0 * src_rank)._slice(column, column + part_numel),
+                            False,
+                        )  # fmt: skip
+                    expected.append(per_part)
+                    column += part_numel
+                tensor_fusion_helper._all_gather_chunk(buckets, group, nranks, rank)  # fmt: skip
+                self.assertEqual(group.process_group.gathered_numels, [sum(part_numels)])  # fmt: skip
+                for b, per_part, part_numel in zip(buckets, expected, part_numels):  # fmt: skip
+                    self.assertEqual(b.param_storage.dtype, per_part.dtype)
+                    if part_numel:
+                        self.assertEqual(b.param_storage._md5sum(), per_part._md5sum())  # fmt: skip
+
     def test_size_not_a_multiple_of_the_group_raises(self):
         odd = param_storage_bucket("odd", self.group, 5)
         with self.assertRaisesRegex(

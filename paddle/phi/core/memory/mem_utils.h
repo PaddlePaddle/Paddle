@@ -54,6 +54,15 @@ struct BlockAllocation : public Allocation {
   }
   std::list<Block>::iterator block_it_;
 };
+
+// Whether a free block of `block_size` should be split when serving an
+// `alloc_size` request under `alignment`. Shared by the VMM best-fit and
+// dual-end allocators.
+bool NeedSplit(size_t block_size, size_t alignment, size_t alloc_size);
+
+// Build a BlockPart describing a single VMM chunk `[ptr, ptr+size)` on `device`
+// by looking up the backing handle registered by CUDAVirtualMemAllocator.
+BlockPart MakeBlockPart(void* ptr, size_t size, int device);
 }  // namespace allocation
 
 using allocation::Block;
