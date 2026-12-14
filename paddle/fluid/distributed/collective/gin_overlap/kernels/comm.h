@@ -42,6 +42,7 @@ constexpr int kMaxOpsPerLaunch = 32;
 struct PutBatch {
   PutArgs puts[kMaxOpsPerLaunch];
   int count;
+  int context_offset;
 };
 
 struct IncrementPeerCounterBatch {
@@ -50,7 +51,8 @@ struct IncrementPeerCounterBatch {
 };
 
 // GIN puts, <<<num_blocks, 256>>>. Block b uses GIN context
-// b % num_gin_contexts and sends puts b, b + num_blocks, ... in turn.
+// (batch.context_offset + b) % num_gin_contexts and sends puts
+// b, b + num_blocks, ... in turn.
 // Every thread of the block takes part in each put (ncclCoopCta).
 cudaError_t LaunchPut(const void* dev_comm,
                       const PutBatch& batch,

@@ -1086,6 +1086,7 @@ def build_grad_comm_scheduler(opt):
     for b in dense + expert:
         b._gin_scheduler = new_scheduler
         b._gin_reported = False
+        b._gin_extra_grad_scale = 1.0
         for param in b._params:
             param._register_backward_hook(
                 opt._create_backward_hook(b, param, **hook_kw)
@@ -1114,7 +1115,9 @@ def build_grad_comm_scheduler(opt):
 # ============================================================ calls from FusedCommBuffer and the optimizers
 def bucket_ready(bucket, reduce_op):
     """Reports a full bucket (FusedCommBuffer._comm_grads). The scale is the factor of reduce_op: 1/N for AVG, 1 for
-    SUM. A second call within the step does nothing."""
+    SUM, multiplied by ``bucket._gin_extra_grad_scale`` (initialized to 1.0 in build_grad_comm_scheduler so downstream
+    trainers or optimizers can fold an extra per-bucket post-reduce grad scale into FINAL_SUM). A second call within
+    the step does nothing."""
     if bucket._gin_reported:
         return
     grad_storage = bucket.grad_storage
@@ -1122,10 +1125,12 @@ def bucket_ready(bucket, reduce_op):
         raise RuntimeError(
             f"gin_overlap: grad_storage of bucket {bucket._gin_bucket_index} is no longer its send window range"
         )
+    extra_scale = getattr(bucket, "_gin_extra_grad_scale", None)
+    extra_scale = 1.0 if extra_scale is None else float(extra_scale)
     scale = (
-        1.0 / bucket._comm_group.nranks
+        extra_scale / bucket._comm_group.nranks
         if reduce_op == dist.ReduceOp.AVG
-        else 1.0
+        else extra_scale
     )
     bucket._gin_scheduler.bucket_ready(bucket._gin_bucket_index, scale)
     bucket._gin_reported = True
