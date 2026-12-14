@@ -588,8 +588,11 @@ class TestCheckCompat(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def opt(self, dp_degree=1, **attrs):
-        hcg = SimpleNamespace(get_data_parallel_world_size=lambda: dp_degree)
+    def opt(self, dp_degree=1, pp_degree=1, **attrs):
+        hcg = SimpleNamespace(
+            get_data_parallel_world_size=lambda: dp_degree,
+            get_pipe_parallel_world_size=lambda: pp_degree,
+        )
         return SimpleNamespace(_hcg=hcg, **attrs)
 
     def test_supported_configuration(self):
@@ -614,6 +617,7 @@ class TestCheckCompat(unittest.TestCase):
         cases = (
             ("FLAGS_pp_check_naninf", "1", self.opt(), "FLAGS_pp_check_naninf=1"),
             ("dp_degree", "0", self.opt(dp_degree=2), "dp_degree > 1 \\(got 2\\)"),
+            ("pp_degree", "0", self.opt(pp_degree=2), "pp_degree > 1 \\(got 2\\)"),
             ("comm_overlap", "0", self.opt(comm_overlap=True), "comm_overlap"),
             ("pp_overlap", "0", self.opt(pp_overlap=True), "sharding_comm_overlap"),
             ("release_gradients", "0", self.opt(sd_release_grads=True), "release_gradients"),
@@ -1154,8 +1158,8 @@ def sharding_config(**overrides):
 
 
 class FakeHcg:
-    def __init__(self, world, moe_group=None, pp_degree=1):
-        self.world, self.pp_degree = world, pp_degree
+    def __init__(self, world, moe_group=None):
+        self.world = world
         if moe_group is not None:
             self.get_moe_sharding_parallel_group = lambda: moe_group
 
@@ -1163,7 +1167,7 @@ class FakeHcg:
         return 1
 
     def get_pipe_parallel_world_size(self):
-        return self.pp_degree
+        return 1
 
     def get_sharding_parallel_group(self):
         return self.world
@@ -1323,18 +1327,8 @@ class TestBuildGradCommScheduler(BuildTestCase):
         self.assertIn("moe_sharding group send", info)
 
     def test_v2_dense_only_without_expert_parallelism(self):
-        opt = self.v2_opt(
-            expert_numels=[], hcg=FakeHcg(self.world, pp_degree=2)
-        )
-        self.config.accumulate_steps = 4
-        strategy = SimpleNamespace(pipeline_configs={"accumulate_steps": 4})
-        with mock.patch.object(
-            paddle.distributed.fleet.fleet,
-            "_user_defined_strategy",
-            strategy,
-            create=True,
-        ):
-            built = gcs.build_grad_comm_scheduler(opt)
+        opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
+        built = gcs.build_grad_comm_scheduler(opt)
         self.assertIsNone(built.kwargs["expert_group"])
         self.assertEqual(built.kwargs["expert_windows"], (0, 0, 0))
         self.assertEqual(built.kwargs["expert_order"], [])
@@ -1464,24 +1458,6 @@ class TestBuildGradCommScheduler(BuildTestCase):
                 )
                 with patch_module, self.assertRaisesRegex(error, message):
                     gcs.build_grad_comm_scheduler(self.v2_opt())
-
-    def test_pipeline_accumulate_steps_must_match(self):
-        self.config.accumulate_steps = 2
-        strategy = SimpleNamespace(pipeline_configs={"accumulate_steps": 4})
-        opt = self.v2_opt(hcg=FakeHcg(self.world, self.moe_group, pp_degree=2))
-        with (
-            mock.patch.object(
-                paddle.distributed.fleet.fleet,
-                "_user_defined_strategy",
-                strategy,
-                create=True,
-            ),
-            self.assertRaisesRegex(
-                ValueError,
-                "pp_degree=2 .*sharding_configs.accumulate_steps=2 .*pipeline_configs.accumulate_steps=4",
-            ),
-        ):
-            gcs.build_grad_comm_scheduler(opt)
 
     def test_no_dense_bucket_raises(self):
         with self.assertRaisesRegex(RuntimeError, "there is no dense bucket"):
