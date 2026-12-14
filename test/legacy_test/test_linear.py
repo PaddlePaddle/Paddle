@@ -169,5 +169,56 @@ class TestAccuracyCompatible(unittest.TestCase):
             )
 
 
+class TestLinearV2EmptyBiasGrad(unittest.TestCase):
+    # An explicitly passed bias with 0 elements still needs a [0] gradient,
+    # unlike bias=None. Call linear_v2 directly because F.linear dispatches
+    # to the legacy linear op on CPU-only builds.
+    def setUp(self):
+        self.places = get_places()
+
+    def run_linear_v2(
+        self, place, x_shape, w_shape, transpose_weight, bias_stop_gradient
+    ):
+        paddle.disable_static(place)
+        x = paddle.rand(x_shape)
+        w = paddle.rand(w_shape)
+        b = paddle.rand([0])
+        x.stop_gradient = False
+        w.stop_gradient = False
+        b.stop_gradient = bias_stop_gradient
+        out = paddle._C_ops.linear_v2(x, w, b, transpose_weight)
+        return x, w, b, out
+
+    def test_empty_bias_grad(self):
+        for place in self.places:
+            for x_shape in ([4, 8], [2, 3, 8], [0, 8]):
+                for w_shape, transpose_weight in (
+                    ([8, 0], False),
+                    ([0, 8], True),
+                ):
+                    x, w, b, out = self.run_linear_v2(
+                        place, x_shape, w_shape, transpose_weight, False
+                    )
+                    x_grad, w_grad, b_grad = paddle.grad(out.sum(), [x, w, b])
+                    self.assertIsNotNone(b_grad)
+                    self.assertEqual(b_grad.shape, [0])
+                    self.assertEqual(b_grad.dtype, b.dtype)
+                    self.assertEqual(w_grad.shape, w_shape)
+                    np.testing.assert_array_equal(
+                        x_grad.numpy(), np.zeros(x_shape, dtype='float32')
+                    )
+                    paddle.enable_static()
+
+    def test_empty_bias_stop_gradient(self):
+        for place in self.places:
+            x, w, b, out = self.run_linear_v2(
+                place, [4, 8], [8, 0], False, True
+            )
+            out.sum().backward()
+            self.assertIsNone(b.grad)
+            self.assertEqual(x.grad.shape, [4, 8])
+            paddle.enable_static()
+
+
 if __name__ == "__main__":
     unittest.main()
