@@ -17,11 +17,14 @@
 TestCases for codestyle/check_github_identity.py
 """
 
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
+from email.message import Message
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "codestyle"))
@@ -29,6 +32,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "codestyle"))
 import check_github_identity as cgi
 
 USER = {"login": "alice", "id": 1001, "email": None}
+
+
+def setUpModule():
+    # Keep the tests independent of the host and its DNS configuration.
+    for attr, value in (
+        ("gethostname", "Build-7"),
+        ("getfqdn", "Build-7.corp.net."),
+    ):
+        patcher = mock.patch.object(cgi.socket, attr, return_value=value)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 class FakeAPI:
@@ -112,24 +126,90 @@ class TestCheckFormat(unittest.TestCase):
                 cgi.check_format(login, "alice@company.com")
 
 
+class TestCheckNotHostname(unittest.TestCase):
+    def test_local_hostnames_are_normalized(self):
+        self.assertEqual(cgi.local_hostnames(), {"build-7", "build-7.corp.net"})
+
+    def test_rejects_hostname_embedded_in_email(self):
+        for email in (
+            "alice@BUILD-7.corp.net",
+            "build-7@company.com",
+            "alice@mybuild-77.com",
+            "alice@build-7",
+        ):
+            with self.subTest(email=email):
+                api = FakeAPI({}, token="t")
+                with self.assertRaisesRegex(
+                    cgi.IdentityError, "contains the local hostname"
+                ) as caught:
+                    cgi.verify_identity(api, "Alice", "alice", email)
+                self.assertNotIn("build-7", str(caught.exception).lower())
+                self.assertEqual(api.calls, [])
+
+    def test_rejects_email_embedded_in_hostname(self):
+        api = FakeAPI({})
+        with (
+            mock.patch.object(
+                cgi.socket,
+                "gethostname",
+                return_value="prefix-ALICE@company.com-suffix",
+            ),
+            self.assertRaisesRegex(
+                cgi.IdentityError, "local hostname"
+            ) as caught,
+        ):
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
+        self.assertNotIn("alice@company.com", str(caught.exception).lower())
+        self.assertEqual(api.calls, [])
+
+    def test_short_hostname_is_checked(self):
+        with (
+            mock.patch.object(cgi.socket, "gethostname", return_value="Z7"),
+            self.assertRaisesRegex(cgi.IdentityError, "local hostname"),
+        ):
+            cgi.check_not_hostname("alice@x-z7.company.com")
+
+    def test_allows_unrelated_email(self):
+        cgi.check_not_hostname("alice@company.com")
+
+
 class TestNoreply(unittest.TestCase):
-    def test_rejected_without_network(self):
-        for email in [
+    def test_matching_login_is_accepted_without_network(self):
+        for email in (
             "1001+alice@users.noreply.github.com",
             "alice@users.noreply.github.com",
             "Alice@Users.NoReply.GitHub.com",
-            "noreply@github.com",
-        ]:
-            api = FakeAPI(public_routes(commit_logins=("alice",)), token="t")
-            with self.assertRaisesRegex(
-                cgi.IdentityError, "noreply email .* not allowed", msg=email
-            ):
-                cgi.verify_identity(api, "alice", email)
-            self.assertEqual(api.calls, [])
+        ):
+            with self.subTest(email=email):
+                api = FakeAPI({}, token="t")
+                self.assertEqual(
+                    cgi.verify_identity(api, "Alice", "alice", email),
+                    "GitHub noreply address",
+                )
+                self.assertEqual(api.calls, [])
 
-    def test_similar_domains_are_not_noreply(self):
-        cgi.check_format("alice", "alice@noreply.example.cn")
-        cgi.check_format("alice", "noreply.github.com@company.com")
+    def test_mismatched_login_is_rejected_without_network(self):
+        api = FakeAPI({})
+        with self.assertRaisesRegex(cgi.IdentityError, "belongs to GitHub"):
+            cgi.verify_identity(
+                api, "Alice", "alice", "1002+bob@users.noreply.github.com"
+            )
+        self.assertEqual(api.calls, [])
+
+    def test_similar_addresses_require_normal_verification(self):
+        for email in (
+            "noreply@github.com",
+            "alice@noreply.example.cn",
+            "alice@users.noreply.github.com.company.com",
+            "noreply.github.com@company.com",
+        ):
+            with self.subTest(email=email):
+                api = FakeAPI(public_routes(commit_logins=("alice",)))
+                self.assertEqual(
+                    cgi.verify_identity(api, "Alice", "alice", email),
+                    "GitHub search",
+                )
+                self.assertTrue(api.calls)
 
 
 class TestRateLimitFallback(unittest.TestCase):
@@ -141,21 +221,25 @@ class TestRateLimitFallback(unittest.TestCase):
         routes["/users/alice"] = RATE_LIMITED
         routes["/search/users?q=user:alice"] = self.search_user(("Alice", 1))
         with self.assertRaisesRegex(cgi.IdentityError, "cannot prove"):
-            cgi.verify_identity(FakeAPI(routes), "alice", "alice@company.com")
+            cgi.verify_identity(
+                FakeAPI(routes), "Alice", "alice", "alice@company.com"
+            )
 
     def test_missing_account_via_user_search(self):
         routes = public_routes()
         routes["/users/alice"] = RATE_LIMITED
         routes["/search/users?q=user:alice"] = (422, {"message": "Validation"})
         with self.assertRaisesRegex(cgi.IdentityError, "does not exist"):
-            cgi.verify_identity(FakeAPI(routes), "alice", "alice@company.com")
+            cgi.verify_identity(
+                FakeAPI(routes), "Alice", "alice", "alice@company.com"
+            )
 
     def test_public_search_does_not_need_core_api(self):
         routes = public_routes(commit_logins=("alice",))
         routes["/users/alice"] = RATE_LIMITED
         api = FakeAPI(routes)
         self.assertEqual(
-            cgi.verify_identity(api, "alice", "alice@company.com"),
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com"),
             "GitHub search",
         )
         self.assertNotIn("/users/alice", api.calls)
@@ -163,10 +247,78 @@ class TestRateLimitFallback(unittest.TestCase):
     def test_search_rate_limited_too(self):
         api = FakeAPI({"/search/commits": RATE_LIMITED})
         with self.assertRaises(cgi.RateLimitError):
-            cgi.verify_identity(api, "alice", "alice@company.com")
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
+
+
+class TestGitHubAPI(unittest.TestCase):
+    def setUp(self):
+        self.api = cgi.GitHubAPI(api_url="https://api.github.com")
+        patcher = mock.patch.object(cgi.urllib.request, "urlopen")
+        self.urlopen = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def http_error(self, status, body=b"{}", remaining=None):
+        headers = Message()
+        if remaining is not None:
+            headers["X-RateLimit-Remaining"] = remaining
+        self.urlopen.side_effect = urllib.error.HTTPError(
+            self.api.api_url + "/user",
+            status,
+            "error",
+            headers,
+            io.BytesIO(body),
+        )
+
+    def test_rate_limits(self):
+        for status, remaining in ((429, None), (403, "0")):
+            with self.subTest(status=status):
+                self.http_error(status, remaining=remaining)
+                with self.assertRaises(cgi.RateLimitError):
+                    self.api.get("/user")
+
+    def test_other_http_errors_keep_status(self):
+        self.http_error(403, b'{"message":"Forbidden"}')
+        self.assertEqual(self.api.get("/user"), (403, {"message": "Forbidden"}))
+        self.http_error(502, b"<html>bad gateway</html>")
+        self.assertEqual(self.api.get("/user"), (502, {}))
+
+    def test_non_json_success_is_a_network_error(self):
+        response = self.urlopen.return_value.__enter__.return_value
+        response.read.return_value = b"<html>sign in</html>"
+        response.status = 200
+        with self.assertRaisesRegex(cgi.NetworkError, "not JSON"):
+            self.api.get("/user")
+
+    def test_transport_error(self):
+        self.urlopen.side_effect = urllib.error.URLError("connection lost")
+        with self.assertRaisesRegex(cgi.NetworkError, "cannot reach"):
+            self.api.get("/user")
+
+    def test_empty_body_and_null_become_objects_but_lists_are_preserved(self):
+        response = self.urlopen.return_value.__enter__.return_value
+        response.status = 200
+        for body, expected in ((b"", {}), (b"null", {}), (b"[]", [])):
+            with self.subTest(body=body):
+                response.read.return_value = body
+                self.assertEqual(self.api.get("/user/emails"), (200, expected))
 
 
 class TestToken(unittest.TestCase):
+    def test_token_environment_variables_in_priority_order(self):
+        tokens = {
+            "GITHUB_API_TOKEN": "api-token",
+            "GITHUB_TOKEN": "github-token",
+            "GH_TOKEN": "gh-token",
+        }
+        with (
+            mock.patch.dict(os.environ, tokens, clear=True),
+            mock.patch.object(cgi.shutil, "which", return_value=None),
+        ):
+            for var, token in tokens.items():
+                self.assertEqual(cgi.find_token(), token)
+                del os.environ[var]
+            self.assertIsNone(cgi.find_token())
+
     def routes(self, emails, token_login="alice"):
         routes = public_routes()
         routes["/user"] = (200, {"login": token_login})
@@ -183,7 +335,7 @@ class TestToken(unittest.TestCase):
             ),
             token="t",
         )
-        method = cgi.verify_identity(api, "alice", "alice@company.com")
+        method = cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
         self.assertEqual(method, "token (/user/emails)")
 
     def test_unverified_email(self):
@@ -192,27 +344,27 @@ class TestToken(unittest.TestCase):
             token="t",
         )
         with self.assertRaisesRegex(cgi.IdentityError, "not verified"):
-            cgi.verify_identity(api, "alice", "alice@company.com")
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
 
     def test_email_not_bound_is_final(self):
         routes = self.routes([{"email": "a@other.com", "verified": True}])
         routes["/search/commits"] = commits("alice")
         api = FakeAPI(routes, token="t")
         with self.assertRaisesRegex(cgi.IdentityError, "is not an email of"):
-            cgi.verify_identity(api, "alice", "alice@company.com")
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
 
     def test_invalid_token(self):
         routes = self.routes([])
         routes["/user"] = (401, {"message": "Bad credentials"})
         api = FakeAPI(routes, token="t")
         with self.assertRaisesRegex(cgi.IdentityError, "invalid or expired"):
-            cgi.verify_identity(api, "alice", "alice@company.com")
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
 
     def test_token_of_other_user_falls_back_to_public(self):
         routes = self.routes([], token_login="bob")
         routes["/search/commits"] = commits("alice")
         api = FakeAPI(routes, token="t")
-        method = cgi.verify_identity(api, "alice", "alice@company.com")
+        method = cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
         self.assertEqual(method, "GitHub search")
 
     def test_token_without_email_scope_falls_back_to_public(self):
@@ -220,7 +372,7 @@ class TestToken(unittest.TestCase):
         routes["/user/emails"] = (404, {"message": "Not Found"})
         routes["/search/commits"] = commits("alice")
         api = FakeAPI(routes, token="t")
-        method = cgi.verify_identity(api, "alice", "alice@company.com")
+        method = cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
         self.assertEqual(method, "GitHub search")
 
 
@@ -228,44 +380,58 @@ class TestPublic(unittest.TestCase):
     def test_public_profile_email(self):
         user = dict(USER, email="Alice@Company.com")
         api = FakeAPI(public_routes(user=user))
-        method = cgi.verify_identity(api, "alice", "alice@company.com")
+        method = cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
         self.assertEqual(method, "public profile email")
 
     def test_commit_search_case_insensitive(self):
         api = FakeAPI(public_routes(commit_logins=("Alice",)))
-        method = cgi.verify_identity(api, "alice", "alice@company.com")
+        method = cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
         self.assertEqual(method, "GitHub search")
 
     def test_user_search(self):
         api = FakeAPI(public_routes(user_logins=("alice",)))
-        cgi.verify_identity(api, "alice", "alice@company.com")
+        cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
 
     def test_email_of_another_account(self):
         api = FakeAPI(public_routes(commit_logins=("bob",)))
         with self.assertRaisesRegex(cgi.IdentityError, "belongs to .*bob"):
-            cgi.verify_identity(api, "alice", "alice@company.com")
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
 
     def test_unlinked_commit_authors_are_no_evidence(self):
         routes = public_routes()
         routes["/search/commits"] = (200, {"items": [{"author": None}]})
         api = FakeAPI(routes)
         with self.assertRaisesRegex(cgi.IdentityError, "cannot prove"):
-            cgi.verify_identity(api, "alice", "alice@company.com")
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
 
     def test_no_evidence(self):
         api = FakeAPI(public_routes())
-        with self.assertRaisesRegex(cgi.IdentityError, "GITHUB_TOKEN"):
-            cgi.verify_identity(api, "alice", "alice@company.com")
+        with self.assertRaisesRegex(cgi.IdentityError, "GITHUB_API_TOKEN"):
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
 
     def test_account_missing(self):
         api = FakeAPI({})
         with self.assertRaisesRegex(cgi.IdentityError, "does not exist"):
-            cgi.verify_identity(api, "alice", "alice@company.com")
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
 
     def test_server_error_is_network_error(self):
         api = FakeAPI({"/users/alice": (502, None)})
         with self.assertRaises(cgi.NetworkError):
-            cgi.verify_identity(api, "alice", "alice@company.com")
+            cgi.verify_identity(api, "Alice", "alice", "alice@company.com")
+
+    def test_failed_search_is_not_treated_as_missing_evidence(self):
+        for path in ("/search/commits", "/search/users"):
+            for status in (403, 500):
+                with self.subTest(path=path, status=status):
+                    routes = public_routes()
+                    routes[path] = (status, {})
+                    with self.assertRaisesRegex(cgi.NetworkError, str(status)):
+                        cgi.verify_identity(
+                            FakeAPI(routes),
+                            "Alice",
+                            "alice",
+                            "alice@company.com",
+                        )
 
 
 class GitRepoTestCase(unittest.TestCase):
@@ -273,14 +439,22 @@ class GitRepoTestCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.cwd = os.getcwd()
         os.chdir(self.tmp.name)
-        self.env = mock.patch.dict(os.environ, {"HOME": self.tmp.name})
+        self.env = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": self.tmp.name,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+            },
+        )
         self.env.start()
         for var in list(os.environ):
             if var.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_")) or var in (
                 "CI",
                 "GITHUB_ACTIONS",
-                "GITHUB_TOKEN",
-                "GH_TOKEN",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+                *cgi.TOKEN_VARS,
             ):
                 del os.environ[var]
         subprocess.run(["git", "init", "-q"], check=True)
@@ -357,6 +531,41 @@ class TestMain(GitRepoTestCase):
         os.environ["GIT_AUTHOR_EMAIL"] = "alice@company.com"
         code, _ = self.run_main(public_routes(commit_logins=("alice",)))
         self.assertEqual(code, 1)
+
+    def test_hostname_rejected_and_not_logged_for_either_role(self):
+        self.git("config", "user.name", "alice")
+        for role in ("author", "committer"):
+            with (
+                self.subTest(role=role),
+                mock.patch.dict(
+                    os.environ, {f"GIT_{role.upper()}_EMAIL": "alice@build-7"}
+                ),
+                mock.patch.object(
+                    sys, "stderr", new_callable=io.StringIO
+                ) as err,
+            ):
+                code, api = self.run_main(
+                    public_routes(commit_logins=("alice",))
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(f"{role} is rejected", err.getvalue())
+                self.assertNotIn("build-7", err.getvalue().lower())
+                self.assertTrue(api.calls)
+                self.assertTrue(
+                    all("build-7" not in path for path in api.calls)
+                )
+
+    def test_git_ident_error_does_not_log_guessed_email(self):
+        with (
+            mock.patch.object(
+                cgi, "_git", return_value=(1, "", "at alice@build-7")
+            ),
+            self.assertRaisesRegex(
+                cgi.IdentityError, "cannot determine"
+            ) as err,
+        ):
+            cgi._ident("AUTHOR")
+        self.assertNotIn("build-7", str(err.exception))
 
     def test_network_error_fails(self):
         self.git("config", "github.user", "alice")
