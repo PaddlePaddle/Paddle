@@ -55,10 +55,9 @@ def recompute(
             backward, so they neither produce gradients nor crash. An input the
             segment produces no gradient for (never used, or only reaching
             ``stop_gradient=True`` outputs / non-differentiable ops) yields
-            ``None`` when it is a plain leaf; when it has an upstream producer
-            recompute raises instead (its slot cannot be ``None`` in backward)
-            -- mark it ``stop_gradient=True`` or pass ``.detach()`` before the
-            call.
+            ``None`` when it is a plain leaf, and falls back to a zero
+            gradient when it has an upstream producer (value-wise equivalent
+            to eager's "no contribution").
         **kwargs(Dict): Kwargs should only contain two kinds of key-value params, the one is part of function's key-value params,
             and the other contains 'preserve_rng_state', 'preserve_external_rng_state', 'use_reentrant' and 'offload_indices'.
             The key-value pair of preserve_rng_state is used to indicate whether to save the forward rng. If it is True,
