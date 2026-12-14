@@ -1309,8 +1309,13 @@ class TestBuildGradCommScheduler(BuildTestCase):
                     list(range(b.grad_storage._numel())),
                 )
                 self.assertEqual(
-                    (b._gin_bucket_index, b._gin_scheduler, b._gin_reported),
-                    (index, built, False),
+                    (
+                        b._gin_bucket_index,
+                        b._gin_scheduler,
+                        b._gin_reported,
+                        b._gin_extra_grad_scale,
+                    ),
+                    (index, built, False, 1.0),
                 )
                 p = b._params[0]
                 self.assertEqual(p.backward_hooks, [("hook", b, p.name, True)])
@@ -1535,6 +1540,22 @@ class TestStepCalls(unittest.TestCase):
                 gcs.bucket_ready(b, reduce_op)
                 gcs.bucket_ready(b, reduce_op)  # reported once per step
                 self.assertEqual(b._gin_scheduler.ready, [(3, scale)])
+                self.assertTrue(b._gin_reported)
+
+    def test_bucket_ready_applies_extra_grad_scale(self):
+        for reduce_op, extra_scale, expected in (
+            (gcs.dist.ReduceOp.AVG, 0.5, 0.125),
+            (gcs.dist.ReduceOp.SUM, 0.5, 0.5),
+            (gcs.dist.ReduceOp.AVG, 1.0, 0.25),
+            (gcs.dist.ReduceOp.SUM, 1, 1.0),
+            (gcs.dist.ReduceOp.AVG, None, 0.25),
+            (gcs.dist.ReduceOp.SUM, None, 1.0),
+        ):
+            with self.subTest(reduce_op=reduce_op, extra_scale=extra_scale):
+                b = owned_bucket(_gin_extra_grad_scale=extra_scale)
+                gcs.bucket_ready(b, reduce_op)
+                self.assertEqual(b._gin_scheduler.ready, [(3, expected)])
+                self.assertIsInstance(b._gin_scheduler.ready[0][1], float)
                 self.assertTrue(b._gin_reported)
 
     def test_bucket_ready_raises_when_grad_storage_moved(self):
