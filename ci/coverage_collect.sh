@@ -27,6 +27,9 @@ fi
 tar -xf /home/lcov-1.16.tar.gz -C /
 cd /lcov-1.16
 make install || exit 101
+# build/ may not exist here: the collect job no longer unpacks Paddle.tar.gz,
+# it only fetches the ci/tools scripts, so create the directory.
+mkdir -p "${PADDLE_ROOT}/build" || exit 101
 cd "${PADDLE_ROOT}/build" || exit 101
 mkdir -p coverage_files
 

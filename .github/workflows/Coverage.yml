@@ -428,6 +428,18 @@ jobs:
           source ${{ github.workspace }}/../../../proxy
           source ${ci_scripts}/utils.sh; check_coverage
           '
+          # Collect only needs the ci/tools scripts, not the whole build tree.
+          # Upload a tiny archive for the collect job to avoid the multi-GB
+          # Paddle.tar.gz download there. Write to a temp name and rename, so
+          # an interrupted write can never leave a half-written archive that
+          # the collect job would pick up (the tmp name does not match the
+          # ci-tools-shard-*.tar glob collect reads).
+          docker exec -t ${{ env.container_name }} /bin/bash -c '
+          set -e
+          shard_dir=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
+          tar -cf ${shard_dir}/.ci-tools-shard-${SHARD_INDEX}.tar.tmp ci tools/coverage
+          mv -f ${shard_dir}/.ci-tools-shard-${SHARD_INDEX}.tar.tmp ${shard_dir}/ci-tools-shard-${SHARD_INDEX}.tar
+          '
 
       - name: Terminate and delete the container
         if: always()
@@ -487,15 +499,19 @@ jobs:
             -e no_proxy \
             -w /paddle --network host ${docker_image}
 
-      - name: Download paddle.tar.gz
-        timeout-minutes: 30
+      - name: Fetch ci scripts
         run: |
           docker exec -t ${{ env.container_name }} /bin/bash -c '
           rm -rf * .[^.]*
           set -e
-          cp ${CFS_DIR}/coverage_bos/${PR_ID}/${COMMIT_ID}/Paddle.tar.gz .
-          tar --use-compress-program="pzstd -1" -xf Paddle.tar.gz --strip-components=1
-          rm Paddle.tar.gz
+          for f in ${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/ci-tools-shard-*.tar; do
+            if [ -f "$f" ]; then
+              tar -xf "$f"
+              break
+            fi
+          done
+          ls ci/coverage_collect.sh ci/coverage_judge.sh tools/coverage/coverage_lines.py
+          mkdir -p build
           '
 
       - name: Merge coverage information
