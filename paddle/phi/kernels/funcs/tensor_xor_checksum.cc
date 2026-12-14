@@ -63,9 +63,13 @@ std::vector<uint32_t> TensorXorChecksumRegional(const DenseTensor& tensor,
   }
   auto* dev_ctx = DeviceContextPool::Instance().Get(tensor.place());
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
-  // The device kernel loads aligned uint32 words; a view with a byte offset
-  // that is not a multiple of 4 is copied to the host instead.
+  // Small tensors are copied to the host: one copy is cheaper than the cub
+  // query, workspace and launches. The device kernel loads aligned uint32
+  // words, so a view with a byte offset that is not a multiple of 4 is
+  // copied as well.
+  constexpr size_t kMinDeviceBytes = 4096;
   if (tensor.place().GetType() == AllocationType::GPU &&
+      nbytes >= kMinDeviceBytes &&
       reinterpret_cast<uintptr_t>(tensor.data()) % 4 == 0) {
     return XorChecksumGPU(*static_cast<const GPUContext*>(dev_ctx),
                           tensor.data(),

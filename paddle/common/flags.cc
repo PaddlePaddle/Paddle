@@ -849,7 +849,7 @@ PHI_DEFINE_EXPORTED_string(
 /**
  * Debug related FLAG
  * Name: tensor_checksum_output_path
- * Since Version: 3.3
+ * Since Version: 3.5.0
  * Value Range: string, default=""
  * Example:
  * Note: Export all API output tensors to the specified file.
@@ -948,6 +948,7 @@ PHI_DEFINE_EXPORTED_string(tensor_checksum_output_format,
  * Example: FLAGS_tensor_checksum_regions=4
  * Note: Number of xor regions per tensor. Only used when
  * FLAGS_tensor_checksum_output_format=jsonl; "text" writes one value.
+ * Each region costs one reduction launch for GPU tensors of at least 4 KB.
  */
 PHI_DEFINE_EXPORTED_int32(tensor_checksum_regions,
                           4,

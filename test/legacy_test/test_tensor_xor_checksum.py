@@ -118,9 +118,10 @@ class TestTensorXorChecksum(unittest.TestCase):
     def test_word_tail_and_regions(self):
         for place in self.places():
             paddle.set_device(place)
-            for nbytes in [1, 2, 4, 5, 8, 37]:
+            # >= 4096 bytes takes the GPU kernel, smaller ones the host copy
+            for nbytes in [1, 2, 4, 5, 8, 37, 4095, 4096, 4099, 65537]:
                 x = paddle.to_tensor(
-                    np.arange(1, nbytes + 1, dtype="uint8") * 37
+                    (np.arange(1, nbytes + 1) * 37).astype("uint8")
                 )
                 for regions in [1, 2, 3, 4, 64]:
                     with self.subTest(place=place, n=nbytes, r=regions):

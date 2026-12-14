@@ -61,13 +61,20 @@ std::vector<uint32_t> XorChecksumGPU(const GPUContext& dev_ctx,
                                      size_t nbytes,
                                      int regions) {
   // cub::DeviceReduce takes an int item count, so each region is reduced in
-  // chunks; every (region, chunk) writes one slot and the slots of a region
-  // are XORed on the host (XOR is associative).
+  // chunks; every chunk writes one slot and the slots of a region are XORed
+  // on the host (XOR is associative).
   constexpr int64_t kChunk = INT32_MAX;
-  std::vector<int> slot_region;
+  struct Chunk {
+    int region;
+    int64_t first;
+    int n;
+  };
+  std::vector<Chunk> chunks;
   for (int r = 0; r < regions; ++r) {
     const auto [first, last] = XorRegionWords(nbytes, regions, r);
-    for (int64_t s = first; s < last; s += kChunk) slot_region.push_back(r);
+    for (int64_t s = first; s < last; s += kChunk) {
+      chunks.push_back({r, s, static_cast<int>(std::min(last - s, kChunk))});
+    }
   }
 
   auto stream = dev_ctx.stream();
@@ -76,43 +83,38 @@ std::vector<uint32_t> XorChecksumGPU(const GPUContext& dev_ctx,
       thrust::counting_iterator<int64_t>(0),
       LoadWord{static_cast<const uint8_t*>(data), nbytes});
 
-  // Region 0 is the largest, so the temp size of its first chunk covers
-  // every chunk.
-  const auto [first0, last0] = XorRegionWords(nbytes, regions, 0);
+  // The first chunk (of region 0, the largest) is the longest, so its temp
+  // size covers every chunk.
   size_t temp_bytes = 0;
-  PADDLE_ENFORCE_GPU_SUCCESS(cub::DeviceReduce::Reduce(
-      nullptr,
-      temp_bytes,
-      words,
-      static_cast<uint32_t*>(nullptr),
-      static_cast<int>(std::min(last0 - first0, kChunk)),
-      BitXor(),
-      0u,
-      stream));
-  // [0, out_bytes): one uint32 per slot; [out_bytes, ...): cub temp storage.
-  const size_t out_bytes = (slot_region.size() * 4 + 255) / 256 * 256;
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cub::DeviceReduce::Reduce(nullptr,
+                                temp_bytes,
+                                words,
+                                static_cast<uint32_t*>(nullptr),
+                                chunks[0].n,
+                                BitXor(),
+                                0u,
+                                stream));
+  // [0, out_bytes): one uint32 per chunk; [out_bytes, ...): cub temp storage.
+  const size_t out_bytes = (chunks.size() * 4 + 255) / 256 * 256;
   auto buf =
       memory_utils::Alloc(dev_ctx.GetPlace(),
                           out_bytes + temp_bytes,
                           phi::Stream(reinterpret_cast<phi::StreamId>(stream)));
   auto* d_out = static_cast<uint32_t*>(buf->ptr());
   void* d_temp = static_cast<uint8_t*>(buf->ptr()) + out_bytes;
-  size_t slot = 0;
-  for (int r = 0; r < regions; ++r) {
-    const auto [first, last] = XorRegionWords(nbytes, regions, r);
-    for (int64_t s = first; s < last; s += kChunk, ++slot) {
-      const int n = static_cast<int>(std::min(last - s, kChunk));
-      PADDLE_ENFORCE_GPU_SUCCESS(cub::DeviceReduce::Reduce(d_temp,
-                                                           temp_bytes,
-                                                           words + s,
-                                                           d_out + slot,
-                                                           n,
-                                                           BitXor(),
-                                                           0u,
-                                                           stream));
-    }
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cub::DeviceReduce::Reduce(d_temp,
+                                  temp_bytes,
+                                  words + chunks[i].first,
+                                  d_out + i,
+                                  chunks[i].n,
+                                  BitXor(),
+                                  0u,
+                                  stream));
   }
-  std::vector<uint32_t> parts(slot_region.size());
+  std::vector<uint32_t> parts(chunks.size());
   phi::backends::gpu::GpuMemcpyAsync(parts.data(),
                                      d_out,
                                      parts.size() * sizeof(uint32_t),
@@ -120,7 +122,7 @@ std::vector<uint32_t> XorChecksumGPU(const GPUContext& dev_ctx,
                                      stream);
   phi::backends::gpu::GpuStreamSync(stream);
   std::vector<uint32_t> out(regions, 0);
-  for (size_t i = 0; i < parts.size(); ++i) out[slot_region[i]] ^= parts[i];
+  for (size_t i = 0; i < parts.size(); ++i) out[chunks[i].region] ^= parts[i];
   return out;
 }
 

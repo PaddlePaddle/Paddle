@@ -42,8 +42,9 @@ inline std::pair<int64_t, int64_t> XorRegionWords(size_t nbytes,
 // XOR of the raw bytes of a contiguous tensor, read as little-endian uint32
 // words, one value per region of XorRegionWords. A tail shorter than 4 bytes
 // is zero padded; an empty region gives 0. `regions` must be in [1, 64]; the
-// XOR of all regions equals the regions=1 value. GPU tensors are reduced on
-// the device and only the results are copied back (one stream sync).
+// XOR of all regions equals the regions=1 value. GPU tensors of at least
+// 4 KB are reduced on the device and only the results are copied back (one
+// stream sync); smaller ones are copied to the host.
 PADDLE_API std::vector<uint32_t> TensorXorChecksumRegional(
     const DenseTensor& tensor, int regions);
 
