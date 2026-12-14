@@ -68,8 +68,9 @@ repos:
         language_version: python3
         always_run: true
         pass_filenames: false
-      - id: commit-msg-hostname
-        name: Check commit message for the local hostname and verify co-authors
+      - id: commit-msg-identity
+        name: commit-msg-identity
+        description: Check the message for the local hostname and verify co-author identities.
         entry: python ./tools/codestyle/check_github_identity.py --commit-msg
         language: python
         language_version: python3

@@ -131,6 +131,13 @@ class TestCheckNotHostname(unittest.TestCase):
     def test_local_hostnames_are_normalized(self):
         self.assertEqual(cgi.local_hostnames(), {"build-7", "build-7.corp.net"})
 
+    def test_reverse_dns_does_not_add_numeric_hostname(self):
+        with mock.patch.object(
+            cgi.socket, "getfqdn", return_value="1.test.in-addr.arpa."
+        ):
+            self.assertEqual(cgi.local_hostnames(), {"build-7"})
+            cgi.check_not_hostname("alice1@company.com")
+
     def test_rejects_hostname_embedded_in_email(self):
         for email in (
             "alice@BUILD-7.corp.net",
@@ -199,6 +206,8 @@ class TestCommitMessage(unittest.TestCase):
             "Fix BUILD-7 startup",
             "Fix startup\n\nSeen on build-7.corp.net.\n",
             "Fix startup\n\nSigned-off-by: Alice <alice@Build-7>\n",
+            "Fix startup\n\n# Co-authored-by: Build-7 <alice@company.com>\n",
+            "Fix startup\n\nSee https://build-7:8080/path\n",
         ):
             with self.subTest(message=message):
                 self.path.write_text(message, encoding="utf-8")
@@ -215,6 +224,58 @@ class TestCommitMessage(unittest.TestCase):
         self.path.write_text(message, encoding="utf-8")
         self.assertEqual(self.run_hook(), (0, ""))
         self.assertEqual(self.path.read_text(encoding="utf-8"), message)
+
+    def test_hostname_boundaries_and_generic_names(self):
+        with mock.patch.object(
+            cgi,
+            "local_hostnames",
+            return_value={"dev", "ab", "123", "localhost"},
+        ):
+            self.path.write_text(
+                "Develop devtools on localhost: fix ab 123 and dev-2",
+                encoding="utf-8",
+            )
+            self.assertEqual(self.run_hook(), (0, ""))
+            self.path.write_text("Connect to DEV.company.com", encoding="utf-8")
+            self.assertEqual(self.run_hook()[0], 1)
+
+    def test_ignores_editor_comments_and_verbose_diff(self):
+        for marker in ("#", ";", "//"):
+            with (
+                self.subTest(marker=marker),
+                mock.patch.object(
+                    cgi, "_comment_markers", return_value=(marker,)
+                ),
+            ):
+                self.path.write_text(
+                    "Fix startup\n\n"
+                    f"{marker} On branch build-7\n"
+                    f"{marker}\tmodified:   src/build-7/test.py\n"
+                    f"{marker} ------------------------ >8 ------------------------\n"
+                    "diff --git a/file b/file\n+build-7\n"
+                    f"{marker} Co-authored-by: root <root@company.com>\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(self.run_hook(), (0, ""))
+
+    def test_trailer_parse_failure_blocks_commit_without_echoing_git_error(
+        self,
+    ):
+        self.path.write_text(
+            "Subject\n\nCo-authored-by: alice <alice@company.com>",
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            cgi, "_git", return_value=(1, "", "error at build-7")
+        ):
+            code, output = self.run_hook()
+        self.assertEqual(code, 1)
+        self.assertIn("cannot parse commit trailers", output)
+        self.assertNotIn("build-7", output)
+
+    def test_non_utf8_message_can_be_passed_back_to_git(self):
+        self.path.write_bytes(b"Invalid: \xff\n\nBody\n")
+        self.assertEqual(self.run_hook(), (0, ""))
 
     def test_missing_message_blocks_commit(self):
         code, output = self.run_hook()

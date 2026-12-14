@@ -49,6 +49,23 @@ PaddlePaddle uses this [Git branching model](http://nvie.com/posts/a-successful-
    Use the GitHub login as the name unless the email matches your configured
    `user.email` and you have set `github.user`.
 
+   **Migrating from GitHub noreply addresses:** The hook no longer accepts
+   `login@users.noreply.github.com` or `ID+login@users.noreply.github.com`.
+   Add and verify an address you are willing to publish in the repository's
+   history in [GitHub email settings](https://github.com/settings/emails).
+   Then configure it for this repository only:
+
+   ```bash
+   git config --local user.email "YOUR_VERIFIED_EMAIL"
+   git config --local github.user "YOUR_GITHUB_LOGIN"
+   ```
+
+   Check `git var GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT` before
+   committing. If GitHub blocks the push, review **Keep my email addresses
+   private** and **Block command line pushes that expose my email**. Use a
+   separate verified address for public contributions rather than exposing
+   a private address. Changing Git config does not update existing commits.
+
    Our pre-commit configuration requires clang-format 3.8 for auto-formatting C/C++ code and yapf for Python.
 
    Once installed, `pre-commit` checks the style of code and documentation in every commit.  We will see something like the following when you run `git commit`:
