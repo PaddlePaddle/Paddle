@@ -58,6 +58,14 @@ repos:
             paddle/utils/.*|
             paddle/cinn/utils/registry.h
           )$
+      - id: github-identity
+        name: github-identity
+        description: Check that the commit email is a verified email of the GitHub account.
+        entry: python ./tools/codestyle/check_github_identity.py
+        language: python
+        language_version: python3
+        always_run: true
+        pass_filenames: false
   - repo: https://github.com/PFCCLab/typos-pre-commit-mirror.git
     rev: v1.48.0
     hooks:
