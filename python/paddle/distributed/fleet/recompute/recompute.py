@@ -705,17 +705,22 @@ class RecomputeFunction(PyLayer):
             # flattened) -- or reads only through an internal detach / a
             # stop_gradient=True output / a non-differentiable op -- has no
             # replay grad, matching the eager semantics where the leaf's grad
-            # stays None. Handing None back is safe only for a true leaf of the
-            # outer graph: when the input has an upstream producer, the outer
-            # backward dereferences the None slot and crashes, so reject it
-            # instead and ask the user to mark it stop_gradient=True.
+            # stays None. Some Paddle builds report that missing grad as an
+            # empty shape=[0] tensor instead of None; both must read as "no
+            # replay grad" (an empty tensor returned from backward would be
+            # held by the outer graph as this input's incoming gradient and
+            # dereferenced later with no storage behind it). Handing None back
+            # is safe only for a true leaf of the outer graph: when the input
+            # has an upstream producer, the outer backward dereferences the
+            # None slot and crashes, so reject it instead and ask the user to
+            # mark it stop_gradient=True.
             grads = []
             for i, leaf in enumerate(detached):
                 if leaf.stop_gradient:
                     grads.append(None)
                     continue
                 leaf_grad = leaf._grad_ivar()
-                if leaf_grad is not None:
+                if leaf_grad is not None and leaf_grad.numel() != 0:
                     grads.append(leaf_grad)
                     continue
                 if leaf_is_leaf[i]:
