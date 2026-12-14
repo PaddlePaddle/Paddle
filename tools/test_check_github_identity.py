@@ -174,23 +174,73 @@ class TestCheckNotHostname(unittest.TestCase):
 
 
 class TestNoreply(unittest.TestCase):
-    def test_matching_login_is_accepted_without_network(self):
+    def test_matching_account_is_checked_on_every_commit(self):
         for email in (
             "1001+alice@users.noreply.github.com",
             "alice@users.noreply.github.com",
             "Alice@Users.NoReply.GitHub.com",
         ):
             with self.subTest(email=email):
-                api = FakeAPI({}, token="t")
-                self.assertEqual(
-                    cgi.verify_identity(api, "Alice", "alice", email),
-                    "GitHub noreply address",
+                api = FakeAPI(
+                    {"/users/alice": (200, dict(USER, login="Alice"))}
                 )
-                self.assertEqual(api.calls, [])
+                for _ in range(2):
+                    self.assertEqual(
+                        cgi.verify_identity(api, "Alice", "alice", email),
+                        "GitHub noreply address",
+                    )
+                self.assertEqual(api.calls, ["/users/alice", "/users/alice"])
+
+    def test_wrong_id_cannot_fall_back_to_email_search(self):
+        api = FakeAPI(public_routes(commit_logins=("alice",)), token="t")
+        with self.assertRaisesRegex(cgi.IdentityError, "ID does not match"):
+            cgi.verify_identity(
+                api, "Alice", "alice", "9999+alice@users.noreply.github.com"
+            )
+        self.assertEqual(api.calls, ["/users/alice"])
+
+    def test_invalid_id_format_is_rejected_locally(self):
+        api = FakeAPI(public_routes(commit_logins=("alice",)))
+        with self.assertRaisesRegex(
+            cgi.IdentityError, "invalid GitHub noreply"
+        ):
+            cgi.verify_identity(
+                api, "Alice", "alice", "abc+alice@users.noreply.github.com"
+            )
+        self.assertEqual(api.calls, [])
+
+    def test_account_must_exist_and_match_even_without_id(self):
+        for reply in ((404, {}), (200, dict(USER, login="bob"))):
+            with self.subTest(reply=reply):
+                api = FakeAPI({"/users/alice": reply})
+                with self.assertRaises(cgi.IdentityError):
+                    cgi.verify_identity(
+                        api, "Alice", "alice", "alice@users.noreply.github.com"
+                    )
+                self.assertEqual(api.calls, ["/users/alice"])
+
+    def test_account_lookup_failure_blocks_commit(self):
+        for reply in (
+            RATE_LIMITED,
+            cgi.NetworkError("unreachable"),
+            (503, {}),
+            (200, {}),
+            (200, {"login": "alice"}),
+        ):
+            with self.subTest(reply=reply):
+                api = FakeAPI({"/users/alice": reply})
+                with self.assertRaises(cgi.NetworkError):
+                    cgi.verify_identity(
+                        api,
+                        "Alice",
+                        "alice",
+                        "1001+alice@users.noreply.github.com",
+                    )
+                self.assertEqual(api.calls, ["/users/alice"])
 
     def test_mismatched_login_is_rejected_without_network(self):
         api = FakeAPI({})
-        with self.assertRaisesRegex(cgi.IdentityError, "belongs to GitHub"):
+        with self.assertRaisesRegex(cgi.IdentityError, "names GitHub account"):
             cgi.verify_identity(
                 api, "Alice", "alice", "1002+bob@users.noreply.github.com"
             )

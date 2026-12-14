@@ -17,9 +17,10 @@ Check that the identity used by `git commit` belongs to a real GitHub account.
 For the author and the committer of the commit being created, the GitHub login
 is taken from `git config github.user` (when the identity uses the configured
 `user.email`) or from the identity name otherwise. A GitHub noreply address
-(`[<id>+]<login>@users.noreply.github.com`) is accepted when it carries that
-same login. Any other email must be one of the verified emails of the login,
-which is established with this evidence, in order:
+(`[<id>+]<login>@users.noreply.github.com`) must match the login returned by
+`GET /users/{login}` and, if present, the numeric account ID must match too.
+Any other email must be one of the verified emails of the login, which is
+established with this evidence, in order:
 
 1. A token in GITHUB_API_TOKEN / GITHUB_TOKEN / GH_TOKEN (or from
    `gh auth token`) that belongs to the login: the email must be a verified
@@ -66,10 +67,7 @@ EMAIL_RE = re.compile(
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*"
     r"\.[A-Za-z]{2,}$"
 )
-NOREPLY_RE = re.compile(
-    r"(?:[0-9]+\+)?(?P<login>[A-Za-z0-9-]+)@users\.noreply\.github\.com",
-    re.IGNORECASE | re.ASCII,
-)
+NOREPLY_LOCAL_RE = re.compile(r"(?:(?P<id>[0-9]+)\+)?(?P<login>[A-Za-z0-9-]+)")
 # Domains git falls back to when no email is configured, or that can never
 # receive the GitHub verification mail.
 UNDELIVERABLE_DOMAIN_RE = re.compile(
@@ -202,16 +200,14 @@ def check_not_hostname(email):
         )
 
 
-def _get_user(api, login):
-    """Return the account of login, raise IdentityError if it does not exist.
-
-    `/search/users` has its own rate limit, so it is the fallback when the
-    core limit of a shared egress IP is used up.
-    """
+def _get_user(api, login, *, allow_search_fallback=True):
+    """Look up an account, optionally using the separate search quota."""
     quoted = urllib.parse.quote(login)
     try:
         status, user = api.get(f"/users/{quoted}")
     except RateLimitError:
+        if not allow_search_fallback:
+            raise
         status, body = api.get(f"/search/users?q=user:{quoted}")
         user = None
         if status == 200:
@@ -312,19 +308,39 @@ def _verify_public(api, login, email):
     )
 
 
+def _verify_noreply(api, login, local_part):
+    noreply = NOREPLY_LOCAL_RE.fullmatch(local_part)
+    if not noreply:
+        raise IdentityError("invalid GitHub noreply address format")
+    if not _same_login(noreply.group("login"), login):
+        raise IdentityError(
+            "the noreply address names GitHub account "
+            f"'{noreply.group('login')}', not '{login}'"
+        )
+    user = _get_user(api, login, allow_search_fallback=False)
+    if not isinstance(user, dict) or not isinstance(user.get("login"), str):
+        raise NetworkError("GitHub returned an invalid account response")
+    if not _same_login(user["login"], login):
+        raise IdentityError(f"GitHub returned a different login for '{login}'")
+    account_id = noreply.group("id")
+    if account_id is not None:
+        if not isinstance(user.get("id"), int):
+            raise NetworkError("GitHub did not return a numeric account ID")
+        if account_id != str(user["id"]):
+            raise IdentityError(
+                f"the noreply account ID does not match '{login}'"
+            )
+    return "GitHub noreply address"
+
+
 def verify_identity(api, name, login, email):
     """Return how the identity was verified; raise IdentityError if invalid."""
     check_not_root(name, login, email)
     check_not_hostname(email)
     check_format(login, email)
-    noreply = NOREPLY_RE.fullmatch(email)
-    if noreply:
-        if not _same_login(noreply.group("login"), login):
-            raise IdentityError(
-                f"the noreply address '{email}' belongs to GitHub account "
-                f"'{noreply.group('login')}', not to '{login}'"
-            )
-        return "GitHub noreply address"
+    local_part, domain = email.rsplit("@", 1)
+    if domain.lower() == "users.noreply.github.com":
+        return _verify_noreply(api, login, local_part)
     return _verify_with_token(api, login, email) or _verify_public(
         api, login, email
     )
