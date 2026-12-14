@@ -94,8 +94,22 @@ std::vector<phi::MetaTensor> MakeMetaTensor(
 
 phi::DenseTensor* SetKernelOutput(Tensor* out);
 
+phi::DenseTensor* SetKernelOutput(Tensor* out, const char* op, int slot);
+
+uint32_t ReproOutputOpId(const char* op);
+
+std::vector<std::string> ReproOutputNames();
+
 std::vector<phi::DenseTensor*> SetKernelOutput(size_t out_size,
                                                std::vector<Tensor>* out);
+
+// Same, for an op whose result is a list: element i is stamped with
+// (owner, op, slot_base + i). Without this, a split-like op's outputs carry
+// only the bit and the placement study cannot tell them apart.
+std::vector<phi::DenseTensor*> SetKernelOutput(size_t out_size,
+                                               std::vector<Tensor>* out,
+                                               const char* op,
+                                               int slot_base);
 
 std::vector<phi::DenseTensor*> SetInplaceVectorKernelOutput(
     size_t out_size, std::vector<Tensor>* out);

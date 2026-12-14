@@ -37,6 +37,7 @@
 #endif
 #include "paddle/phi/core/distributed/auto_parallel/dist_attr.h"
 #include "paddle/phi/core/distributed/auto_parallel/dist_tensor.h"
+#include "paddle/phi/core/repro_output_log.h"
 
 COMMON_DECLARE_int64(offload_retry_times);
 
@@ -46,6 +47,20 @@ class TensorWrapper {
   TensorWrapper() = default;
   explicit TensorWrapper(const paddle::Tensor& tensor,
                          bool no_need_buffer = false) {
+    if (!no_need_buffer && tensor.defined() && tensor.has_allocation()) {
+      const void* base_ptr = nullptr;
+      if (tensor.is_dense_tensor()) {
+        const auto* dt =
+            static_cast<const phi::DenseTensor*>(tensor.impl().get());
+        if (dt && dt->Holder()) base_ptr = dt->Holder()->ptr();
+      } else if (tensor.is_dist_tensor()) {
+        const auto& dt = static_cast<const phi::distributed::DistTensor*>(
+                             tensor.impl().get())
+                             ->value();
+        if (dt.Holder()) base_ptr = dt.Holder()->ptr();
+      }
+      phi::RecordReproSaved(base_ptr);
+    }
     // set inplace_version_snapshot_ according to tensor's current inplace
     // version.
     if (tensor.has_allocation() && tensor.is_dense_tensor()) {

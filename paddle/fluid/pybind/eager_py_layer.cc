@@ -35,6 +35,7 @@ limitations under the License. */
 #include "paddle/phi/core/dense_tensor.h"
 #include "paddle/phi/core/memory/allocation/allocator.h"
 #include "paddle/phi/core/memory/memcpy.h"
+#include "paddle/phi/core/repro_output_log.h"
 #include "pybind11/detail/internals.h"
 #include "pybind11/pytypes.h"
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -46,6 +47,8 @@ COMMON_DECLARE_int64(offload_retry_times);
 COMMON_DECLARE_bool(enable_unique_name);
 using egr::ConvertToDistTensor;
 namespace paddle::pybind {
+
+static void RecordPyObjectReproSaved(PyObject* obj);
 
 PyTypeObject* p_pylayer_type;
 extern PyTypeObject* p_tensor_type;
@@ -581,6 +584,19 @@ PyObject* pylayer_method_apply(PyObject* cls,
         std::make_shared<egr::GradNodePyLayer>(reinterpret_cast<PyObject*>(ctx),
                                                outputs_autograd_meta.size(),
                                                inputs_autograd_meta.size());
+    if (phi::ReproLogEnabled()) {
+      if (ctx->container) {
+        RecordPyObjectReproSaved(ctx->container);
+      }
+      PyObject* ctx_dict =
+          PyObject_GenericGetDict(reinterpret_cast<PyObject*>(ctx), nullptr);
+      if (ctx_dict) {
+        RecordPyObjectReproSaved(ctx_dict);
+        Py_DECREF(ctx_dict);
+      } else {
+        PyErr_Clear();
+      }
+    }
     VLOG(3) << classname << ":"
             << "Create grad node " << grad_node->name() << " addr "
             << grad_node;
@@ -742,6 +758,25 @@ static void CollectDenseTensors(
     PyObject* obj, std::vector<std::shared_ptr<phi::TensorBase>>* holder) {
   WalkDenseTensors(obj, [holder](const paddle::Tensor& tensor) {
     if (tensor.impl()) holder->push_back(tensor.impl());
+  });
+}
+
+static void RecordPyObjectReproSaved(PyObject* obj) {
+  if (!obj || !phi::ReproLogEnabled()) return;
+  WalkDenseTensors(obj, [](const paddle::Tensor& tensor) {
+    if (!tensor.defined() || !tensor.has_allocation()) return;
+    const void* base_ptr = nullptr;
+    if (tensor.is_dense_tensor()) {
+      const auto* dt =
+          static_cast<const phi::DenseTensor*>(tensor.impl().get());
+      if (dt && dt->Holder()) base_ptr = dt->Holder()->ptr();
+    } else if (tensor.is_dist_tensor()) {
+      const auto& dt =
+          static_cast<const phi::distributed::DistTensor*>(tensor.impl().get())
+              ->value();
+      if (dt.Holder()) base_ptr = dt.Holder()->ptr();
+    }
+    if (base_ptr) phi::RecordReproSaved(base_ptr);
   });
 }
 

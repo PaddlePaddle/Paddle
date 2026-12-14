@@ -13,6 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License. */
 
 #include "paddle/phi/api/lib/api_gen_utils.h"
+
+#include <mutex>  // NOLINT
+#include <unordered_map>
+
 #include "paddle/common/flags.h"
 #include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/core/memory/malloc.h"
@@ -206,9 +210,46 @@ phi::DenseTensor* SetKernelOutput(Tensor* out) {
     if (out->impl() == nullptr) {
       out->set_impl(std::make_shared<phi::DenseTensor>());
     }
-    return static_cast<phi::DenseTensor*>(out->impl().get());
+    auto* dense = static_cast<phi::DenseTensor*>(out->impl().get());
+    if (phi::ReproducibleOutputRegion()) {
+      dense->set_reproducible_output(true);
+    }
+    return dense;
   }
   return nullptr;
+}
+
+namespace {
+std::mutex g_repro_mu;
+std::vector<std::string> g_repro_names{""};
+std::unordered_map<std::string, uint32_t> g_repro_ids;
+}  // namespace
+
+uint32_t ReproOutputOpId(const char* op) {
+  if (op == nullptr || *op == '\0') return 0;
+  std::lock_guard<std::mutex> guard(g_repro_mu);
+  std::string key(op);
+  auto it = g_repro_ids.find(key);
+  if (it != g_repro_ids.end()) return it->second;
+  if (g_repro_names.size() >= 0xFFFFFEu) return 0;
+  const uint32_t id = static_cast<uint32_t>(g_repro_names.size());
+  g_repro_names.push_back(key);
+  g_repro_ids.emplace(std::move(key), id);
+  return id;
+}
+
+std::vector<std::string> ReproOutputNames() {
+  std::lock_guard<std::mutex> guard(g_repro_mu);
+  return g_repro_names;
+}
+
+phi::DenseTensor* SetKernelOutput(Tensor* out, const char* op, int slot) {
+  auto* dense = SetKernelOutput(out);
+  if (dense != nullptr && phi::ReproducibleOutputRegion()) {
+    dense->set_reproducible_output_origin(ReproOutputOpId(op),
+                                          static_cast<uint32_t>(slot));
+  }
+  return dense;
 }
 
 std::vector<phi::DenseTensor*> SetKernelOutput(size_t out_size,
@@ -220,6 +261,24 @@ std::vector<phi::DenseTensor*> SetKernelOutput(size_t out_size,
     results[i] = tensor_ptr.get();
     out->emplace_back();
     out->back().set_impl(tensor_ptr);
+  }
+  return results;
+}
+
+std::vector<phi::DenseTensor*> SetKernelOutput(size_t out_size,
+                                               std::vector<Tensor>* out,
+                                               const char* op,
+                                               int slot_base) {
+  auto results = SetKernelOutput(out_size, out);
+  if (!phi::ReproducibleOutputRegion()) {
+    return results;
+  }
+  const uint32_t id = ReproOutputOpId(op);
+  for (size_t i = 0; i < results.size(); ++i) {
+    if (results[i] != nullptr) {
+      results[i]->set_reproducible_output_origin(
+          id, static_cast<uint32_t>(slot_base + static_cast<int>(i)));
+    }
   }
   return results;
 }

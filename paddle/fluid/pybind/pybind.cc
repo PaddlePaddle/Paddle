@@ -28,6 +28,7 @@ limitations under the License. */
 #include <glog/logging.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>  // NOLINT
 #include <cstdlib>
 #include <iterator>
 #include <map>
@@ -83,6 +84,7 @@ limitations under the License. */
 #include "paddle/fluid/prim/utils/utils.h"
 #include "paddle/fluid/pybind/size.h"
 #include "paddle/fluid/pybind/torch_compat.h"
+#include "paddle/phi/api/lib/api_gen_utils.h"
 #include "paddle/phi/common/bfloat16.h"
 #include "paddle/phi/common/float16.h"
 #include "paddle/phi/common/int_array.h"
@@ -90,10 +92,14 @@ limitations under the License. */
 #include "paddle/phi/core/framework/reader.h"
 #include "paddle/phi/core/memory/allocation/allocator_strategy.h"
 #include "paddle/phi/core/raw_tensor.h"
+#include "paddle/phi/core/repro_output_log.h"
 #include "paddle/phi/core/tensor_meta.h"
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 #include "paddle/phi/core/memory/allocation/auto_growth_best_fit_allocator_v2.h"
 #include "paddle/phi/core/memory/allocation/cuda_ipc_allocator.h"
+#endif
+#ifdef PADDLE_WITH_CUDA
+#include "paddle/phi/core/memory/allocation/dual_end_virtual_memory_auto_growth_best_fit_allocator.h"
 #endif
 #include "paddle/common/macros.h"
 #include "paddle/fluid/operators/ops_extra_info.h"
@@ -3981,6 +3987,92 @@ All parameter, weight, gradient are variables in Paddle.
     result["device_traces"] = device_traces;
     return result;
   });
+
+  // Dual-end (evictable) VMM allocator: reproducible-output mark and placement
+  // study hooks. See phi/core/repro_output_log.h.
+  m.def("_repro_output_region",
+        [](bool on) { phi::ReproducibleOutputRegion() = on; });
+  m.def("_repro_log_enable", [](bool on) { phi::SetReproLogEnabled(on); });
+  m.def("_repro_take_allocs", []() {
+    auto recs = phi::TakeReproAllocs();
+    py::list out;
+    for (const auto &r : recs) {
+      out.append(py::make_tuple(r.id, r.slot, r.k, r.ptr, r.bytes, r.seq));
+    }
+    return out;
+  });
+  m.def("_repro_take_saved", []() {
+    auto recs = phi::TakeReproSaved();
+    py::list out;
+    for (const auto &r : recs) {
+      out.append(py::make_tuple(r.ptr, r.seq));
+    }
+    return out;
+  });
+  m.def("_repro_op_names", []() {
+    py::list out;
+    for (const auto &n : paddle::experimental::ReproOutputNames())
+      out.append(n);
+    return out;
+  });
+  m.def("_repro_op_id", [](const std::string &name) {
+    return paddle::experimental::ReproOutputOpId(name.c_str());
+  });
+  m.def("_repro_allowlist_begin",
+        [](const std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> &keys) {
+          phi::SetReproAllowlistBegin(keys);
+        });
+  m.def("_repro_allowlist_end", []() { phi::SetReproAllowlistEnd(); });
+#ifdef PADDLE_WITH_CUDA
+  // Dual-end pool counters and gauges, summed over pools. reset=True zeroes
+  // the counters (not the gauges).
+  m.def(
+      "_dual_end_stats",
+      [](bool reset) {
+        return paddle::memory::allocation::DualEndStats(reset);
+      },
+      py::arg("reset") = false);
+  // Liveness of each address in `ptrs`: true if it is the base address of a
+  // live block of any dual-end pool (stable, evictable or borrowed). Lets a
+  // caller tell the tensors a code region still holds from the temporaries it
+  // already released, without touching device memory.
+  m.def(
+      "_dual_end_live",
+      [](const std::vector<uintptr_t> &ptrs) {
+        return paddle::memory::allocation::DualEndLive(ptrs);
+      },
+      py::arg("ptrs"));
+  // Eviction hook for the dual-end pool: fn(ptr: int) -> bool, called when a
+  // stable request needs the evictable block starting at `ptr`. None clears.
+  m.def("_set_dual_end_evict_hook", [](py::object fn) {
+    if (fn.is_none()) {
+      paddle::memory::allocation::SetDualEndEvictHook(nullptr);
+      return;
+    }
+    // Intentionally leaked: the hook may outlive the interpreter's teardown
+    // order, and dropping a py::object without the GIL would crash.
+    auto *holder = new py::object(fn);
+    paddle::memory::allocation::SetDualEndEvictHook([holder](void *ptr) {
+      using Clock = std::chrono::steady_clock;
+      const auto t0 = Clock::now();
+      py::gil_scoped_acquire gil;
+      const auto t1 = Clock::now();
+      bool ok = false;
+      try {
+        ok = (*holder)(reinterpret_cast<uintptr_t>(ptr)).cast<bool>();
+      } catch (py::error_already_set &e) {
+        LOG(WARNING) << "dual-end evict hook raised: " << e.what();
+      }
+      const auto ns = [](Clock::duration d) {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+      };
+      paddle::memory::allocation::DualEndRecordHookNs(ns(t1 - t0),
+                                                      ns(Clock::now() - t1));
+      return ok;
+    });
+  });
+#endif
 #endif
 #ifdef PADDLE_WITH_CUSTOM_DEVICE
   m.def(
