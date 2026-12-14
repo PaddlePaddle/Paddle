@@ -360,9 +360,23 @@ def _train(config, initial_weights, micro_batches):
         for micro_index, inputs in enumerate(step_inputs):
             loss = model(paddle.to_tensor(inputs)).square().mean()
             loss.backward()
-            if scheduler is not None and step_index == 1 and micro_index == 0:
-                # Exercise window profiling on a mid-backward release window.
-                scheduler.release(1 | 2 | 4 | 8 | 16, 16, 64)
+            if scheduler is not None and step_index == 1:
+                gin_core = paddle.base.core.gin_overlap
+                if micro_index == 0:
+                    # Partial mask before buckets are full: exercises window
+                    # blockers (not-ready / prev-pending / op-not-selected).
+                    scheduler.release(
+                        gin_core.INTRA_COPY | gin_core.INTRA_SUM, 16, 0
+                    )
+                elif micro_index == len(step_inputs) - 1:
+                    all_ops = (
+                        gin_core.INTRA_COPY
+                        | gin_core.INTRA_SUM
+                        | gin_core.PUT
+                        | gin_core.FINAL_SUM
+                        | gin_core.GATHER
+                    )
+                    scheduler.release(all_ops, 16, 64)
         if scheduler is not None and step_index == 1:
             scheduler.record_profile_bwd_end()
         _current_all_gather_batches.clear()
@@ -386,16 +400,42 @@ def _train(config, initial_weights, micro_batches):
 
 def _assert_step_profile(prof, expected_step, num_buckets, expect_2d):
     """Checks the GPU-event step profile returned by get_step_profile()."""
+    gin_core = paddle.base.core.gin_overlap
+    partial_mask = gin_core.INTRA_COPY | gin_core.INTRA_SUM
+    all_ops_mask = (
+        gin_core.INTRA_COPY
+        | gin_core.INTRA_SUM
+        | gin_core.PUT
+        | gin_core.FINAL_SUM
+        | gin_core.GATHER
+    )
     assert prof is not None, "expected step profile when profiling is enabled"
     assert prof["step"] == expected_step, prof["step"]
     assert prof["num_buckets"] == num_buckets, prof["num_buckets"]
     assert prof["bwd_end_ms"] is not None and prof["bwd_end_ms"] >= 0.0, prof
     assert prof["finish_end_ms"] >= prof["bwd_end_ms"], prof
     assert prof["finish_cpu_ms"]["total_ms"] >= 0.0, prof["finish_cpu_ms"]
-    assert len(prof["windows"]) >= 1, prof["windows"]
-    w0 = prof["windows"][0]
+    assert len(prof["windows"]) >= 2, prof["windows"]
+    w0, w1 = prof["windows"][0], prof["windows"][1]
     assert w0["gpu_ms"] is not None and w0["gpu_ms"] >= 0.0, w0
-    assert len(w0["released"]) == 7 and len(w0["blockers"]) == 6, w0
+    assert w0["ops_mask"] == partial_mask, w0
+    assert w0["intra_blocks"] == 16 and w0["final_blocks"] == 0, w0
+    assert w0["released"] == [0] * 7, w0
+    assert w0["blockers"] == [
+        gin_core.PROF_BLOCKER_NOT_READY,
+        gin_core.PROF_BLOCKER_PREV_OP_PENDING,
+        gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
+        gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
+        gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
+        gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
+    ], w0
+    assert w1["gpu_ms"] is not None and w1["gpu_ms"] >= w0["gpu_ms"], (w0, w1)
+    assert w1["ops_mask"] == all_ops_mask, w1
+    assert w1["intra_blocks"] == 16 and w1["final_blocks"] == 64, w1
+    assert len(w1["released"]) == 7 and len(w1["blockers"]) == 6, w1
+    assert 1 <= w1["released"][0] <= num_buckets, w1
+    assert w1["blockers"][3] == gin_core.PROF_BLOCKER_DONE, w1
+    assert w1["blockers"][5] == gin_core.PROF_BLOCKER_DONE, w1
     assert len(prof["buckets"]) == num_buckets, len(prof["buckets"])
     saw_2d = False
     for bp in prof["buckets"]:

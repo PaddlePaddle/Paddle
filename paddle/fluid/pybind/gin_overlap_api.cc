@@ -207,6 +207,14 @@ void BindGinOverlapApi(py::module* m) {
   gin.attr("GATHER") = static_cast<int>(distributed::kGinOpGather);
   gin.attr("DENSE_BUCKET") = static_cast<int>(distributed::kGinDenseBucket);
   gin.attr("EXPERT_BUCKET") = static_cast<int>(distributed::kGinExpertBucket);
+  gin.attr("PROF_BLOCKER_DONE") =
+      static_cast<int>(distributed::kGinProfBlockerDone);
+  gin.attr("PROF_BLOCKER_NOT_READY") =
+      static_cast<int>(distributed::kGinProfBlockerNotReady);
+  gin.attr("PROF_BLOCKER_PREV_OP_PENDING") =
+      static_cast<int>(distributed::kGinProfBlockerPrevOpPending);
+  gin.attr("PROF_BLOCKER_OP_NOT_SELECTED") =
+      static_cast<int>(distributed::kGinProfBlockerOpNotSelected);
 
   py::class_<GinGradCommScheduler>(gin, "GinGradCommScheduler", R"DOC(
       Releases the stages of the gradient buckets of a sharding-stage1

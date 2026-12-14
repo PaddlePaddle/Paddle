@@ -42,20 +42,12 @@ enum State { kIdle = 0, kRun = 1, kDone = 2, kErr = 3, kAborted = 4 };
 
 // Which counter a blocked op waits for (Blocker::counter, StuckReportLocked()).
 enum Counter {
-  kCounterIntraCredit = 1,
-  kCounterIntraArrive = 2,
-  kCounterInterCredit = 3,
-  kCounterExpertCredit = 4,
-  kCounterInterSignal = 5,
-  kCounterExpertSignal = 6,
-};
-
-// Blocker codes stored in GinWindowProfile::blockers (1..6 match Counter).
-enum ProfBlockerCode : int {
-  kProfBlockerDone = -1,
-  kProfBlockerNotReady = 0,
-  kProfBlockerPrevOpPending = 7,
-  kProfBlockerOpNotSelected = 8,
+  kCounterIntraCredit = kGinProfBlockerIntraCredit,
+  kCounterIntraArrive = kGinProfBlockerIntraArrive,
+  kCounterInterCredit = kGinProfBlockerInterCredit,
+  kCounterExpertCredit = kGinProfBlockerExpertCredit,
+  kCounterInterSignal = kGinProfBlockerInterSignal,
+  kCounterExpertSignal = kGinProfBlockerExpertSignal,
 };
 
 constexpr int kAllOps = kGinOpIntraCopy | kGinOpIntraSum | kGinOpPut |
@@ -134,18 +126,12 @@ cudaStream_t CreateStream() {
   return stream;
 }
 
-void CreateEvents(size_t count, std::vector<cudaEvent_t>* events) {
+void CreateEvents(size_t count,
+                  std::vector<cudaEvent_t>* events,
+                  unsigned int flags = cudaEventDisableTiming) {
   events->assign(count, nullptr);
   for (cudaEvent_t& event : *events) {
-    PADDLE_ENFORCE_GPU_SUCCESS(
-        cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-  }
-}
-
-void CreateTimingEvents(size_t count, std::vector<cudaEvent_t>* events) {
-  events->assign(count, nullptr);
-  for (cudaEvent_t& event : *events) {
-    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&event));
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreateWithFlags(&event, flags));
   }
 }
 
@@ -1360,51 +1346,46 @@ void GinGradCommScheduler::Release(int ops,
         static_cast<int>(gather_put_entries_.size() - b_gather_put),
     };
     auto inspect_blocker =
-        [&](int op_bit, bool expert, int pos, int prev_pos, int which) -> int {
-      if ((ops & op_bit) == 0) return kProfBlockerOpNotSelected;
+        [&](int op_bit, bool expert, int pos, int prev_pos, OpQueue q) -> int {
+      if ((ops & op_bit) == 0) return kGinProfBlockerOpNotSelected;
       const auto& order = expert ? expert_order_ : dense_order_;
       const int n = static_cast<int>(order.size());
-      if (pos >= n) return kProfBlockerDone;
+      if (pos >= n) return kGinProfBlockerDone;
       const int bucket = order[pos];
       if (prev_pos < 0) {
-        if (!ready_[bucket]) return kProfBlockerNotReady;
+        if (!ready_[bucket]) return kGinProfBlockerNotReady;
       } else {
-        if (pos >= prev_pos) return kProfBlockerPrevOpPending;
+        if (pos >= prev_pos) return kGinProfBlockerPrevOpPending;
       }
       Blocker blocker;
-      bool blocked = false;
-      switch (which) {
-        case 0:
-          blocked = BlockedIntraCopy(bucket, &blocker);
-          break;
-        case 1:
-          blocked = BlockedIntraSum(bucket, &blocker);
-          break;
-        case 2:
-          blocked = BlockedDensePut(bucket, &blocker);
-          break;
-        case 3:
-          blocked = BlockedExpertPut(bucket, &blocker);
-          break;
-        case 4:
-          blocked = BlockedDenseFinalSum(bucket, &blocker);
-          break;
-        default:
-          blocked = BlockedExpertFinalSum(bucket, &blocker);
-          break;
-      }
-      return blocked ? blocker.counter : kProfBlockerDone;
+      const bool blocked = CheckOpQueueBlocker(q, bucket, &blocker);
+      return blocked ? blocker.counter : kGinProfBlockerDone;
     };
     wrec.blockers = {
-        inspect_blocker(kGinOpIntraCopy, false, pos_intra_copy_, -1, 0),
         inspect_blocker(
-            kGinOpIntraSum, false, pos_intra_sum_, pos_intra_copy_, 1),
-        inspect_blocker(kGinOpPut, false, pos_dense_put_, pos_intra_sum_, 2),
-        inspect_blocker(kGinOpPut, true, pos_expert_put_, -1, 3),
+            kGinOpIntraCopy, false, pos_intra_copy_, -1, OpQueue::kIntraCopy),
+        inspect_blocker(kGinOpIntraSum,
+                        false,
+                        pos_intra_sum_,
+                        pos_intra_copy_,
+                        OpQueue::kIntraSum),
+        inspect_blocker(kGinOpPut,
+                        false,
+                        pos_dense_put_,
+                        pos_intra_sum_,
+                        OpQueue::kDensePut),
         inspect_blocker(
-            kGinOpFinalSum, false, pos_dense_final_sum_, pos_dense_put_, 4),
-        inspect_blocker(
-            kGinOpFinalSum, true, pos_expert_final_sum_, pos_expert_put_, 5),
+            kGinOpPut, true, pos_expert_put_, -1, OpQueue::kExpertPut),
+        inspect_blocker(kGinOpFinalSum,
+                        false,
+                        pos_dense_final_sum_,
+                        pos_dense_put_,
+                        OpQueue::kDenseFinalSum),
+        inspect_blocker(kGinOpFinalSum,
+                        true,
+                        pos_expert_final_sum_,
+                        pos_expert_put_,
+                        OpQueue::kExpertFinalSum),
     };
     prof_windows_.push_back(wrec);
     prof_current_window_ = -1;
@@ -1786,22 +1767,27 @@ int64_t GinGradCommScheduler::CompletedSteps() const {
 void GinGradCommScheduler::InitProfileEventsLocked() {
   if (prof_events_initialized_) return;
   const size_t num_buckets = buckets_.size();
-  PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&prof_anchor_event_));
-  PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&prof_bwd_end_event_));
-  PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&prof_finish_end_event_));
-  CreateTimingEvents(num_buckets, &prof_ready_events_);
-  CreateTimingEvents(kMaxProfWindows, &prof_window_mark_events_);
-  prof_ready_recorded_.assign(num_buckets, 0);
-  for (int op = 0; op < kGinProfNumOps; ++op) {
-    CreateTimingEvents(num_buckets, &prof_op_start_events_[op]);
-    CreateTimingEvents(num_buckets, &prof_op_end_events_[op]);
-    prof_op_recorded_[op].assign(num_buckets, 0);
-    prof_op_in_proxy_[op].assign(num_buckets, 0);
-    prof_op_window_[op].assign(num_buckets, -1);
-    prof_op_blocks_[op].assign(num_buckets, 0);
+  try {
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&prof_anchor_event_));
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&prof_bwd_end_event_));
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&prof_finish_end_event_));
+    CreateEvents(num_buckets, &prof_ready_events_, /*flags=*/0);
+    CreateEvents(kMaxProfWindows, &prof_window_mark_events_, /*flags=*/0);
+    prof_ready_recorded_.assign(num_buckets, 0);
+    for (int op = 0; op < kGinProfNumOps; ++op) {
+      CreateEvents(num_buckets, &prof_op_start_events_[op], /*flags=*/0);
+      CreateEvents(num_buckets, &prof_op_end_events_[op], /*flags=*/0);
+      prof_op_recorded_[op].assign(num_buckets, 0);
+      prof_op_in_proxy_[op].assign(num_buckets, 0);
+      prof_op_window_[op].assign(num_buckets, -1);
+      prof_op_blocks_[op].assign(num_buckets, 0);
+    }
+    prof_windows_.reserve(128);
+    prof_events_initialized_ = true;
+  } catch (...) {
+    DestroyProfileEvents();
+    throw;
   }
-  prof_windows_.reserve(128);
-  prof_events_initialized_ = true;
 }
 
 void GinGradCommScheduler::DestroyProfileEvents() {
@@ -1828,9 +1814,15 @@ void GinGradCommScheduler::DestroyProfileEvents() {
   }
   prof_ready_events_.clear();
   prof_window_mark_events_.clear();
+  prof_ready_recorded_.clear();
+  prof_windows_.clear();
   for (int op = 0; op < kGinProfNumOps; ++op) {
     prof_op_start_events_[op].clear();
     prof_op_end_events_[op].clear();
+    prof_op_recorded_[op].clear();
+    prof_op_in_proxy_[op].clear();
+    prof_op_window_[op].clear();
+    prof_op_blocks_[op].clear();
   }
   prof_events_initialized_ = false;
 }
@@ -1996,6 +1988,26 @@ GinStepProfile GinGradCommScheduler::GetStepProfile() {
   return out;
 }
 
+bool GinGradCommScheduler::CheckOpQueueBlocker(OpQueue queue,
+                                               int bucket,
+                                               Blocker* blocker) const {
+  switch (queue) {
+    case OpQueue::kIntraCopy:
+      return BlockedIntraCopy(bucket, blocker);
+    case OpQueue::kIntraSum:
+      return BlockedIntraSum(bucket, blocker);
+    case OpQueue::kDensePut:
+      return BlockedDensePut(bucket, blocker);
+    case OpQueue::kDenseFinalSum:
+      return BlockedDenseFinalSum(bucket, blocker);
+    case OpQueue::kExpertPut:
+      return BlockedExpertPut(bucket, blocker);
+    case OpQueue::kExpertFinalSum:
+      return BlockedExpertFinalSum(bucket, blocker);
+  }
+  return false;
+}
+
 // Per op: "released/buckets", the next bucket of the fixed order when it has
 // not reached the op, and what each bucket that reached the op but is not
 // released waits for (at most kStuckMaxItems per op). Reads the host windows
@@ -2007,35 +2019,45 @@ std::string GinGradCommScheduler::StuckReportLocked() const {
     int position;
     int previous;  // position of the previous op, -1 = use ready_
     const char* not_reached;
-    int which;
+    OpQueue queue;
   };
   const OpRow rows[] = {
-      {"dense intra copy", false, pos_intra_copy_, -1, "is not ready yet", 0},
+      {"dense intra copy",
+       false,
+       pos_intra_copy_,
+       -1,
+       "is not ready yet",
+       OpQueue::kIntraCopy},
       {"dense intra sum",
        false,
        pos_intra_sum_,
        pos_intra_copy_,
        "has not had its intra copy released",
-       1},
+       OpQueue::kIntraSum},
       {"dense put",
        false,
        pos_dense_put_,
        pos_intra_sum_,
        "has not had its intra sum released",
-       2},
+       OpQueue::kDensePut},
       {"dense final sum",
        false,
        pos_dense_final_sum_,
        pos_dense_put_,
        "has not had its put released",
-       3},
-      {"expert put", true, pos_expert_put_, -1, "is not ready yet", 4},
+       OpQueue::kDenseFinalSum},
+      {"expert put",
+       true,
+       pos_expert_put_,
+       -1,
+       "is not ready yet",
+       OpQueue::kExpertPut},
       {"expert final sum",
        true,
        pos_expert_final_sum_,
        pos_expert_put_,
        "has not had its put released",
-       5},
+       OpQueue::kExpertFinalSum},
   };
   std::ostringstream text;
   bool first_row = true;
@@ -2063,26 +2085,7 @@ std::string GinGradCommScheduler::StuckReportLocked() const {
     for (int item_index = 0; item_index < listed; ++item_index) {
       const int bucket = reached_buckets[item_index];
       Blocker blocker;
-      switch (row.which) {
-        case 0:
-          BlockedIntraCopy(bucket, &blocker);
-          break;
-        case 1:
-          BlockedIntraSum(bucket, &blocker);
-          break;
-        case 2:
-          BlockedDensePut(bucket, &blocker);
-          break;
-        case 3:
-          BlockedDenseFinalSum(bucket, &blocker);
-          break;
-        case 4:
-          BlockedExpertPut(bucket, &blocker);
-          break;
-        default:
-          BlockedExpertFinalSum(bucket, &blocker);
-          break;
-      }
+      CheckOpQueueBlocker(row.queue, bucket, &blocker);
       text << (item_index == 0 ? ": " : ", ") << "bucket " << bucket;
       if (blocker.counter == 0) {
         // remote condition met, it only queues behind the previous bucket

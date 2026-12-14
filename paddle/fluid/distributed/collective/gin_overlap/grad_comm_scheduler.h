@@ -215,6 +215,22 @@ struct GinBucketProfile {
   std::array<GinOpProfile, kGinProfNumOps> ops;
 };
 
+// Blocker codes stored in GinWindowProfile::blockers (1..6 match remote
+// counters: intra_credit, intra_arrive, inter_credit, expert_credit,
+// inter_signal, expert_signal).
+enum GinProfBlocker : int {
+  kGinProfBlockerDone = -1,
+  kGinProfBlockerNotReady = 0,
+  kGinProfBlockerIntraCredit = 1,
+  kGinProfBlockerIntraArrive = 2,
+  kGinProfBlockerInterCredit = 3,
+  kGinProfBlockerExpertCredit = 4,
+  kGinProfBlockerInterSignal = 5,
+  kGinProfBlockerExpertSignal = 6,
+  kGinProfBlockerPrevOpPending = 7,
+  kGinProfBlockerOpNotSelected = 8,
+};
+
 struct GinWindowProfile {
   int window_id{0};
   bool has_gpu_ms{false};
@@ -225,11 +241,7 @@ struct GinWindowProfile {
   // [intra_copy, intra_sum, dense_put, expert_put, dense_final_sum,
   //  expert_final_sum, gather]
   std::array<int, 7> released{};
-  // First blocker code per queue [ic, is, dput, eput, dfsum, efsum]:
-  //   -1 = all buckets done, 0 = next bucket not ready,
-  //    1..6 = Counter enum (intra_credit, intra_arrive, inter_credit,
-  //           expert_credit, inter_signal, expert_signal),
-  //    7 = previous op not released yet, 8 = op not requested in ops_mask.
+  // First GinProfBlocker code per queue [ic, is, dput, eput, dfsum, efsum].
   std::array<int, 6> blockers{};
 };
 
@@ -389,6 +401,16 @@ class GinGradCommScheduler {
   void ResetStep();
   void Fail(int op, int bucket, const std::string& what);
   std::string ErrorText() const;
+  enum class OpQueue : int {
+    kIntraCopy = 0,
+    kIntraSum = 1,
+    kDensePut = 2,
+    kDenseFinalSum = 3,
+    kExpertPut = 4,
+    kExpertFinalSum = 5,
+  };
+
+  bool CheckOpQueueBlocker(OpQueue queue, int bucket, Blocker* blocker) const;
   std::string StuckReportLocked() const;
   void InitProfileEventsLocked();
   void DestroyProfileEvents();
