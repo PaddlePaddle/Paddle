@@ -305,7 +305,7 @@ class AOAShardInfoContext:
                 next_key = mapped_vars[0]
                 assert opposite_dict.get(next_key) == [current_key], (
                     f"Reference chain resolution failed: "
-                    f"Unable to infer the shard info of the intermediate node '{key}', "
+                    f"Unable to infer the shard info of the intermediate node '{current_key}', "
                     f"because a one-to-many / many-to-one mapping was found in the mapping relationship. "
                     f"'{current_key}' is mapped to '{next_key}', but '{next_key}' is mapped to {opposite_dict.get(next_key)}."
                 )
