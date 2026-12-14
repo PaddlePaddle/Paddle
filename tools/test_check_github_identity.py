@@ -609,15 +609,54 @@ class TestCoauthors(GitRepoTestCase):
         self.assertEqual(code, 1)
         self.assertIn("cannot verify co-author #1", output)
 
-    def test_other_trailers_and_comments_do_not_trigger_verification(self):
-        api = FakeAPI({})
-        code, _ = self.run_message(
-            "Signed-off-by: Someone <someone@company.com>\n\n"
-            "# Co-authored-by: root <root@company.com>",
+    def test_commented_coauthors_are_checked_even_outside_trailer_block(self):
+        for line, reason in (
+            ("# Co-authored-by: root <alice@company.com>", "root is not"),
+            ("  ##CO-AUTHORED-BY: alice <noreply@company.com>", "noreply"),
+            ("#Co-authored-by: alice <invalid>", "not a valid email"),
+            ("# Co-authored-by: alice", "expected Co-authored-by"),
+        ):
+            with self.subTest(line=line):
+                api = FakeAPI({})
+                code, output = self.run_message(
+                    f"{line}\n# A comment\n\nBody text\n\nFixes: #123", api
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(reason, output)
+                self.assertEqual(api.calls, [])
+
+    def test_live_and_commented_trailers_share_github_verification(self):
+        api = FakeAPI(public_routes(commit_logins=("alice",)))
+        code, output = self.run_message(
+            "Co-authored-by: alice <alice@company.com>\n\n"
+            "# Co-authored-by: bob\n#  <alice@company.com>\n# Git instructions",
             api,
         )
+        self.assertEqual(code, 1)
+        self.assertIn("co-author #1 <alice@company.com> is verified", output)
+        self.assertIn("co-author #2 is rejected", output)
+        self.assertIn("belongs to GitHub account", output)
+
+    def test_custom_comment_marker(self):
+        self.git("config", "core.commentChar", ";")
+        api = FakeAPI(public_routes(commit_logins=("alice",)))
+        code, output = self.run_message(
+            "; Co-authored-by: alice <alice@company.com>", api
+        )
         self.assertEqual(code, 0)
-        self.assertEqual(api.calls, [])
+        self.assertIn("co-author #1 <alice@company.com> is verified", output)
+
+    def test_other_trailers_and_comments_do_not_trigger_verification(self):
+        for key in ("Signed-off-by", "Reviewed-by", "Acked-by"):
+            with self.subTest(key=key):
+                api = FakeAPI({})
+                code, _ = self.run_message(
+                    f"{key}: root <root@company.com>\n\n"
+                    f"# {key}: alice <noreply@company.com>",
+                    api,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(api.calls, [])
 
 
 class TestMain(GitRepoTestCase):

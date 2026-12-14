@@ -38,7 +38,8 @@ when `user.email` is not set.
 
 The pre-commit identity check runs from scratch and is skipped in CI.
 The commit-msg hook checks the message for local hostnames and verifies
-co-authors. Install both with `pre-commit install -t pre-commit -t commit-msg`.
+co-authors, including commented-out Co-authored-by lines.
+Install both with `pre-commit install -t pre-commit -t commit-msg`.
 """
 
 import argparse
@@ -385,8 +386,41 @@ def collect_identities():
     return _resolve_logins(entries)
 
 
+def _commented_coauthors(message):
+    """Git drops comments from trailers, so check commented co-authors separately."""
+    prefixes = {"#"}
+    for option in ("core.commentChar", "core.commentString"):
+        prefix = _git("config", "--get", option)[1]
+        if prefix.lower() == "auto":
+            prefixes.update("#;@!$%^&|:")
+        elif prefix:
+            prefixes.add(prefix)
+    markers = sorted(prefixes, key=len, reverse=True)
+    trailers = []
+    continuation = None
+    for index, line in enumerate(message.splitlines()):
+        text = line.lstrip()
+        marker = next((p for p in markers if text.startswith(p)), None)
+        if not marker:
+            continue
+        while text.startswith(marker):
+            text = text[len(marker) :].lstrip()
+        key, sep, _ = text.partition(":")
+        if sep and key.strip().lower() == "co-authored-by":
+            trailers.append(text)
+            continuation = index + 1
+        elif (
+            index == continuation
+            and text.startswith("<")
+            and "<" not in trailers[-1]
+        ):
+            # A folded identity may put the email on the next comment line.
+            trailers[-1] += " " + text
+    return trailers
+
+
 def collect_coauthors(message):
-    """Use Git's trailer parsing rules, including folded values and comments."""
+    """Check Git co-author trailers and commented-out co-authors."""
     code, trailers, _ = _git(
         "-c",
         "trailer.separators=:",
@@ -398,7 +432,7 @@ def collect_coauthors(message):
     if code:
         raise IdentityError("cannot parse commit trailers")
     entries = []
-    for line in trailers.splitlines():
+    for line in trailers.splitlines() + _commented_coauthors(message):
         key, _, value = line.partition(":")
         if key.strip().lower() != "co-authored-by":
             continue

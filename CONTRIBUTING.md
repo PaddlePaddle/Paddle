@@ -44,6 +44,8 @@ PaddlePaddle uses this [Git branching model](http://nvie.com/posts/a-successful-
    `Co-authored-by: login <email>` trailer. Put trailers together at the end of
    the message, separated from the body by a blank line. Authors, committers
    and co-authors must use a verified GitHub email, not a noreply address.
+   Commented-out `Co-authored-by` lines anywhere in the message are also
+   checked and their emails may be sent to GitHub for verification.
    Use the GitHub login as the name unless the email matches your configured
    `user.email` and you have set `github.user`.
 
