@@ -77,6 +77,14 @@ def download_file():
 
     disabled_ut_list = get_disable_ut_by_url(url)
 
+    # mac-specific disable list on bos
+    if sysstr == 'darwin':
+        mac_url = "https://sys-p0.bj.bcebos.com/prec/{}".format(
+            'disable_ut_mac'
+        )
+        external_mac = get_disable_ut_by_url(mac_url)
+        disabled_ut_list = disabled_ut_list + "|" + external_mac
+
     if paddle.is_compiled_with_xpu():
         xpu_version = core.get_xpu_device_version(0)
         if xpu_version != core.XPUVersion.XPU3:
