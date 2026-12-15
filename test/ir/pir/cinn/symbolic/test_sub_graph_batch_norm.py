@@ -67,6 +67,19 @@ def create_paddle_inputs():
     return inputs
 
 
+class TestBatchNormRunningStats(unittest.TestCase):
+    def test_zero_momentum(self):
+        bn = paddle.nn.BatchNorm2D(1, momentum=0.0)
+        net = paddle.jit.to_static(
+            paddle.nn.Sequential(bn), backend="CINN", full_graph=True
+        )
+        # A constant batch has zero variance with either variance convention.
+        x = paddle.full([4, 1, 1, 1], 4.0)
+        net(x)
+        np.testing.assert_allclose(bn._mean.numpy(), [4.0])
+        np.testing.assert_allclose(bn._variance.numpy(), [0.0], atol=1e-6)
+
+
 class TestLayer(unittest.TestCase):
     def setUp(self):
         self.inputs = create_paddle_inputs()
