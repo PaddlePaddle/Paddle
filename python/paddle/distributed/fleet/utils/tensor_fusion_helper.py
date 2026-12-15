@@ -14,7 +14,6 @@
 import enum
 import functools
 import itertools
-import math
 import os
 import weakref
 from collections import OrderedDict
@@ -940,23 +939,14 @@ class FusedCommBuffer:
         if not self.need_reduce_scale_sync():
             return handled
 
-        coeffs = []
-        for p in self._params:
-            c = float(param_scales.get(p.name, 1.0))
-            if not math.isfinite(c) or c < 0.0:
-                raise ValueError(
-                    f"Extra grad scale for parameter {p.name!r} must be finite "
-                    f"and non-negative, got {c}"
-                )
-            coeffs.append(c)
-
-        unique_coeffs = set(coeffs)
-        is_gin = self._gin_scheduler is not None
-        if is_gin and len(unique_coeffs) == 1 and coeffs[0] > 0.0:
-            self._gin_extra_grad_scale = coeffs[0]
-        elif not is_gin and len(unique_coeffs) == 1:
-            if coeffs[0] != 1.0:
-                self._post_extra_grad_scale = coeffs[0]
+        coeffs = [float(param_scales.get(p.name, 1.0)) for p in self._params]
+        if len(set(coeffs)) == 1:
+            c = coeffs[0]
+            if c != 1.0:
+                if self._gin_scheduler is not None:
+                    self._gin_extra_grad_scale = c
+                else:
+                    self._post_extra_grad_scale = c
         else:
             pairs = [(p, c) for p, c in zip(self._params, coeffs) if c != 1.0]
             if pairs:

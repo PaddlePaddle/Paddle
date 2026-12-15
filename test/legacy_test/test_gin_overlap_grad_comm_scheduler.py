@@ -2195,7 +2195,7 @@ class TestExtraGradScale(unittest.TestCase):
         self.assertTrue(bool(paddle.all(q0.main_grad == 3.0)))
         self.assertTrue(bool(paddle.all(q1.main_grad == 3.0)))
 
-    def test_frozen_reset_and_validation(self):
+    def test_frozen_and_reset(self):
         b_frozen = self._mark_gin(real_bucket(FakeGroup(range(4)), frozen=True))
         b_frozen.grad_storage.fill_(7.0)
         handled = b_frozen.configure_extra_grad_scale(
@@ -2207,7 +2207,7 @@ class TestExtraGradScale(unittest.TestCase):
         b_frozen.apply_extra_grad_scale()
         self.assertTrue(bool(paddle.all(b_frozen.grad_storage == 7.0)))
 
-        # Idempotent clear via empty dict
+        # Idempotent clear via empty dict, and uniform 1.0 leaves all fields None
         b = self._mark_gin(real_bucket(FakeGroup(range(4))))
         b.configure_extra_grad_scale({p.name: 4.0 for p in b._params})
         self.assertEqual(b._gin_extra_grad_scale, 4.0)
@@ -2216,10 +2216,10 @@ class TestExtraGradScale(unittest.TestCase):
         self.assertIsNone(b._post_extra_grad_scale)
         self.assertIsNone(b._post_extra_param_scales)
 
-        # Invalid scale raises ValueError
-        for bad in (float("nan"), float("inf"), -1.0):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                b.configure_extra_grad_scale({b._params[0].name: bad})
+        b.configure_extra_grad_scale({p.name: 1.0 for p in b._params})
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
 
     def test_sharding_optimizers_set_extra_grad_scale(self):
         group = FakeGroup(range(4), rank=0)
