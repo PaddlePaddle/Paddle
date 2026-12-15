@@ -90,22 +90,29 @@ def get_current_device_type():
 
 
 def assign_group_by_size(parameters, group_size=128 * 1024 * 1024):
-    is_sparse_gradient = [False] * len(parameters)
+    # Keep any parameter whose own byte size already reaches group_size in its
+    # own group so it is not appended into an unfinished small group before
+    # closing, while letting surrounding small parameters continue packing
+    # without fragmentation.
+    is_standalone = [
+        int(np.prod(p.shape)) * core.size_of_dtype(p.dtype) >= group_size
+        for p in parameters
+    ]
 
     group_indices = core.eager_assign_group_by_size(
-        parameters, is_sparse_gradient, [group_size, group_size]
+        parameters, is_standalone, [group_size, group_size]
     )
 
     var_groups = OrderedDict()
     group_msg = []
     for group_idx, indices in enumerate(group_indices):
-        group_size = 0
+        total_numel = 0
         for index in indices:
             var_groups.setdefault(group_idx, []).append(parameters[index])
-            group_size += np.prod(parameters[index].shape)
+            total_numel += np.prod(parameters[index].shape)
         dtype = parameters[indices[0]].dtype
-        bytes = group_size * core.size_of_dtype(dtype)
-        msg = f"group_{group_idx}: {bytes / 1024**2:.4f} MB, dtype: {dtype!s}"
+        nbytes = total_numel * core.size_of_dtype(dtype)
+        msg = f"group_{group_idx}: {nbytes / 1024**2:.4f} MB, dtype: {dtype!s}"
         group_msg.append(msg)
 
     logger.info(f"Tensor Fusion Group Info:\n{group_msg}\n")
@@ -346,10 +353,12 @@ class ShardingGradView:
         self._param_buffer._clear_to_zero_allocation()
 
     def _reset_param_buffer(self, new_param_storage):
-        new_param = paddle.empty_like(self._param)
-        new_param._share_buffer_to(self._param)
         new_param_storage._share_buffer_to(self._param_buffer)
-        self._share_param_buffer()
+        param_shape = self._param.shape
+        self._param_buffer._slice(
+            self._index, self._index + self._param._numel()
+        )._share_buffer_to(self._param)
+        self._param.get_tensor()._set_dims(param_shape)
 
     def _clear_grad_buffer(self):
         if self._slice_grad is not None:
