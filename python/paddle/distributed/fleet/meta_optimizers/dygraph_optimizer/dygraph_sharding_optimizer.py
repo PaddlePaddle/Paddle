@@ -1059,6 +1059,8 @@ class DygraphShardingOptimizerV2:
                 finish_step(self)
                 for comm_buffer in self._comm_buffer_list:
                     comm_buffer.scale_grads()
+                for comm_buffer in self._comm_buffer_list:
+                    comm_buffer.apply_extra_grad_scale()
             else:
                 for comm_buffer in self._comm_buffer_list:
                     if not self.comm_overlap:
@@ -1068,6 +1070,19 @@ class DygraphShardingOptimizerV2:
 
             if self._enable_timer:
                 self.timers("reduce-gradients").stop()
+
+    def set_extra_grad_scale(self, param_scales):
+        """Configure static per-parameter post-reduce grad scaling across buckets.
+
+        Active only when gin_overlap is enabled; returns the set of parameter
+        names covered by this optimizer's buckets.
+        """
+        if getattr(self, "_gin_scheduler", None) is None:
+            return set()
+        handled = set()
+        for comm_buffer in self._comm_buffer_list:
+            handled.update(comm_buffer.configure_extra_grad_scale(param_scales))
+        return handled
 
     def _check_padding_zero(self):
         if self._enable_timer:

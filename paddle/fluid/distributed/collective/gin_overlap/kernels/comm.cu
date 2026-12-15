@@ -44,9 +44,10 @@ __global__ void PutKernel(ncclDevComm dev_comm,
                           PutBatch batch,
                           int num_gin_contexts) {
 #if GIN_OVERLAP_COMM_DEVICE_CODE
-  ncclGin gin(
-      dev_comm,
-      static_cast<int>(blockIdx.x % static_cast<unsigned>(num_gin_contexts)));
+  ncclGin gin(dev_comm,
+              static_cast<int>(
+                  (static_cast<unsigned>(batch.context_offset) + blockIdx.x) %
+                  static_cast<unsigned>(num_gin_contexts)));
   const ncclTeam team = ncclTeamWorld(dev_comm);
   for (int put_index = blockIdx.x; put_index < batch.count;
        put_index += gridDim.x) {

@@ -1309,6 +1309,21 @@ class MuonShardingOptimizer:
                 sync_op=True,
             )
 
+    def set_extra_grad_scale(self, param_scales):
+        """Configure static per-parameter post-reduce grad scaling across buckets.
+
+        Active only when gin_overlap is enabled; returns the set of parameter
+        names covered by this optimizer's 2D and 1D buckets.
+        """
+        if getattr(self, "_gin_scheduler", None) is None:
+            return set()
+        handled = set()
+        for comm_buffer in self.comm_buffer_2d:
+            handled.update(comm_buffer.configure_extra_grad_scale(param_scales))
+        for comm_buffer in self._comm_buffer_list:
+            handled.update(comm_buffer.configure_extra_grad_scale(param_scales))
+        return handled
+
     def reduce_gradients(self, parameter_list, hcg):
         """Reduce gradients: reduce for 2D params, reduce-scatter for 1D params."""
         if (
@@ -1334,6 +1349,10 @@ class MuonShardingOptimizer:
                     comm_buffer.scale_grads()
                 for comm_buffer in self._comm_buffer_list:
                     comm_buffer.scale_grads()
+                for comm_buffer in self.comm_buffer_2d:
+                    comm_buffer.apply_extra_grad_scale()
+                for comm_buffer in self._comm_buffer_list:
+                    comm_buffer.apply_extra_grad_scale()
                 return
 
             # --- 2D params: reduce to owner rank via each color's group ---
