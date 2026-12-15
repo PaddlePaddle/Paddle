@@ -14,9 +14,8 @@
 
 set +x
 
-# use pre-commit 2.17
-if ! [[ $(pre-commit --version) == *"2.17.0"* ]]; then
-    pip install pre-commit==2.17.0 1>nul
+if ! command -v pre-commit >/dev/null 2>&1; then
+    pip install pre-commit 1>nul
 fi
 
 # Install clang-format before git commit to avoid repeat installation due to
@@ -49,8 +48,8 @@ if [ ${check_error} != 0 ];then
     echo "Your PR code style check failed."
     echo "Please install pre-commit locally and set up git hook scripts:"
     echo ""
-    echo "    pip install pre-commit==2.17.0"
-    echo "    pre-commit install -t pre-commit -t commit-msg"
+    echo "    pip install pre-commit"
+    echo "    pre-commit install"
     echo ""
     if [[ $num_diff_files -le 100 ]];then
         echo "Then, run pre-commit to check codestyle issues in your PR:"

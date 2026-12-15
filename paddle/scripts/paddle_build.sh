@@ -363,8 +363,8 @@ function check_style() {
     OLD_PATH=$PATH
     export PATH=/usr/local/python3.8.0/bin:/usr/local/python3.8.0/include:/usr/local/bin:${PATH}
 
-    if ! [[ $(pre-commit --version) == *"2.17.0"* ]]; then
-        pip install pre-commit==2.17.0
+    if ! command -v pre-commit >/dev/null 2>&1; then
+        pip install pre-commit
     fi
 
     pre-commit install

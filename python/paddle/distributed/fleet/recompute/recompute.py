@@ -16,8 +16,8 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import functools
-import inspect
 import random
 import threading
 import weakref
@@ -34,7 +34,6 @@ from paddle.distributed.fleet.meta_parallel.parallel_layers.random import (
     get_rng_state_tracker,
 )
 from paddle.framework import core, in_dynamic_mode
-from paddle.jit.dy2static.program_translator import StaticFunction
 
 from ..utils.log_util import logger
 
@@ -51,7 +50,6 @@ if TYPE_CHECKING:
 
 
 __all__ = []
-_SIGNATURE_CACHE = weakref.WeakKeyDictionary()
 
 
 class RecomputeContext:
@@ -236,7 +234,12 @@ def detach_variable(inputs):
             detach_inp = []
             for i in inp:
                 # detach all tensors in the tuple
-                assert isinstance(i, core.eager.Tensor)
+                if not isinstance(i, core.eager.Tensor):
+                    raise TypeError(
+                        f"recompute: tuple input contains a non-Tensor element "
+                        f"{type(i).__name__}; every element of a tuple passed "
+                        f"into a recompute() segment must be a Tensor"
+                    )
 
                 if isinstance(i, EagerParamBase):
                     detach_inp.append(_varbase_help(i))
@@ -301,17 +304,17 @@ class CustomStatesManager:
         self.custom_set_state_func = None
 
     def set_custom_get_state_func(self, custom_get_state_func):
-        assert_msg = (
-            "The custom_state_manager does not support duplicate settings."
-        )
-        assert self.custom_get_state_func is None, assert_msg
+        if self.custom_get_state_func is not None:
+            raise TypeError(
+                "The custom_state_manager does not support duplicate settings."
+            )
         self.custom_get_state_func = custom_get_state_func
 
     def set_custom_set_state_func(self, custom_set_state_func):
-        assert_msg = (
-            "The custom_state_manager does not support duplicate settings."
-        )
-        assert self.custom_set_state_func is None, assert_msg
+        if self.custom_set_state_func is not None:
+            raise TypeError(
+                "The custom_state_manager does not support duplicate settings."
+            )
         self.custom_set_state_func = custom_set_state_func
 
 
@@ -344,8 +347,16 @@ def switch_rng_state_tracker(
         random.setstate(random_state)
 
     if custom_state is not None:
-        assert custom_get_state_func is not None
-        assert custom_set_state_func is not None
+        if custom_get_state_func is None:
+            raise TypeError(
+                "custom_get_state_func must be provided when custom_state "
+                "is not None"
+            )
+        if custom_set_state_func is None:
+            raise TypeError(
+                "custom_set_state_func must be provided when custom_state "
+                "is not None"
+            )
         orig_custom_state = custom_get_state_func()
         custom_set_state_func(custom_state)
     try:
@@ -362,6 +373,151 @@ def switch_rng_state_tracker(
             custom_set_state_func(orig_custom_state)
 
 
+class _RCSpec:
+    """Structure of a recompute segment's call, with every Tensor pulled out.
+
+    ``args`` / ``kwargs`` keep the original objects (used by the forward pass);
+    ``unflatten`` rebuilds an equivalent call from replacement tensors.
+
+    Instances are deliberately tiny (three slots, no ``__dict__``): one spec is
+    created per ``recompute`` call and kept alive on the PyLayer ctx.
+    """
+
+    __slots__ = ("args", "kwargs", "unflatten")
+
+    def __init__(self, args, kwargs, unflatten):
+        self.args = args
+        self.kwargs = kwargs
+        self.unflatten = unflatten
+
+
+def _rebuild_dataclass(node, names, rs):
+    """Rebuild a dataclass with replacement field values.
+
+    ``copy.copy`` + ``object.__setattr__`` instead of ``dataclasses.replace``:
+    ``replace()`` raises on ``init=False`` fields ("cannot be specified with
+    replace()"), re-runs ``__init__`` / ``__post_init__``, and only accepts
+    constructor arguments. A shallow copy plus direct slot writes is compatible
+    with ``frozen=True`` and ``slots=True`` dataclasses and never re-runs
+    construction. ``InitVar`` fields are not in ``dataclasses.fields()`` so the
+    copy carries them over untouched.
+    """
+
+    def rebuild(it):
+        clone = copy.copy(node)
+        for n, r in zip(names, rs):
+            object.__setattr__(clone, n, r(it))
+        return clone
+
+    return rebuild
+
+
+def _rebuild_dict(node, keys, rs):
+    """Rebuild a dict (or subclass) with replacement values.
+
+    ``type(node) is dict`` -- plain dicts are rebuilt with the dict-pairs
+    constructor. Dict subclasses (``defaultdict`` / ``Counter`` / ...) cannot:
+    ``defaultdict(generator)`` raises (first argument must be callable or None),
+    ``Counter(generator)`` treats the pairs as plain elements. A shallow copy +
+    ``clear()`` + per-key writes preserves ``default_factory``, counts and order.
+    """
+
+    if type(node) is dict:
+
+        def rebuild(it):
+            return {k: r(it) for k, r in zip(keys, rs)}
+
+        return rebuild
+
+    def rebuild(it):
+        clone = copy.copy(node)
+        clone.clear()
+        for k, r in zip(keys, rs):
+            clone[k] = r(it)
+        return clone
+
+    return rebuild
+
+
+def _rc_flatten(args, kwargs):
+    """Return ``(leaves, spec)``: every Tensor reachable in the call, in order.
+
+    The traversal is deterministic and lossless:
+
+    * ``paddle.Tensor`` -- a leaf; each leaf gets its own gradient slot.
+    * objects with ``__recompute_tree__`` -- the object declares ``(tensors,
+      rebuild)`` itself; suitable for fused state / communication handles /
+      containers that must not be split field-by-field.
+    * dataclasses (by ``dataclasses.fields()`` order), ``dict``, ``namedtuple``,
+      ``list`` / ``tuple`` -- recursed in place, rebuilt by the same constructor
+      when the leaves are restored in backward.
+    * anything else (``int`` / ``str`` / ``None`` / functions / handles) -- a
+      constant slot, kept by reference (equivalent to the old behavior of
+      ``ctx.inputs.append(arg)``).
+
+    ``unflatten`` hands out the leaves 1:1 in the order they were collected, so
+    the pack side and the restore side can never disagree.
+    """
+    leaves = []
+
+    def visit(node):
+        if isinstance(node, paddle.Tensor):
+            leaves.append(node)
+            return lambda it: next(it)
+        hook = getattr(node, "__recompute_tree__", None)
+        if hook is not None:
+            ret = hook()
+            if not isinstance(ret, (tuple, list)) or len(ret) != 2:
+                raise TypeError(
+                    f"__recompute_tree__() of {type(node).__name__} must return "
+                    f"a (tensors, rebuild) pair, got {type(ret).__name__}"
+                )
+            sub, rebuild = ret
+            if not callable(rebuild):
+                raise TypeError(
+                    f"__recompute_tree__() of {type(node).__name__} must return "
+                    f"a callable rebuild, got {type(rebuild).__name__}"
+                )
+            tensors = []
+            for s in sub:
+                if not isinstance(s, paddle.Tensor):
+                    raise TypeError(
+                        f"__recompute_tree__() of {type(node).__name__} returned "
+                        f"a non-Tensor member {type(s).__name__}; every element "
+                        f"of the first return value must be a paddle.Tensor"
+                    )
+                tensors.append(s)
+            rs = [visit(s) for s in tensors]
+            return lambda it: rebuild([r(it) for r in rs])
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            names = [f.name for f in dataclasses.fields(node)]
+            rs = [visit(getattr(node, n)) for n in names]
+            return _rebuild_dataclass(node, names, rs)
+        if isinstance(node, dict):
+            keys = list(node)
+            rs = [visit(node[k]) for k in keys]
+            return _rebuild_dict(node, keys, rs)
+        if isinstance(node, tuple) and hasattr(node, "_fields"):  # namedtuple
+            rs = [visit(v) for v in node]
+            return lambda it: type(node)(*[r(it) for r in rs])
+        if isinstance(node, (list, tuple)):
+            rs = [visit(v) for v in node]
+            return lambda it: type(node)(r(it) for r in rs)
+        return lambda it: node  # constant slot: kept by reference
+
+    r_args = [visit(a) for a in args]
+    r_kw = {k: visit(v) for k, v in kwargs.items()}
+
+    def unflatten(tensors):
+        it = iter(tensors)
+        return (
+            tuple(r(it) for r in r_args),
+            {k: r(it) for k, r in r_kw.items()},
+        )
+
+    return leaves, _RCSpec(tuple(args), dict(kwargs), unflatten)
+
+
 class RecomputeFunction(PyLayer):
     @staticmethod
     def forward(
@@ -373,14 +529,12 @@ class RecomputeFunction(PyLayer):
         custom_get_state_func,
         custom_set_state_func,
         *args,
-        **kwargs,
     ):
         # store for recomputing
         ctx.run_function = run_function
         ctx.preserve_rng_state = preserve_rng_state
         ctx.preserve_external_rng_state = preserve_external_rng_state
         ctx.offload_indices = offload_indices
-        ctx.kwargs = kwargs
 
         # NOTE the number of outputs of backward() should be equal to the number of tensors in forward()'s input
         # the order of tensors in backward()'s output should be the same as tensors in forward()'s input
@@ -424,57 +578,25 @@ class RecomputeFunction(PyLayer):
 
         ctx.amp_white_list, ctx.amp_black_list = tracer._get_amp_op_list()
 
+        # args == (spec, *leaves): the caller flattened the real call, so every
+        # positional argument here is a Tensor and gets its own gradient slot.
+        spec, leaves = args[0], list(args[1:])
+        ctx.spec = spec
+
         with _recompute_segment(ctx), paddle.no_grad(), _recompute_context:
-            outputs = run_function(*args, **kwargs)
+            outputs = run_function(*spec.args, **spec.kwargs)
 
         # save input for backward
-        ctx.inputs = []
-        ctx.tensor_indices = []
-        ctx.duplicate_tensor = [False for _ in range(len(args))]
-        tensor_inputs = []
-        for i, arg in enumerate(args):
-            if paddle.is_tensor(arg):
-                if i in ctx.offload_indices:
-                    cpu_arg = (
-                        arg.pin_memory()
-                        if core.is_compiled_with_cuda()
-                        else arg.cpu()
-                    )
-                    cpu_arg._share_buffer_to(arg)
-                tensor_inputs.append(arg)
-                ctx.tensor_indices.append(i)
-                ctx.inputs.append(None)
-            elif type(arg) is tuple:
-                assert i not in ctx.offload_indices, (
-                    f"offload_indices should not contain tensor tuple in position{i}"
+        for i, leaf in enumerate(leaves):
+            if i in ctx.offload_indices:
+                cpu_arg = (
+                    leaf.pin_memory()
+                    if core.is_compiled_with_cuda()
+                    else leaf.cpu()
                 )
-                is_tensors = [paddle.is_tensor(a) for a in arg]
-                if all(is_tensors):
-                    # the tuple is a tuple of tensors
-                    tensors_stop_gradient = [a.stop_gradient for a in arg]
-                    if not all(tensors_stop_gradient) and any(
-                        tensors_stop_gradient
-                    ):
-                        # tensors in the tuple have different stop_gradient value, which pylayer doesn't support
-                        raise ValueError(
-                            "Recompute receive a tuple containing tensor holds different stop gradient."
-                        )
-                    tensor_inputs.append(arg)
-                    ctx.tensor_indices.append(i)
-                    # Mark the tuple is a tuple of tensors
-                    ctx.duplicate_tensor[i] = True
-                    ctx.inputs.append(None)
-                elif any(is_tensors):
-                    # the tuple contains tensors and non-tensor values
-                    raise ValueError(
-                        "Recompute receive a tuple containing tensor and non-tensor at same time."
-                    )
-                else:
-                    ctx.inputs.append(arg)
-            else:
-                ctx.inputs.append(arg)
+                cpu_arg._share_buffer_to(leaf)
 
-        ctx.save_for_backward(*tensor_inputs)
+        ctx.save_for_backward(*leaves)
 
         # Protect tensors captured in run_function's Python __closure__ against
         # pipeline-parallel _clear_dataptr(); explicit tensor args are already
@@ -497,21 +619,21 @@ class RecomputeFunction(PyLayer):
                 ctx._restore_held_tensors()
 
             # Restore inputs
-            inputs = list(ctx.inputs)
-            tensor_indices = ctx.tensor_indices
-            duplicate_tensor = ctx.duplicate_tensor
-            tensors = ctx.saved_tensor()
-            for i, idx in enumerate(tensor_indices):
-                inputs[idx] = (
-                    tensors[i].to(
-                        paddle.base.framework._current_expected_place()
-                    )
-                    if i in ctx.offload_indices
-                    else tensors[i]
+            leaves = list(ctx.saved_tensor())
+            # Capture leaf-ness before the offload restore below: .to()/.cpu()
+            # create fresh tensors that always report is_leaf=True, losing
+            # whether the original input had an upstream producer.
+            is_autograd_leaf = [lf.is_leaf for lf in leaves]
+            for i in ctx.offload_indices:
+                restored = leaves[i].to(
+                    paddle.base.framework._current_expected_place()
                 )
-                if i in ctx.offload_indices:
-                    # NOTE(zhiqiu): tensor.to(device) will set stop_gradient=True, which may break the gragh
-                    inputs[idx].stop_gradient = tensors[i].stop_gradient
+                # NOTE(zhiqiu): tensor.to(device) sets stop_gradient=True
+                restored.stop_gradient = leaves[i].stop_gradient
+                leaves[i] = restored
+            detached = detach_variable(tuple(leaves))
+            replay_args, replay_kwargs = ctx.spec.unflatten(detached)
+
             # paddle.enable_grad()
             tracer = framework._dygraph_tracer()
             tracer._has_grad = True
@@ -519,50 +641,38 @@ class RecomputeFunction(PyLayer):
             # NOTE support AMP
             # need restore auto_cast state as well as w/b list
             if ctx.preserve_rng_state:
-                with (
-                    switch_rng_state_tracker(
-                        ctx.fw_rng_state,
-                        ctx.fwd_rng_state_tracker,
-                        ctx.fwd_numpy_state,
-                        ctx.fwd_random_state,
-                        ctx.fwd_custom_state,
-                        ctx.custom_get_state_func,
-                        ctx.custom_set_state_func,
-                    ),
-                    paddle.amp.auto_cast(
-                        enable=ctx.is_fw_autocast,
-                        custom_white_list=ctx.amp_white_list,
-                        custom_black_list=ctx.amp_black_list,
-                        level=ctx.amp_level,
-                        dtype=ctx.amp_dtype,
-                    ),
-                    _recompute_context,
-                ):
-                    detached_inputs = detach_variable(tuple(inputs))
-                    with _recompute_segment(ctx):
-                        outputs = ctx.run_function(
-                            *detached_inputs, **ctx.kwargs
-                        )
+                rng_ctx = switch_rng_state_tracker(
+                    ctx.fw_rng_state,
+                    ctx.fwd_rng_state_tracker,
+                    ctx.fwd_numpy_state,
+                    ctx.fwd_random_state,
+                    ctx.fwd_custom_state,
+                    ctx.custom_get_state_func,
+                    ctx.custom_set_state_func,
+                )
             else:
-                with (
-                    paddle.amp.auto_cast(
-                        enable=ctx.is_fw_autocast,
-                        custom_white_list=ctx.amp_white_list,
-                        custom_black_list=ctx.amp_black_list,
-                        level=ctx.amp_level,
-                        dtype=ctx.amp_dtype,
-                    ),
-                    _recompute_context,
-                ):
-                    detached_inputs = detach_variable(tuple(inputs))
-                    with _recompute_segment(ctx):
-                        outputs = ctx.run_function(
-                            *detached_inputs, **ctx.kwargs
-                        )
+                rng_ctx = contextlib.nullcontext()
+            with (
+                rng_ctx,
+                paddle.amp.auto_cast(
+                    enable=ctx.is_fw_autocast,
+                    custom_white_list=ctx.amp_white_list,
+                    custom_black_list=ctx.amp_black_list,
+                    level=ctx.amp_level,
+                    dtype=ctx.amp_dtype,
+                ),
+                _recompute_context,
+                _recompute_segment(ctx),
+            ):
+                outputs = ctx.run_function(*replay_args, **replay_kwargs)
 
             if isinstance(outputs, core.eager.Tensor):
                 outputs = (outputs,)
-            assert len(outputs) == len(args)
+            if len(outputs) != len(args):
+                raise TypeError(
+                    f"recompute: segment returned {len(outputs)} outputs for "
+                    f"{len(args)} inputs"
+                )
 
             # run backward() with only tensor that requires grad
             forward_outputs_with_grad = []
@@ -590,18 +700,39 @@ class RecomputeFunction(PyLayer):
                     forward_outputs_with_grad, backward_inputs_with_grad
                 )
 
+            # One gradient slot per flattened leaf, in the same order.
+            # A leaf the segment never reads (common once whole containers are
+            # flattened) -- or reads only through an internal detach / a
+            # stop_gradient=True output / a non-differentiable op -- has no
+            # replay grad, matching the eager semantics where the leaf's grad
+            # stays None. Some Paddle builds report that missing grad as an
+            # empty shape=[0] tensor instead of None; both must read as "no
+            # replay grad" (an empty tensor returned from backward would be
+            # held by the outer graph as this input's incoming gradient and
+            # dereferenced later with no storage behind it). Handing None back
+            # is safe only for a true leaf of the outer graph: when the input
+            # has an upstream producer, the outer backward dereferences the
+            # None slot and crashes, so hand back a zero gradient instead (see
+            # the fallback below).
             grads = []
-            for idx, inp in enumerate(detached_inputs):
-                if isinstance(inp, core.eager.Tensor):
-                    grads.append(inp._grad_ivar())
-                elif type(inp) is tuple and duplicate_tensor[idx]:
-                    # input is a tuple and is a tuple of tensors
-                    if all(i.stop_gradient for i in inp):
-                        # all tensors in the tuple doesn't need grad, only return a None for the whole tuple
-                        grads.append(None)
-                    else:
-                        # all tensors in the tuple need grad, should return a tuple of grads
-                        grads.append(tuple(i._grad_ivar() for i in inp))
+            for i, leaf in enumerate(detached):
+                if leaf.stop_gradient:
+                    grads.append(None)
+                    continue
+                leaf_grad = leaf._grad_ivar()
+                if leaf_grad is not None and leaf_grad.numel() != 0:
+                    grads.append(leaf_grad)
+                    continue
+                if is_autograd_leaf[i]:
+                    grads.append(None)
+                    continue
+                # Non-leaf unconsumed input: zero-gradient fallback. Value-wise
+                # equivalent to eager's "no contribution" (the input does not
+                # participate in the segment), and avoids handing None/empty
+                # slots to outer GradNodes which crash dereferencing them.
+                # The None-ness difference (zeros vs None) has no effect on
+                # training numerics.
+                grads.append(paddle.zeros_like(leaf))
 
             if in_dynamic_mode():
                 grads = tuple(grads)
@@ -770,9 +901,21 @@ def recompute(function, *args, **kwargs):
         function(paddle.nn.Layer): layer of sequence of layers that describes part of forward pass of the model
             whose intermediate activations will be released to save memory in forward stage and will be recomputed
             in backward stage for gradient calculation.
-        *args(Tensor): inputs to the function.
+        *args(Tensor): inputs to the function. Reentrant recompute recursively
+            flattens the whole call -- top-level Tensors, ``tuple`` / ``list`` /
+            ``dict`` / ``namedtuple`` / dataclasses, and objects implementing
+            ``__recompute_tree__`` (returning ``(tensors, rebuild)``) -- and gives
+            every Tensor its own gradient slot. Non-tensor values (``int`` /
+            ``str`` / ``None`` / handles / layers) are kept by reference.
+            ``stop_gradient=True`` inputs occupy a slot but return ``None`` in
+            backward, so they neither produce gradients nor crash. An input the
+            segment produces no gradient for (never used, or only reaching
+            ``stop_gradient=True`` outputs / non-differentiable ops) yields
+            ``None`` when it is a plain leaf, and falls back to a zero
+            gradient when it has an upstream producer (value-wise equivalent
+            to eager's "no contribution").
         **kwargs(Dict): Kwargs should only contain two kinds of key-value params, the one is part of function's key-value params,
-            and the other contains 'preserve_rng_state', 'preserve_external_rng_state' and 'use_reentrant'.
+            and the other contains 'preserve_rng_state', 'preserve_external_rng_state', 'use_reentrant' and 'offload_indices'.
             The key-value pair of preserve_rng_state is used to indicate whether to save the forward rng. If it is True,
             then the last forward rng value will be restored when the forward recalculation of backpropagation is performed,
             its default value is True.
@@ -782,6 +925,10 @@ def recompute(function, *args, **kwargs):
             The key-value pair of use_reentrant is used to indicate which implementation of recompute you will be used.
             'use_reentrant=True' means to use the PyLayer implementation of recompute, 'use_reentrant=False' means to
             use the Hook implementation of recompute, its default value is True.
+            The key-value pair of offload_indices is only meaningful when use_reentrant=True: indices into the
+            *flattened* leaf list (see ``*args`` above) whose tensors are offloaded to CPU during forward and
+            restored in backward, saving device memory. Indices refer to the flattened leaves, so for a call
+            ``recompute(fn, x, [y, z], w)`` the leaves are ``[x, y, z, w]`` and offloading ``[3]`` offloads ``w``.
     Returns:
         Output of function on args.
 
@@ -886,9 +1033,14 @@ def recompute(function, *args, **kwargs):
 
     # whether to use reentrant method to implement recompute
     use_reentrant = kwargs.pop('use_reentrant', True)
+    offload_indices = kwargs.pop('offload_indices', [])
 
     if custom_state_manager.custom_get_state_func is None:
-        assert custom_state_manager.custom_set_state_func is None
+        if custom_state_manager.custom_set_state_func is not None:
+            raise TypeError(
+                "custom_get_state_func and custom_set_state_func must be set "
+                "together on custom_state_manager"
+            )
         custom_get_state_func = lambda x=None: None
         custom_set_state_func = lambda x=None: None
     else:
@@ -902,62 +1054,15 @@ def recompute(function, *args, **kwargs):
 
         return static_auto_recompute(function)(*args, **kwargs)
 
-    if framework._dygraph_tracer()._has_grad:
-        check_args = list(args)
-        check_args.extend(list(kwargs.values()))
-        check_recompute_necessary(check_args)
-
     if use_reentrant:
-        offload_indices = kwargs.pop('offload_indices', [])
-        if not kwargs:  # fast path
-            return RecomputeFunction.apply(
-                function,
-                preserve,
-                preserve_external_rng_state,
-                offload_indices,
-                custom_get_state_func,
-                custom_set_state_func,
-                *args,
-            )
-
-        # rearrange `position-args + keyword-args` into `position-args`
-        target = (
-            function.forward
-            if isinstance(function, paddle.nn.Layer)
-            else function
-        )
-        if isinstance(target, StaticFunction):
-            target = target.dygraph_function
-
-        # Use getattr to get the cached signature. If it doesn't exist, parse and mount it to the target.
-        # This avoids the heavy overhead of inspect.signature during repeated executions.
-        cache_key = getattr(target, "__func__", target)
-        dyfunc_sig = _SIGNATURE_CACHE.get(cache_key)
-        if dyfunc_sig is None:
-            dyfunc_sig = inspect.signature(target)
-            _SIGNATURE_CACHE[cache_key] = dyfunc_sig
-
-        bound_args = dyfunc_sig.bind(*args, **kwargs)
-        bound_args.apply_defaults()
-        input_args = []
-        for arg, param in zip(
-            bound_args.arguments.values(), dyfunc_sig.parameters.values()
-        ):
-            if param.kind == param.VAR_POSITIONAL:
-                input_args.extend(arg)
-            elif param.kind in (
-                param.POSITIONAL_ONLY,
-                param.POSITIONAL_OR_KEYWORD,
-            ):
-                input_args.append(arg)
-            elif param.kind == param.VAR_KEYWORD:
-                input_args.extend(arg.values())
-            elif param.kind == param.KEYWORD_ONLY:
-                raise ValueError(
-                    "Currently, keyword-only arguments are not supported when you want to send kwargs(dict parameter) to function with use_reentrant=True."
-                )
-            else:
-                raise ValueError("Unknown parameter kind.")
+        # Flatten the whole call (args + kwargs, nested containers included) so
+        # that every Tensor reaches the PyLayer as a top-level positional
+        # argument and therefore gets its own gradient slot. `spec` carries the
+        # structure and the non-tensor constants; it is not a Tensor, so
+        # PyLayer keeps it by reference and expects no gradient for it.
+        leaves, spec = _rc_flatten(args, kwargs)
+        if framework._dygraph_tracer()._has_grad:
+            check_recompute_necessary(leaves)
         return RecomputeFunction.apply(
             function,
             preserve,
@@ -965,9 +1070,14 @@ def recompute(function, *args, **kwargs):
             offload_indices,
             custom_get_state_func,
             custom_set_state_func,
-            *input_args,
+            spec,
+            *leaves,
         )
     else:
+        if framework._dygraph_tracer()._has_grad:
+            check_args = list(args)
+            check_args.extend(list(kwargs.values()))
+            check_recompute_necessary(check_args)
         return _recompute_without_reentrant(
             function,
             custom_get_state_func,

@@ -36,10 +36,10 @@ PaddlePaddle uses this [Git branching model](http://nvie.com/posts/a-successful-
 
    ```bash
    pip install pre-commit
-   pre-commit install -t pre-commit -t commit-msg
+   pre-commit install
    ```
 
-   If you already installed the pre-commit hook, run `pre-commit install -t commit-msg`.
+   Rerun both commands if you previously installed only the `pre-commit` hook.
    The `commit-msg` hook checks for the local hostname and verifies each
    `Co-authored-by: login <email>` trailer. Put trailers together at the end of
    the message, separated from the body by a blank line. Authors, committers
