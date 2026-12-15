@@ -79,7 +79,9 @@ def download_file():
 
     # mac-specific disable list on bos
     if sysstr == 'darwin':
-        mac_url = "https://sys-p0.bj.bcebos.com/prec/{}".format('disable_ut_mac')
+        mac_url = "https://sys-p0.bj.bcebos.com/prec/{}".format(
+            'disable_ut_mac'
+        )
         external_mac = get_disable_ut_by_url(mac_url)
         disabled_ut_list = disabled_ut_list + "|" + external_mac
 
