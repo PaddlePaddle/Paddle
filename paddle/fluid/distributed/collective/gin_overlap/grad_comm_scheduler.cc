@@ -942,44 +942,6 @@ void GinGradCommScheduler::SubmitGatherPut(int entry, cudaEvent_t wait_event) {
   gather_put_entries_.push_back(entry);
 }
 
-// Hierarchical 2D gather, relay side (stream_gather_put_): after this rank's
-// FINAL_SUM and all same-node peers' intra-node copies have arrived in this
-// rank's send window, sends the node's contiguous ranks_per_node shards in one
-// same-rail inter-node Put directly to the owner's send window.
-void GinGradCommScheduler::SubmitRelayGatherPut(int entry,
-                                                cudaEvent_t wait_event) {
-  const GatherEntry& gather = gather_[entry];
-  const int bucket = gather.gather_desc.bucket;
-  const GinBucketDesc& bucket_desc = buckets_[bucket];
-  const Group& group = GroupOf(bucket);
-  const int64_t shard_bytes = bucket_desc.shard_numel * kFloatBytes;
-  const GinGatherTransfer xfer =
-      BuildGinGatherTransfer(gather.route,
-                             group.rank,
-                             group.ranks_per_node,
-                             gather.gather_desc.owner,
-                             bucket_desc.send_offset,
-                             shard_bytes,
-                             gather.gather_desc.arrive_offset,
-                             gather.gather_desc.intra_arrive_offset,
-                             kCounterBytes);
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaStreamWaitEvent(stream_gather_put_, wait_event, 0));
-  PutArgs put;
-  put.src_window = group.windows.send_window;
-  put.src_offset = static_cast<size_t>(xfer.offset);
-  put.dst_window = group.windows.send_window;
-  put.dst_offset = static_cast<size_t>(xfer.offset);
-  put.bytes = static_cast<size_t>(xfer.bytes);
-  put.peer = xfer.peer;
-  put.counter_window = group.windows.host_window;
-  put.counter_offset = static_cast<size_t>(xfer.counter_offset);
-  group.pg->Put({put}, stream_gather_put_, 0, next_gather_put_ctx_offset_++);
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaEventRecord(event_gather_put_[entry], stream_gather_put_));
-  gather_put_entries_.push_back(entry);
-}
-
 void GinGradCommScheduler::DispatchGather(int entry, cudaEvent_t wait_event) {
   if (gather_[entry].route.is_relay) {
     relay_wait_event_[entry] = wait_event;
@@ -1224,7 +1186,7 @@ bool GinGradCommScheduler::ReleaseRelayGathers() {
     }
     const int bucket = gather_[entry].gather_desc.bucket;
     Submit(kGinOpGather, bucket, [&] {
-      SubmitRelayGatherPut(entry, relay_wait_event_[entry]);
+      SubmitGatherPut(entry, relay_wait_event_[entry]);
     });
     released = true;
   }

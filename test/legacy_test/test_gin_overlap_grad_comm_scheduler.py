@@ -2252,6 +2252,17 @@ class TestExtraGradScale(unittest.TestCase):
         self.assertIsNone(b._post_extra_grad_scale)
         self.assertIsNone(b._post_extra_param_scales)
 
+        # Uniform 0.0 folds cleanly into _gin_extra_grad_scale
+        b.configure_extra_grad_scale({p.name: 0.0 for p in b._params})
+        self.assertEqual(b._gin_extra_grad_scale, 0.0)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        # Non-finite or negative scale raises ValueError
+        for bad in (float("nan"), float("inf"), -1.0):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                b.configure_extra_grad_scale({b._params[0].name: bad})
+
     def test_sharding_optimizers_set_extra_grad_scale(self):
         group = FakeGroup(range(4), rank=0)
         b1 = self._mark_gin(real_bucket(group))

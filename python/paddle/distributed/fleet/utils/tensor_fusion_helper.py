@@ -14,6 +14,7 @@
 import enum
 import functools
 import itertools
+import math
 import os
 import weakref
 from collections import OrderedDict
@@ -939,7 +940,15 @@ class FusedCommBuffer:
         if not self.need_reduce_scale_sync():
             return handled
 
-        coeffs = [float(param_scales.get(p.name, 1.0)) for p in self._params]
+        coeffs = []
+        for p in self._params:
+            c = float(param_scales.get(p.name, 1.0))
+            if not math.isfinite(c) or c < 0.0:
+                raise ValueError(
+                    f"Extra grad scale for parameter {p.name!r} must be finite "
+                    f"and non-negative, got {c}"
+                )
+            coeffs.append(c)
         if len(set(coeffs)) == 1:
             c = coeffs[0]
             if c != 1.0:
@@ -955,7 +964,12 @@ class FusedCommBuffer:
 
     @imperative_base.no_grad
     def apply_extra_grad_scale(self):
-        """Apply deferred post-reduce extra grad scales not folded into FINAL_SUM."""
+        """Apply deferred post-reduce extra grad scales not folded into FINAL_SUM.
+
+        For ``HOOK_ACTION.REDUCE`` buckets, callers must invoke this only on the
+        owner rank (``_dst == global_rank``); non-owner ranks hold discarded
+        local gradients.
+        """
         if not self.need_reduce_scale_sync():
             return
 

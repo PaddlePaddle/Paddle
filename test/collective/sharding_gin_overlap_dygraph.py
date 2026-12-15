@@ -64,7 +64,13 @@ PART_A_CASE = "fused_all_gather_and_owner_partition"
 GIN_ADAMW_CASE = "gin_adamw"
 GIN_ADAMW_RECV_POOL_WRAP_CASE = "gin_adamw_recv_pool_wrap"
 GIN_MUON_CASE = "gin_muon"
-GIN_CASES = (GIN_ADAMW_CASE, GIN_ADAMW_RECV_POOL_WRAP_CASE, GIN_MUON_CASE)
+GIN_MUON_EXTRA_GRAD_SCALE_CASE = "gin_muon_extra_grad_scale"
+GIN_CASES = (
+    GIN_ADAMW_CASE,
+    GIN_ADAMW_RECV_POOL_WRAP_CASE,
+    GIN_MUON_CASE,
+    GIN_MUON_EXTRA_GRAD_SCALE_CASE,
+)
 
 SHARDING_DEGREE = 2
 STEPS = 3
@@ -98,6 +104,7 @@ class RunConfig:
     param_allgather_fuse_mb: float = 0.0
     muon_owner_partition_mb: float = 0.0
     dense_recv_pool_gb: float | None = None
+    use_extra_grad_scales: bool = False
 
 
 @dataclass
@@ -224,6 +231,17 @@ def _apply_run_config(config):
 def _build(config, initial_weights):
     _apply_run_config(config)
     model = SmallMLP(initial_weights)
+    if config.use_extra_grad_scales:
+        # Mark one 2D hidden weight with a no-hook color so it becomes a
+        # fallback (non-GIN) synchronous REDUCE bucket while the other 2D
+        # hidden weights stay GIN-managed.
+        sharding_group = (
+            fleet.get_hybrid_communicate_group().get_sharding_parallel_group()
+        )
+        model.hidden_layers[2].weight.color = {
+            "color": "dense_weight_no_hook",
+            "group": sharding_group,
+        }
     # fp32 parameters with an fp32 main_grad, which gin_overlap requires;
     # dtype only names the low precision type of the hook.
     model = mix_precision_utils.MixPrecisionLayer(model, dtype="bfloat16")
@@ -331,6 +349,29 @@ def _record_reduce(record, sharding_optimizer, rank):
     sharding_optimizer.reduce_gradients = reduce_gradients_and_record
 
 
+def _extra_grad_scales(model):
+    """Power-of-two per-parameter scales covering all three bucket paths:
+    pure GIN 2D weights (4.0 -> FINAL_SUM), fallback non-GIN 2D weight
+    (0.5 -> owner-only apply_extra_grad_scale), and a mixed GIN 1D bucket
+    (biases 2.0, head 1.0 -> per-param local shard apply_extra_grad_scale).
+    """
+    scales = {}
+    for name, param in model.named_parameters():
+        if "hidden_layers.2.weight" in name:
+            scales[param.name] = 0.5
+        elif "hidden_layers" in name and "weight" in name:
+            scales[param.name] = 4.0
+        elif "bias" in name:
+            scales[param.name] = 2.0
+        else:
+            scales[param.name] = 1.0
+    assert list(scales.values()).count(4.0) == 2, scales
+    assert list(scales.values()).count(0.5) == 1, scales
+    assert list(scales.values()).count(2.0) == 3, scales
+    assert list(scales.values()).count(1.0) == 1, scales
+    return scales
+
+
 def _train(config, initial_weights, micro_batches):
     rank = dist.get_rank()
     record = RunRecord(config)
@@ -341,10 +382,25 @@ def _train(config, initial_weights, micro_batches):
         record.owners_2d = _owners_of_2d_params(
             record.sharding_optimizer, model
         )
+    extra_scales = (
+        _extra_grad_scales(model) if config.use_extra_grad_scales else None
+    )
+    if extra_scales is not None and config.gin_overlap:
+        handled = record.sharding_optimizer.set_extra_grad_scale(extra_scales)
+        assert handled == {p.name for p in model.parameters()}, (
+            handled,
+            {p.name for p in model.parameters()},
+        )
     for step_inputs in micro_batches:
         for inputs in step_inputs:
             loss = model(paddle.to_tensor(inputs)).square().mean()
             loss.backward()
+        if extra_scales is not None and not config.gin_overlap:
+            with paddle.no_grad():
+                for param in model.parameters():
+                    c = extra_scales.get(param.name, 1.0)
+                    if c != 1.0 and param.main_grad is not None:
+                        param.main_grad.scale_(c)
         _current_all_gather_batches.clear()
         optimizer.step()
         optimizer.clear_grad()
@@ -568,9 +624,62 @@ def _assert_gin_run(run, expect_slot_reuse):
         assert set(intra_distance.values()) == {num_dense}, intra_distance
 
 
+def _assert_gin_extra_grad_scale_run(run):
+    sharding_optimizer = run.sharding_optimizer
+    scheduler = sharding_optimizer._gin_scheduler
+    assert scheduler is not None, run.config.name
+    assert scheduler.completed_steps() == STEPS, scheduler.completed_steps()
+    buckets = _buckets(sharding_optimizer)
+    pure_gin = [
+        b
+        for b in buckets
+        if b._gin_scheduler is not None and b._gin_extra_grad_scale == 4.0
+    ]
+    mixed_gin = [
+        b
+        for b in buckets
+        if b._gin_scheduler is not None
+        and b._gin_extra_grad_scale is None
+        and b._post_extra_param_scales
+    ]
+    fallback_uniform = [
+        b
+        for b in buckets
+        if b._gin_scheduler is None and b._post_extra_grad_scale == 0.5
+    ]
+    assert len(pure_gin) >= 1, pure_gin
+    assert len(mixed_gin) == 1, mixed_gin
+    assert len(fallback_uniform) == 1, fallback_uniform
+
+
 def run_gin(case, initial_weights, micro_batches):
     """Part B: gin_overlap against the same run without it. One case per
     process: a process builds one GinGradCommScheduler."""
+    if case == GIN_MUON_EXTRA_GRAD_SCALE_CASE:
+        baseline = _train(
+            RunConfig(
+                "muon extra_grad_scale",
+                "muon",
+                False,
+                use_extra_grad_scales=True,
+            ),
+            initial_weights,
+            micro_batches,
+        )
+        gin_run = _train(
+            RunConfig(
+                "muon gin_overlap extra_grad_scale",
+                "muon",
+                True,
+                use_extra_grad_scales=True,
+            ),
+            initial_weights,
+            micro_batches,
+        )
+        _assert_gin_extra_grad_scale_run(gin_run)
+        _assert_same_params(gin_run, baseline)
+        return
+
     optimizer = "muon" if case == GIN_MUON_CASE else "adamw"
     baseline = _train(
         RunConfig(optimizer, optimizer), initial_weights, micro_batches

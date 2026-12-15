@@ -289,7 +289,6 @@ class GinGradCommScheduler {
   void SubmitDenseFinalSum(int bucket);
   void SubmitExpertFinalSum(int bucket);
   void SubmitGatherPut(int entry, cudaEvent_t wait_event);
-  void SubmitRelayGatherPut(int entry, cudaEvent_t wait_event);
   void DispatchGather(int entry, cudaEvent_t wait_event);
   void JoinBucket(int bucket, cudaStream_t stream) const;
   void Submit(int op, int bucket, const std::function<void()>& submit);
