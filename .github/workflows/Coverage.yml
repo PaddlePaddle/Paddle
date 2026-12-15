@@ -437,7 +437,7 @@ jobs:
           docker exec -t ${{ env.container_name }} /bin/bash -c '
           set -e
           shard_dir=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
-          tar -cf ${shard_dir}/.ci-tools-shard-${SHARD_INDEX}.tar.tmp ci tools/coverage
+          tar -cf ${shard_dir}/.ci-tools-shard-${SHARD_INDEX}.tar.tmp ci tools/coverage tools/get_pr_title.py
           mv -f ${shard_dir}/.ci-tools-shard-${SHARD_INDEX}.tar.tmp ${shard_dir}/ci-tools-shard-${SHARD_INDEX}.tar
           '
 
@@ -510,7 +510,7 @@ jobs:
               break
             fi
           done
-          ls ci/coverage_collect.sh ci/coverage_judge.sh tools/coverage/coverage_lines.py
+          ls ci/coverage_collect.sh ci/coverage_judge.sh tools/coverage/coverage_lines.py tools/get_pr_title.py
           mkdir -p build
           '
 
