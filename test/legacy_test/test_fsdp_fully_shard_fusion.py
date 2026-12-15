@@ -618,6 +618,23 @@ class TestPrefetchByLayer(unittest.TestCase):
         cm._free_params_buffer(buf)
         self.assertEqual(cm.buffer_cnt_in_using, 0)
 
+    def test_release_oldest_ready_unit_skips_recompute(self):
+        cm = _make_comm_manager(_LAYOUT, release_earlier_units=True)
+        buffers = [g.params_buffer for g in cm.buffer_manager.buffer_groups]
+        for buf in buffers:
+            buf.status = fsf.BufferState.READY
+            cm._count_gathered(buf)
+        cm._bwd_pending[0] = {"weight"}
+        cm.release_oldest_ready_unit()
+        self.assertEqual(cm.buffer_cnt_in_using, 8)
+        cm._bwd_pending.clear()
+        cm.release_oldest_ready_unit()
+        self.assertEqual(cm.buffer_cnt_in_using, 6)
+        self.assertEqual(
+            [buf.status for buf in buffers],
+            [fsf.BufferState.FREED] * 2 + [fsf.BufferState.READY] * 6,
+        )
+
     def test_grad_queue_bounded_by_count(self):
         cm = _make_comm_manager(_LAYOUT)
         waited = []
@@ -1647,6 +1664,21 @@ class TestFinishGradsSyncLayoutConversion(unittest.TestCase):
 
         return mock.Mock(side_effect=convert)
 
+    def test_late_token_scale_after_async_reduction(self):
+        cm, buf, (param,) = self._build(sharded=True)
+        self._seed_grad(buf, param)
+        cm.reduce_grads()
+        cm.grad_sum_scale = 0.25
+        task = mock.Mock()
+        with mock.patch.object(cm, "reduce_grads") as reduce:
+            cm.finish_grads_sync(task)
+            reduce.assert_not_called()
+        task.wait.assert_called_once()
+        self.assertIsNone(cm.grad_sum_scale)
+        np.testing.assert_array_equal(
+            buf.data_buffer.numpy()[:4], [0.25, 0.5, 0.75, 1.0]
+        )
+
     def test_repeated_sync_without_backward_converts_once(self):
         for sharded in (False, True):
             with self.subTest(sharded=sharded):
@@ -2341,11 +2373,37 @@ class TestHfsdpFullyShardFusion(unittest.TestCase):
 
     def _fsdp(self, groups):
         fsdp = object.__new__(fsf.FullyShardFusion)
+        fsdp._grad_sync_task = None
         fsdp.buffer_manager = types.SimpleNamespace(
             buffer_groups=groups, hcg=None, is_fsdp_unit=lambda layer: True
         )
         fsdp.comm_manager = mock.Mock()
         return fsdp
+
+    def test_fused_state_requires_an_exact_owner(self):
+        fsdp = self._fsdp([])
+        fsdp._shard_descs = {
+            "fuse_params_0": {"q": (0, 2, slice(0, 2), (2,), (2,), (0,))}
+        }
+        fsdp._whole_state_descs = {}
+        moment = paddle.to_tensor([1.0, 2.0])
+        state = {"fuse_params_0_moment1_0": moment, "LR_Scheduler": {}}
+        opt = paddle.optimizer.AdamW(parameters=[paddle.nn.Linear(1, 1).weight])
+        with mock.patch.object(opt, "state_dict", return_value=state):
+            saved = fsdp.optimizer_sharded_state_dict(opt)
+            self.assertEqual(set(saved), {"q.moment1_0"})
+            np.testing.assert_array_equal(
+                saved["q.moment1_0"].local_tensor.numpy(), moment.numpy()
+            )
+            for name in (
+                "fuse_params_0_unknown_0",
+                "fuse_params_0_extra_moment1_0",
+            ):
+                with (
+                    mock.patch.dict(state, {name: moment}),
+                    self.assertRaisesRegex(NotImplementedError, name),
+                ):
+                    fsdp.optimizer_sharded_state_dict(opt)
 
     def _whole_groups(self):
         def group(owner):
@@ -2378,6 +2436,46 @@ class TestHfsdpFullyShardFusion(unittest.TestCase):
         fsdp._unbind_whole_shard_view.assert_called_once_with(
             owner.params[0], owner
         )
+
+    def test_whole_p2p_batches_by_process_group(self):
+        ns = types.SimpleNamespace
+        dense = ns(id=2, rank=0, ranks=[2, 3], nranks=2)
+        expert = ns(id=1, rank=1, ranks=[0, 2], nranks=2)
+
+        def group(pg, owner):
+            return fsf.BufferGroup(
+                keep_whole=True,
+                whole_owner_rank=owner,
+                fsdp_group=pg,
+                params_buffer=ns(is_sharded=True, data_buffer=paddle.ones([2])),
+                grads_buffer=ns(data_buffer=paddle.ones([2])),
+            )
+
+        groups = [group(dense, 0), group(expert, 0), group(dense, 1)]
+        fsdp = self._fsdp(groups)
+        dist = paddle.distributed
+        waited = []
+
+        def batch(ops):
+            pg = ops[0].group
+            self.assertTrue(all(op.group is pg for op in ops))
+            self.assertTrue(all(op.peer == pg.ranks[1 - pg.rank] for op in ops))
+            return [_FakeTask(waited, (pg.id, [op.op for op in ops]))]
+
+        with mock.patch.object(dist, "batch_isend_irecv", batch):
+            fsdp.whole_params_grads()
+            self.assertEqual(
+                waited,
+                [
+                    (1, [dist.isend] * 2),
+                    (2, [dist.irecv] * 2 + [dist.isend] * 2),
+                ],
+            )
+            waited.clear()
+            fsdp.broadcast_whole_params()
+            self.assertEqual(
+                waited, [(1, [dist.irecv]), (2, [dist.isend, dist.irecv])]
+            )
 
     def test_whole_optimizer_state_only_on_owner(self):
         owner, replica = self._whole_groups()

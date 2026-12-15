@@ -343,6 +343,9 @@ class MixedShardingOptimizer:
         # The full original parameter list
         self._parameter_list = list(optimizer._parameter_list)
         self._origin_parameter_list = list(optimizer._parameter_list)
+        self._fsdp_module_context = getattr(
+            optimizer, '_fsdp_module_context', None
+        )
 
         # Build bucket key -> group_info mapping from param.color attributes
         sharding_group = hcg.get_sharding_parallel_group()
@@ -1341,6 +1344,8 @@ class MixedShardingOptimizer:
 
     def reduce_gradients(self, parameter_list, hcg):
         """Reduce gradients: reduce for 2D params, reduce-scatter for 1D params."""
+        if self._fsdp_module_context is not None:
+            self._fsdp_module_context.start_grad_sync()
         if (
             paddle.is_compiled_with_xpu()
             and os.getenv("XPU_CDNN_CLUSTER_PARALLEL") is not None
@@ -2057,6 +2062,12 @@ class MixedShardingOptimizer:
             if inner_opt is None:
                 break
 
+    def _create_accumulators(self, block, parameters):
+        # Checkpoint restore passes only the local Stage1 parameters.
+        self._inner_opt._create_accumulators(block, parameters)
+        if self._fsdp_module_context is not None:
+            self._fsdp_module_context.init_optimizer_state(self._inner_opt)
+
     def sharded_state_dict(self, model_sharded_state_dict):
         """Build a sharded optimizer state dict for flex checkpoint save/load.
 
@@ -2141,7 +2152,13 @@ class MixedShardingOptimizer:
                 f"Cannot parse optimizer state variable name: {vname!r}"
             )
 
-        optimizer_state_dict = self._inner_opt.state_dict()
+        fsdp_ctx = self._fsdp_module_context
+        if fsdp_ctx is None:
+            optimizer_state_dict = self._inner_opt.state_dict()
+        else:
+            fsdp_state, optimizer_state_dict = (
+                fsdp_ctx.split_optimizer_state_dict(self._inner_opt)
+            )
         master_weights = optimizer_state_dict.pop("master_weights", None)
         optimizer_state_dict.pop("LR_Scheduler", None)
 
@@ -2262,6 +2279,14 @@ class MixedShardingOptimizer:
                     sharded_state[unified_name] = _make_2d_entry(
                         unified_name, tensor, sharded_param
                     )
+
+        if fsdp_ctx is not None:
+            overlap = sharded_state.keys() & fsdp_state.keys()
+            if overlap:
+                raise ValueError(
+                    f"Duplicate Stage1/FSDP checkpoint keys: {sorted(overlap)}"
+                )
+            sharded_state.update(fsdp_state)
 
         return sharded_state
 
