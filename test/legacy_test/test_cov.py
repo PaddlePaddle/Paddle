@@ -290,6 +290,10 @@ class Cov_Test9(Cov_Test3):
 
 
 class Cov_Test_LargeOffset(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(paddle.set_device, paddle.get_device())
+        paddle.set_device('cpu')
+
     def test_timestamp_variance(self):
         for offsets in (
             [0, 1, 3],
@@ -310,13 +314,13 @@ class Cov_Test_LargeOffset(unittest.TestCase):
 
     def test_covariance_matrix(self):
         offsets = np.array([[0, 1, 3], [4, 1, 0]])
-        precisions = [
+        offset_cases = [
             ('float32', 10_000, 1e-6),
             ('float64', 1_000_000_000, 1e-12),
         ]
         weights = product((None, [1, 2, 2]), (None, [0.5, 1.0, 2.0]))
         for (dtype, shift, tol), (fw, aw), rowvar, ddof in product(
-            precisions, weights, (True, False), (True, False)
+            offset_cases, weights, (True, False), (True, False)
         ):
             with self.subTest(
                 dtype=dtype, fweights=fw, aweights=aw, rowvar=rowvar, ddof=ddof
