@@ -450,8 +450,9 @@ TEST_API void SaveTensorMD5CheckSumToFile(
     const paddle::optional<std::vector<paddle::Tensor>>& tensors);
 // XOR checksum of a dense/dist tensor split into `regions` [1, 64] contiguous
 // word ranges (OpGuard "flat-u32-le-v1" layout). Non-contiguous inputs are
-// made contiguous first; GPU results are reduced on device. Throws if the
-// tensor is undefined or has no allocation. Exposed to Python as
+// made contiguous first; GPU results are reduced on device when the tensor
+// is at least 4 KB and 4-byte aligned, otherwise copied to the host. Throws if
+// the tensor is undefined or has no allocation. Exposed to Python as
 // core.eager.tensor_xor_checksum.
 TEST_API std::vector<uint32_t> GetTensorXorChecksumRegional(
     const paddle::Tensor& t, int regions);

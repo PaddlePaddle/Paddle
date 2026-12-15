@@ -156,8 +156,12 @@ class TestTensorXorChecksum(unittest.TestCase):
             x = paddle.arange(24, dtype="float32").reshape([4, 6])
             self.check(lambda: paddle.transpose(x, [1, 0]), 4)
             b = paddle.to_tensor(np.arange(1, 12, dtype="int8"))
-            # byte offset 1 is not 4-aligned: GPU falls back to the host copy
+            # small tensor: GPU copies to the host (see the size threshold)
             self.check(lambda: b[1:], 3)
+            # >= 4096 bytes but byte offset 1 is not 4-aligned: the GPU copy
+            # also takes the host path
+            c = paddle.to_tensor(np.arange(5000, dtype="int32").astype("uint8"))
+            self.check(lambda: c[1:], 4)
 
     def test_device_string(self):
         for place in self.places():
