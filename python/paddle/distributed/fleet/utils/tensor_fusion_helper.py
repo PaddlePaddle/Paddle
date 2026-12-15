@@ -953,14 +953,6 @@ class FusedCommBuffer:
                 self._post_extra_param_scales = pairs
         return handled
 
-    def _is_reduce_owner(self):
-        if self._comm_group is None or self._comm_group.nranks <= 1:
-            return True
-        rank = self._comm_group.rank
-        return 0 <= rank < len(self._comm_group.ranks) and (
-            self._comm_group.ranks[rank] == self._dst
-        )
-
     @imperative_base.no_grad
     def apply_extra_grad_scale(self):
         """Apply deferred post-reduce extra grad scales not folded into FINAL_SUM."""
@@ -971,30 +963,20 @@ class FusedCommBuffer:
             if self.grad_storage is None:
                 return
             c = self._post_extra_grad_scale
-            if self._act == HOOK_ACTION.REDUCE_SCATTER:
-                if (
-                    self._free_grads_in_comm
-                    or self._comm_group is None
-                    or self._comm_group.nranks <= 1
-                ):
-                    self.grad_storage.scale_(c)
-                else:
-                    nranks = self._comm_group.nranks
-                    shard_size = self.grad_storage._numel() // nranks
-                    begin = shard_size * max(self._comm_group.rank, 0)
-                    self.grad_storage._slice(begin, begin + shard_size).scale_(
-                        c
-                    )
-            elif self._act == HOOK_ACTION.REDUCE:
-                if self._is_reduce_owner():
-                    self.grad_storage.scale_(c)
+            if self._act == HOOK_ACTION.REDUCE_SCATTER and not (
+                self._free_grads_in_comm
+                or self._comm_group is None
+                or self._comm_group.nranks <= 1
+            ):
+                nranks = self._comm_group.nranks
+                shard_size = self.grad_storage._numel() // nranks
+                begin = shard_size * max(self._comm_group.rank, 0)
+                self.grad_storage._slice(begin, begin + shard_size).scale_(c)
             else:
                 self.grad_storage.scale_(c)
             return
 
         if not self._post_extra_param_scales:
-            return
-        if self._act == HOOK_ACTION.REDUCE and not self._is_reduce_owner():
             return
         if self._act == HOOK_ACTION.REDUCE_SCATTER and hasattr(
             self, "_sharding_param_grad_view"

@@ -1723,8 +1723,9 @@ class CallLog(list):
         return lambda *args, **kwargs: self.append(name)
 
 
-def logged_buffer(calls, name):
+def logged_buffer(calls, name, dst=0):
     return SimpleNamespace(
+        _dst=dst,
         _comm_grads=calls.recorder(f"{name}.comm"),
         scale_grads=calls.recorder(f"{name}.scale"),
         apply_extra_grad_scale=calls.recorder(f"{name}.extra_scale"),
@@ -1865,7 +1866,11 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
         """MuonShardingOptimizer and MixedShardingOptimizer read the same attributes: 2D buckets, 1D buckets, and
         nothing else on the gin_overlap path, so falling through it raises AttributeError on _use_fuse_gradients."""
         return SimpleNamespace(
-            comm_buffer_2d=[logged_buffer(self.calls, "2d")],
+            _global_rank=0,
+            comm_buffer_2d=[
+                logged_buffer(self.calls, "2d", dst=0),
+                logged_buffer(self.calls, "2d_other", dst=1),
+            ],
             _comm_buffer_list=[logged_buffer(self.calls, "1d")],
             _gin_scheduler=RecordingScheduler() if gin else None,
             _param_allgather_fuse_mb=fuse_mb,
@@ -1941,9 +1946,11 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
                     self.calls,
                     [
                         "2d.comm",
+                        "2d_other.comm",
                         "1d.comm",
                         "finish_step",
                         "2d.scale",
+                        "2d_other.scale",
                         "1d.scale",
                         "2d.extra_scale",
                         "1d.extra_scale",
@@ -2159,41 +2166,65 @@ class TestExtraGradScale(unittest.TestCase):
 
     def test_fallback_reduce_2d_scales_only_on_owner_rank(self):
         ranks = [10, 11, 12, 13]
-        dst = 12  # rank index 2 is owner
+        dst = 12  # rank index 2 (global rank 12) is owner
 
-        # Uniform: owner rank scales, non-owner rank skips
-        b_owner = self._reduce_bucket(FakeGroup(ranks, rank=2), dst=dst)
-        b_owner.grad_storage.fill_(4.0)
-        b_owner.configure_extra_grad_scale(
-            {p.name: 0.25 for p in b_owner._params}
-        )
-        b_owner.apply_extra_grad_scale()
-        self.assertTrue(bool(paddle.all(b_owner.grad_storage == 1.0)))
+        for opt_cls in (MuonShardingOptimizer, MixedShardingOptimizer):
+            with self.subTest(optimizer=opt_cls.__name__):
+                b_owner = self._reduce_bucket(FakeGroup(ranks, rank=2), dst=dst)
+                b_owner.grad_storage.fill_(4.0)
+                b_other = self._reduce_bucket(FakeGroup(ranks, rank=1), dst=dst)
+                b_other.grad_storage.fill_(4.0)
 
-        b_other = self._reduce_bucket(FakeGroup(ranks, rank=1), dst=dst)
-        b_other.grad_storage.fill_(4.0)
-        b_other.configure_extra_grad_scale(
-            {p.name: 0.25 for p in b_other._params}
-        )
-        b_other.apply_extra_grad_scale()
-        self.assertTrue(bool(paddle.all(b_other.grad_storage == 4.0)))
+                b_mix_owner = self._reduce_bucket(
+                    FakeGroup(ranks, rank=2), dst=dst
+                )
+                b_mix_owner.grad_storage.fill_(3.0)
+                p0, p1 = b_mix_owner._params
 
-        # Mixed: owner rank scales only matching param, non-owner rank skips
-        b_mix_owner = self._reduce_bucket(FakeGroup(ranks, rank=2), dst=dst)
-        b_mix_owner.grad_storage.fill_(3.0)
-        p0, p1 = b_mix_owner._params
-        b_mix_owner.configure_extra_grad_scale({p0.name: 2.0, p1.name: 1.0})
-        b_mix_owner.apply_extra_grad_scale()
-        self.assertTrue(bool(paddle.all(p0.main_grad == 6.0)))
-        self.assertTrue(bool(paddle.all(p1.main_grad == 3.0)))
+                b_mix_other = self._reduce_bucket(
+                    FakeGroup(ranks, rank=1), dst=dst
+                )
+                b_mix_other.grad_storage.fill_(3.0)
+                q0, q1 = b_mix_other._params
 
-        b_mix_other = self._reduce_bucket(FakeGroup(ranks, rank=1), dst=dst)
-        b_mix_other.grad_storage.fill_(3.0)
-        q0, q1 = b_mix_other._params
-        b_mix_other.configure_extra_grad_scale({q0.name: 2.0, q1.name: 1.0})
-        b_mix_other.apply_extra_grad_scale()
-        self.assertTrue(bool(paddle.all(q0.main_grad == 3.0)))
-        self.assertTrue(bool(paddle.all(q1.main_grad == 3.0)))
+                scales = {
+                    **{p.name: 0.25 for p in b_owner._params + b_other._params},
+                    p0.name: 2.0,
+                    p1.name: 1.0,
+                    q0.name: 2.0,
+                    q1.name: 1.0,
+                }
+                for b in (b_owner, b_other, b_mix_owner, b_mix_other):
+                    b._comm_grads = lambda: None
+                    b.scale_grads = lambda: None
+
+                with mock.patch.object(gcs, "finish_step", lambda opt: None):
+                    opt_owner = SimpleNamespace(
+                        _global_rank=12,
+                        _gin_scheduler=RecordingScheduler(),
+                        comm_buffer_2d=[b_owner, b_mix_owner],
+                        _comm_buffer_list=[],
+                    )
+                    opt_cls.set_extra_grad_scale(opt_owner, scales)
+                    opt_cls.reduce_gradients(opt_owner, [], None)
+
+                    opt_other = SimpleNamespace(
+                        _global_rank=11,
+                        _gin_scheduler=RecordingScheduler(),
+                        comm_buffer_2d=[b_other, b_mix_other],
+                        _comm_buffer_list=[],
+                    )
+                    opt_cls.set_extra_grad_scale(opt_other, scales)
+                    opt_cls.reduce_gradients(opt_other, [], None)
+
+                # Owner rank scales both uniform and mixed 2D buckets
+                self.assertTrue(bool(paddle.all(b_owner.grad_storage == 1.0)))
+                self.assertTrue(bool(paddle.all(p0.main_grad == 6.0)))
+                self.assertTrue(bool(paddle.all(p1.main_grad == 3.0)))
+                # Non-owner rank skips both
+                self.assertTrue(bool(paddle.all(b_other.grad_storage == 4.0)))
+                self.assertTrue(bool(paddle.all(q0.main_grad == 3.0)))
+                self.assertTrue(bool(paddle.all(q1.main_grad == 3.0)))
 
     def test_frozen_and_reset(self):
         b_frozen = self._mark_gin(real_bucket(FakeGroup(range(4)), frozen=True))

@@ -1382,7 +1382,8 @@ class MixedShardingOptimizer:
                 for comm_buffer in self._comm_buffer_list:
                     comm_buffer.scale_grads()
                 for comm_buffer in self.comm_buffer_2d:
-                    comm_buffer.apply_extra_grad_scale()
+                    if comm_buffer._dst == self._global_rank:
+                        comm_buffer.apply_extra_grad_scale()
                 for comm_buffer in self._comm_buffer_list:
                     comm_buffer.apply_extra_grad_scale()
                 return
