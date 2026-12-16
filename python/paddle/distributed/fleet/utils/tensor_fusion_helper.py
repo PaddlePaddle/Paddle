@@ -14,6 +14,7 @@
 import enum
 import functools
 import itertools
+import math
 import os
 import weakref
 from collections import OrderedDict
@@ -596,6 +597,17 @@ class FusedCommBuffer:
         # build_grad_comm_scheduler; None for the collective path.
         self._gin_scheduler = None
         self._gin_reported = False
+        # Extra post-reduce gradient scaling configured via
+        # sharding_opt.set_extra_grad_scale(param_scales):
+        # - _gin_extra_grad_scale: float folded into GIN FINAL_SUM, or None when
+        #   not handled in FINAL_SUM (bucket_ready treats None as 1.0).
+        # - _post_extra_grad_scale: scalar applied in apply_extra_grad_scale()
+        #   for uniform fallback (non-GIN) buckets.
+        # - _post_extra_param_scales: list of (param, scale) applied in
+        #   apply_extra_grad_scale() for mixed-scale buckets (GIN or fallback).
+        self._gin_extra_grad_scale = None
+        self._post_extra_grad_scale = None
+        self._post_extra_param_scales = None
 
     def _refresh_param_buffer_ipc_meta(self):
         meta_tensor = self._param_buffer_meta_tensor
@@ -909,6 +921,94 @@ class FusedCommBuffer:
                 self.grad_storage.scale_(scale_factor)
 
         self._reset_params_checked_in()
+
+    def configure_extra_grad_scale(self, param_scales):
+        """Partition static per-parameter post-reduce grad scales for this bucket.
+
+        Pure-scale GIN buckets fold the factor into ``_gin_extra_grad_scale``
+        (applied in ``FINAL_SUM``). Mixed-scale buckets (GIN or fallback) and
+        uniform fallback buckets defer scaling to ``apply_extra_grad_scale()``
+        with ``_gin_extra_grad_scale`` left as ``None``.
+        """
+        self._gin_extra_grad_scale = None
+        self._post_extra_grad_scale = None
+        self._post_extra_param_scales = None
+        if not self._params or not param_scales:
+            return set()
+
+        handled = {p.name for p in self._params}
+        if not self.need_reduce_scale_sync():
+            return handled
+
+        coeffs = []
+        for p in self._params:
+            c = float(param_scales.get(p.name, 1.0))
+            if not math.isfinite(c) or c < 0.0:
+                raise ValueError(
+                    f"Extra grad scale for parameter {p.name!r} must be finite "
+                    f"and non-negative, got {c}"
+                )
+            coeffs.append(c)
+        if len(set(coeffs)) == 1:
+            c = coeffs[0]
+            if c != 1.0:
+                if self._gin_scheduler is not None:
+                    self._gin_extra_grad_scale = c
+                else:
+                    self._post_extra_grad_scale = c
+        else:
+            pairs = [(p, c) for p, c in zip(self._params, coeffs) if c != 1.0]
+            if pairs:
+                self._post_extra_param_scales = pairs
+        return handled
+
+    @imperative_base.no_grad
+    def apply_extra_grad_scale(self):
+        """Apply deferred post-reduce extra grad scales not folded into FINAL_SUM.
+
+        For ``HOOK_ACTION.REDUCE`` buckets, callers must invoke this only on the
+        owner rank (``_dst == global_rank``); non-owner ranks hold discarded
+        local gradients.
+        """
+        if not self.need_reduce_scale_sync():
+            return
+
+        if self._post_extra_grad_scale is not None:
+            if self.grad_storage is None:
+                return
+            c = self._post_extra_grad_scale
+            if self._act == HOOK_ACTION.REDUCE_SCATTER and not (
+                self._free_grads_in_comm
+                or self._comm_group is None
+                or self._comm_group.nranks <= 1
+            ):
+                nranks = self._comm_group.nranks
+                shard_size = self.grad_storage._numel() // nranks
+                begin = shard_size * max(self._comm_group.rank, 0)
+                self.grad_storage._slice(begin, begin + shard_size).scale_(c)
+            else:
+                self.grad_storage.scale_(c)
+            return
+
+        if not self._post_extra_param_scales:
+            return
+        if self._act == HOOK_ACTION.REDUCE_SCATTER and hasattr(
+            self, "_sharding_param_grad_view"
+        ):
+            for p, c in self._post_extra_param_scales:
+                view = self._sharding_param_grad_view.get(p.name)
+                grad = (
+                    view._slice_grad
+                    if view is not None
+                    else getattr(p, "main_grad", p.grad)
+                )
+                if grad is not None:
+                    grad.scale_(c)
+            return
+        for p, c in self._post_extra_param_scales:
+            grad = getattr(p, "main_grad", p.grad)
+            if grad is not None:
+                grad.scale_(c)
 
 
 def obtain_storage(

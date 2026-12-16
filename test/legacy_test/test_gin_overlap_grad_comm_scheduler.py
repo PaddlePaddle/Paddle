@@ -177,6 +177,7 @@ def bucket(
         recorded_addr=0,
         _gin_scheduler=None,
         _gin_reported=False,
+        _gin_extra_grad_scale=None,
     )
     fake.need_reduce_scale_sync = lambda: not frozen
     fake._record_addr = lambda: setattr(
@@ -1309,8 +1310,13 @@ class TestBuildGradCommScheduler(BuildTestCase):
                     list(range(b.grad_storage._numel())),
                 )
                 self.assertEqual(
-                    (b._gin_bucket_index, b._gin_scheduler, b._gin_reported),
-                    (index, built, False),
+                    (
+                        b._gin_bucket_index,
+                        b._gin_scheduler,
+                        b._gin_reported,
+                        b._gin_extra_grad_scale,
+                    ),
+                    (index, built, False, None),
                 )
                 p = b._params[0]
                 self.assertEqual(p.backward_hooks, [("hook", b, p.name, True)])
@@ -1518,6 +1524,7 @@ def owned_bucket(nranks=4, **attrs):
         "_gin_bucket_index": 3,
         "_gin_scheduler": RecordingScheduler(),
         "_gin_reported": False,
+        "_gin_extra_grad_scale": None,
         "_comm_group": FakeGroup(range(nranks)),
     }
     fields.update(attrs)
@@ -1535,6 +1542,22 @@ class TestStepCalls(unittest.TestCase):
                 gcs.bucket_ready(b, reduce_op)
                 gcs.bucket_ready(b, reduce_op)  # reported once per step
                 self.assertEqual(b._gin_scheduler.ready, [(3, scale)])
+                self.assertTrue(b._gin_reported)
+
+    def test_bucket_ready_applies_extra_grad_scale(self):
+        for reduce_op, extra_scale, expected in (
+            (gcs.dist.ReduceOp.AVG, None, 0.25),
+            (gcs.dist.ReduceOp.SUM, None, 1.0),
+            (gcs.dist.ReduceOp.AVG, 0.5, 0.125),
+            (gcs.dist.ReduceOp.SUM, 0.5, 0.5),
+            (gcs.dist.ReduceOp.AVG, 1.0, 0.25),
+            (gcs.dist.ReduceOp.SUM, 1, 1.0),
+        ):
+            with self.subTest(reduce_op=reduce_op, extra_scale=extra_scale):
+                b = owned_bucket(_gin_extra_grad_scale=extra_scale)
+                gcs.bucket_ready(b, reduce_op)
+                self.assertEqual(b._gin_scheduler.ready, [(3, expected)])
+                self.assertIsInstance(b._gin_scheduler.ready[0][1], float)
                 self.assertTrue(b._gin_reported)
 
     def test_bucket_ready_raises_when_grad_storage_moved(self):
@@ -1700,10 +1723,12 @@ class CallLog(list):
         return lambda *args, **kwargs: self.append(name)
 
 
-def logged_buffer(calls, name):
+def logged_buffer(calls, name, dst=0):
     return SimpleNamespace(
+        _dst=dst,
         _comm_grads=calls.recorder(f"{name}.comm"),
         scale_grads=calls.recorder(f"{name}.scale"),
+        apply_extra_grad_scale=calls.recorder(f"{name}.extra_scale"),
         sync_params=calls.recorder(f"{name}.sync"),
     )
 
@@ -1737,6 +1762,9 @@ class TestFusedCommBufferGinBranch(unittest.TestCase):
         b = real_bucket(FakeGroup(range(4)), frozen, **kwargs)
         self.assertIsNone(b._gin_scheduler)
         self.assertFalse(b._gin_reported)
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
         b.grad_storage.fill_(1.0)
         b._gin_scheduler, b._gin_bucket_index, b._gin_grad_ptr = (
             RecordingScheduler(),
@@ -1838,7 +1866,11 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
         """MuonShardingOptimizer and MixedShardingOptimizer read the same attributes: 2D buckets, 1D buckets, and
         nothing else on the gin_overlap path, so falling through it raises AttributeError on _use_fuse_gradients."""
         return SimpleNamespace(
-            comm_buffer_2d=[logged_buffer(self.calls, "2d")],
+            _global_rank=0,
+            comm_buffer_2d=[
+                logged_buffer(self.calls, "2d", dst=0),
+                logged_buffer(self.calls, "2d_other", dst=1),
+            ],
             _comm_buffer_list=[logged_buffer(self.calls, "1d")],
             _gin_scheduler=RecordingScheduler() if gin else None,
             _param_allgather_fuse_mb=fuse_mb,
@@ -1850,7 +1882,20 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
 
     def test_v2_reduce_gradients(self):
         cases = (
-            ("gin", True, False, ["b0.comm", "b1.comm", "finish_step", "b0.scale", "b1.scale"]),
+            (
+                "gin",
+                True,
+                False,
+                [
+                    "b0.comm",
+                    "b1.comm",
+                    "finish_step",
+                    "b0.scale",
+                    "b1.scale",
+                    "b0.extra_scale",
+                    "b1.extra_scale",
+                ],
+            ),
             ("collective", False, False, ["b0.comm", "b0.scale", "b1.comm", "b1.scale"]),
             ("collective with comm_overlap", False, True, ["b0.scale", "b1.scale"]),
         )  # fmt: skip
@@ -1901,10 +1946,14 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
                     self.calls,
                     [
                         "2d.comm",
+                        "2d_other.comm",
                         "1d.comm",
                         "finish_step",
                         "2d.scale",
+                        "2d_other.scale",
                         "1d.scale",
+                        "2d.extra_scale",
+                        "1d.extra_scale",
                     ],
                 )
 
@@ -1991,6 +2040,275 @@ class TestHybridParallelOptimizerChoice(unittest.TestCase):
             "gin_overlap supports sharding stage1 .* got DygraphShardingOptimizer$",
         ):
             HybridParallelOptimizer(SimpleNamespace(), hcg, strategy)
+
+
+class TestExtraGradScale(unittest.TestCase):
+    """FusedCommBuffer.configure_extra_grad_scale / apply_extra_grad_scale and
+    the three sharding optimizers' set_extra_grad_scale."""
+
+    def _reduce_bucket(self, group, dst, frozen=False):
+        b = real_bucket(group, frozen=frozen)
+        b._act = HOOK_ACTION.REDUCE
+        b._dst = dst
+        del b._sharding_param_grad_view
+        return b
+
+    def _mark_gin(self, b):
+        b._gin_scheduler = RecordingScheduler()
+        b._gin_bucket_index = 2
+        b._gin_grad_ptr = b.grad_storage.data_ptr()
+        return b
+
+    def test_pure_gin_bucket_folds_into_final_sum_and_skips_tail(self):
+        b = self._mark_gin(
+            real_bucket(FakeGroup(range(4), rank=1), use_reduce_avg=True)
+        )
+        b.grad_storage.fill_(2.0)
+        scales = {p.name: 4.0 for p in b._params}
+
+        handled = b.configure_extra_grad_scale(scales)
+        self.assertEqual(handled, {p.name for p in b._params})
+        self.assertEqual(b._gin_extra_grad_scale, 4.0)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        # bucket_ready passes (extra_scale / nranks) = 4.0 / 4 = 1.0 to FINAL_SUM
+        b._comm_grads()
+        self.assertEqual(b._gin_scheduler.ready, [(2, 1.0)])
+
+        # apply_extra_grad_scale is a no-op for pure GIN buckets
+        b.apply_extra_grad_scale()
+        self.assertTrue(bool(paddle.all(b.grad_storage == 2.0)))
+
+    def test_mixed_gin_bucket_keeps_none_and_scales_local_shard_in_tail(self):
+        # Two params in one REDUCE_SCATTER bucket with different coeffs.
+        group = FakeGroup(range(4), rank=0)
+        b = self._mark_gin(real_bucket(group, use_reduce_avg=True))
+        b.grad_storage.fill_(3.0)
+        p0, p1 = b._params
+        scales = {p0.name: 4.0, p1.name: 1.0}
+
+        handled = b.configure_extra_grad_scale(scales)
+        self.assertEqual(handled, {p0.name, p1.name})
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertEqual(len(b._post_extra_param_scales), 1)
+        self.assertIs(b._post_extra_param_scales[0][0], p0)
+        self.assertEqual(b._post_extra_param_scales[0][1], 4.0)
+
+        # bucket_ready treats None as 1.0 -> 1.0 / 4 = 0.25
+        b._comm_grads()
+        self.assertEqual(b._gin_scheduler.ready, [(2, 0.25)])
+
+        # apply_extra_grad_scale scales only this rank's _slice_grad for p0
+        b.apply_extra_grad_scale()
+        v0 = b._sharding_param_grad_view[p0.name]
+        v1 = b._sharding_param_grad_view[p1.name]
+        if v0._slice_grad is not None:
+            self.assertTrue(bool(paddle.all(v0._slice_grad == 12.0)))
+        if v1._slice_grad is not None:
+            self.assertTrue(bool(paddle.all(v1._slice_grad == 3.0)))
+
+        # Non-local shards in grad_storage are untouched
+        shard_size = b.grad_storage._numel() // group.nranks
+        self.assertTrue(
+            bool(
+                paddle.all(
+                    b.grad_storage._slice(shard_size, b.grad_storage._numel())
+                    == 3.0
+                )
+            )
+        )
+
+    def test_uniform_fallback_reduce_scatter_scales_only_local_shard(self):
+        group = FakeGroup(range(4), rank=2)
+        b = real_bucket(group)
+        b.grad_storage.fill_(5.0)
+        scales = {p.name: 0.5 for p in b._params}
+
+        handled = b.configure_extra_grad_scale(scales)
+        self.assertEqual(handled, {p.name for p in b._params})
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertEqual(b._post_extra_grad_scale, 0.5)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        b.apply_extra_grad_scale()
+        numel = b.grad_storage._numel()
+        shard_size = numel // 4
+        beg, end = shard_size * 2, shard_size * 3
+        self.assertTrue(bool(paddle.all(b.grad_storage._slice(0, beg) == 5.0)))
+        self.assertTrue(
+            bool(paddle.all(b.grad_storage._slice(beg, end) == 2.5))
+        )
+        self.assertTrue(
+            bool(paddle.all(b.grad_storage._slice(end, numel) == 5.0))
+        )
+
+    def test_uniform_fallback_reduce_scatter_single_rank_and_free_grads(self):
+        # Single-rank group (e.g. ep == world_size -> moe_sharding nranks == 1)
+        b_one = real_bucket(FakeGroup([0], rank=0))
+        b_one.grad_storage.fill_(8.0)
+        b_one.configure_extra_grad_scale({p.name: 0.25 for p in b_one._params})
+        b_one.scale_grads()
+        b_one.apply_extra_grad_scale()
+        self.assertTrue(bool(paddle.all(b_one.grad_storage == 2.0)))
+
+        # _free_grads_in_comm=True shrinks grad_storage to the local shard
+        b_free = real_bucket(
+            FakeGroup(range(4), rank=1),
+            release_grads=True,
+            free_grads_in_comm=True,
+        )
+        b_free.grad_storage = paddle.full([4], 6.0, dtype="float32")
+        b_free.configure_extra_grad_scale({p.name: 2.0 for p in b_free._params})
+        b_free.apply_extra_grad_scale()
+        self.assertTrue(bool(paddle.all(b_free.grad_storage == 12.0)))
+
+    def test_fallback_reduce_2d_scales_only_on_owner_rank(self):
+        ranks = [10, 11, 12, 13]
+        dst = 12  # rank index 2 (global rank 12) is owner
+
+        for opt_cls in (MuonShardingOptimizer, MixedShardingOptimizer):
+            with self.subTest(optimizer=opt_cls.__name__):
+                b_owner = self._reduce_bucket(FakeGroup(ranks, rank=2), dst=dst)
+                b_owner.grad_storage.fill_(4.0)
+                b_other = self._reduce_bucket(FakeGroup(ranks, rank=1), dst=dst)
+                b_other.grad_storage.fill_(4.0)
+
+                b_mix_owner = self._reduce_bucket(
+                    FakeGroup(ranks, rank=2), dst=dst
+                )
+                b_mix_owner.grad_storage.fill_(3.0)
+                p0, p1 = b_mix_owner._params
+
+                b_mix_other = self._reduce_bucket(
+                    FakeGroup(ranks, rank=1), dst=dst
+                )
+                b_mix_other.grad_storage.fill_(3.0)
+                q0, q1 = b_mix_other._params
+
+                scales = {
+                    **{p.name: 0.25 for p in b_owner._params + b_other._params},
+                    p0.name: 2.0,
+                    p1.name: 1.0,
+                    q0.name: 2.0,
+                    q1.name: 1.0,
+                }
+                for b in (b_owner, b_other, b_mix_owner, b_mix_other):
+                    b._comm_grads = lambda: None
+                    b.scale_grads = lambda: None
+
+                with mock.patch.object(gcs, "finish_step", lambda opt: None):
+                    opt_owner = SimpleNamespace(
+                        _global_rank=12,
+                        _gin_scheduler=RecordingScheduler(),
+                        comm_buffer_2d=[b_owner, b_mix_owner],
+                        _comm_buffer_list=[],
+                    )
+                    opt_cls.set_extra_grad_scale(opt_owner, scales)
+                    opt_cls.reduce_gradients(opt_owner, [], None)
+
+                    opt_other = SimpleNamespace(
+                        _global_rank=11,
+                        _gin_scheduler=RecordingScheduler(),
+                        comm_buffer_2d=[b_other, b_mix_other],
+                        _comm_buffer_list=[],
+                    )
+                    opt_cls.set_extra_grad_scale(opt_other, scales)
+                    opt_cls.reduce_gradients(opt_other, [], None)
+
+                # Owner rank scales both uniform and mixed 2D buckets
+                self.assertTrue(bool(paddle.all(b_owner.grad_storage == 1.0)))
+                self.assertTrue(bool(paddle.all(p0.main_grad == 6.0)))
+                self.assertTrue(bool(paddle.all(p1.main_grad == 3.0)))
+                # Non-owner rank skips both
+                self.assertTrue(bool(paddle.all(b_other.grad_storage == 4.0)))
+                self.assertTrue(bool(paddle.all(q0.main_grad == 3.0)))
+                self.assertTrue(bool(paddle.all(q1.main_grad == 3.0)))
+
+    def test_frozen_and_reset(self):
+        b_frozen = self._mark_gin(real_bucket(FakeGroup(range(4)), frozen=True))
+        b_frozen.grad_storage.fill_(7.0)
+        handled = b_frozen.configure_extra_grad_scale(
+            {p.name: 4.0 for p in b_frozen._params}
+        )
+        self.assertEqual(handled, {p.name for p in b_frozen._params})
+        self.assertIsNone(b_frozen._gin_extra_grad_scale)
+        self.assertIsNone(b_frozen._post_extra_grad_scale)
+        b_frozen.apply_extra_grad_scale()
+        self.assertTrue(bool(paddle.all(b_frozen.grad_storage == 7.0)))
+
+        # Idempotent clear via empty dict, and uniform 1.0 leaves all fields None
+        b = self._mark_gin(real_bucket(FakeGroup(range(4))))
+        b.configure_extra_grad_scale({p.name: 4.0 for p in b._params})
+        self.assertEqual(b._gin_extra_grad_scale, 4.0)
+        self.assertEqual(b.configure_extra_grad_scale({}), set())
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        b.configure_extra_grad_scale({p.name: 1.0 for p in b._params})
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        # Uniform 0.0 folds cleanly into _gin_extra_grad_scale
+        b.configure_extra_grad_scale({p.name: 0.0 for p in b._params})
+        self.assertEqual(b._gin_extra_grad_scale, 0.0)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        # Non-finite or negative scale raises ValueError
+        for bad in (float("nan"), float("inf"), -1.0):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                b.configure_extra_grad_scale({b._params[0].name: bad})
+
+    def test_sharding_optimizers_set_extra_grad_scale(self):
+        group = FakeGroup(range(4), rank=0)
+        b1 = self._mark_gin(real_bucket(group))
+        b2 = self._reduce_bucket(group, dst=0)
+        scales = {p.name: 4.0 for p in b1._params + b2._params}
+
+        # Active gin_overlap on V2
+        v2_on = SimpleNamespace(
+            _gin_scheduler=RecordingScheduler(), _comm_buffer_list=[b1]
+        )
+        handled_v2 = DygraphShardingOptimizerV2.set_extra_grad_scale(
+            v2_on, scales
+        )
+        self.assertEqual(handled_v2, {p.name for p in b1._params})
+        self.assertEqual(b1._gin_extra_grad_scale, 4.0)
+
+        # Inactive gin_overlap on V2 returns empty set
+        v2_off = SimpleNamespace(_gin_scheduler=None, _comm_buffer_list=[b1])
+        self.assertEqual(
+            DygraphShardingOptimizerV2.set_extra_grad_scale(v2_off, scales),
+            set(),
+        )
+
+        # Active gin_overlap on Muon / Mixed covers both 2D and 1D buckets
+        for opt_cls in (MuonShardingOptimizer, MixedShardingOptimizer):
+            with self.subTest(optimizer=opt_cls.__name__):
+                opt_on = SimpleNamespace(
+                    _gin_scheduler=RecordingScheduler(),
+                    comm_buffer_2d=[b2],
+                    _comm_buffer_list=[b1],
+                )
+                handled = opt_cls.set_extra_grad_scale(opt_on, scales)
+                self.assertEqual(
+                    handled, {p.name for p in b1._params + b2._params}
+                )
+                self.assertEqual(b1._gin_extra_grad_scale, 4.0)
+                self.assertEqual(b2._post_extra_grad_scale, 4.0)
+
+                opt_off = SimpleNamespace(
+                    _gin_scheduler=None,
+                    comm_buffer_2d=[b2],
+                    _comm_buffer_list=[b1],
+                )
+                self.assertEqual(
+                    opt_cls.set_extra_grad_scale(opt_off, scales), set()
+                )
 
 
 if __name__ == "__main__":

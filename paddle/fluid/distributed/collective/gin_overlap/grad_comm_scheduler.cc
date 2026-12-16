@@ -208,6 +208,7 @@ GinGradCommScheduler::GinGradCommScheduler(
   CheckTables(config);
 
   gather_index_.assign(num_buckets, -1);
+  int num_hier_gathers = 0;
   for (size_t entry_index = 0; entry_index < config.gather.size();
        ++entry_index) {
     const GinGatherDesc& gather_desc = config.gather[entry_index];
@@ -236,21 +237,21 @@ GinGradCommScheduler::GinGradCommScheduler(
             gather_desc.bucket,
             gather_desc.owner));
     const Group& group = GroupOf(gather_desc.bucket);
+    const bool is_dense = buckets_[gather_desc.bucket].kind == kGinDenseBucket;
     GatherEntry entry;
     entry.gather_desc = gather_desc;
-    entry.is_owner = gather_desc.owner == group.rank;
-    if (entry.is_owner) {
-      for (int peer = 0; peer < group.size; ++peer) {
-        if (peer == group.rank) continue;
-        if (peer / group.ranks_per_node != group.node_index) {
-          ++entry.num_inter_senders;
-        } else {
-          entry.intra_senders.push_back(peer % group.ranks_per_node);
-        }
-      }
-    }
+    entry.route = BuildGinGatherRoute(is_dense,
+                                      group.rank,
+                                      group.num_nodes,
+                                      group.ranks_per_node,
+                                      gather_desc.owner);
+    if (entry.route.algo == GinGatherAlgo::kHierarchical) ++num_hier_gathers;
     gather_index_[gather_desc.bucket] = static_cast<int>(entry_index);
     gather_.push_back(entry);
+  }
+  if (groups_[kGinDenseBucket].rank == 0 && num_hier_gathers > 0) {
+    LOG(INFO) << "[gin_overlap] hierarchical 2D gather enabled for "
+              << num_hier_gathers << "/" << gather_.size() << " buckets";
   }
 
   ready_.assign(num_buckets, 0);
@@ -260,6 +261,7 @@ GinGradCommScheduler::GinGradCommScheduler(
   targets_.assign(num_buckets, 0);
   published_scale_.assign(num_buckets, 1.f);
   gather_owner_step_.assign(gather_.size(), 0);
+  relay_wait_event_.assign(gather_.size(), nullptr);
   // The destructor does not run when the constructor raises, so the streams
   // and events are destroyed here on that path.
   try {
@@ -886,54 +888,67 @@ void GinGradCommScheduler::SubmitExpertFinalSum(int bucket) {
 }
 
 // GATHER, sender side (stream_gather_put_): wait on `wait_event` -> this
-// rank's shard goes to the same offset of the owner's send window (within the
-// node: CopyToPeers, then this rank's same-node arrival counter of the bucket
-// on the owner is incremented by 1; across nodes: one Put that increments the
-// owner's inter-node arrival counter of the bucket by 1) -> record the event.
-// Each sender sends each 2D bucket once per step, so every gather adds
-// exactly 1 to one counter of the owner.
+// rank's shard goes to the same offset of `route.send_target`'s send window
+// (within the node: CopyToPeers to owner or node relay, then this rank's
+// same-node arrival counter of the bucket on target is incremented by 1;
+// across nodes in flat mode: one Put to owner that increments the owner's
+// inter-node arrival counter of the bucket by 1) -> record the event.
 void GinGradCommScheduler::SubmitGatherPut(int entry, cudaEvent_t wait_event) {
   const GatherEntry& gather = gather_[entry];
   const int bucket = gather.gather_desc.bucket;
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const Group& group = GroupOf(bucket);
   const int64_t shard_bytes = bucket_desc.shard_numel * kFloatBytes;
-  const size_t offset =
-      static_cast<size_t>(bucket_desc.send_offset + group.rank * shard_bytes);
-  const int owner = gather.gather_desc.owner;
+  const GinGatherTransfer xfer =
+      BuildGinGatherTransfer(gather.route,
+                             group.rank,
+                             group.ranks_per_node,
+                             gather.gather_desc.owner,
+                             bucket_desc.send_offset,
+                             shard_bytes,
+                             gather.gather_desc.arrive_offset,
+                             gather.gather_desc.intra_arrive_offset,
+                             kCounterBytes);
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_gather_put_, wait_event, 0));
-  if (owner / group.ranks_per_node == group.node_index) {
+  if (xfer.is_intra) {
     CopyToPeersArgs copy;
     copy.src_window = group.windows.send_window;
-    copy.src_offset = offset;
+    copy.src_offset = static_cast<size_t>(xfer.offset);
     copy.dst_window = group.windows.send_window;
-    copy.dst_offset = offset;
-    copy.peer = owner;
-    copy.bytes = static_cast<size_t>(shard_bytes);
+    copy.dst_offset = static_cast<size_t>(xfer.offset);
+    copy.peer = xfer.peer;
+    copy.bytes = static_cast<size_t>(xfer.bytes);
     group.pg->CopyToPeers({copy}, stream_gather_put_);
     IncrementPeerCounterArgs arrival;
-    arrival.peer = owner;
+    arrival.peer = xfer.peer;
     arrival.counter_window = group.windows.host_window;
-    arrival.counter_offset =
-        static_cast<size_t>(gather.gather_desc.intra_arrive_offset +
-                            kCounterBytes * group.rank_in_node);
+    arrival.counter_offset = static_cast<size_t>(xfer.counter_offset);
     group.pg->IncrementPeerCounter({arrival}, stream_gather_put_);
   } else {
     PutArgs put;
     put.src_window = group.windows.send_window;
-    put.src_offset = offset;
+    put.src_offset = static_cast<size_t>(xfer.offset);
     put.dst_window = group.windows.send_window;
-    put.dst_offset = offset;
-    put.bytes = static_cast<size_t>(shard_bytes);
-    put.peer = owner;
+    put.dst_offset = static_cast<size_t>(xfer.offset);
+    put.bytes = static_cast<size_t>(xfer.bytes);
+    put.peer = xfer.peer;
     put.counter_window = group.windows.host_window;
-    put.counter_offset = static_cast<size_t>(gather.gather_desc.arrive_offset);
-    group.pg->Put({put}, stream_gather_put_);
+    put.counter_offset = static_cast<size_t>(xfer.counter_offset);
+    group.pg->Put({put}, stream_gather_put_, 0, next_gather_put_ctx_offset_++);
   }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaEventRecord(event_gather_put_[entry], stream_gather_put_));
   gather_put_entries_.push_back(entry);
+}
+
+void GinGradCommScheduler::DispatchGather(int entry, cudaEvent_t wait_event) {
+  if (gather_[entry].route.is_relay) {
+    relay_wait_event_[entry] = wait_event;
+    relay_gather_pending_.push_back(entry);
+  } else {
+    SubmitGatherPut(entry, wait_event);
+  }
 }
 
 // `stream` waits on the final events of one bucket: INTRA_COPY, PUT and
@@ -1080,26 +1095,27 @@ bool GinGradCommScheduler::ReleaseFinalSum(bool in_proxy) {
 }
 
 // After the FINAL_SUM of a 2D bucket. Nothing is sent by the owner. In the
-// proxy thread the gather goes out at once and waits only on the FINAL_SUM
-// event; otherwise the bucket waits in gather_pending_ for ReleaseGather().
+// proxy thread non-relay gathers go out at once and wait only on the FINAL_SUM
+// event, while hierarchical relays defer until same-node shards arrive; outside
+// the proxy thread the bucket waits in gather_pending_ for ReleaseGather().
 void GinGradCommScheduler::AfterFinalSum(int bucket, bool in_proxy) {
   const int entry = gather_index_[bucket];
   if (entry < 0) return;
-  if (gather_[entry].is_owner) return;
+  if (gather_[entry].route.is_owner) return;
   if (in_proxy) {
     Submit(kGinOpGather, bucket, [&] {
-      SubmitGatherPut(entry, event_final_sum_[bucket]);
+      DispatchGather(entry, event_final_sum_[bucket]);
     });
   } else {
     gather_pending_.push_back(entry);
   }
 }
 
-// GATHER (caller thread only): sends the gathers of the 2D buckets whose
-// FINAL_SUM this thread released, in release order. The gate stream waits on
-// `mark` (none when null), then per bucket on its final events, and records
-// the bucket's source event, which the gather put waits on. No remote
-// condition: the target range on the owner is fixed.
+// GATHER: sends the gathers of the 2D buckets queued in gather_pending_, in
+// release order. The gate stream waits on `mark` (none when null), then per
+// bucket on its final events, and records the bucket's source event, which the
+// gather put waits on. For hierarchical relay entries, defers the inter-node
+// Put to relay_gather_pending_ until all same-node shards arrive.
 bool GinGradCommScheduler::ReleaseGather(cudaEvent_t mark) {
   if (gather_pending_.empty()) return false;
   if (mark != nullptr) {
@@ -1115,11 +1131,67 @@ bool GinGradCommScheduler::ReleaseGather(cudaEvent_t mark) {
       JoinBucket(bucket, stream_gather_gate_);
       PADDLE_ENFORCE_GPU_SUCCESS(
           cudaEventRecord(event_gather_source_[entry], stream_gather_gate_));
-      SubmitGatherPut(entry, event_gather_source_[entry]);
+      DispatchGather(entry, event_gather_source_[entry]);
     });
   }
   gather_pending_.clear();
   return true;
+}
+
+bool GinGradCommScheduler::BlockedRelayGather(int entry,
+                                              Blocker* blocker) const {
+  const GatherEntry& gather = gather_[entry];
+  const int bucket = gather.gather_desc.bucket;
+  const Group& group = GroupOf(bucket);
+  const uint64_t target = static_cast<uint64_t>(step_ + 1);
+  const GinIntraArriveCheck check = CheckGinIntraArrivals(
+      gather.route.intra_senders, target, [&](int local_rank) {
+        return HostCounter(group,
+                           gather.gather_desc.intra_arrive_offset +
+                               kCounterBytes * local_rank);
+      });
+  if (check.status == GinArriveStatus::kReady) return false;
+  if (blocker) {
+    const int peer = group.node_index * group.ranks_per_node + check.local_rank;
+    *blocker = Blocker{
+        kCounterIntraArrive, check.local_rank, peer, check.value, check.target};
+  }
+  return true;
+}
+
+bool GinGradCommScheduler::ReleaseRelayGathers() {
+  if (relay_gather_pending_.empty()) return false;
+  bool released = false;
+  std::vector<int> still_pending;
+  still_pending.reserve(relay_gather_pending_.size());
+  for (const int entry : relay_gather_pending_) {
+    Blocker blocker;
+    if (BlockedRelayGather(entry, &blocker)) {
+      if (blocker.value > blocker.target) {
+        const int bucket = gather_[entry].gather_desc.bucket;
+        Submit(kGinOpGather, bucket, [&] {
+          PADDLE_THROW(common::errors::PreconditionNotMet(
+              "gin_overlap: relay of 2D bucket %d in step %d: same-node "
+              "arrival counter of group rank %d is %d, above its target %d; "
+              "a gather was sent twice.",
+              bucket,
+              blocker.target,
+              blocker.peer,
+              blocker.value,
+              blocker.target));
+        });
+      }
+      still_pending.push_back(entry);
+      continue;
+    }
+    const int bucket = gather_[entry].gather_desc.bucket;
+    Submit(kGinOpGather, bucket, [&] {
+      SubmitGatherPut(entry, relay_wait_event_[entry]);
+    });
+    released = true;
+  }
+  relay_gather_pending_.swap(still_pending);
+  return released;
 }
 
 bool GinGradCommScheduler::IsStepDone() const {
@@ -1127,7 +1199,8 @@ bool GinGradCommScheduler::IsStepDone() const {
   const int num_expert = static_cast<int>(expert_order_.size());
   return pos_intra_copy_ >= num_dense && pos_intra_sum_ >= num_dense &&
          pos_dense_put_ >= num_dense && pos_dense_final_sum_ >= num_dense &&
-         pos_expert_put_ >= num_expert && pos_expert_final_sum_ >= num_expert;
+         pos_expert_put_ >= num_expert && pos_expert_final_sum_ >= num_expert &&
+         gather_pending_.empty() && relay_gather_pending_.empty();
 }
 
 // Records the next tail mark of this step on the compute stream and returns
@@ -1240,7 +1313,10 @@ void GinGradCommScheduler::Release(int ops,
   if (ops & kGinOpIntraSum) ReleaseIntraSum();
   if (ops & kGinOpPut) ReleasePut();
   if (ops & kGinOpFinalSum) ReleaseFinalSum(/*in_proxy=*/false);
-  if (ops & kGinOpGather) ReleaseGather(current_mark_);
+  if (ops & kGinOpGather) {
+    ReleaseGather(current_mark_);
+    ReleaseRelayGathers();
+  }
 }
 
 void GinGradCommScheduler::ReleaseAsync(int intra_sum_blocks,
@@ -1287,6 +1363,9 @@ bool GinGradCommScheduler::ConsumePublished() {
 // FINAL_SUM first, since it frees recv pool slots. CUDA calls are made outside
 // the lock.
 int GinGradCommScheduler::RunStep() {
+  // Drain any 2D gathers queued during Release() before hand-over so
+  // hierarchical relay peers do not wait until FinishStep().
+  ReleaseGather(current_mark_);
   for (;;) {
     bool took_mark = false;
     {
@@ -1297,6 +1376,7 @@ int GinGradCommScheduler::RunStep() {
     bool released = false;
     for (;;) {
       bool released_in_pass = ReleaseFinalSum(/*in_proxy=*/true);
+      released_in_pass |= ReleaseRelayGathers();
       released_in_pass |= ReleaseIntraCopy();
       released_in_pass |= ReleaseIntraSum();
       released_in_pass |= ReleasePut();
@@ -1455,7 +1535,7 @@ void GinGradCommScheduler::FinishStep(double timeout_s) {
 void GinGradCommScheduler::WaitOwnedGathers(double timeout_s) {
   std::vector<int> pending;
   for (size_t entry = 0; entry < gather_.size(); ++entry) {
-    if (!gather_[entry].is_owner) continue;
+    if (!gather_[entry].route.is_owner) continue;
     ++gather_owner_step_[entry];
     pending.push_back(static_cast<int>(entry));
   }
@@ -1501,7 +1581,7 @@ bool GinGradCommScheduler::OwnedGatherPending(int entry,
   const Group& group = GroupOf(bucket);
   const uint64_t steps = static_cast<uint64_t>(gather_owner_step_[entry]);
   const uint64_t inter_target =
-      steps * static_cast<uint64_t>(gather.num_inter_senders);
+      steps * static_cast<uint64_t>(gather.route.num_inter_senders);
   // Whether `value` is still below `target`. A value above its target means
   // a gather was sent twice. `sender` is the group rank of a same-node
   // sender, or -1 for the inter-node counter (all senders on other nodes).
@@ -1536,14 +1616,17 @@ bool GinGradCommScheduler::OwnedGatherPending(int entry,
                    -1)) {
     return true;
   }
-  for (const int local_rank : gather.intra_senders) {
-    if (below_target(HostCounter(group,
-                                 gather.gather_desc.intra_arrive_offset +
-                                     kCounterBytes * local_rank),
-                     steps,
-                     group.node_index * group.ranks_per_node + local_rank)) {
-      return true;
-    }
+  const GinIntraArriveCheck intra = CheckGinIntraArrivals(
+      gather.route.intra_senders, steps, [&](int local_rank) {
+        return HostCounter(group,
+                           gather.gather_desc.intra_arrive_offset +
+                               kCounterBytes * local_rank);
+      });
+  if (intra.status != GinArriveStatus::kReady) {
+    return below_target(
+        intra.value,
+        intra.target,
+        group.node_index * group.ranks_per_node + intra.local_rank);
   }
   return false;
 }
@@ -1560,6 +1643,9 @@ void GinGradCommScheduler::ResetStep() {
   std::fill(slot_bucket_.begin(), slot_bucket_.end(), kSlotUnused);
   gather_pending_.clear();
   gather_put_entries_.clear();
+  relay_gather_pending_.clear();
+  std::fill(relay_wait_event_.begin(), relay_wait_event_.end(), nullptr);
+  next_gather_put_ctx_offset_ = 0;
   num_reported_ = 0;
   consumed_slot_ = -1;
   tail_mark_index_ = 0;
@@ -1680,6 +1766,31 @@ std::string GinGradCommScheduler::StuckReportLocked() const {
     }
     if (static_cast<int>(reached_buckets.size()) > listed) {
       text << ", ... " << static_cast<int>(reached_buckets.size()) - listed
+           << " more";
+    }
+  }
+  if (!relay_gather_pending_.empty()) {
+    text << "; relay gather pending " << relay_gather_pending_.size();
+    const int listed = std::min(static_cast<int>(relay_gather_pending_.size()),
+                                kStuckMaxItems);
+    for (int i = 0; i < listed; ++i) {
+      const int entry = relay_gather_pending_[i];
+      const int bucket = gather_[entry].gather_desc.bucket;
+      Blocker blocker;
+      BlockedRelayGather(entry, &blocker);
+      text << (i == 0 ? ": " : ", ") << "bucket " << bucket;
+      if (blocker.counter == 0) {
+        text << " is ready";
+      } else {
+        text << " waits for " << CounterName(blocker.counter)
+             << " (node-local sender " << blocker.sender
+             << ") of peer group rank " << blocker.peer << ": current "
+             << blocker.value << " / target " << blocker.target;
+      }
+    }
+    if (static_cast<int>(relay_gather_pending_.size()) > listed) {
+      text << ", ... "
+           << static_cast<int>(relay_gather_pending_.size()) - listed
            << " more";
     }
   }
