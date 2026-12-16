@@ -133,7 +133,8 @@ struct ScheduleBlockDCE : public ir::IRMutator<Expr*> {
       return load_tensor_names.count(tensor->name) > 0;
     };
     auto IsOutputTensor = [&](const ir::_Tensor_* tensor) -> bool {
-      return output_names_.count(tensor->name) > 0;
+      return output_names_.count(tensor->name) > 0 ||
+             output_names_.count(tensor->buffer->name) > 0;
     };
     auto IsDeadStore = [&](const ir::Store* store) -> bool {
       const ir::_Tensor_* tensor = store->tensor.as_tensor();

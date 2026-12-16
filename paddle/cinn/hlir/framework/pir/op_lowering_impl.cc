@@ -287,6 +287,7 @@ std::vector<CondFuncPriorWrapper> OpLowererImpl::PostProcess(
 
   // 1.Prepare function args
   group->mut_input_names().clear();
+  group->mut_output_names().clear();
   std::unordered_set<std::string> store_buffer_names =
       CollectStoreBufferNames(func_bodies);
   std::unordered_set<std::string> arg_name_set;
@@ -299,6 +300,11 @@ std::vector<CondFuncPriorWrapper> OpLowererImpl::PostProcess(
         store_buffer_names.count(arg_tensor->buffer->name) > 0
             ? ir::Argument::IO::kOutput
             : ir::Argument::IO::kInput;
+    // A write to an input buffer is observable even if the group does not
+    // yield the tensor that writes it (e.g. assign_out_).
+    if (io_type == ir::Argument::IO::kOutput) {
+      group->mut_output_names().push_back(arg_tensor->buffer->name);
+    }
     (*group_func_args).emplace_back(arg_tensor->buffer, io_type);
     // collect element size for longlong2int pass.
     if (FLAGS_cinn_longlong2int) {
@@ -308,8 +314,6 @@ std::vector<CondFuncPriorWrapper> OpLowererImpl::PostProcess(
     }
     arg_name_set.insert(arg_tensor->buffer->name);
   }
-
-  group->mut_output_names().clear();
 
   // collect all output tensor.
   for (auto op_result : group->output_values()) {
