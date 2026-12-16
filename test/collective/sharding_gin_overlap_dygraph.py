@@ -79,9 +79,10 @@ ROWS_PER_RANK = 2
 # Gradient buckets of at most 1 MB (the option is in whole MB): the fp32
 # model below has about 8 MB of parameters, so there are several buckets.
 COMM_BUFFER_SIZE_MB = 1
-# Fused parameter all_gather of at most 2 MB per batch: batches of more than
-# one bucket, and more than one batch per step.
-PARAM_ALLGATHER_FUSE_MB = 2.0
+# Fused parameter all_gather of at most 2.5 MB per batch: batches of more than
+# one bucket, and more than one batch per step (group_0 1.5 MB + small-param
+# group_1 ~0.51 MB fuse together while remaining buckets form another batch).
+PARAM_ALLGATHER_FUSE_MB = 2.5
 # Muon owner partition this large puts every 2D parameter on one owner,
 # where comm_buffer_size_MB (1 MB) spreads them over both ranks.
 MUON_OWNER_PARTITION_MB = 64.0
