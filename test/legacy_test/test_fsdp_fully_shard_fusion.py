@@ -1426,8 +1426,13 @@ class TestCheckpointModel(unittest.TestCase):
         model.block = paddle.nn.Linear(2, 2, bias_attr=False)
         model.head = paddle.nn.Linear(2, 1, bias_attr=False)
         hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
-        with mock.patch.object(
-            fsf.fleet, "get_hybrid_communicate_group", return_value=hcg
+        with (
+            mock.patch.object(
+                fsf.fleet, "get_hybrid_communicate_group", return_value=hcg
+            ),
+            mock.patch.object(
+                fsf, "get_current_device_type", return_value="gpu"
+            ),
         ):
             fsdp = fsf.FullyShardFusion(
                 model.block,
