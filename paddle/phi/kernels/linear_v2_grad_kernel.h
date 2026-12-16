@@ -48,8 +48,10 @@ void LinearV2GradKernel(const Context& dev_ctx,
                                     input_grad,
                                     weight_grad);
 
-  if (bias_grad && bias.numel() != 0) {
-    if (out_grad.numel() != bias_grad->numel()) {
+  if (bias_grad) {
+    if (bias.numel() == 0) {
+      dev_ctx.template Alloc<T>(bias_grad);
+    } else if (out_grad.numel() != bias_grad->numel()) {
       dev_ctx.template Alloc<T>(bias_grad);
       std::vector<int> reduce_dims =
           funcs::GetReduceDim(bias.dims(), out_grad.dims(), -1);
