@@ -428,18 +428,6 @@ jobs:
           source ${{ github.workspace }}/../../../proxy
           source ${ci_scripts}/utils.sh; check_coverage
           '
-          # Collect only needs the ci/tools scripts, not the whole build tree.
-          # Upload a tiny archive for the collect job to avoid the multi-GB
-          # Paddle.tar.gz download there. Write to a temp name and rename, so
-          # an interrupted write can never leave a half-written archive that
-          # the collect job would pick up (the tmp name does not match the
-          # ci-tools-shard-*.tar glob collect reads).
-          docker exec -t ${{ env.container_name }} /bin/bash -c '
-          set -e
-          shard_dir=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
-          tar -cf ${shard_dir}/.ci-tools-shard-${SHARD_INDEX}.tar.tmp ci tools/coverage tools/get_pr_title.py
-          mv -f ${shard_dir}/.ci-tools-shard-${SHARD_INDEX}.tar.tmp ${shard_dir}/ci-tools-shard-${SHARD_INDEX}.tar
-          '
 
       - name: Terminate and delete the container
         if: always()
@@ -461,6 +449,21 @@ jobs:
       group: GZ_BD-CPU
     timeout-minutes: 60
     steps:
+      # The collect job only needs the ci/tools scripts, not the whole build
+      # tree, so check out the repository instead of unpacking the multi-GB
+      # Paddle.tar.gz. The PR head sha keeps the scripts identical to what the
+      # shards ran.
+      - name: Checkout Paddle repo for collect scripts
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify collect scripts exist
+        run: |
+          ls ci/coverage_collect.sh ci/coverage_judge.sh tools/coverage/coverage_lines.py tools/get_pr_title.py
+
       - name: Check docker image and run container
         env:
           CFS_DIR: "/home/data/cfs"
@@ -498,21 +501,6 @@ jobs:
             -e NUM_SHARDS \
             -e no_proxy \
             -w /paddle --network host ${docker_image}
-
-      - name: Fetch ci scripts
-        run: |
-          docker exec -t ${{ env.container_name }} /bin/bash -c '
-          rm -rf * .[^.]*
-          set -e
-          for f in ${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/ci-tools-shard-*.tar; do
-            if [ -f "$f" ]; then
-              tar -xf "$f"
-              break
-            fi
-          done
-          ls ci/coverage_collect.sh ci/coverage_judge.sh tools/coverage/coverage_lines.py tools/get_pr_title.py
-          mkdir -p build
-          '
 
       - name: Merge coverage information
         id: merge_coverage
