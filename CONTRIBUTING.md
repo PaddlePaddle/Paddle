@@ -32,14 +32,17 @@ PaddlePaddle uses this [Git branching model](http://nvie.com/posts/a-successful-
 
 1. Commit
 
-   Before issuing your first `git commit` command, please install [`pre-commit`](http://pre-commit.com/) by running the following commands:
+   Before issuing your first `git commit` command, install or upgrade
+   [`pre-commit`](http://pre-commit.com/) to version 3.2.0 or later, then
+   install the repository's hooks:
 
    ```bash
-   pip install pre-commit
+   pip install --upgrade pre-commit
    pre-commit install
    ```
 
-   Rerun both commands if you previously installed only the `pre-commit` hook.
+   If you already have a supported version but previously installed only the
+   `pre-commit` hook, rerun `pre-commit install` to install both hooks.
    The `commit-msg` hook checks for the local hostname and verifies each
    `Co-authored-by: login <email>` trailer. Put trailers together at the end of
    the message, separated from the body by a blank line. Authors, committers
