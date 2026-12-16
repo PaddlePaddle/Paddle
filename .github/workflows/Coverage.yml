@@ -407,8 +407,8 @@ jobs:
           bash $ci_scripts/coverage_test.sh
           TEST_EXIT_CODE=$?
           echo "TEST_EXIT_CODE=${TEST_EXIT_CODE}" >> ${{ github.env }}
-          mkdir -p ${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}
-          echo "${TEST_EXIT_CODE}" > ${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}/ut-status.txt
+          mkdir -p ${CFS_DIR}/coverage/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}
+          echo "${TEST_EXIT_CODE}" > ${CFS_DIR}/coverage/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}/ut-status.txt
           # Exit 8 means persistent unit test failures. They must not block
           # coverage generation: the shard keeps going and the collect job
           # surfaces the failures after the coverage report is produced.

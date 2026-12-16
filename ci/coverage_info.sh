@@ -249,7 +249,7 @@ function gen_coverage_diff() {
 
 if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
     echo "::group::Generate shard ${SHARD_INDEX} coverage"
-    shard_dir=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}
+    shard_dir=${CFS_DIR}/coverage/${PR_ID}/${COMMIT_ID}/shard-${SHARD_INDEX}
     if [ ! -s coverage.info ]; then
         # The shard ran no test covering the PR changed C++ files, so there is
         # nothing to report for C++. Exit successfully without uploading
