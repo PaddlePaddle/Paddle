@@ -32,12 +32,42 @@ PaddlePaddle uses this [Git branching model](http://nvie.com/posts/a-successful-
 
 1. Commit
 
-   Before issuing your first `git commit` command, please install [`pre-commit`](http://pre-commit.com/) by running the following commands:
+   Before issuing your first `git commit` command, install or upgrade
+   [`pre-commit`](http://pre-commit.com/) to version 3.2.0 or later, then
+   install the repository's hooks:
 
    ```bash
-   pip install pre-commit
+   pip install --upgrade pre-commit
    pre-commit install
    ```
+
+   If you already have a supported version but previously installed only the
+   `pre-commit` hook, rerun `pre-commit install` to install both hooks.
+   The `commit-msg` hook checks for the local hostname and verifies each
+   `Co-authored-by: login <email>` trailer. Put trailers together at the end of
+   the message, separated from the body by a blank line. Authors, committers
+   and co-authors must use a verified GitHub email, not a noreply address.
+   Commented-out `Co-authored-by` lines anywhere in the message are also
+   checked and their emails may be sent to GitHub for verification.
+   Use the GitHub login as the name unless the email matches your configured
+   `user.email` and you have set `github.user`.
+
+   **Migrating from GitHub noreply addresses:** The hook no longer accepts
+   `login@users.noreply.github.com` or `ID+login@users.noreply.github.com`.
+   Add and verify an address you are willing to publish in the repository's
+   history in [GitHub email settings](https://github.com/settings/emails).
+   Then configure it for this repository only:
+
+   ```bash
+   git config --local user.email "YOUR_VERIFIED_EMAIL"
+   git config --local github.user "YOUR_GITHUB_LOGIN"
+   ```
+
+   Check `git var GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT` before
+   committing. If GitHub blocks the push, review **Keep my email addresses
+   private** and **Block command line pushes that expose my email**. Use a
+   separate verified address for public contributions rather than exposing
+   a private address. Changing Git config does not update existing commits.
 
    Our pre-commit configuration requires clang-format 3.8 for auto-formatting C/C++ code and yapf for Python.
 
