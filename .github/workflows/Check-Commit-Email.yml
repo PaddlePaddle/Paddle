@@ -8,13 +8,24 @@ on:
 
 permissions:
   contents: read
+  # check-bypass reads the PR labels and comments through this token.
+  pull-requests: read
 
 jobs:
+  check-bypass:
+    name: Check bypass
+    if: ${{ github.repository_owner == 'PaddlePaddle' }}
+    uses: ./.github/workflows/check-bypass.yml
+    with:
+      workflow-name: 'commit-email'
+    secrets:
+      github-token: ${{ secrets.GITHUB_TOKEN }}
+
   check-commit-email:
     name: Check Commit Email
-    if: github.repository == 'PaddlePaddle/Paddle'
-    runs-on:
-      group: APPROVAL
+    needs: [check-bypass]
+    if: ${{ github.repository == 'PaddlePaddle/Paddle' && needs.check-bypass.outputs.can-skip != 'true' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Cleanup

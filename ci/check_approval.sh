@@ -23,6 +23,7 @@ API_FILES=(
     "tools/sampcd_processor.py"
     "tools/check_pr_approval.py"
     "tools/checkout_api_compatible.py"
+    "ci/hooks/check_commit_email.py"
 )
 
 approval_line=`curl -H "Authorization: token ${GITHUB_TOKEN}" https://api.github.com/repos/PaddlePaddle/Paddle/pulls/${PR_ID}/reviews?per_page=10000`
@@ -81,6 +82,9 @@ for API_FILE in ${API_FILES[*]}; do
       elif [ "${API_FILE}" == "tools/checkout_api_compatible.py" ];then
           echo_line="test_checkout_api_compatible.py will be executed for changed checkout_api_compatible.py.\n"
           run_tools_test test_checkout_api_compatible.py
+      elif [ "${API_FILE}" == "ci/hooks/check_commit_email.py" ];then
+          echo "Running test_check_commit_email.py"
+          run_tools_test test_check_commit_email.py || exit 1
       fi
   fi
 done
