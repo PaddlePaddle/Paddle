@@ -1798,6 +1798,7 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
         """MuonShardingOptimizer and MixedShardingOptimizer read the same attributes: 2D buckets, 1D buckets, and
         nothing else on the gin_overlap path, so falling through it raises AttributeError on _use_fuse_gradients."""
         return SimpleNamespace(
+            _fsdp_module_context=None,
             comm_buffer_2d=[logged_buffer(self.calls, "2d")],
             _comm_buffer_list=[logged_buffer(self.calls, "1d")],
             _gin_scheduler=RecordingScheduler() if gin else None,

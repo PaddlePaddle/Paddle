@@ -2049,14 +2049,18 @@ class FullyShardFusion:
             view = _view_slice(scratch[param.dtype], 0, numel)
             view.get_tensor()._set_dims(shape)
             param.get_tensor()._share_data_with(view.get_tensor())
+        previous = None
         try:
-            describe = getattr(
-                self,
-                "_checkpoint_model_description",
-                self._model_sharded_state_dict,
-            )
+            describe = getattr(self, "_checkpoint_model_description", None)
+            if describe is None:
+                return self._model_sharded_state_dict(structured_name_prefix)
+            # The enclosing model may visit this sublayer. Don't re-enter FSDP.
+            previous = self.model.sharded_state_dict
+            self.model.sharded_state_dict = self._model_sharded_state_dict
             return describe(structured_name_prefix)
         finally:
+            if previous is not None:
+                self.model.sharded_state_dict = previous
             for param, shape, _ in cleared:
                 stop_gradient = param.stop_gradient
                 param._clear_data()

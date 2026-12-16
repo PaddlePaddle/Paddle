@@ -383,20 +383,18 @@ class MixedInnerOptimizer(InnerOptimizer):
 
         from paddle.distributed.fsdp._fsdp_context import get_fsdp_context
 
-        fsdp_context = get_fsdp_context()
+        fsdp_context = getattr(self, '_fsdp_module_context', None)
         clip_params_grads = None
         if fsdp_context is not None:
-            fsdp_context.bind_optimizer(self)
-            params_grads, clip_params_grads = self._fsdp_params_grads(
-                fsdp_context
-            )
-        elif (
-            fsdp_context := getattr(self, '_fsdp_module_context', None)
-        ) is not None:
             fused, views = self._fsdp_params_grads(fsdp_context)
             if views is not None:
                 clip_params_grads = params_grads + views
             params_grads = params_grads + fused
+        elif (fsdp_context := get_fsdp_context()) is not None:
+            fsdp_context.bind_optimizer(self)
+            params_grads, clip_params_grads = self._fsdp_params_grads(
+                fsdp_context
+            )
 
         # Global gradient clip, exactly once, over the full mixed batch -- keeps
         # the clipped-norm bit-identical to the single-optimizer path. Each

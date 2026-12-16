@@ -1420,6 +1420,29 @@ def _build_manager(model, hcg, buffer_cls=_RecordingFusionBuffer, **kwargs):
         return fsf.FSDPBufferManager(model, **kwargs)
 
 
+class TestCheckpointModel(unittest.TestCase):
+    def test_enclosing_model_visits_wrapped_sublayer(self):
+        model = paddle.nn.Layer()
+        model.block = paddle.nn.Linear(2, 2, bias_attr=False)
+        model.head = paddle.nn.Linear(2, 1, bias_attr=False)
+        hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
+        with mock.patch.object(
+            fsf.fleet, "get_hybrid_communicate_group", return_value=hcg
+        ):
+            fsdp = fsf.FullyShardFusion(
+                model.block,
+                fsdp_module_groups=(hcg.get_sharding_parallel_group(), None),
+            )
+        fsdp.bind_checkpoint_model(model)
+        state = model.sharded_state_dict("root.")
+        self.assertEqual(set(state), {"root.block.weight", "root.head.weight"})
+        self.assertTrue(state["root.block.weight"].is_flattened)
+        self.assertFalse(model.block.weight._is_initialized())
+        self.assertEqual(
+            model.block.sharded_state_dict, fsdp.sharded_state_dict
+        )
+
+
 class TestCpGradDiv(unittest.TestCase):
     """The grads buffer divisor must sum cp-partial grads over cp."""
 
