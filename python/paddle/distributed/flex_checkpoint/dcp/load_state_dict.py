@@ -25,7 +25,7 @@ import time
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -63,7 +63,6 @@ from .utils import (
     is_sharded_state_dict,
     merge_state_dict_metadata,
     minimal_nd_slice,
-    need_transpose,
     ravel_index,
 )
 
@@ -80,6 +79,25 @@ PATH_TO_CHECKPOINT_FILES: dict[str, tuple[list, list]] = {}
 _UNINIT_TENSOR_MODES = ["send_recv", "grouped_send_recv"]
 
 _metadata_manager = MetadataManager()
+
+
+def _clear_metadata_after_load(fn):
+    """Drop the cached checkpoint metadata even when the load raises.
+
+    The manager is a process-wide singleton. Without this, a load that fails
+    after the metadata was cached (e.g. on a shape mismatch) would make the
+    next load_state_dict call reuse that stale metadata - and with it the old
+    keys and shapes - instead of reading the checkpoint at the new path.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _metadata_manager.clear()
+
+    return wrapper
 
 
 def _is_pinned_target(tensor) -> bool:
@@ -402,6 +420,14 @@ def _load_checkpoint_data_file(
     return paddle.load(path, num_workers=num_workers)
 
 
+def _load_metadata_list(path, metadata_files, safetensors, process_group=None):
+    """Load the metadata files of a checkpoint. A HuggingFace-format checkpoint
+    has none: its metadata is built in memory and nothing is written to path."""
+    if len(metadata_files) == 0 and safetensors:
+        return [create_hf_ckpt_metadata(path, process_group=process_group)]
+    return [paddle.load(os.path.join(path, file)) for file in metadata_files]
+
+
 def get_checkpoint_files(
     path,
     use_cache=True,
@@ -423,6 +449,8 @@ def get_checkpoint_files(
         file
         for file in accessible_files
         if file.endswith(f"{unique_id}.metadata")
+        # Left in HuggingFace checkpoints by earlier versions; no longer used.
+        and not file.endswith(".auto_generated.metadata")
     ]
 
     safetensors_files = [
@@ -516,25 +544,7 @@ def get_checkpoint_files(
             logger.info(
                 f"Found HuggingFace-format checkpoint with files: {', '.join(safetensors_files)}"
             )
-            metadata_files = [
-                file
-                for file in accessible_files
-                if file.endswith(".auto_generated.metadata")
-            ]
-            if len(metadata_files) == 0:
-                logger.info(
-                    f"No metadata file found in the checkpoint directory: {path}. Creating one now."
-                )
-                create_hf_ckpt_metadata(path, process_group=process_group)
-                accessible_files = os.listdir(path)
-                metadata_files = [
-                    file
-                    for file in accessible_files
-                    if file.endswith(".auto_generated.metadata")
-                ]
-                logger.info(
-                    f"Created metadata file: {metadata_files[0]} successfully."
-                )
+            # No metadata file: _load_metadata_list builds it in memory.
             return (metadata_files, safetensors_files)
 
     assert len(metadata_files) > 0, (
@@ -925,9 +935,11 @@ def _handle_aoa(
             safetensors=safetensors,
             use_dist=use_dist,
         )
-        assert len(metadata_files) == 1, "Only support one metadata file now."
-        metadata = paddle.load(os.path.join(path, metadata_files[0]))
-        _metadata_manager.set_metadata_list([metadata])
+        metadata_list = _load_metadata_list(
+            path, metadata_files, safetensors, process_group
+        )
+        assert len(metadata_list) == 1, "Only support one metadata file now."
+        _metadata_manager.set_metadata_list(metadata_list)
     metadata = _metadata_manager.get_metadata_list()[0]
     state_dict_metadata = metadata.state_dict_metadata
     transform_metadata = (
@@ -981,15 +993,29 @@ def _handle_aoa(
     )
 
     # AOA key validation (after engine init)
-    from .key_validation import validate_and_report_keys_aoa
+    from .key_validation import (
+        ShapeMismatchInfo,
+        raise_on_shape_mismatches,
+        validate_and_report_keys_aoa,
+    )
 
     validate_and_report_keys_aoa(aoa_engine, metadata, path, use_dist=use_dist)
+    # Here the checkpoint shape is the one aoa_statements give the state.
+    raise_on_shape_mismatches(
+        [
+            ShapeMismatchInfo(*mismatch)
+            for mismatch in aoa_engine.destination_shape_mismatches()
+        ],
+        path,
+    )
 
     src_desc_to_sharded_tensor = {}
     dst_to_src_desc_mapping = {}
     new_load_dict = {}
     src_desc_to_postprocess_list = {}
     force_gc = []
+    # (source key, offset) -> every region requested from that receive buffer.
+    buffer_requests = {}
 
     for param_name, tgt_shard in sorted(load_dict.items()):
         tgt_desc = build_shard_desc(tgt_shard)
@@ -998,20 +1024,13 @@ def _handle_aoa(
             src_desc = mapping.source_slice
             dst_desc = mapping.target_slice
             idx = (src_desc.key, tuple(src_desc.global_offset))
+            buffer_requests.setdefault(idx, []).append(
+                (src_desc, dst_desc, mapping.postprocess_list)
+            )
             if mapping.postprocess_list is not None:
                 src_desc_to_postprocess_list[src_desc] = (
                     mapping.postprocess_list
                 )
-            if len(shard_mappings) == 1 and not need_transpose(
-                mapping.postprocess_list
-            ):
-                if src_desc.global_shape != dst_desc.global_shape:
-                    logger.warning(
-                        f"Shape mismatch for parameter '{param_name}': "
-                        f"source global_shape={src_desc.global_shape}, "
-                        f"destination global_shape={dst_desc.global_shape}, "
-                        "Please check if this is caused by an AOA configuration."
-                    )
             if (len(shard_mappings) == 1) and (
                 src_desc.local_shape == dst_desc.local_shape
                 and src_desc.global_shape == dst_desc.global_shape
@@ -1045,6 +1064,45 @@ def _handle_aoa(
                 src_desc_to_sharded_tensor[src_desc] = new_load_dict[idx]
                 dst_to_src_desc_mapping[dst_desc] = src_desc
 
+    # One source key may feed several targets ("a -> b" together with
+    # "a -> c"). Their regions are stored under the same new_load_dict entry,
+    # so in the loop above the last target replaced the buffers of the others
+    # and those were left without data. Give such targets one shared buffer
+    # and copy each target's part out of it after loading. Buffers requested
+    # by a single region are left exactly as the loop above built them.
+    shared_assigns = []
+    for idx, requests in buffer_requests.items():
+        if len(requests) == 1:
+            continue
+        src_desc = requests[0][0]
+        # The regions start at the same offset but can differ in size (the
+        # whole of a for "a -> b", its first half for "a -> c, d, axis=0"),
+        # so the buffer takes the largest size along each axis.
+        shape = tuple(
+            max(sizes)
+            for sizes in zip(*(request[0].local_shape for request in requests))
+        )
+        local_tensor = paddle.empty(shape, dtype=src_desc.dtype)
+        if using_not_init_tensor:
+            local_tensor._clear_to_zero_allocation()
+        force_gc.append(local_tensor)
+        place = load_dict[requests[0][1].key].local_tensor.place
+        if local_tensor.place != place:
+            local_tensor = local_tensor.to(place)
+        new_load_dict[idx] = ShardedWeight(
+            key=src_desc.key,
+            local_tensor=local_tensor,
+            local_shape=shape,
+            global_shape=src_desc.global_shape,
+            global_offset=src_desc.global_offset,
+        )
+        for src_desc, dst_desc, postprocess_list in requests:
+            # Copied by the shared_assigns loop below instead.
+            dst_to_src_desc_mapping.pop(dst_desc, None)
+            shared_assigns.append(
+                (src_desc, new_load_dict[idx], dst_desc, postprocess_list)
+            )
+
     load_state_dict_impl(
         state_dict=new_load_dict,
         path=path,
@@ -1066,6 +1124,15 @@ def _handle_aoa(
         postprocess_list = src_desc_to_postprocess_list.get(src_desc, None)
         assign_sharded_slice(
             src_desc, src_tensor, dst_desc, dst_tensor, postprocess_list
+        )
+
+    for src_desc, src_tensor, dst_desc, postprocess_list in shared_assigns:
+        assign_sharded_slice(
+            src_desc,
+            src_tensor,
+            dst_desc,
+            load_dict[dst_desc.key],
+            postprocess_list,
         )
 
     for tensor in force_gc:
@@ -1127,6 +1194,7 @@ def local_load_state_dict(
         paddle.assign(source_tensor, local_tensor)
 
 
+@_clear_metadata_after_load
 @_keep_pinned_targets
 def load_state_dict(
     state_dict: dict[str, Tensor] | dict[str, ShardedWeight],
@@ -1136,7 +1204,7 @@ def load_state_dict(
     unique_id: int | None = None,
     offload: bool = False,
     mw_name_compatibility: bool = True,
-    aoa_config: dict[str, list[str]] | None = None,
+    aoa_config: dict[str, Any] | None = None,
     safetensors: bool = False,
     worker_groups: list[Group] | None = None,
     comm_method: str = "broadcast",
@@ -1155,7 +1223,7 @@ def load_state_dict(
         unique_id(int): The unique id of checkpoint, used to distinguish between different checkpoint versions. Default is None, in which case the id the max id of given path, and the newest version checkpoint is loaded.
         offload(bool): Whether to offload the checkpoint data from GPU to CPU.
         mw_name_compatibility(bool): Enable name compatibility between dynamic and static graph semi-automatic parallel. Default is True.
-        aoa_config(dict[str, list[str]]): AOA config to change parameters. Default is None.
+        aoa_config(dict): AOA config to change parameters. Default is None. Recognized keys: ``aoa_statements`` (list[str], the AOA statements to run), ``aoa_config_reverse`` (bool, run the statements in reverse; default False), ``enable_traceback`` (bool, build an AOA traceback for debugging; default True), and ``max_reshape_pieces`` (int, the most pieces one region may be cut into by a reshape before it is refused; default 1024).
         safetensors(bool): Whether to use safetensors format. Default is False.
         worker_groups (list[paddle.distributed.collective.Group]): Communication groups used for tensor communications; if multiple are provided, an appropriate group is chosen; if None, the process_group group is used.
         comm_method (str): Communication method for resharding. Choices are "send_recv", "broadcast", "multi_group_broadcast", and "grouped_send_recv". Default is "broadcast".
@@ -1642,9 +1710,9 @@ def load_state_dict_impl(
         )
 
         if _metadata_manager.is_metadata_list_empty():
-            metadata_list = []
-            for file in metadata_files:
-                metadata_list.append(paddle.load(os.path.join(path, file)))
+            metadata_list = _load_metadata_list(
+                path, metadata_files, safetensors, process_group
+            )
             _metadata_manager.set_metadata_list(metadata_list)
 
         transform_metadata = (
@@ -1701,19 +1769,25 @@ def load_state_dict_impl(
 
         # Key validation (global)
         if not skip_validation:
-            from .key_validation import validate_and_report_keys_standard
+            from .key_validation import (
+                raise_on_shape_mismatches,
+                validate_and_report_keys_standard,
+            )
 
             state_dict_param_names = {
                 key if isinstance(key, str) else key[0]
                 for key in file_load_dict.keys()
             }
-            validate_and_report_keys_standard(
+            validation_result = validate_and_report_keys_standard(
                 _metadata_manager.get_metadata_list(),
                 state_dict_param_names,
                 process_group,
                 use_dist,
                 path,
                 state_dict=file_load_dict,
+            )
+            raise_on_shape_mismatches(
+                validation_result.shape_mismatches, path, reported=True
             )
 
         cur_rank = paddle.distributed.get_rank()
@@ -1898,7 +1972,7 @@ def load_merged_state_dict(
     prefix: str | None = None,
     unique_id: int | None = None,
     offload: bool = False,
-    aoa_config: dict[str, list[str]] | None = None,
+    aoa_config: dict[str, Any] | None = None,
     safetensors: bool = False,
 ) -> dict[str, paddle.Tensor]:
     """
@@ -1909,7 +1983,7 @@ def load_merged_state_dict(
         prefix(str): The flat_mapping prefix of state_dict key. e.g., 'model', Default None.
         unique_id(int): The unique id of checkpoint, used to distinguish between different checkpoint versions. Default is None, in which case the id the max id of given path, and the newest version checkpoint is loaded.
         offload(bool): Whether to offload the checkpoint data from GPU to CPU, set to True if GPU memory is not enough.
-        aoa_config(dict[str, list[str]]): AOA config to change parameters. Default is None.
+        aoa_config(dict): AOA config to change parameters. Default is None. Recognized keys: ``aoa_statements`` (list[str], the AOA statements to run), ``aoa_config_reverse`` (bool, run the statements in reverse; default False), ``enable_traceback`` (bool, build an AOA traceback for debugging; default True), and ``max_reshape_pieces`` (int, the most pieces one region may be cut into by a reshape before it is refused; default 1024).
         safetensors(bool): Whether to use safetensors format. Default is False.
     Returns:
         dict: Merged state_dict.
@@ -1949,9 +2023,7 @@ def load_merged_state_dict(
         path, unique_id=unique_id, safetensors=safetensors
     )
 
-    metadata_list = []
-    for file in metadata_files:
-        metadata_list.append(paddle.load(os.path.join(path, file)))
+    metadata_list = _load_metadata_list(path, metadata_files, safetensors)
 
     # create target state_dict by local_tensor_meta
     state_dict_to_save = {}
@@ -2038,7 +2110,7 @@ def merge_sharded_state_dict(
     process_group: Group | None = None,
     unique_id: int | None = None,
     offload: bool = False,
-    aoa_config: dict[str, list[str]] | None = None,
+    aoa_config: dict[str, Any] | None = None,
     safetensors: bool = False,
 ) -> None:
     """
@@ -2062,7 +2134,7 @@ def merge_sharded_state_dict(
         process_group(paddle.distributed.collective.Group): ProcessGroup to be used for cross-rank synchronization. Use the default process group which contains all cards.
         unique_id(int): The unique id of checkpoint, used to distinguish between different checkpoint versions. Default is None, in which case the id the max id of given path, and the newest version checkpoint is loaded.
         offload(bool): Whether to offload the checkpoint data from GPU to CPU, set to True if GPU memory is not enough.
-        aoa_config(dict[str, list[str]]): AOA config to change parameters. Default is None.
+        aoa_config(dict): AOA config to change parameters. Default is None. Recognized keys: ``aoa_statements`` (list[str], the AOA statements to run), ``aoa_config_reverse`` (bool, run the statements in reverse; default False), ``enable_traceback`` (bool, build an AOA traceback for debugging; default True), and ``max_reshape_pieces`` (int, the most pieces one region may be cut into by a reshape before it is refused; default 1024).
         safetensors(bool): Whether to use safetensors format. Default is False.
     Returns:
         None.
@@ -2109,9 +2181,7 @@ def merge_sharded_state_dict(
         load_path, unique_id=unique_id, safetensors=safetensors
     )
 
-    metadata_list = []
-    for file in metadata_files:
-        metadata_list.append(paddle.load(os.path.join(load_path, file)))
+    metadata_list = _load_metadata_list(load_path, metadata_files, safetensors)
     file_num = paddle.distributed.get_world_size()
 
     # create target state_dict by local_tensor_meta

@@ -59,6 +59,7 @@ from paddle.incubate.distributed.fleet import recompute_hybrid
 
 from ..pp_utils.forward_backward_overlap_utils import (
     ScheduleChunk,
+    ScheduleNode,
 )
 from .spec_utils import LayerSpec, build_spec_layer
 
@@ -155,6 +156,111 @@ class LocalSharedLayerDesc(LayerDesc):
         self.shared_weight_attr = shared_weight_attr
 
 
+class SlotLayout:
+    """Slot expansion of `seg_padding` over the unit (real-layer) sequence.
+
+    The target design keeps `layers_desc` containing ONLY real units
+    (embedding, backbone layers, MTP layers, head, loss, ...). Empty slots
+    (the old EmptyLayer entries) are re-inserted at segmentation time as
+    placeholders according to `seg_padding = [(head_pos, h), (tail_pos, t')]`,
+    where each item `(unit_pos, count)` means "insert `count` empty slots
+    BEFORE unit index `unit_pos`".
+
+    Two index systems (engine-internal, invisible to model building code):
+      - unit index  u: position in the real-unit sequence.
+      - slot index  s: position after re-inserting empty slots. It equals the
+        legacy index of the descs sequence that materialized empty layers.
+    """
+
+    def __init__(self, num_units, seg_padding):
+        if type(num_units) is not int or num_units < 0:
+            raise ValueError("num_units must be a nonnegative integer")
+        self._num_units = num_units
+        items = self._parse_and_validate(seg_padding)
+        self._paddings = items
+
+        # Expand the unit sequence into the slot sequence:
+        # slot_to_unit[s] is None for an empty slot, otherwise the unit index.
+        total_slots = num_units + sum(count for _, count in items)
+        self._slot_to_unit = [None] * total_slots
+        self._unit_to_slot = [None] * num_units
+        slot_idx = 0
+        unit_idx = 0
+        pending = dict(items)
+        while unit_idx < num_units or slot_idx < total_slots:
+            if unit_idx in pending and pending[unit_idx] > 0:
+                for _ in range(pending[unit_idx]):
+                    self._slot_to_unit[slot_idx] = None
+                    slot_idx += 1
+                del pending[unit_idx]
+            if unit_idx < num_units:
+                self._unit_to_slot[unit_idx] = slot_idx
+                self._slot_to_unit[slot_idx] = unit_idx
+                slot_idx += 1
+                unit_idx += 1
+        self._unit_prefix = [0]
+        for unit in self._slot_to_unit:
+            self._unit_prefix.append(self._unit_prefix[-1] + (unit is not None))
+
+    def _parse_and_validate(self, seg_padding):
+        if seg_padding is None:
+            return []
+        if isinstance(seg_padding, tuple):
+            seg_padding = list(seg_padding)
+        if not isinstance(seg_padding, list):
+            raise ValueError(
+                f"seg_padding should be a list of (unit_pos, count) tuples, "
+                f"but got {seg_padding!r}"
+            )
+        items = []
+        previous_pos = -1
+        for item in seg_padding:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise ValueError(
+                    f"each item of seg_padding should be a (unit_pos, count) "
+                    f"tuple, but got {item!r}"
+                )
+            unit_pos, count = item
+            if type(unit_pos) is not int or type(count) is not int:
+                raise ValueError(
+                    f"unit_pos and count of seg_padding should be int, "
+                    f"but got {item!r}"
+                )
+            if not 0 <= unit_pos <= self._num_units:
+                raise ValueError(
+                    f"unit_pos of seg_padding should be in "
+                    f"[0, {self._num_units}] (num_units), but got {unit_pos}"
+                )
+            if count < 0:
+                raise ValueError(
+                    f"count of seg_padding should be >= 0, but got {count}"
+                )
+            if unit_pos <= previous_pos:
+                raise ValueError(
+                    "seg_padding positions must be strictly increasing"
+                )
+            previous_pos = unit_pos
+            if count:
+                items.append((unit_pos, count))
+        return items
+
+    def num_slots(self):
+        """Return the total number of slots."""
+        return len(self._slot_to_unit)
+
+    def unit_cut_of(self, slot_pos):
+        """Return the number of real units before a slot cut."""
+        if not 0 <= slot_pos <= self.num_slots():
+            raise ValueError("slot cut is out of bounds")
+        return self._unit_prefix[slot_pos]
+
+    def slot_of_unit(self, unit_idx):
+        """Return the slot index of a real unit, excluding the terminal cut."""
+        if not 0 <= unit_idx < self._num_units:
+            raise ValueError("unit index is out of bounds")
+        return self._unit_to_slot[unit_idx]
+
+
 class SegmentLayers:
     def __init__(
         self,
@@ -162,11 +268,24 @@ class SegmentLayers:
         num_parts,
         method="uniform",
         num_virtual_pipeline_stage=None,
+        seg_padding=None,
+        slot_layout=None,
     ):
         self._layers_desc = layers_desc
         self.method = method
         self.num_parts = num_parts
-        self.num_items = len(layers_desc)
+        self._slot_layout = None
+        if type(num_parts) is not int or num_parts <= 0:
+            raise ValueError("num_parts must be a positive integer")
+        if slot_layout is not None:
+            self._slot_layout = slot_layout
+        elif seg_padding is not None:
+            self._slot_layout = SlotLayout(len(layers_desc), seg_padding)
+        self.num_items = (
+            len(layers_desc)
+            if self._slot_layout is None
+            else self._slot_layout.num_slots()
+        )
         self.num_virtual_pipeline_stage = num_virtual_pipeline_stage
         if self.num_virtual_pipeline_stage is not None:
             self.total_parts = num_parts * self.num_virtual_pipeline_stage
@@ -180,6 +299,21 @@ class SegmentLayers:
             source_num_parts = len(seg_method) - 1
 
             def check_sanity():
+                if self._slot_layout is not None:
+                    if not seg_method or seg_method[0] != 0:
+                        raise ValueError("slot cuts must start at zero")
+                    previous = 0
+                    for part in seg_method:
+                        if (
+                            type(part) is not int
+                            or not previous <= part <= self.num_items
+                        ):
+                            raise ValueError(
+                                "slot cuts must be nondecreasing integers "
+                                "within the layout"
+                            )
+                        previous = part
+                    return
                 assert seg_method[0] == 0, "seg_method[0] should be 0"
                 for part in seg_method:
                     assert isinstance(part, int), "part should be int"
@@ -192,31 +326,49 @@ class SegmentLayers:
 
             if self.num_parts == source_num_parts + 1:
                 seg_method.append(self.num_items)
-                return seg_method
+                return self._project_cuts(seg_method)
             elif self.num_parts == source_num_parts:
-                return seg_method
+                if (
+                    self._slot_layout is not None
+                    and seg_method[-1] != self.num_items
+                ):
+                    raise ValueError(
+                        "slot cuts must end at the layout boundary"
+                    )
+                return self._project_cuts(seg_method)
             else:
                 raise ValueError(
                     f"We set seg_method as {seg_method}, this length is {len(seg_method)}, but the number of stages is {self.num_parts}"
                 )
 
         elif self.method == "uniform":
-            return self.uniform(self.num_items, self.num_parts)
+            slot_cuts = self.uniform(self.num_items, self.num_parts)
+            return self._project_cuts(slot_cuts)
 
         elif self.method.startswith('layer:'):
             # Divide equally according to the specified layer
             layername = self.method.split(':')[1]
-            weights = [0] * len(self._layers_desc)
+            weights = [0] * self.num_items
+            if self._slot_layout is not None:
+                # Empty slots weigh 1 like the materialized EmptyLayer did,
+                # so the regex must not match them again.
+                self._check_no_empty_layer_match(layername)
+                for idx, unit in enumerate(self._slot_layout._slot_to_unit):
+                    if unit is None:
+                        weights[idx] = 1
             weight_idxs = self._gen_layer_weight(layername)
             for idx in weight_idxs:
-                weights[idx] = 1
+                weights[
+                    idx
+                    if self._slot_layout is None
+                    else self._slot_layout.slot_of_unit(idx)
+                ] = 1
 
             actual_num_parts = (
                 self.num_parts
                 if self.num_virtual_pipeline_stage is None
                 else self.total_parts
             )
-
             assert sum(weights) % actual_num_parts == 0, (
                 f"number of layers ({sum(weights)}) should be divided by part number({actual_num_parts})"
             )
@@ -232,9 +384,26 @@ class SegmentLayers:
                     result_idx += 1
                     memory_counter = 0
             result[actual_num_parts] = len(weights)
-            return result
+            return self._project_cuts(result)
         else:
             raise ValueError(f"method {self.method} is not supported")
+
+    def _check_no_empty_layer_match(self, layername):
+        regex = re.compile(layername, re.IGNORECASE)
+        if regex.search("EmptyLayer"):
+            raise ValueError(
+                f"seg_method '{self.method}' matches empty-layer class "
+                f"names, which conflicts with seg_padding (empty slots "
+                f"are placeholders and must not be counted twice). "
+                f"Please remove the empty-layer pattern from seg_method."
+            )
+
+    def _project_cuts(self, slot_cuts):
+        """Return the unit-space projection of slot cuts (identity without
+        seg_padding)."""
+        if self._slot_layout is None:
+            return slot_cuts
+        return [self._slot_layout.unit_cut_of(pos) for pos in slot_cuts]
 
     def _gen_layer_weight(self, layername):
         weight_idxs = []
@@ -338,6 +507,13 @@ class PipelineLayer(nn.Layer):
         recompute_ctx(dict,optional): the context of recompute, when 'recompute_interval' > 0, the context must be given.
         num_virtual_pipeline_stages(int, optional): the num of virtual pipeline stages for interleave pp.
         use_cudagraph(bool, optional): enable CUDAGraphedLayer in pp layers.
+        seg_padding(list, optional): a list of ``(unit_pos, count)`` tuples.
+            Each item inserts ``count`` empty slots before the unit at
+            ``unit_pos`` of the (materialized-empty-layer-free) layers list.
+            The slots only participate in segmentation; construction, seeding
+            and naming still use real units. Required only when ``layers``
+            contains no materialized empty layers; it conflicts with a
+            ``seg_method`` pattern that matches empty-layer classes.
     Examples:
         .. code-block:: pycon
 
@@ -409,25 +585,29 @@ class PipelineLayer(nn.Layer):
         num_virtual_pipeline_stages=None,
         use_cudagraph=False,
         use_dualpipev=False,
+        seg_padding=None,
     ):
         super().__init__()
         if num_stages is None and topology is None:
             raise ValueError("should provide num_stages or topology")
 
-        if num_virtual_pipeline_stages:
-            assert isinstance(num_virtual_pipeline_stages, int), (
-                "virtual_pipeline_stage should be None or an int"
+        if num_virtual_pipeline_stages is not None and (
+            type(num_virtual_pipeline_stages) is not int
+            or num_virtual_pipeline_stages <= 0
+        ):
+            raise ValueError(
+                "num_virtual_pipeline_stages must be a positive integer"
             )
-            if num_virtual_pipeline_stages > 1:
-                logger.info(
-                    "set num_virtual_pipeline_stages > 1 means using interleave scheduler instead of 1f1b scheduler"
-                )
-                assert isinstance(seg_method, str), (
-                    "seg_method should be a str for interleave scheduler"
-                )
-                assert seg_method.startswith('layer:'), (
-                    "seg_method should be start with layer: for interleave scheduler"
-                )
+        if num_virtual_pipeline_stages and num_virtual_pipeline_stages > 1:
+            logger.info(
+                "set num_virtual_pipeline_stages > 1 means using interleave scheduler instead of 1f1b scheduler"
+            )
+            assert isinstance(seg_method, str), (
+                "seg_method should be a str for interleave scheduler"
+            )
+            assert seg_method.startswith('layer:'), (
+                "seg_method should be start with layer: for interleave scheduler"
+            )
 
         self._num_virtual_pipeline_stages = (
             1
@@ -499,6 +679,20 @@ class PipelineLayer(nn.Layer):
         # initialize segment
         self._layers_desc = list(layers)
         self._num_layers = len(self._layers_desc)
+        self._seg_padding = seg_padding
+        self._slot_layout = (
+            None
+            if seg_padding is None
+            else SlotLayout(self._num_layers, seg_padding)
+        )
+        if (
+            self._slot_layout is not None
+            and self._slot_layout.num_slots() == self._num_layers
+        ):
+            # No empty slot is inserted (empty list or all-zero counts):
+            # behave exactly like a model without seg_padding.
+            self._seg_padding = None
+            self._slot_layout = None
         self.shared_layers = paddle.nn.LayerDict()
         self.local_shared_layers = paddle.nn.LayerDict()
         self.local_shared_weight_attrs = {}
@@ -534,6 +728,8 @@ class PipelineLayer(nn.Layer):
 
     def get_stage_from_index(self, layer_idx):
         assert 0 <= layer_idx < self._num_layers, "layer_idx is out of bound"
+        # With seg_padding, indices are UNIT indexes and segment_parts are
+        # UNIT cuts; without it, both are the legacy descs positions.
         for virtual_pp_rank in range(self._num_virtual_pipeline_stages):
             # Mapping the virtual pipeline stage to the real pipeline stage.
             # start_idx marks the start of a new virtual pp stage.
@@ -549,6 +745,13 @@ class PipelineLayer(nn.Layer):
 
     def get_num_virtual_stages(self):
         return self._num_virtual_pipeline_stages
+
+    def _slot_of_unit(self, unit_idx):
+        """Map a unit index to its slot index. Without seg_padding this is
+        the identity (unit == slot == legacy descs position)."""
+        if self._slot_layout is None:
+            return unit_idx
+        return self._slot_layout.slot_of_unit(unit_idx)
 
     def get_model_chunks(self):
         return (
@@ -848,19 +1051,30 @@ class PipelineLayer(nn.Layer):
                                 },
                             )
 
-    def _segment_network_for_interleave(self, seg_method):
-        logger.info("start segment network for interleave scheduler")
+    def _segment_layers(
+        self, seg_method, num_parts, num_virtual_pipeline_stage=None
+    ):
         seg = SegmentLayers(
             self._layers_desc,
-            num_parts=self._num_stages,
+            num_parts=num_parts,
             method=seg_method,
-            num_virtual_pipeline_stage=self._num_virtual_pipeline_stages,
+            num_virtual_pipeline_stage=num_virtual_pipeline_stage,
+            seg_padding=self._seg_padding,
+            slot_layout=self._slot_layout,
         )
-        self.segment_parts = seg.do_segment()
-
+        segment_parts = seg.do_segment()
         logger.info(
             f"segment with method: {seg_method}; result: "
-            + ", ".join(str(arg) for arg in self.segment_parts)
+            + ", ".join(str(arg) for arg in segment_parts)
+        )
+        return segment_parts
+
+    def _segment_network_for_interleave(self, seg_method):
+        logger.info("start segment network for interleave scheduler")
+        self.segment_parts = self._segment_layers(
+            seg_method,
+            self._num_stages,
+            self._num_virtual_pipeline_stages,
         )
 
         for i in range(
@@ -884,22 +1098,22 @@ class PipelineLayer(nn.Layer):
     def _segment_network_for_dualpipev(self, seg_method):
         logger.info("start segment network for dualpipev")
         # NOTE(zhangyuqin1998): Due to the V schedule, each device has two chunks.
-        assert len(self._layers_desc) >= self._num_stages * 2, (
+        # Padding slots count towards the bound, exactly as materialized
+        # empty layers do in a legacy layers list.
+        num_items = (
+            self._slot_layout.num_slots()
+            if self._slot_layout is not None
+            else len(self._layers_desc)
+        )
+        assert num_items >= self._num_stages * 2, (
             f"In dualpipev, layer number must be at least twice "
-            f"of the stage number, but got layer number={len(self._layers_desc)} "
+            f"of the stage number, but got layer number={num_items} "
             f"and stage number={self._num_stages}."
         )
-        seg = SegmentLayers(
-            self._layers_desc,
-            num_parts=self._num_stages * 2,
-            method=seg_method,
-            num_virtual_pipeline_stage=1,
-        )
-        self.segment_parts = seg.do_segment()
-
-        logger.info(
-            f"segment with method: {seg_method}; result: "
-            + ", ".join(str(arg) for arg in self.segment_parts)
+        self.segment_parts = self._segment_layers(
+            seg_method,
+            self._num_stages * 2,
+            1,
         )
         first_start_pos = self.segment_parts[self._stage_id]
         first_end_pos = self.segment_parts[self._stage_id + 1]
@@ -912,19 +1126,13 @@ class PipelineLayer(nn.Layer):
 
         self._start_poss = [first_start_pos, second_start_pos]
         self._end_poss = [first_end_pos, second_end_pos]
-
         self._print_segmentation_for_debug()
 
     def _segment_network(self, seg_method):
         logger.info("start segment network..")
-        seg = SegmentLayers(
-            self._layers_desc, num_parts=self._num_stages, method=seg_method
-        )
-        self.segment_parts = seg.do_segment()
-
-        logger.info(
-            f"segment with method: {seg_method}; result: "
-            + ", ".join(str(arg) for arg in self.segment_parts)
+        self.segment_parts = self._segment_layers(
+            seg_method,
+            self._num_stages,
         )
 
         self._start_pos = self.segment_parts[self._stage_id]
@@ -1086,7 +1294,21 @@ class PipelineLayer(nn.Layer):
             # NOTE(shenliang03): need set different seeds for pipeline parameters initialization.
             # Since the parameters of model_parallel are controlled by its own RNG_STATE_TRACKER,
             # only non-mp parameters in pp are controlled here.
-            paddle.seed(self._base_seed + layer_index)
+            # With seg_padding, `layer_index` is a UNIT index; the seed base
+            # uses the corresponding SLOT position so that every real layer
+            # is initialized exactly as in a layers list that materializes
+            # the empty layers. Without seg_padding, slot == unit and the
+            # behavior is unchanged.
+            seed_index = (
+                self._slot_layout.slot_of_unit(layer_index)
+                if self._slot_layout is not None
+                else layer_index
+            )
+            paddle.seed(self._base_seed + seed_index)
+
+            # Sublayer name: always the UNIT index, so padding slots never
+            # take part in registration names or state_dict keys.
+            layer_name = str(layer_index)
 
             if isinstance(layer, nn.Layer):
                 self.groupable_layers.append(layer)
@@ -1096,7 +1318,7 @@ class PipelineLayer(nn.Layer):
                 ):
                     # Only add sublayer for 1f1b scheduler,
                     # for interleave, PipelineLayerChunk will do this
-                    self.add_sublayer(str(layer_index), layer)
+                    self.add_sublayer(layer_name, layer)
             elif isinstance(layer, SharedLayerDesc):
                 assert not self._use_dualpipev, (
                     "dualpipev scheduler does not support SharedLayerDesc yet"
@@ -1214,6 +1436,13 @@ class PipelineLayer(nn.Layer):
 
     def build_schedule_nodes(self, start, end):
         run_function = self.run_function
+        # An empty (padding-only) chunk keeps the overlap scheduler running by
+        # yielding one identity schedule node, matching the behavior of the
+        # materialized EmptyLayer it replaces.
+        if not run_function[start:end]:
+            return ScheduleChunk(
+                nodes=[ScheduleNode(lambda x: x, name="EmptyChunk")]
+            )
 
         def check_overlap_schedule_mode():
             overlap_schedule_mode = False
@@ -1279,7 +1508,8 @@ class PipelineLayer(nn.Layer):
             list: The built schedule nodes list
 
         Raises:
-            AssertionError: If recompute_interval is not 0, as overlap schedule mode requires recompute_interval to be 0
+            AssertionError: If recompute_interval is not 0, as overlap schedule
+                mode requires recompute_interval to be 0
         """
         self.update_run_function(chunk_id)
 
@@ -1325,6 +1555,12 @@ class PipelineLayer(nn.Layer):
         return any(len(list(p)) > 0 for p in params)
 
     def save_state_dict(self, path):
+        if self._slot_layout is not None:
+            # layer_NN numbering follows the materialized-empty-layer layout.
+            raise ValueError(
+                "save_state_dict does not support seg_padding; use "
+                "state_dict() with the pipeline name mapping instead"
+            )
         if self._topo.get_coord(self.global_rank).data != 0:
             return
 
@@ -1374,6 +1610,11 @@ class PipelineLayer(nn.Layer):
 
     def set_state_dir(self, path):
         assert os.path.exists(path), f"{path} not found, please check the path"
+        if self._slot_layout is not None:
+            raise ValueError(
+                "set_state_dir does not support seg_padding; use "
+                "set_state_dict() with the pipeline name mapping instead"
+            )
 
         def _load_model(run_functions, local_chunk_id=None):
             for idx, layer in enumerate(run_functions):

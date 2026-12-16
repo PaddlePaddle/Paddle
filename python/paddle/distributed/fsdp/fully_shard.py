@@ -134,6 +134,8 @@ def _fully_shard_manual_parallel(
     comm_unit_size=None,
     reshard_policy="after_forward",
     reshard_filter="all",
+    keep_non_unit_gathered=False,
+    hsdp_outer="no_shard",
 ):
     layers = module._layers if isinstance(module, MetaParallelBase) else module
     if optimizer is not None:
@@ -152,6 +154,8 @@ def _fully_shard_manual_parallel(
         comm_unit_size=comm_unit_size,
         reshard_policy=reshard_policy,
         reshard_filter=reshard_filter,
+        keep_non_unit_gathered=keep_non_unit_gathered,
+        hsdp_outer=hsdp_outer,
     )
     layers._fsdp_context.set_grad_accum_steps(grad_accum_steps)
     if optimizer is not None:
@@ -201,6 +205,8 @@ def fully_shard(
     comm_unit_size: int | None = None,
     reshard_policy: str = "after_forward",
     reshard_filter: str | Callable[..., bool] = "all",
+    keep_non_unit_gathered: bool = False,
+    hsdp_outer: str = "no_shard",
 ) -> paddle.nn.Layer:
     """
     Apply fully sharded data parallel (FSDP) to the given module.
@@ -268,6 +274,18 @@ def fully_shard(
             ``"dense"``: non-expert parameters only. A callable for per-layer
             selection is reserved and not supported yet. Defaults to
             ``"all"``.
+        keep_non_unit_gathered (bool, optional): Manual parallel mode only.
+            Keep parameters outside every FSDP unit (embedding, LM head,
+            small heads) all-gathered from the first forward of a step to
+            its end, as in stage1, so code may read them without calling
+            their owner's forward. Costs one full copy of these parameters.
+            Defaults to False.
+        hsdp_outer (str, optional): Manual parallel mode only. What the outer
+            (replica) dimension shards. ``"no_shard"``: nothing (HSDP).
+            ``"optim"``: optimizer state; each fused buffer group is stepped
+            on one outer rank, which broadcasts the updated parameters to the
+            others (HFSDP). Requires ``fsdp_outer_degree > 1``. Defaults to
+            ``"no_shard"``.
 
     Returns:
         module: A wrapper module that applies FSDP to the input module.
@@ -321,10 +339,17 @@ def fully_shard(
     )
 
     if in_auto_parallel_mode():
+        if hsdp_outer != "no_shard":
+            raise NotImplementedError(
+                "hsdp_outer is manual parallel only; auto parallel mode does "
+                f"not support hsdp_outer={hsdp_outer!r}."
+            )
         return _fully_shard_auto_parallel(*args)
     else:
         return _fully_shard_manual_parallel(
             *args,
             reshard_policy=reshard_policy,
             reshard_filter=reshard_filter,
+            keep_non_unit_gathered=keep_non_unit_gathered,
+            hsdp_outer=hsdp_outer,
         )

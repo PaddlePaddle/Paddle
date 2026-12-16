@@ -1263,14 +1263,14 @@ def get_paddle_extra_install_requirements():
                     "nvidia-cublas<=13.1.1.3,>=13.1.0.3; platform_system == 'Linux' | "
                     "nvidia-cudnn-cu13==9.20.0.48; platform_system == 'Linux' | "
                     "nvidia-cusparselt-cu13==0.8.1; platform_system == 'Linux' | "
-                    "nvidia-nccl-cu13==2.31.2; platform_system == 'Linux' | "
+                    "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux' | "
                     "cuda-python==13.0.3; platform_system == 'Linux'"
                 ),
                 "13.2": (
                     "cuda-toolkit[cublas,cudart,cufft,cufile,cupti,curand,cusolver,cusparse,nvjitlink,nvrtc,nvtx]==13.2.1; platform_system == 'Linux' | "
                     "nvidia-cudnn-cu13==9.20.0.48; platform_system == 'Linux' | "
                     "nvidia-cusparselt-cu13==0.8.1; platform_system == 'Linux' | "
-                    "nvidia-nccl-cu13==2.31.2; platform_system == 'Linux' | "
+                    "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux' | "
                     "cuda-python==13.2.0; platform_system == 'Linux'"
                 ),
             }
@@ -2425,6 +2425,13 @@ def get_headers():
                 paddle_source_dir + '/paddle/fluid/distributed/collective',
             )
         )
+        + list(
+            find_files(
+                'comm_args.h',
+                paddle_source_dir
+                + '/paddle/fluid/distributed/collective/gin_overlap/kernels',
+            )
+        )
     )
 
     jit_layer_headers = [
@@ -2654,6 +2661,7 @@ def get_setup_parameters():
         'paddle.distributed.flex_checkpoint.dcp',
         'paddle.distributed.communication',
         'paddle.distributed.communication.stream',
+        'paddle.distributed.communication.gin_overlap',
         'paddle.distributed.metric',
         'paddle.distributed.ps',
         'paddle.distributed.ps.utils',

@@ -25,6 +25,7 @@ from paddle import nn
 from paddle.autograd import PyLayer
 from paddle.distributed import fleet
 from paddle.distributed.fsdp._fp8_utils import sync_ckpt_weight_to_main
+from paddle.distributed.fsdp._fsdp_context import register_fsdp_context
 from paddle.distributed.fsdp.fully_shard import fully_shard
 from paddle.optimizer.muon import Muon, MuonParamInfo
 
@@ -55,19 +56,29 @@ def block_quant(weights, transpose):
     )
 
 
-def BlockQuantizer(keep_transpose):
+def BlockQuantizer(
+    keep_transpose, scale_dtype=paddle.float32, keep_expert_dim=False
+):
     def quantize(weights, transpose):
-        return block_quant(weights, transpose)
+        data, scale = block_quant(weights, transpose)
+        scale = scale.astype(scale_dtype)
+        if keep_expert_dim:
+            num = weights.shape[0]
+            data = data.reshape([num, -1, data.shape[-1]])
+            scale = scale.reshape([num, -1, scale.shape[-1]])
+        return data, scale
 
     quantize.block = BLOCK
     quantize.attrs = FP8_ATTRS if keep_transpose else FP8_ATTRS[:1]
+    quantize.scale_dtype = scale_dtype
+    quantize.keep_expert_dim = keep_expert_dim
     return quantize
 
 
 def dequant(fp8, scale):
-    s = paddle.repeat_interleave(scale, BLOCK, axis=0)
-    out = fp8.astype("float32") * paddle.repeat_interleave(s, BLOCK, axis=1)
-    return out.reshape([EXPERTS, -1, out.shape[1]])
+    s = paddle.repeat_interleave(scale.astype("float32"), BLOCK, axis=-2)
+    out = fp8.astype("float32") * paddle.repeat_interleave(s, BLOCK, axis=-1)
+    return out.reshape([EXPERTS, -1, out.shape[-1]])
 
 
 class FP8ExpertGEMM(PyLayer):
@@ -89,6 +100,13 @@ class FP8ExpertGEMM(PyLayer):
         w = dequant(ctx.weight.fp8_weight, ctx.weight.fp8_scale)
         dx = paddle.matmul(dy, w, transpose_y=True)
         dw = paddle.matmul(x, dy, transpose_x=True)
+        if getattr(ctx.weight, "_test_fp32_grad", False):
+            assert dw.dtype == paddle.float32
+            grad = dw
+            if hasattr(ctx.weight, "_fsdp_grad_to_param_layout"):
+                grad = dw.transpose([0, 2, 1])
+            ctx.weight._fused_kernel_fp32_grad = grad
+        # Autograd must see the parameter's original shape in both layouts.
         return dx, dw.astype("bfloat16")
 
 
@@ -112,11 +130,11 @@ class GroupedExpertLayer(TransformerLayer):
 
 
 class GroupedExpertModel(nn.Layer):
-    def __init__(self, fp8):
+    def __init__(self, fp8, layers=LAYERS):
         super().__init__()
         self.embed = nn.Linear(HIDDEN, HIDDEN, bias_attr=False)
         self.layers = nn.LayerList(
-            [GroupedExpertLayer(fp8) for _ in range(LAYERS)]
+            [GroupedExpertLayer(fp8) for _ in range(layers)]
         )
         self.head = nn.Linear(HIDDEN, 1, bias_attr=False)
         # Alone in its (bf16) buffer, so rank 1's shard is only padding.
@@ -139,13 +157,18 @@ def experts(model):
 
 
 def build_grouped(
-    fp8, quantizer=None, muon=False, multi_precision=True, group=None
+    fp8,
+    quantizer=None,
+    muon=False,
+    multi_precision=True,
+    group=None,
+    layers=LAYERS,
 ):
     if group is None:
         hcg = fleet.get_hybrid_communicate_group()
         group = hcg.get_sharding_parallel_group()
     paddle.seed(2026)
-    model = GroupedExpertModel(fp8)
+    model = GroupedExpertModel(fp8, layers=layers)
     for p in experts(model):
         p.is_moe_param = True
         p.expert = True
@@ -196,7 +219,7 @@ def train_steps(model, opt, data, steps):
 
 @paddle.no_grad()
 def expected_caches(ctx, model, quantizer):
-    bm, fulls, md5s = ctx.buffer_manager, {}, []
+    bm, fulls, caches = ctx.buffer_manager, {}, {}
     for layer in model.layers:
         for w in (layer.weight1, layer.weight2):
             buf = bm.buffer_groups[bm.param_to_buffer_id[w.name]].params_buffer
@@ -212,8 +235,43 @@ def expected_caches(ctx, model, quantizer):
             begin = buf.param_offsets[w.name]
             full = fulls[buf.unique_key][begin : begin + int(np.prod(w.shape))]
             full = full.astype(w.dtype).reshape(w.shape)
-            for _, _, transpose in quantizer.attrs:
-                md5s += [t._md5sum() for t in block_quant(full, transpose)]
+            caches[w.name] = [
+                quantizer(full, transpose)
+                for _, _, transpose in quantizer.attrs
+            ]
+    return caches
+
+
+@paddle.no_grad()
+def check_caches(layer, expected, quantizer):
+    md5s = []
+    for w in (layer.weight1, layer.weight2):
+        num, kn, nn = w.shape
+        for (d, s, transpose), (ref_data, ref_scale) in zip(
+            quantizer.attrs, expected[w.name]
+        ):
+            rows, cols = (nn, kn) if transpose else (kn, nn)
+            data, scale = getattr(w, d), getattr(w, s)
+            if quantizer.keep_expert_dim:
+                data_shape = [num, rows, cols]
+                scale_shape = [num, rows // BLOCK, cols // BLOCK]
+            else:
+                data_shape = [num * rows, cols]
+                scale_shape = [num * rows // BLOCK, cols // BLOCK]
+            assert data.shape == data_shape, (d, data.shape, data_shape)
+            assert scale.shape == scale_shape, (s, scale.shape, scale_shape)
+            assert data.dtype == paddle.float8_e4m3fn, data.dtype
+            assert scale.dtype == quantizer.scale_dtype, scale.dtype
+            # Compare flat content independently of the 2D/3D view shapes.
+            actual = [t.flatten()._md5sum() for t in (data, scale)]
+            reference = [t.flatten()._md5sum() for t in (ref_data, ref_scale)]
+            assert actual == reference, (w.name, d, "fp8 cache differs")
+            np.testing.assert_array_equal(
+                dequant(data, scale).numpy(),
+                dequant(ref_data, ref_scale).numpy(),
+                err_msg=f"{w.name}: {d} dequantization",
+            )
+            md5s += actual
     return md5s
 
 
@@ -241,29 +299,28 @@ def train_fp8(
     def record_caches(layer, *_):
         # Within the unit: caches are released once it is done.
         if len(caches[-1]) < n_caches:
-            caches[-1] += [
-                getattr(w, a)._md5sum()
-                for w in (layer.weight1, layer.weight2)
-                for a in attrs
-            ]
+            caches[-1] += check_caches(layer, expected, quantizer)
 
     for layer in model.layers:
         layer.register_forward_post_hook(record_caches)
     losses, caches = [], []
     for step in range(STEPS):
         if not fp8_gather:  # reference: quantize the full bf16 weight
+            expected = {}
             with paddle.no_grad(), ctx.unshard_params(experts(model)):
                 for w in experts(model):
+                    expected[w.name] = []
                     for d, s, transpose in quantizer.attrs:
-                        fp8, scale = block_quant(w, transpose)
+                        fp8, scale = quantizer(w, transpose)
                         setattr(w, d, fp8)
                         setattr(w, s, scale)
+                        expected[w.name].append((fp8, scale))
         else:
             expected = expected_caches(ctx, model, quantizer)
         caches.append([])
         losses += train_steps(model, opt, data, [step])
+        assert len(caches[-1]) == n_caches, f"step {step}: missing fp8 caches"
         if fp8_gather:
-            assert caches[-1] == expected, f"step {step}: fp8 caches differ"
             assert not hasattr(model.layers[0].weight1, "fp8_weight")
             for g in fp8_groups:  # fp32 main iff an fp32 master; no master
                 main = g.params_buffer.data_buffer
@@ -299,6 +356,199 @@ def run_fp8_gather():
         # master vs fp32 main may round differently on some archs (Volta).
         assert ref[1][0] == new[1][0], f"{tag}: fp8 caches differ"
         assert ref[0][:ACCUM_STEPS] == new[0][:ACCUM_STEPS], tag
+
+
+def run_fp8_layout_pair():
+    """FP16 scales and 3D caches with real fp32 gradient-layout conversion."""
+    data = rand_data(17 + paddle.distributed.get_rank(), 2)
+    quantizers = [
+        BlockQuantizer(True, paddle.float16, keep_expert_dim=keep)
+        for keep in (False, True)
+    ]
+    # One non-square expert layer suffices without expanding the CI matrix.
+    runs = [build_grouped(True, quantizer=q, layers=1) for q in quantizers]
+    expected, observed = [{}, {}], [[], []]
+    calls, changed = {}, {}
+    candidate, _, candidate_ctx = runs[1]
+    bm = candidate_ctx.buffer_manager
+
+    def make_converter(param):
+        group = bm.buffer_groups[bm.param_to_buffer_id[param.name]]
+        buf = group.grads_buffer
+        shard = buf.param_shard(param)
+        assert shard == group.params_buffer.param_shard(param)
+        calls[param.name] = 0
+        changed[param.name] = 0
+        _, kn, nn = param.shape
+        matrix_numel = kn * nn
+        if shard is not None:
+            lo, hi, param_slice = shard
+            offset = buf.param_offsets[param.name]
+            assert param_slice.start == buf.shard_start + lo - offset
+            assert param_slice.stop == buf.shard_start + hi - offset
+            assert hi - lo == param_slice.stop - param_slice.start
+            assert param_slice.start % matrix_numel == 0
+            assert param_slice.stop % matrix_numel == 0
+
+        @paddle.no_grad()
+        def convert(grad, param_slice):
+            assert shard is not None, "conversion on a nonlocal parameter"
+            lo, hi, expected_slice = shard
+            assert param_slice == expected_slice
+            assert grad.dtype == paddle.float32
+            assert grad.shape == [hi - lo]
+            assert grad.data_ptr() == buf.data_buffer.data_ptr() + lo * 4
+            local_experts = (hi - lo) // matrix_numel
+            restored = (
+                grad.reshape([local_experts, nn, kn])
+                .transpose([0, 2, 1])
+                .flatten()
+            )
+            changed[param.name] += int(
+                not np.array_equal(grad.numpy(), restored.numpy())
+            )
+            paddle.assign(restored, grad)
+            calls[param.name] += 1
+
+        return convert
+
+    for param in experts(candidate):
+        param._fsdp_grad_to_param_layout = make_converter(param)
+    if paddle.distributed.get_world_size() == 2:
+        if paddle.distributed.get_rank() == 0:
+            assert any(
+                bm.buffer_groups[
+                    bm.param_to_buffer_id[p.name]
+                ].grads_buffer.param_shard(p)
+                is None
+                for p in experts(candidate)
+            ), "the pair must exercise a nonlocal expert parameter"
+
+    def make_cache_hook(index):
+        def record(layer, *_):
+            observed[index] += check_caches(
+                layer, expected[index], quantizers[index]
+            )
+
+        return record
+
+    for index, (model, _, ctx) in enumerate(runs):
+        for param in experts(model):
+            param._test_fp32_grad = True
+        for layer in model.layers:
+            layer.register_forward_post_hook(make_cache_hook(index))
+        ctx.all_gather_params()
+    groups = [ctx.buffer_manager.buffer_groups for _, _, ctx in runs]
+    assert len(groups[0]) == len(groups[1])
+    for base, new in zip(*groups):
+        assert [p.shape for p in base.params] == [p.shape for p in new.params]
+        assert base.params_buffer.shard_start == new.params_buffer.shard_start
+        assert base.params_buffer.shard_end == new.params_buffer.shard_end
+        np.testing.assert_array_equal(
+            base.params_buffer.data_buffer.astype("float32").numpy(),
+            new.params_buffer.data_buffer.astype("float32").numpy(),
+        )
+
+    def check_calls(count):
+        for param in experts(candidate):
+            buf = bm.buffer_groups[
+                bm.param_to_buffer_id[param.name]
+            ].grads_buffer
+            local = buf.param_shard(param) is not None
+            assert calls[param.name] == count * local, (param.name, calls)
+
+    for step in range(2):
+        losses, grads = [], []
+        before = [
+            g.params_buffer.data_buffer.astype("float32").numpy().copy()
+            for g in groups[0]
+        ]
+        check_calls(step)
+        for index, (model, _, ctx) in enumerate(runs):
+            # Requantize the current main weights, not the initialization.
+            expected[index] = expected_caches(ctx, model, quantizers[index])
+            observed[index] = []
+            step_losses = []
+            for x in data[step * ACCUM_STEPS :][:ACCUM_STEPS]:
+                loss = (model(x) ** 2).mean()
+                step_losses.append(loss._md5sum())
+                loss.backward()
+                assert all(
+                    p._fused_kernel_fp32_grad is None for p in experts(model)
+                ), "the fp32 kernel grads were not consumed by FSDP"
+            losses.append(step_losses)
+            ctx.comm_manager.finish_grads_sync()
+            grads.append(
+                [
+                    g.grads_buffer.data_buffer.numpy().copy()
+                    for g in groups[index]
+                    if g.grads_buffer is not None
+                ]
+            )
+            if index == 1:
+                check_calls(step + 1)
+            ctx.comm_manager.finish_grads_sync()
+            for grad, group in zip(
+                grads[index],
+                [g for g in groups[index] if g.grads_buffer is not None],
+            ):
+                np.testing.assert_array_equal(
+                    group.grads_buffer.data_buffer.numpy(), grad
+                )
+        check_calls(step + 1)
+        assert any(n == step + 1 for n in changed.values()), (
+            "layout conversion must change real grads on every step"
+        )
+        assert losses[0] == losses[1], f"step {step}: losses differ"
+        assert len(observed[0]) == (
+            len(experts(runs[0][0])) * len(FP8_ATTRS) * 2 * ACCUM_STEPS
+        ), "missing forward cache checks"
+        assert observed[0] == observed[1], f"step {step}: 2D/3D caches differ"
+        assert len(grads[0]) == len(grads[1])
+        for base, new in zip(*grads):
+            np.testing.assert_array_equal(new, base)
+        for model, opt, ctx in runs:
+            # Optimizer.step routes through the globally registered context.
+            register_fsdp_context(ctx)
+            opt.step()  # Its internal sync must not transpose a second time.
+            opt.clear_grad()
+            assert not hasattr(model.layers[0].weight1, "fp8_weight")
+        check_calls(step + 1)
+        updated = False
+        for gid, (base, new) in enumerate(zip(*groups)):
+            mains = [g.params_buffer.data_buffer for g in (base, new)]
+            np.testing.assert_array_equal(
+                mains[1].astype("float32").numpy(),
+                mains[0].astype("float32").numpy(),
+            )
+            if base.params_buffer.fp8 is not None:
+                updated |= not np.array_equal(before[gid], mains[0].numpy())
+            if mains[0].stop_gradient:
+                continue
+            opts = [opt for _, opt, _ in runs]
+            for tag in (
+                opts[0]._moment1_acc_str,
+                opts[0]._moment2_acc_str,
+                opts[0]._beta1_pow_acc_str,
+                opts[0]._beta2_pow_acc_str,
+            ):
+                states = [
+                    opt._get_accumulator_master(tag, main)
+                    for opt, main in zip(opts, mains)
+                ]
+                np.testing.assert_array_equal(
+                    states[1].numpy(), states[0].numpy(), err_msg=tag
+                )
+            masters = [
+                opt._master_weights.get(main.name)
+                for opt, main in zip(opts, mains)
+            ]
+            assert (masters[0] is None) == (masters[1] is None)
+            if masters[0] is not None:
+                np.testing.assert_array_equal(
+                    masters[1].numpy(), masters[0].numpy()
+                )
+        assert updated, f"step {step}: FP8 main shards were not updated"
 
 
 def fp8_slices(ctx):
@@ -449,5 +699,6 @@ if __name__ == '__main__':
     fleet.init(is_collective=True, strategy=strategy)
     check_unaligned_fp8_raises()
     run_fp8_gather()
+    run_fp8_layout_pair()
     run_fp8_checkpoint()
     run_fp8_single_rank()

@@ -25,9 +25,22 @@ import numpy as np
 import paddle
 from paddle.compat import api_dispatch
 from paddle.compat.api_dispatch import _PADDLE_NAMESPACE_SAVED
-from paddle.compat.proxy import TORCH_PROXY_FINDER
+from paddle.compat.proxy import (
+    SCOPED_TORCH_PROXY_FINDER,
+    TORCH_PROXY_FINDER,
+    _use_legacy_scoped_proxy,
+)
 
 sys.path.append(str(pathlib.Path(__file__).parent / "fake_modules"))
+
+
+def _reset_scoped_torch_proxy():
+    finder = paddle.compat.proxy.SCOPED_TORCH_PROXY_FINDER
+    while finder in sys.meta_path:
+        sys.meta_path.remove(finder)
+    with finder._lock:
+        finder._scope = frozenset()
+        finder._proxy_table.clear()
 
 
 @contextmanager
@@ -94,6 +107,7 @@ class CompatNamespaceAliasBase(unittest.TestCase):
     def tearDown(self):
         while TORCH_PROXY_FINDER in sys.meta_path or _PADDLE_NAMESPACE_SAVED:
             paddle.disable_compat()
+        _reset_scoped_torch_proxy()
         TORCH_PROXY_FINDER._local_enabled_scope = set(self._scope)
         TORCH_PROXY_FINDER._globally_enabled = self._global
         paddle.set_device(self._device)
@@ -437,11 +451,21 @@ class TestScopeAndLifecycle(CompatNamespaceAliasBase):
     def test_level1_repeated_enable_preserves_legacy_finders(self):
         paddle.enable_compat()
         paddle.enable_compat(scope={"triton"}, silent=True)
-        self.assertEqual(sys.meta_path.count(TORCH_PROXY_FINDER), 2)
-        paddle.disable_compat()
-        self.assertEqual(sys.meta_path.count(TORCH_PROXY_FINDER), 1)
-        paddle.disable_compat()
-        self.assertNotIn(TORCH_PROXY_FINDER, sys.meta_path)
+        if _use_legacy_scoped_proxy():
+            self.assertEqual(sys.meta_path.count(TORCH_PROXY_FINDER), 2)
+            paddle.disable_compat()
+            self.assertEqual(sys.meta_path.count(TORCH_PROXY_FINDER), 1)
+            paddle.disable_compat()
+            self.assertNotIn(TORCH_PROXY_FINDER, sys.meta_path)
+        else:
+            # Global mode uses TORCH_PROXY_FINDER; scope mode installs the
+            # separate idempotent SCOPED_TORCH_PROXY_FINDER without stacking
+            # another global finder.
+            self.assertEqual(sys.meta_path.count(TORCH_PROXY_FINDER), 1)
+            self.assertEqual(sys.meta_path.count(SCOPED_TORCH_PROXY_FINDER), 1)
+            paddle.disable_compat()
+            self.assertNotIn(TORCH_PROXY_FINDER, sys.meta_path)
+            self.assertEqual(sys.meta_path.count(SCOPED_TORCH_PROXY_FINDER), 1)
         self.assertNativeRestored()
 
     def test_registry_empty_after_disable(self):

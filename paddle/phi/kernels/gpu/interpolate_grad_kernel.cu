@@ -30,6 +30,7 @@
 
 #ifdef PADDLE_WITH_CUDA
 #include "paddle/phi/kernels/gpu/interpolate_bilinear_compat.cuh"
+#include "paddle/phi/kernels/gpu/interpolate_trilinear_compat.cuh"
 #endif
 
 COMMON_DECLARE_bool(use_accuracy_compatible_kernel);
@@ -224,44 +225,21 @@ __global__ void KeNearestNeighborInterpBw(
   }
 }
 
-/* Calculate the minimum of partial elements in a block */
-template <typename T>
-__inline__ __device__ T PartialBlockMin(T val,
-                                        size_t threads_num_in_block,
-                                        unsigned mask) {
-  __shared__ T shared[WARP_SIZE];
-  __shared__ T shared_last_val;
-  __shared__ int shared_last_idx;
-  int lane = threadIdx.x & 0x1f;
-  int wid = threadIdx.x >> 5;
-  int threshold = (threads_num_in_block & (-WARP_SIZE));
-
-  if (threadIdx.x < threshold) {
-    shared_last_idx = (threshold >> 5) - 1;
-    val = funcs::WarpReduceMin(val, mask);
-    if (lane == 0) {
-      shared[wid] = val;
-    }
-  } else {
-    shared_last_val = std::numeric_limits<T>::max();
-    CudaAtomicMin(&shared_last_val, val);
-    shared[wid] = shared_last_val;
-    shared_last_idx = wid;
-  }
-  __syncthreads();
-
-  if (threadIdx.x < threshold) {
-    val = (lane <= shared_last_idx) ? shared[lane]
-                                    : std::numeric_limits<T>::max();
-    val = funcs::WarpReduceMin(val, mask);
-    shared_last_val = val;
-  }
-  __syncthreads();
-  if (threadIdx.x >= threshold) {
-    val = shared_last_val;
-  }
-  return val;
-}
+// Each block handles one contiguous segment of a single output row, so every
+// thread shares in_img_idy / h_id / the h lambdas, and the input columns it
+// touches form a narrow window [x_first, x_last + w_id] that is known from
+// the segment endpoints alone: the source column is monotone in the output
+// column. The window is accumulated in shared memory and added back to the
+// input gradient once per block, without any block reduction.
+// Across a segment the source column advances by at most
+// (blockDim - 1) * ratio_w, so the window is at most
+// ceil((blockDim - 1) * ratio_w) + 2 columns wide (+1 for the right
+// neighbour, +1 for the closed interval). The dispatch condition
+// in_w < (out_w >> 6) gives ratio_w < 1/64, i.e. at most 6 columns for
+// blockDim <= 256 (a 1x1 input always has 1), well within
+// kBilinearBwWindow. Wider windows (only possible if the dispatch condition
+// is relaxed) add straight to global memory.
+constexpr int kBilinearBwWindow = 32;
 
 template <typename T, typename MT>
 __global__ void KeBilinearInterpBwShareMemory(T* in,
@@ -270,95 +248,114 @@ __global__ void KeBilinearInterpBwShareMemory(T* in,
                                               const T* __restrict__ out,
                                               const int64_t out_h,
                                               const int64_t out_w,
-                                              const int64_t n,
-                                              const int64_t num_channels,
+                                              const int64_t nc,
                                               MT ratio_h,
                                               MT ratio_w,
                                               const bool align_corners,
-                                              const int align_mode,
-                                              bool is_nchw) {
-  __shared__ MT s_data[2][1024];
-  int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
-  int64_t in_chw = in_h * in_w * num_channels;
-  int64_t out_chw = num_channels * out_h * out_w;
-  int64_t nthreads = static_cast<int64_t>(n) * out_chw;
-  bool align_flag = (align_mode == 0 && !align_corners);
+                                              const int align_mode) {
+  __shared__ MT s_data[2][kBilinearBwWindow];
+  const bool align_flag = (align_mode == 0 && !align_corners);
+  const int64_t seg_begin = static_cast<int64_t>(blockIdx.x) * blockDim.x;
+  const int64_t seg_last =
+      min(seg_begin + static_cast<int64_t>(blockDim.x), out_w) - 1;
+  const int64_t out_img_idx = seg_begin + threadIdx.x;
+  const bool valid = out_img_idx < out_w;
 
-  for (; tid < nthreads; tid += stride) {
-    int64_t out_id_h = tid / out_chw;
-    int64_t out_id_w = tid % out_chw;
-    const int64_t in_img_size = in_h * in_w;
-    const int64_t out_img_size = out_h * out_w;
-    MT value = static_cast<MT>(out[out_id_h * out_chw + out_id_w]);
+  // Window of input columns, identical for every thread of the block.
+  int64_t x_first, x_last, w_id, unused_id;
+  MT w1lambda, w2lambda;
+  PreCalculatorForLinearInterpInputIndex(
+      &x_first,
+      &unused_id,
+      &w1lambda,
+      &w2lambda,
+      funcs::AreaPixelComputeSourceIndex<MT>(ratio_w, seg_begin, !align_flag),
+      in_w);
+  PreCalculatorForLinearInterpInputIndex(
+      &x_last,
+      &w_id,
+      &w1lambda,
+      &w2lambda,
+      funcs::AreaPixelComputeSourceIndex<MT>(ratio_w, seg_last, !align_flag),
+      in_w);
+  const int64_t span = x_last + w_id - x_first + 1;
+  const bool use_shared = span <= kBilinearBwWindow;
 
-    int64_t channel_id = out_id_w / out_img_size;
-    int64_t out_img_idy = (out_id_w % out_img_size) / out_w;
-    int64_t out_img_idx = tid % out_w;
-
-    int64_t in_img_idx, in_img_idy, w_id, h_id;
-    MT w1lambda, h1lambda, w2lambda, h2lambda;
-    MT src_w = funcs::AreaPixelComputeSourceIndex<MT>(
-        ratio_w, out_img_idx, !align_flag);
-    MT src_h = funcs::AreaPixelComputeSourceIndex<MT>(
-        ratio_h, out_img_idy, !align_flag);
-
+  int64_t in_img_idx = 0;
+  if (valid) {
     PreCalculatorForLinearInterpInputIndex(
-        &in_img_idx, &w_id, &w1lambda, &w2lambda, src_w, in_w);
+        &in_img_idx,
+        &w_id,
+        &w1lambda,
+        &w2lambda,
+        funcs::AreaPixelComputeSourceIndex<MT>(
+            ratio_w, out_img_idx, !align_flag),
+        in_w);
+  }
+
+  // Grid-stride over (plane, output row); the trip count only depends on
+  // blockIdx.y, so all threads of a block reach the same barriers.
+  for (int64_t row = blockIdx.y; row < nc * out_h; row += gridDim.y) {
+    const int64_t plane = row / out_h;
+    const int64_t out_img_idy = row % out_h;
+    int64_t in_img_idy, h_id;
+    MT h1lambda, h2lambda;
     PreCalculatorForLinearInterpInputIndex(
-        &in_img_idy, &h_id, &h1lambda, &h2lambda, src_h, in_h);
+        &in_img_idy,
+        &h_id,
+        &h1lambda,
+        &h2lambda,
+        funcs::AreaPixelComputeSourceIndex<MT>(
+            ratio_h, out_img_idy, !align_flag),
+        in_h);
+    T* in_top = in + (plane * in_h + in_img_idy) * in_w;
+    T* in_bot = in_top + h_id * in_w;
+    MT value = valid ? static_cast<MT>(out[row * out_w + out_img_idx])
+                     : static_cast<MT>(0);
 
-    // top_left_index is just input_index.
-    int64_t input_index = out_id_h * in_chw + channel_id * in_img_size +
-                          in_img_idy * in_w + in_img_idx;
-    int64_t top_right_index = input_index + w_id;
-    int64_t bot_left_index = input_index + h_id * in_w;
-    int64_t bot_right_index = input_index + h_id * in_w + w_id;
-    int64_t in_top_min_index, in_bot_min_index;
-
-    s_data[0][threadIdx.x] = static_cast<MT>(0);
-    s_data[1][threadIdx.x] = static_cast<MT>(0);
-    int64_t remain = nthreads - (tid & (-static_cast<int64_t>(blockDim.x)));
-    int64_t in_top_max_index =
-        funcs::BlockReduceMax(top_right_index, FINAL_MASK);
-    int64_t in_bot_max_index =
-        funcs::BlockReduceMax(bot_right_index, FINAL_MASK);
-
-    if (remain > blockDim.x) {
-      in_top_min_index = funcs::BlockReduceMin(input_index, FINAL_MASK);
-      in_bot_min_index = funcs::BlockReduceMin(bot_left_index, FINAL_MASK);
-    } else {
-      in_top_min_index = PartialBlockMin(input_index, remain, FINAL_MASK);
-      in_bot_min_index = PartialBlockMin(bot_left_index, remain, FINAL_MASK);
+    if (!use_shared) {
+      if (valid) {
+        CudaAtomicAdd(&in_top[in_img_idx],
+                      static_cast<T>(h2lambda * w2lambda * value));
+        CudaAtomicAdd(&in_top[in_img_idx + w_id],
+                      static_cast<T>(h2lambda * w1lambda * value));
+        CudaAtomicAdd(&in_bot[in_img_idx],
+                      static_cast<T>(h1lambda * w2lambda * value));
+        CudaAtomicAdd(&in_bot[in_img_idx + w_id],
+                      static_cast<T>(h1lambda * w1lambda * value));
+      }
+      continue;
     }
-    int64_t upper_limit_share_idx =
-        (in_top_max_index - in_top_min_index) >
-                (in_bot_max_index - in_bot_min_index)
-            ? (in_top_max_index - in_top_min_index)
-            : (in_bot_max_index - in_bot_min_index);
-    if (h_id != 0) {
-      CudaAtomicAdd(&s_data[0][input_index - in_top_min_index],
-                    h2lambda * w2lambda * value);
-      CudaAtomicAdd(&s_data[0][top_right_index - in_top_min_index],
-                    h2lambda * w1lambda * value);
-      CudaAtomicAdd(&s_data[1][bot_left_index - in_bot_min_index],
-                    h1lambda * w2lambda * value);
-      CudaAtomicAdd(&s_data[1][bot_right_index - in_bot_min_index],
-                    h1lambda * w1lambda * value);
-    } else {
-      CudaAtomicAdd(&s_data[0][top_right_index - in_top_min_index],
-                    (h2lambda + h1lambda) * w1lambda * value);
-      CudaAtomicAdd(&s_data[1][bot_left_index - in_bot_min_index],
-                    (h1lambda + h2lambda) * w2lambda * value);
+
+    if (threadIdx.x < kBilinearBwWindow) {
+      s_data[0][threadIdx.x] = static_cast<MT>(0);
+      s_data[1][threadIdx.x] = static_cast<MT>(0);
     }
     __syncthreads();
-
-    if (threadIdx.x <= upper_limit_share_idx) {
-      CudaAtomicAdd(&in[in_top_min_index + threadIdx.x],
-                    static_cast<T>(s_data[0][threadIdx.x]));
-      CudaAtomicAdd(&in[in_bot_min_index + threadIdx.x],
-                    static_cast<T>(s_data[1][threadIdx.x]));
+    if (valid) {
+      const int64_t x = in_img_idx - x_first;
+      if (h_id != 0) {
+        CudaAtomicAdd(&s_data[0][x], h2lambda * w2lambda * value);
+        CudaAtomicAdd(&s_data[0][x + w_id], h2lambda * w1lambda * value);
+        CudaAtomicAdd(&s_data[1][x], h1lambda * w2lambda * value);
+        CudaAtomicAdd(&s_data[1][x + w_id], h1lambda * w1lambda * value);
+      } else {
+        // The bottom row is clamped onto the top row.
+        CudaAtomicAdd(&s_data[0][x], (h2lambda + h1lambda) * w2lambda * value);
+        CudaAtomicAdd(&s_data[0][x + w_id],
+                      (h2lambda + h1lambda) * w1lambda * value);
+      }
     }
+    __syncthreads();
+    if (threadIdx.x < span) {
+      CudaAtomicAdd(&in_top[x_first + threadIdx.x],
+                    static_cast<T>(s_data[0][threadIdx.x]));
+      if (h_id != 0) {
+        CudaAtomicAdd(&in_bot[x_first + threadIdx.x],
+                      static_cast<T>(s_data[1][threadIdx.x]));
+      }
+    }
+    __syncthreads();  // s_data is cleared again for the next row.
   }
 }
 
@@ -408,28 +405,37 @@ __global__ void KeBilinearInterpNCHWBw(T* in,
       const MT inv_ratio_w = 1.0f / ratio_w;
 
       // Compute the range of output pixels (h2_min, h2_max) that could affect
-      // input pixel h1
+      // input pixel h1. A zero ratio (size-1 input axis with align_corners)
+      // maps every output to input 0; inv_ratio is inf there and converting
+      // +-inf to int64 is undefined (it saturates on CUDA but not on HIP), so
+      // take the whole output range directly.
       const MT h2r_min =
           (h1 - 1 + align_type_value) * inv_ratio_h - align_type_value;
-      const int64_t h2_min =
-          max(static_cast<int64_t>(ceilf(h2r_min)), static_cast<int64_t>(0));
+      const int64_t h2_min = ratio_h == 0
+                                 ? 0
+                                 : max(static_cast<int64_t>(ceilf(h2r_min)),
+                                       static_cast<int64_t>(0));
 
       const MT h2r_max =
           (h1 + 1 + align_type_value) * inv_ratio_h - align_type_value;
       const int64_t h2_max =
-          min(static_cast<int64_t>(floorf(h2r_max)), out_h - 1);
+          ratio_h == 0 ? out_h - 1
+                       : min(static_cast<int64_t>(floorf(h2r_max)), out_h - 1);
 
       // Compute the range of output pixels (w2_min, w2_max) that could affect
       // input pixel w1
       const MT w2r_min =
           (w1 - 1 + align_type_value) * inv_ratio_w - align_type_value;
-      const int64_t w2_min =
-          max(static_cast<int64_t>(ceilf(w2r_min)), static_cast<int64_t>(0));
+      const int64_t w2_min = ratio_w == 0
+                                 ? 0
+                                 : max(static_cast<int64_t>(ceilf(w2r_min)),
+                                       static_cast<int64_t>(0));
 
       const MT w2r_max =
           (w1 + 1 + align_type_value) * inv_ratio_w - align_type_value;
       const int64_t w2_max =
-          min(static_cast<int64_t>(floorf(w2r_max)), out_w - 1);
+          ratio_w == 0 ? out_w - 1
+                       : min(static_cast<int64_t>(floorf(w2r_max)), out_w - 1);
 
       for (int64_t h2 = h2_min; h2 <= h2_max; ++h2) {
         const MT src_y = ratio_h * (h2 + align_type_value) - align_type_value;
@@ -454,11 +460,11 @@ __global__ void KeBilinearInterpNCHWBw(T* in,
 
           const MT grad_output = out[nc * out_h * out_w + h2 * out_w + w2];
 
-          float hlambda = (h1 == h1_) ? h0lambda : 0.0f;
-          hlambda += (h1 == h1_ + y_id) ? h1lambda : 0.0f;
+          MT hlambda = (h1 == h1_) ? h0lambda : static_cast<MT>(0);
+          hlambda += (h1 == h1_ + y_id) ? h1lambda : static_cast<MT>(0);
 
-          float wlambda = (w1 == w1_) ? w0lambda : 0.0f;
-          wlambda += (w1 == w1_ + x_id) ? w1lambda : 0.0f;
+          MT wlambda = (w1 == w1_) ? w0lambda : static_cast<MT>(0);
+          wlambda += (w1 == w1_ + x_id) ? w1lambda : static_cast<MT>(0);
 
           d2val_sum += hlambda * wlambda * grad_output;
         }
@@ -681,56 +687,20 @@ __global__ void KeTrilinearInterpBw(T* in,
       channel_id = tid % num_channels;
     }
 
-    int64_t in_img_idt =
-        align_flag ? static_cast<int>(ratio_d * (out_img_idt + 0.5) - 0.5)
-                   : static_cast<int>(ratio_d * out_img_idt);
-    in_img_idt = (in_img_idt > 0) ? in_img_idt : 0;
-    int64_t d_id = (in_img_idt < in_img_d - 1) ? 1 : 0;
-    double src_d = static_cast<double>(ratio_d * (out_img_idt + 0.5) - 0.5);
-    src_d = (src_d > static_cast<double>(0)) ? src_d : static_cast<double>(0);
-
-    double d1lambda_mt = align_flag ? src_d - static_cast<double>(in_img_idt)
-                                    : static_cast<double>(ratio_d) *
-                                              static_cast<double>(out_img_idt) -
-                                          static_cast<double>(in_img_idt);
-    double d2lambda_mt = static_cast<double>(1.0) - d1lambda_mt;
-
-    int64_t in_img_idy =
-        align_flag ? static_cast<int>(ratio_h * (out_img_idy + 0.5) - 0.5)
-                   : static_cast<int>(ratio_h * out_img_idy);
-    in_img_idy = (in_img_idy > 0) ? in_img_idy : 0;
-    int64_t h_id = (in_img_idy < in_img_h - 1) ? 1 : 0;
-    double src_h =
-        static_cast<double>(ratio_h) * static_cast<double>(out_img_idy + 0.5) -
-        static_cast<double>(0.5);
-    src_h = (src_h > static_cast<double>(0)) ? src_h : static_cast<double>(0);
-    double h1lambda_mt = align_flag ? src_h - static_cast<double>(in_img_idy)
-                                    : static_cast<double>(ratio_h) *
-                                              static_cast<double>(out_img_idy) -
-                                          static_cast<double>(in_img_idy);
-    double h2lambda_mt = static_cast<double>(1.0) - h1lambda_mt;
-
-    int64_t in_img_idx =
-        align_flag ? static_cast<int>(ratio_w * (out_img_idx + 0.5) - 0.5)
-                   : static_cast<int>(ratio_w * out_img_idx);
-    in_img_idx = (in_img_idx > 0) ? in_img_idx : 0;
-    int64_t w_id = (in_img_idx < in_img_w - 1) ? 1 : 0;
-    double src_w =
-        static_cast<double>(ratio_w) * static_cast<double>(out_img_idx + 0.5) -
-        static_cast<double>(0.5);
-    src_w = (src_w > static_cast<double>(0)) ? src_w : static_cast<double>(0);
-    double w1lambda_mt = align_flag ? src_w - static_cast<double>(in_img_idx)
-                                    : static_cast<double>(ratio_w) *
-                                              static_cast<double>(out_img_idx) -
-                                          static_cast<double>(in_img_idx);
-    double w2lambda_mt = static_cast<double>(1.0) - w1lambda_mt;
-
-    T d1lambda = static_cast<T>(d1lambda_mt);
-    T d2lambda = static_cast<T>(d2lambda_mt);
-    T h1lambda = static_cast<T>(h1lambda_mt);
-    T h2lambda = static_cast<T>(h2lambda_mt);
-    T w1lambda = static_cast<T>(w1lambda_mt);
-    T w2lambda = static_cast<T>(w2lambda_mt);
+    int64_t in_img_idt, in_img_idy, in_img_idx, d_id, h_id, w_id;
+    MT d1lambda, d2lambda, h1lambda, h2lambda, w1lambda, w2lambda;
+    MT src_d = funcs::AreaPixelComputeSourceIndex<MT>(
+        ratio_d, out_img_idt, !align_flag);
+    MT src_h = funcs::AreaPixelComputeSourceIndex<MT>(
+        ratio_h, out_img_idy, !align_flag);
+    MT src_w = funcs::AreaPixelComputeSourceIndex<MT>(
+        ratio_w, out_img_idx, !align_flag);
+    PreCalculatorForLinearInterpInputIndex(
+        &in_img_idt, &d_id, &d1lambda, &d2lambda, src_d, in_img_d);
+    PreCalculatorForLinearInterpInputIndex(
+        &in_img_idy, &h_id, &h1lambda, &h2lambda, src_h, in_img_h);
+    PreCalculatorForLinearInterpInputIndex(
+        &in_img_idx, &w_id, &w1lambda, &w2lambda, src_w, in_img_w);
 
     if (data_layout == DataLayout::NCHW) {
       int64_t in_pos1_idx =
@@ -744,23 +714,25 @@ __global__ void KeTrilinearInterpBw(T* in,
       int64_t in_pos2_idx =
           in_pos1_idx + static_cast<int64_t>(d_id) * in_img_h * in_img_w;
       T* in_pos2 = &in[in_pos2_idx];
-      const T* out_pos = &out[out_id_h * output_w + out_id_w];
+      const MT grad = static_cast<MT>(out[out_id_h * output_w + out_id_w]);
 
       // trilinear interpolation grad
-      CudaAtomicAdd(&in_pos1[0], d2lambda * h2lambda * w2lambda * out_pos[0]);
+      CudaAtomicAdd(&in_pos1[0],
+                    static_cast<T>(d2lambda * h2lambda * w2lambda * grad));
       CudaAtomicAdd(&in_pos1[w_id],
-                    d2lambda * h2lambda * w1lambda * out_pos[0]);
+                    static_cast<T>(d2lambda * h2lambda * w1lambda * grad));
       CudaAtomicAdd(&in_pos1[h_id * in_img_w],
-                    d2lambda * h1lambda * w2lambda * out_pos[0]);
+                    static_cast<T>(d2lambda * h1lambda * w2lambda * grad));
       CudaAtomicAdd(&in_pos1[h_id * in_img_w + w_id],
-                    d2lambda * h1lambda * w1lambda * out_pos[0]);
-      CudaAtomicAdd(&in_pos2[0], d1lambda * h2lambda * w2lambda * out_pos[0]);
+                    static_cast<T>(d2lambda * h1lambda * w1lambda * grad));
+      CudaAtomicAdd(&in_pos2[0],
+                    static_cast<T>(d1lambda * h2lambda * w2lambda * grad));
       CudaAtomicAdd(&in_pos2[w_id],
-                    d1lambda * h2lambda * w1lambda * out_pos[0]);
+                    static_cast<T>(d1lambda * h2lambda * w1lambda * grad));
       CudaAtomicAdd(&in_pos2[h_id * in_img_w],
-                    d1lambda * h1lambda * w2lambda * out_pos[0]);
+                    static_cast<T>(d1lambda * h1lambda * w2lambda * grad));
       CudaAtomicAdd(&in_pos2[h_id * in_img_w + w_id],
-                    d1lambda * h1lambda * w1lambda * out_pos[0]);
+                    static_cast<T>(d1lambda * h1lambda * w1lambda * grad));
     } else {
       int64_t in_pos1_idx =
           static_cast<int64_t>(out_id_h) * input_w +
@@ -774,25 +746,27 @@ __global__ void KeTrilinearInterpBw(T* in,
                                               num_channels;
       T* in_pos2 = &in[in_pos2_idx];
 
-      const T* out_pos = &out[out_id_h * output_w + out_id_w];
+      const MT grad = static_cast<MT>(out[out_id_h * output_w + out_id_w]);
 
       // trilinear interpolation grad
-      CudaAtomicAdd(&in_pos1[0], d2lambda * h2lambda * w2lambda * out_pos[0]);
+      CudaAtomicAdd(&in_pos1[0],
+                    static_cast<T>(d2lambda * h2lambda * w2lambda * grad));
       CudaAtomicAdd(&in_pos1[w_id * num_channels],
-                    d2lambda * h2lambda * w1lambda * out_pos[0]);
+                    static_cast<T>(d2lambda * h2lambda * w1lambda * grad));
       CudaAtomicAdd(&in_pos1[h_id * in_img_w * num_channels],
-                    d2lambda * h1lambda * w2lambda * out_pos[0]);
+                    static_cast<T>(d2lambda * h1lambda * w2lambda * grad));
       CudaAtomicAdd(
           &in_pos1[h_id * in_img_w * num_channels + w_id * num_channels],
-          d2lambda * h1lambda * w1lambda * out_pos[0]);
-      CudaAtomicAdd(&in_pos2[0], d1lambda * h2lambda * w2lambda * out_pos[0]);
+          static_cast<T>(d2lambda * h1lambda * w1lambda * grad));
+      CudaAtomicAdd(&in_pos2[0],
+                    static_cast<T>(d1lambda * h2lambda * w2lambda * grad));
       CudaAtomicAdd(&in_pos2[w_id * num_channels],
-                    d1lambda * h2lambda * w1lambda * out_pos[0]);
+                    static_cast<T>(d1lambda * h2lambda * w1lambda * grad));
       CudaAtomicAdd(&in_pos2[h_id * in_img_w * num_channels],
-                    d1lambda * h1lambda * w2lambda * out_pos[0]);
+                    static_cast<T>(d1lambda * h1lambda * w2lambda * grad));
       CudaAtomicAdd(
           &in_pos2[h_id * in_img_w * num_channels + w_id * num_channels],
-          d1lambda * h1lambda * w1lambda * out_pos[0]);
+          static_cast<T>(d1lambda * h1lambda * w1lambda * grad));
     }
   }
 }
@@ -1403,19 +1377,24 @@ static void Interpolate2DCUDABwd(
   funcs::SetConstant<Context, T> zero;
   zero(dev_ctx, input_grad, static_cast<T>(0.0));
 
-  if (in_h == out_h && in_w == out_w) {
-    Copy(dev_ctx, output_grad, dev_ctx.GetPlace(), false, input_grad);
-    return;
-  }
-
 #ifdef PADDLE_WITH_CUDA
-  // An absent scale means coordinates are derived from output dimensions.
-  // This includes explicit size and scale_factor + recompute_scale_factor=True,
+  // Without a scale, coordinates are derived from output dimensions. This
+  // includes explicit size and scale_factor + recompute_scale_factor=True,
   // which the Python API converts to output dimensions before dispatch.
-  if constexpr (std::is_same<T, float>::value) {
+  // With a scale, torch maps coordinates by 1 / scale even if the output size
+  // equals the input size. Paddle may also combine a scale with an overriding
+  // output size, which torch cannot express; that keeps the original kernel.
+  if constexpr (std::is_same<T, float>::value ||
+                std::is_same<T, phi::float16>::value ||
+                std::is_same<T, phi::bfloat16>::value) {
+    const bool has_scale = scale_tensor || !scale.empty();
+    const bool has_size = out_size || (size_tensor && size_tensor->size() > 0);
     if (FLAGS_use_accuracy_compatible_kernel && interp_method == "bilinear" &&
-        data_layout == DataLayout::NCHW && !align_corners && align_mode == 0 &&
-        scale.empty() && !scale_tensor) {
+        funcs::UseAccuracyCompatibleKernel(align_corners,
+                                           align_mode,
+                                           has_scale,
+                                           has_size,
+                                           in_h != out_h || in_w != out_w)) {
       funcs::bilinear_compat::LaunchBackward(output_grad_data,
                                              input_grad_data,
                                              n * c * in_h * in_w,
@@ -1423,11 +1402,21 @@ static void Interpolate2DCUDABwd(
                                              in_w,
                                              out_h,
                                              out_w,
+                                             c,
+                                             data_layout != DataLayout::NCHW,
+                                             align_corners,
+                                             scale_h,
+                                             scale_w,
                                              dev_ctx.stream());
       return;
     }
   }
 #endif
+
+  if (in_h == out_h && in_w == out_w) {
+    Copy(dev_ctx, output_grad, dev_ctx.GetPlace(), false, input_grad);
+    return;
+  }
 
   using MT = typename std::conditional_t<std::is_integral<T>::value,
                                          float,
@@ -1522,22 +1511,25 @@ static void Interpolate2DCUDABwd(
                         : ((in_h == 1 && in_w == 1) ? true : false);
 #endif
     if (optimize_flag & is_nchw) {
-      KeBilinearInterpBwShareMemory<T><<<config.block_per_grid,
-                                         config.thread_per_block,
-                                         0,
-                                         dev_ctx.stream()>>>(input_grad_data,
-                                                             in_h,
-                                                             in_w,
-                                                             output_grad_data,
-                                                             out_h,
-                                                             out_w,
-                                                             n,
-                                                             c,
-                                                             ratio_h,
-                                                             ratio_w,
-                                                             align_corners,
-                                                             align_mode,
-                                                             is_nchw);
+      // One block per segment of an output row; see the kernel comment.
+      const int64_t nc = static_cast<int64_t>(n) * c;
+      const int threads = static_cast<int>(std::min<int64_t>(
+          256, backends::gpu::RoundToNextHighPowOfTwo(out_w, 32)));
+      const dim3 grid(
+          static_cast<unsigned>(backends::gpu::DivUp<int64_t>(out_w, threads)),
+          static_cast<unsigned>(std::min<int64_t>(nc * out_h, 65535)));
+      KeBilinearInterpBwShareMemory<T>
+          <<<grid, threads, 0, dev_ctx.stream()>>>(input_grad_data,
+                                                   in_h,
+                                                   in_w,
+                                                   output_grad_data,
+                                                   out_h,
+                                                   out_w,
+                                                   nc,
+                                                   ratio_h,
+                                                   ratio_w,
+                                                   align_corners,
+                                                   align_mode);
     } else if (!optimize_flag & is_nchw) {
       const int64_t num_kernels = static_cast<int64_t>(n) * c * out_h * out_w;
       const int num_threads = std::min(dev_ctx.GetMaxThreadsPerBlock(), 1024);
@@ -1944,6 +1936,41 @@ static void Interpolate3DCUDABwd(
   auto* input_grad_data = dev_ctx.template Alloc<T>(input_grad);
   funcs::SetConstant<Context, T> zero;
   zero(dev_ctx, input_grad, static_cast<T>(0.0));
+
+#ifdef PADDLE_WITH_CUDA
+  // Same dispatch rules as the bilinear compat kernel in Interpolate2DCUDABwd.
+  if constexpr (std::is_same<T, float>::value ||
+                std::is_same<T, phi::float16>::value ||
+                std::is_same<T, phi::bfloat16>::value) {
+    const bool has_scale = scale_tensor || !scale.empty();
+    const bool has_size = out_size || (size_tensor && size_tensor->size() > 0);
+    if (FLAGS_use_accuracy_compatible_kernel && interp_method == "trilinear" &&
+        funcs::UseAccuracyCompatibleKernel(
+            align_corners,
+            align_mode,
+            has_scale,
+            has_size,
+            in_d != out_d || in_h != out_h || in_w != out_w)) {
+      funcs::trilinear_compat::LaunchBackward(output_grad_data,
+                                              input_grad_data,
+                                              n * c * in_d * in_h * in_w,
+                                              in_d,
+                                              in_h,
+                                              in_w,
+                                              out_d,
+                                              out_h,
+                                              out_w,
+                                              c,
+                                              data_layout != DataLayout::NCHW,
+                                              align_corners,
+                                              scale_d,
+                                              scale_h,
+                                              scale_w,
+                                              dev_ctx.stream());
+      return;
+    }
+  }
+#endif
 
   if (in_d == out_d && in_h == out_h && in_w == out_w) {
     Copy(dev_ctx, output_grad, dev_ctx.GetPlace(), false, input_grad);

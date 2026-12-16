@@ -118,6 +118,15 @@ const BlockV2* FindBlockByPtr(const VMMAutoGrowthBestFitAllocatorV2& allocator,
   return nullptr;
 }
 
+bool RangesOverlap(const void* lhs,
+                   size_t lhs_size,
+                   const void* rhs,
+                   size_t rhs_size) {
+  const auto lhs_begin = reinterpret_cast<uintptr_t>(lhs);
+  const auto rhs_begin = reinterpret_cast<uintptr_t>(rhs);
+  return lhs_begin < rhs_begin + rhs_size && rhs_begin < lhs_begin + lhs_size;
+}
+
 void ExpectIndexedFreeStats(VMMAutoGrowthBestFitAllocatorV2* allocator,
                             size_t total_free,
                             size_t max_free) {
@@ -2597,6 +2606,80 @@ TEST(VMMAutoGrowthBestFitAllocatorV2,
   EXPECT_NO_THROW(allocator.Release(phi::GPUPlace()))
       << "Release must not throw a Duplicate collision after the "
          "ReleaseFreeHandleRanges stale-meta pruning fix.";
+}
+
+// Regression: an OOM remap moves the leading pages of backing A@X away, so X
+// becomes an unmapped gap while the registry still keys A at X. A later OOM
+// remap (kDirectGapThenTail prefers gaps) used to pick X as the destination
+// and fail on commit with "Duplicate underlying allocation base".
+TEST(VMMAutoGrowthBestFitAllocatorV2,
+     OOMRemapDoesNotPlaceDestinationAtRetainedBackingBase) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  // Backing A@X = [X, X+4hs), carved into four one-handle blocks.
+  auto whole = allocator.Allocate(4UL * handle_size);
+  ASSERT_NE(whole, nullptr);
+  auto* base_ptr = whole->ptr();
+  whole.reset();
+  auto a0 = allocator.Allocate(handle_size);
+  auto a1 = allocator.Allocate(handle_size);
+  auto a2 = allocator.Allocate(handle_size);
+  auto a3 = allocator.Allocate(handle_size);
+  ASSERT_EQ(a0->ptr(), base_ptr);
+
+  // Remap A's two leading pages to the tail. X becomes an unmapped gap of
+  // 2hs, but A stays registered at X because a2/a3 are still active.
+  MarkRemapSafeForTest(a0.get());
+  MarkRemapSafeForTest(a1.get());
+  a0.reset();
+  a1.reset();
+  ASSERT_EQ(
+      allocator.RemapForAllocation(phi::GPUPlace(), 2UL * handle_size + 1),
+      2UL * handle_size);
+  const auto* gap = FindBlockByPtr(allocator, base_ptr);
+  ASSERT_NE(gap, nullptr);
+  ASSERT_TRUE(gap->IsUnmappedFree());
+  ASSERT_EQ(gap->size_, 2UL * handle_size);
+
+  // Occupy the remapped tail pages, then create two non-adjacent free pages
+  // in fresh backings so the largest free block stays below the request.
+  auto tail_destination = allocator.Allocate(2UL * handle_size);
+  ASSERT_NE(tail_destination, nullptr);
+  auto b0 = allocator.Allocate(handle_size);
+  auto b1 = allocator.Allocate(handle_size);
+  auto b2 = allocator.Allocate(handle_size);
+  auto b3 = allocator.Allocate(handle_size);
+  for (auto* allocation : {b0.get(), b1.get(), b2.get(), b3.get()}) {
+    ASSERT_FALSE(RangesOverlap(
+        allocation->ptr(), handle_size, base_ptr, 2UL * handle_size));
+  }
+  MarkRemapSafeForTest(b0.get());
+  MarkRemapSafeForTest(b2.get());
+  b0.reset();
+  b2.reset();
+
+  // Two pages cover the request, so the policy is kDirectGapThenTail and the
+  // 2hs gap at X is the first fitting gap. It must be skipped.
+  size_t remapped = 0;
+  ASSERT_NO_THROW(remapped = allocator.RemapForAllocation(phi::GPUPlace(),
+                                                          handle_size + 1));
+  EXPECT_EQ(remapped, 2UL * handle_size);
+
+  gap = FindBlockByPtr(allocator, base_ptr);
+  ASSERT_NE(gap, nullptr);
+  EXPECT_TRUE(gap->IsUnmappedFree());
+  auto alloc_it = allocator.underlying_allocations_.FindByAddress(
+      reinterpret_cast<VMMDevicePtr>(base_ptr));
+  ASSERT_NE(alloc_it, allocator.underlying_allocations_.end());
+  EXPECT_EQ((*alloc_it)->size(), 4UL * handle_size);
+
+  auto retry = allocator.Allocate(handle_size + 1);
+  ASSERT_NE(retry, nullptr);
+  EXPECT_FALSE(
+      RangesOverlap(retry->ptr(), retry->size(), base_ptr, 2UL * handle_size));
 }
 
 }  // namespace allocation

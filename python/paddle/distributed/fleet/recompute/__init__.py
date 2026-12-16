@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from .recompute import (  # noqa: F401
+    current_recompute_segment_id,
     custom_state_manager,
     is_in_recompute,
     recompute,

@@ -91,6 +91,25 @@ void GpuMemcpySync(void *dst,
                    size_t count,
                    gpuMemcpyKind kind);
 
+#ifdef PADDLE_WITH_CUDA
+//! Copy height rows of width bytes asynchronously. Row i is read at
+//! src + i * src_pitch and written at dst + i * dst_pitch.
+//!
+//! Breaking with the other GpuMemcpy* functions, which have a ROCm counterpart
+//! in rocm/rocm_info.cc, this one exists in CUDA builds only and the guard
+//! hides the declaration itself, so callers must be guarded by PADDLE_WITH_CUDA
+//! as well. Add the hipMemcpy2DAsync wrapper to rocm/rocm_info.cc before
+//! calling it from code shared by both.
+void GpuMemcpy2DAsync(void *dst,
+                      size_t dst_pitch,
+                      const void *src,
+                      size_t src_pitch,
+                      size_t width,
+                      size_t height,
+                      gpuMemcpyKind kind,
+                      gpuStream_t stream);
+#endif
+
 //! Copy memory from one device to another device asynchronously.
 void GpuMemcpyPeerAsync(void *dst,
                         int dst_device,

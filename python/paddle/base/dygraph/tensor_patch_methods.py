@@ -1076,6 +1076,61 @@ def monkey_patch_tensor():
         return core.eager.Tensor(self.get_tensor()._slice(begin_idx, end_idx))
 
     @framework.dygraph_only
+    def _copy_rows_from(
+        self: Tensor,
+        src: Tensor,
+        src_row_stride: int,
+        dst_row_stride: int,
+        row_numel: int,
+        num_rows: int,
+    ) -> None:
+        """
+        Copy ``num_rows`` rows of ``row_numel`` elements from ``src`` into this
+        Tensor: row ``i`` is read at element ``i * src_row_stride`` of ``src``
+        and written at element ``i * dst_row_stride`` of this Tensor. With different strides this
+        copies a block of columns of a row-major matrix into (or out of) a
+        narrower one; start elsewhere than element 0 by passing ``_slice`` of
+        either Tensor.
+
+        Both Tensors must be contiguous, on the same CPU or GPU place, of the
+        same dtype, and must not overlap. On GPU it is one asynchronous 2D
+        device copy on the stream of the device context, so it is ordered with
+        the operators before and after it. The copy is not recorded by autograd.
+
+        Args:
+            src (Tensor): The Tensor to read.
+            src_row_stride (int): Elements between the starts of consecutive rows in ``src``, at least ``row_numel``.
+            dst_row_stride (int): Elements between the starts of consecutive rows in this Tensor, at least
+                ``row_numel``.
+            row_numel (int): Elements per row, positive.
+            num_rows (int): Number of rows, positive.
+
+        Examples:
+            .. code-block:: pycon
+
+                >>> import paddle
+                >>> matrix = paddle.arange(12, dtype="float32")  # [3, 4], row-major
+                >>> columns = paddle.zeros([6], dtype="float32")  # [3, 2], row-major
+                >>> # columns [1, 3) of every row
+                >>> columns._copy_rows_from(
+                ...     matrix._slice(1, 12),
+                ...     src_row_stride=4,
+                ...     dst_row_stride=2,
+                ...     row_numel=2,
+                ...     num_rows=3,
+                ... )
+                >>> print(columns.tolist())
+                [1.0, 2.0, 5.0, 6.0, 9.0, 10.0]
+        """
+        self.get_tensor()._copy_rows_from(
+            src.get_tensor(),
+            src_row_stride=src_row_stride,
+            dst_row_stride=dst_row_stride,
+            row_numel=row_numel,
+            num_rows=num_rows,
+        )
+
+    @framework.dygraph_only
     def _numel(self: Tensor) -> int:
         return self.get_tensor()._numel()
 
@@ -1777,6 +1832,7 @@ def monkey_patch_tensor():
         ("pin_memory", pin_memory),
         ("_slice", _slice),
         ("_numel", _numel),
+        ("_copy_rows_from", _copy_rows_from),
         ("_uva", _uva),
         ("_clear_data", _clear_data),
         ("__hash__", __hash__),
