@@ -267,15 +267,20 @@ if [ "${COVERAGE_SHARD_ONLY:-OFF}" == "ON" ]; then
         fi
     fi
     gen_python_coverage
-    if [ "${NO_PYTHON_COVERAGE_DATA}" != "1" ]; then
-        mkdir -p ${shard_dir} || exit 101
-        gen_python_full_report
-        if [ ! -s python-coverage-full.info ]; then
-            echo "ERROR: shard ${SHARD_INDEX} did not produce python-coverage-full.info"
-            exit 101
-        fi
-        cp python-coverage-full.info ${shard_dir}/ || exit 101
+    if [ "${NO_PYTHON_COVERAGE_DATA:-0}" == "1" ]; then
+        # Unit tests ran under "coverage run -p", so python data must exist.
+        # A missing report here is a real failure; failing loudly beats
+        # silently skipping the python coverage upload and gate.
+        echo "ERROR: shard ${SHARD_INDEX} found no python coverage data although unit tests ran"
+        exit 101
     fi
+    mkdir -p ${shard_dir} || exit 101
+    gen_python_full_report
+    if [ ! -s python-coverage-full.info ]; then
+        echo "ERROR: shard ${SHARD_INDEX} did not produce python-coverage-full.info"
+        exit 101
+    fi
+    cp python-coverage-full.info ${shard_dir}/ || exit 101
     echo "Uploaded shard coverage to ${shard_dir}"
     exit 0
 fi
