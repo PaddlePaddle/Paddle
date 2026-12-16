@@ -22,6 +22,7 @@
 #include "paddle/common/enforce.h"
 #include "paddle/phi/kernels/addmm_kernel.h"
 #include "paddle/phi/kernels/elementwise_add_kernel.h"
+#include "paddle/phi/kernels/full_kernel.h"
 #include "paddle/phi/kernels/impl/matmul_kernel_impl.h"
 #include "paddle/phi/kernels/linear_v2_kernel.h"
 #include "paddle/phi/kernels/reshape_kernel.h"
@@ -46,19 +47,26 @@ void LinearV2Kernel(const Context& dev_ctx,
     return;
   }
 
-  // When in CPU, we use legacy linear_logic by default.
-  // TODO(Pan Zhaowu): Adding more efficient kernel for CPU.
-  std::vector<std::int64_t> input_dims_vec = vectorize(input.dims());
-  std::vector<std::int64_t> weight_dims_vec = vectorize(weight.dims());
+  // A valid zero-K product with nonempty output has two empty operands.
+  // Keep invalid shape or dtype pairs on the existing validation path.
+  if (input.numel() == 0 && weight.numel() == 0 &&
+      input.dtype() == weight.dtype()) {
+    Full<T, Context>(dev_ctx, out->dims(), 0, out);
+  } else {
+    // When in CPU, we use legacy linear_logic by default.
+    // TODO(Pan Zhaowu): Adding more efficient kernel for CPU.
+    std::vector<std::int64_t> input_dims_vec = vectorize(input.dims());
+    std::vector<std::int64_t> weight_dims_vec = vectorize(weight.dims());
 
-  MatMulFunction<Context, T>(dev_ctx,
-                             input,
-                             weight,
-                             input_dims_vec,
-                             weight_dims_vec,
-                             out,
-                             false,
-                             transpose_weight);
+    MatMulFunction<Context, T>(dev_ctx,
+                               input,
+                               weight,
+                               input_dims_vec,
+                               weight_dims_vec,
+                               out,
+                               false,
+                               transpose_weight);
+  }
   AddKernel<T, Context>(dev_ctx, *out, bias, out);
 }
 

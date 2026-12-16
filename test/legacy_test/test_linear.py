@@ -123,6 +123,21 @@ class TestLinearAPI_ZeroSize(unittest.TestCase):
             run(place)
 
 
+class TestLinearV2CPU(unittest.TestCase):
+    def test_zero_k(self):
+        # Call linear_v2 directly so CPU-only builds do not use legacy linear.
+        with base.dygraph.guard(paddle.CPUPlace()):
+            x = paddle.empty([4, 0], dtype='float32')
+            w = paddle.empty([0, 16], dtype='float32')
+            bias_data = np.arange(-8, 8, dtype='float32') + 0.5
+            bias = paddle.to_tensor(bias_data)
+            out = paddle._C_ops.linear_v2(x, w, bias, False)
+
+        np.testing.assert_array_equal(
+            out.numpy(), np.broadcast_to(bias_data, (4, 16))
+        )
+
+
 class TestAccuracyCompatible(unittest.TestCase):
     def init_dtype(self):
         self.dtype = 'float32'
