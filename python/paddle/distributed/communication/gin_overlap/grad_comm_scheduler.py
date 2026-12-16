@@ -43,6 +43,8 @@ from paddle.base import core
 from paddle.distributed.fleet.utils.log_util import logger
 from paddle.utils import strtobool
 
+from . import unexecuted_param_report
+
 _LIB = getattr(core, "gin_overlap", None)
 
 INTRA_COPY = _LIB.INTRA_COPY if _LIB is not None else None
@@ -127,6 +129,10 @@ def _check_compat(opt, where):
         raise RuntimeError(
             f"gin_overlap ({where}) does not support dp_degree > 1 (got {hcg.get_data_parallel_world_size()}): "
             "the gradients would still need a data-parallel all_reduce after the sharding reduce"
+        )
+    if hcg.get_pipe_parallel_world_size() > 1:
+        raise RuntimeError(
+            f"gin_overlap ({where}) does not support pp_degree > 1 (got {hcg.get_pipe_parallel_world_size()})"
         )
     if getattr(opt, "comm_overlap", False) or getattr(opt, "pp_overlap", False):
         raise RuntimeError(
@@ -939,8 +945,7 @@ def build_grad_comm_scheduler(opt):
         parameters gets a backward hook that reports its bucket once the bucket is full, i.e. after
         sharding_configs.accumulate_steps gradients per parameter (the bucket's _acc_steps, set when the sharding
         optimizer creates the bucket). The trainer must set sharding_configs.accumulate_steps to its gradient
-        accumulation steps; with pipeline parallelism it must equal pipeline_configs.accumulate_steps (raises
-        otherwise)."""
+        accumulation steps."""
     global scheduler
     from paddle.distributed.fleet.meta_optimizers.dygraph_optimizer.dygraph_sharding_optimizer import (
         DygraphShardingOptimizerV2,
@@ -980,20 +985,6 @@ def build_grad_comm_scheduler(opt):
             f"sharding_configs.gin_overlap_timeout must be positive, got {cfg.gin_overlap_timeout}"
         )
     hcg = opt._hcg
-    pp_degree = hcg.get_pipe_parallel_world_size()
-    if pp_degree > 1:
-        from paddle.distributed import fleet
-
-        pipeline_steps = fleet.fleet._user_defined_strategy.pipeline_configs[
-            "accumulate_steps"
-        ]
-        if pipeline_steps != cfg.accumulate_steps:
-            raise ValueError(
-                f"gin_overlap ({where}): with pp_degree={pp_degree} a bucket is full after "
-                f"sharding_configs.accumulate_steps={cfg.accumulate_steps} gradients per parameter, but the pipeline "
-                f"runs pipeline_configs.accumulate_steps={pipeline_steps} micro-steps per step; set both to the "
-                "gradient accumulation steps"
-            )
     world = hcg.get_sharding_parallel_group()
     # only the hcg of expert parallelism (EPHybridCommunicateGroup) has a moe_sharding group
     moe_group = (
@@ -1083,13 +1074,15 @@ def build_grad_comm_scheduler(opt):
     scheduler_state = (layout, dense_windows, expert_windows)
 
     hook_kw = {"use_comm": True} if is_v2 else {}
+    unexecuted_param_report.reset()
     for b in dense + expert:
         b._gin_scheduler = new_scheduler
         b._gin_reported = False
         for param in b._params:
-            param._register_backward_hook(
-                opt._create_backward_hook(b, param, **hook_kw)
-            )
+            hook = opt._create_backward_hook(b, param, **hook_kw)
+            param._register_backward_hook(hook)
+            # a forward that skips param runs the same hook
+            unexecuted_param_report.register(param, hook)
     opt._gin_scheduler = new_scheduler
     opt._gin_scheduler_state = scheduler_state
     opt._gin_buckets = dense + expert

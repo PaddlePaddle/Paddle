@@ -33,6 +33,7 @@ from unittest import mock
 import paddle
 from paddle.distributed.communication.gin_overlap import (
     grad_comm_scheduler as gcs,
+    unexecuted_param_report as upr,
 )
 from paddle.distributed.fleet.meta_optimizers import (
     mixed_sharding_optimizer,
@@ -587,8 +588,11 @@ class TestCheckCompat(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def opt(self, dp_degree=1, **attrs):
-        hcg = SimpleNamespace(get_data_parallel_world_size=lambda: dp_degree)
+    def opt(self, dp_degree=1, pp_degree=1, **attrs):
+        hcg = SimpleNamespace(
+            get_data_parallel_world_size=lambda: dp_degree,
+            get_pipe_parallel_world_size=lambda: pp_degree,
+        )
         return SimpleNamespace(_hcg=hcg, **attrs)
 
     def test_supported_configuration(self):
@@ -613,6 +617,7 @@ class TestCheckCompat(unittest.TestCase):
         cases = (
             ("FLAGS_pp_check_naninf", "1", self.opt(), "FLAGS_pp_check_naninf=1"),
             ("dp_degree", "0", self.opt(dp_degree=2), "dp_degree > 1 \\(got 2\\)"),
+            ("pp_degree", "0", self.opt(pp_degree=2), "pp_degree > 1 \\(got 2\\)"),
             ("comm_overlap", "0", self.opt(comm_overlap=True), "comm_overlap"),
             ("pp_overlap", "0", self.opt(pp_overlap=True), "sharding_comm_overlap"),
             ("release_gradients", "0", self.opt(sd_release_grads=True), "release_gradients"),
@@ -1153,8 +1158,8 @@ def sharding_config(**overrides):
 
 
 class FakeHcg:
-    def __init__(self, world, moe_group=None, pp_degree=1):
-        self.world, self.pp_degree = world, pp_degree
+    def __init__(self, world, moe_group=None):
+        self.world = world
         if moe_group is not None:
             self.get_moe_sharding_parallel_group = lambda: moe_group
 
@@ -1162,7 +1167,7 @@ class FakeHcg:
         return 1
 
     def get_pipe_parallel_world_size(self):
-        return self.pp_degree
+        return 1
 
     def get_sharding_parallel_group(self):
         return self.world
@@ -1322,18 +1327,8 @@ class TestBuildGradCommScheduler(BuildTestCase):
         self.assertIn("moe_sharding group send", info)
 
     def test_v2_dense_only_without_expert_parallelism(self):
-        opt = self.v2_opt(
-            expert_numels=[], hcg=FakeHcg(self.world, pp_degree=2)
-        )
-        self.config.accumulate_steps = 4
-        strategy = SimpleNamespace(pipeline_configs={"accumulate_steps": 4})
-        with mock.patch.object(
-            paddle.distributed.fleet.fleet,
-            "_user_defined_strategy",
-            strategy,
-            create=True,
-        ):
-            built = gcs.build_grad_comm_scheduler(opt)
+        opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
+        built = gcs.build_grad_comm_scheduler(opt)
         self.assertIsNone(built.kwargs["expert_group"])
         self.assertEqual(built.kwargs["expert_windows"], (0, 0, 0))
         self.assertEqual(built.kwargs["expert_order"], [])
@@ -1463,24 +1458,6 @@ class TestBuildGradCommScheduler(BuildTestCase):
                 )
                 with patch_module, self.assertRaisesRegex(error, message):
                     gcs.build_grad_comm_scheduler(self.v2_opt())
-
-    def test_pipeline_accumulate_steps_must_match(self):
-        self.config.accumulate_steps = 2
-        strategy = SimpleNamespace(pipeline_configs={"accumulate_steps": 4})
-        opt = self.v2_opt(hcg=FakeHcg(self.world, self.moe_group, pp_degree=2))
-        with (
-            mock.patch.object(
-                paddle.distributed.fleet.fleet,
-                "_user_defined_strategy",
-                strategy,
-                create=True,
-            ),
-            self.assertRaisesRegex(
-                ValueError,
-                "pp_degree=2 .*sharding_configs.accumulate_steps=2 .*pipeline_configs.accumulate_steps=4",
-            ),
-        ):
-            gcs.build_grad_comm_scheduler(opt)
 
     def test_no_dense_bucket_raises(self):
         with self.assertRaisesRegex(RuntimeError, "there is no dense bucket"):
@@ -1991,6 +1968,138 @@ class TestHybridParallelOptimizerChoice(unittest.TestCase):
             "gin_overlap supports sharding stage1 .* got DygraphShardingOptimizer$",
         ):
             HybridParallelOptimizer(SimpleNamespace(), hcg, strategy)
+
+
+def reportable_param(name, stop_gradient=False):
+    """A parameter as unexecuted_param_report reads it, with a main_grad to watch."""
+    return SimpleNamespace(
+        name=name,
+        stop_gradient=stop_gradient,
+        main_grad=paddle.ones([4], dtype="float32"),
+    )
+
+
+class Counter:
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+
+
+class TestUnexecutedParamReport(unittest.TestCase):
+    """report() runs the backward hook of a parameter the forward skipped."""
+
+    def setUp(self):
+        upr.reset()
+        self.addCleanup(upr.reset)
+        patcher = mock.patch.object(upr, "_warned_missing_hook", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_an_empty_registry_means_gin_overlap_is_off(self):
+        upr.report([reportable_param("p")])  # no hook anywhere: nothing to do
+
+    def test_every_registered_parameter_checks_in_once(self):
+        params = [reportable_param("p0"), reportable_param("p1")]
+        hooks = [Counter(), Counter()]
+        for p, hook in zip(params, hooks):
+            upr.register(p, hook)
+        upr.report(params)
+        self.assertEqual([hook.calls for hook in hooks], [1, 1])
+        upr.report(params)
+        self.assertEqual([hook.calls for hook in hooks], [2, 2])
+
+    def test_the_gradient_is_left_alone(self):
+        p = reportable_param("p")
+        upr.register(p, Counter())
+        before = p.main_grad.clone()
+        upr.report([p])
+        self.assertTrue(paddle.equal_all(p.main_grad, before))
+
+    def test_registering_the_same_parameter_again_replaces_its_hook(self):
+        """A second build of the scheduler must not fail on the parameters of the first."""
+        p = reportable_param("p")
+        first, second = Counter(), Counter()
+        upr.register(p, first)
+        upr.register(p, second)
+        upr.report([p])
+        self.assertEqual((first.calls, second.calls), (0, 1))
+
+    def test_parameters_of_the_same_name_are_told_apart(self):
+        same_name = [reportable_param("p"), reportable_param("p")]
+        hooks = [Counter(), Counter()]
+        for p, hook in zip(same_name, hooks):
+            upr.register(p, hook)
+        upr.report(same_name[:1])
+        self.assertEqual([hook.calls for hook in hooks], [1, 0])
+
+    def test_a_forward_without_gradient_reports_nothing(self):
+        """Its executed parameters do not check in either."""
+        p = reportable_param("p")
+        hook = Counter()
+        upr.register(p, hook)
+        with paddle.no_grad():
+            upr.report([p])
+        self.assertEqual(hook.calls, 0)
+
+    def test_a_frozen_parameter_is_skipped(self):
+        p = reportable_param("p", stop_gradient=True)
+        hook = Counter()
+        upr.register(p, hook)
+        upr.report([p])
+        self.assertEqual(hook.calls, 0)
+
+    def test_a_parameter_without_a_hook_is_skipped_with_one_warning(self):
+        """Shared-parameter buckets keep their own collective and get no hook."""
+        hooked = reportable_param("hooked")
+        hook = Counter()
+        upr.register(hooked, hook)
+        with mock.patch.object(upr, "logger") as logger:
+            upr.report(
+                [reportable_param("no_hook_0"), hooked, reportable_param("no_hook_1")]
+            )  # fmt: skip
+        self.assertEqual(hook.calls, 1)
+        self.assertEqual(logger.warning.call_count, 1)
+        self.assertIn("no_hook_0", logger.warning.call_args[0][0])
+
+
+class TestBuildRegistersTheBackwardHooks(BuildTestCase):
+    def setUp(self):
+        super().setUp()
+        upr.reset()
+        self.addCleanup(upr.reset)
+
+    @staticmethod
+    def hooked_params(opt):
+        return [
+            p
+            for b in opt._comm_buffer_list
+            for p in b._params
+            if p.backward_hooks
+        ]
+
+    def test_every_hooked_parameter_is_registered(self):
+        opt = self.v2_opt()
+        gcs.build_grad_comm_scheduler(opt)
+        hooked = self.hooked_params(opt)
+        self.assertTrue(hooked)
+        self.assertEqual({id(p) for p in hooked}, set(upr._hook_by_param_id))
+        for p in hooked:
+            self.assertEqual(
+                upr._hook_by_param_id[id(p)][1], p.backward_hooks[0]
+            )
+
+    def test_a_second_build_starts_from_an_empty_registry(self):
+        first = self.v2_opt()
+        gcs.build_grad_comm_scheduler(first)
+        gcs.scheduler = None
+        second = self.v2_opt()
+        gcs.build_grad_comm_scheduler(second)
+        self.assertEqual(
+            {id(p) for p in self.hooked_params(second)},
+            set(upr._hook_by_param_id),
+        )
 
 
 if __name__ == "__main__":
