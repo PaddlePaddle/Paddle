@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 import paddle
@@ -25,6 +26,7 @@ from paddle.utils.decorator_utils import (
 )
 
 from .. import functional as F
+from ..initializer import Constant, Uniform
 from .layers import Layer
 
 if TYPE_CHECKING:
@@ -151,7 +153,7 @@ class Linear(Layer):
             If it is set to None or one kind of ParamAttr, a bias parameter will
             be created according to ParamAttr. For detailed information, please refer
             to paddle.ParamAttr. The default value is None and the bias will be
-            initialized to zero.
+            initialized from Uniform(-1/sqrt(in_features), 1/sqrt(in_features)).
         name (str|None, optional): Normally there is no need for user to set this parameter.
             For detailed information, please refer to :ref:`api_guide_Name` .
 
@@ -227,11 +229,17 @@ class Linear(Layer):
             dtype=self._dtype,
             is_bias=False,
         )
+        bias_default_initializer = (
+            Uniform(-1.0 / math.sqrt(in_features), 1.0 / math.sqrt(in_features))
+            if in_features > 0
+            else Constant(0.0)
+        )
         self.bias = self.create_parameter(
             shape=[out_features],
             attr=self._bias_attr,
             dtype=self._dtype,
             is_bias=True,
+            default_initializer=bias_default_initializer,
         )
         self.name = name
 

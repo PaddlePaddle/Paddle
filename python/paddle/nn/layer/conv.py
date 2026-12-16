@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, overload
 
 import numpy as np
@@ -34,7 +35,7 @@ from ...device import (
 from ...utils import convert_to_list
 from .. import functional as F
 from ..functional.conv import _update_padding_nd
-from ..initializer import Normal
+from ..initializer import Constant, Normal, Uniform
 from .layers import Layer
 
 if TYPE_CHECKING:
@@ -189,6 +190,13 @@ class _ConvNd(Layer):
             std = (2.0 / filter_elem_num) ** 0.5
             return Normal(0.0, std)
 
+        def _get_default_bias_initializer():
+            fan_in = math.prod(filter_shape[1:])
+            if fan_in > 0:
+                bound = 1.0 / math.sqrt(fan_in)
+                return Uniform(-bound, bound)
+            return Constant(0.0)
+
         self.weight = self.create_parameter(
             shape=filter_shape,
             attr=self._param_attr,
@@ -201,6 +209,7 @@ class _ConvNd(Layer):
             shape=[self._out_channels],
             is_bias=True,
             dtype=self._dtype,
+            default_initializer=_get_default_bias_initializer(),
             device=self._device,
         )
 
