@@ -66,6 +66,22 @@ repos:
         language_version: python3
         always_run: true
         pass_filenames: false
+      # Install with:
+      #   pre-commit install --hook-type pre-commit --hook-type commit-msg
+      - id: check_commit_email
+        name: check_commit_email (pre-commit)
+        entry: python ./ci/hooks/check_commit_email.py --pending
+        language: python
+        language_version: python3
+        always_run: true
+        pass_filenames: false
+      - id: check_commit_email_msg
+        name: check_commit_email (commit-msg)
+        entry: python ./ci/hooks/check_commit_email.py
+        language: python
+        language_version: python3
+        stages: [commit-msg]
+        always_run: true
   - repo: https://github.com/PFCCLab/typos-pre-commit-mirror.git
     rev: v1.48.0
     hooks:
