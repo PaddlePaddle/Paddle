@@ -56,6 +56,36 @@ class MTPStyleLayer(Layer):
         return self.proj(self.transformer_layer(x))
 
 
+class SharedAttrLayer(Layer):
+    """A layer exposing a single Tensor attr, a dense attr and a MoE attr.
+
+    The three attributes must not overlap: paddle refuses to reassign the
+    ``color`` of a parameter that already has one.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(hidden_size, hidden_size)
+        self.head = nn.Linear(hidden_size, hidden_size)
+        self.expert = nn.Linear(hidden_size, hidden_size)
+        self.moe_group = object()
+        for p in self.expert.parameters():
+            p.is_moe_param = True
+            p.color = {"color": "moe_expert", "group": self.moe_group}
+
+    @property
+    def w(self):
+        return self.head.weight
+
+    @property
+    def dense(self):
+        return self.linear.named_parameters()
+
+    @property
+    def experts(self):
+        return self.expert.named_parameters()
+
+
 class TestAliasSharedLayerEdgeCases(unittest.TestCase):
     """Edge cases for _alias_shared_layer not covered by integration test."""
 
@@ -310,7 +340,15 @@ class TestConstructSharedCommNWay(unittest.TestCase):
     integration tests cannot reach.
     """
 
-    def _run(self, descs, stage_of, global_rank=0, pp=4):
+    def _run(
+        self,
+        descs,
+        stage_of,
+        global_rank=0,
+        pp=4,
+        sync_param=False,
+        shared_layer=None,
+    ):
         from types import SimpleNamespace
 
         class _Topo:
@@ -327,10 +365,14 @@ class TestConstructSharedCommNWay(unittest.TestCase):
             _layers_desc=descs,
             get_stage_from_index=lambda idx: stage_of[idx],
             global_rank=global_rank,
-            shared_layers={"shared": nn.Linear(hidden_size, hidden_size)},
+            shared_layers={
+                "shared": shared_layer or nn.Linear(hidden_size, hidden_size)
+            },
         )
         pp_cfg = SimpleNamespace(
-            sync_moment=False, sync_param=False, shared_nccl_config=None
+            sync_moment=False,
+            sync_param=sync_param,
+            shared_nccl_config=None,
         )
         fake_fleet = MagicMock()
         fake_fleet._user_defined_strategy.hybrid_configs = {
@@ -346,6 +388,10 @@ class TestConstructSharedCommNWay(unittest.TestCase):
                 return_value=None,
             ),
             patch('paddle.distributed.fleet.fleet', fake_fleet),
+            patch(
+                'paddle.distributed.fleet.get_hybrid_communicate_group',
+                return_value=MagicMock(),
+            ),
         ):
             comm = PipelineLayer._construct_shared_comm(pipe)
         # ranks-set -> sorted attrs
@@ -406,55 +452,131 @@ class TestConstructSharedCommNWay(unittest.TestCase):
             "expected a warning naming the skipped single-stage attr",
         )
 
+    def test_color_records_the_comm_key(self):
+        """Every branch writes the comm key the pp sync list sorts by."""
+        layer = SharedAttrLayer()
+        attrs = ["w", "dense", "experts"]
+        descs = [
+            SharedLayerDesc(
+                "shared", SharedAttrLayer, shared_weight_attr=attrs
+            ),
+            SharedLayerDesc(
+                "shared", SharedAttrLayer, shared_weight_attr=attrs
+            ),
+        ]
+        self._run(descs, {0: 0, 1: 1}, sync_param=True, shared_layer=layer)
+        comm_key = "LAYER_NAME:shared,STAGES:0_1"
+        # Single Tensor attr.
+        self.assertEqual(layer.w.color["comm_key"], comm_key)
+        # Dense named_parameters attr.
+        for _, param in layer.dense:
+            self.assertEqual(param.color["comm_key"], comm_key)
+        # MoE named_parameters attr: the group of the expert parallel setup
+        # must survive.
+        for _, param in layer.experts:
+            self.assertEqual(param.color["comm_key"], comm_key)
+            self.assertIs(param.color["group"], layer.moe_group)
+
 
 class TestAliasSharedLayerByAttrs(unittest.TestCase):
     """``_alias_shared_layer`` driven by the descriptor's ``shared_weight_attr``."""
 
-    def test_dispatches_to_the_attr_path(self):
-        dest_layer = MTPStyleLayer()
-        src_layer = SimpleTransformerLayer()
-        pipe = MagicMock()
-        PipelineLayer._alias_shared_layer(
-            pipe, dest_layer, src_layer, ["transformer_layer_weights"]
-        )
-        pipe._alias_shared_layer_by_attrs.assert_called_once_with(
-            dest_layer, src_layer, ["transformer_layer_weights"]
+    class _Pipe:
+        # Enter through ``_alias_shared_layer`` with the real implementation
+        # bound, instead of asserting on a mocked private call.
+        _alias_shared_layer_by_attrs = (
+            PipelineLayer._alias_shared_layer_by_attrs
         )
 
-    def test_both_sides_resolved_through_the_attr(self):
+    def _alias(self, dest_layer, src_layer, attrs):
+        PipelineLayer._alias_shared_layer(
+            self._Pipe(), dest_layer, src_layer, attrs
+        )
+
+    def test_entry_point_aliases_through_the_attr(self):
         """MTP-style dest and backbone-style src line up through the attribute."""
         src_layer = SimpleTransformerLayer()
         dest_layer = MTPStyleLayer()
-        PipelineLayer._alias_shared_layer_by_attrs(
-            None, dest_layer, src_layer, ["transformer_layer_weights"]
-        )
+        self._alias(dest_layer, src_layer, ["transformer_layer_weights"])
         src_params = dict(src_layer.named_parameters())
         for name, param in dest_layer.transformer_layer.named_parameters():
             self.assertIs(param, src_params[name])
+
+    def test_tensor_attr_is_aliased(self):
+        """A single Tensor attr, as in the default ``shared_weight_attr``."""
+        src_layer = nn.Linear(hidden_size, hidden_size)
+        dest_layer = nn.Linear(hidden_size, hidden_size)
+        self._alias(dest_layer, src_layer, ["weight"])
+        self.assertIs(dest_layer.weight, src_layer.weight)
+        self.assertIsNot(dest_layer.bias, src_layer.bias)
+
+    def test_setattr_fallback_when_leaf_is_not_in_parameters(self):
+        """The leaf is not in the parent module's ``_parameters``."""
+
+        class _Holder:
+            def __init__(self):
+                self._parameters = {}
+
+        class _DetachedDest:
+            def __init__(self, param):
+                self.weight = param
+                self.holder = _Holder()
+
+            def named_parameters(self):
+                return [("holder.leaf", self.weight)]
+
+        src_layer = nn.Linear(hidden_size, hidden_size)
+        dest_layer = _DetachedDest(nn.Linear(hidden_size, hidden_size).weight)
+        self._alias(dest_layer, src_layer, ["weight"])
+        self.assertIs(dest_layer.holder.leaf, src_layer.weight)
 
     def test_attr_missing_on_source_is_skipped(self):
         """The source does not carry the attribute: nothing is aliased, no error."""
         src_layer = nn.Linear(hidden_size, hidden_size)
         dest_layer = MTPStyleLayer()
         before = dict(dest_layer.transformer_layer.named_parameters())
-        PipelineLayer._alias_shared_layer_by_attrs(
-            None, dest_layer, src_layer, ["transformer_layer_weights"]
-        )
+        self._alias(dest_layer, src_layer, ["transformer_layer_weights"])
         after = dict(dest_layer.transformer_layer.named_parameters())
         for name, param in before.items():
             self.assertIs(param, after[name])
 
-    def test_shape_mismatch_raises(self):
+    def test_attr_missing_on_destination_raises(self):
+        """The destination declares an attribute it does not have."""
+        src_layer = SimpleTransformerLayer()
+        dest_layer = nn.Linear(hidden_size, hidden_size)
+        with self.assertRaises(AttributeError) as cm:
+            self._alias(dest_layer, src_layer, ["transformer_layer_weights"])
+        self.assertIn("transformer_layer_weights", str(cm.exception))
+
+    def test_str_attr_is_normalized(self):
+        """A bare string is one attribute, not a sequence of characters."""
         src_layer = SimpleTransformerLayer()
         dest_layer = MTPStyleLayer()
-        dest_layer.transformer_layer = nn.Sequential(
-            nn.Linear(hidden_size, hidden_size * 2),
-            nn.Linear(hidden_size * 2, hidden_size),
+        self._alias(dest_layer, src_layer, "transformer_layer_weights")
+        src_params = dict(src_layer.named_parameters())
+        for name, param in dest_layer.transformer_layer.named_parameters():
+            self.assertIs(param, src_params[name])
+
+    def test_duplicate_attrs_are_deduped(self):
+        """Repeating an attribute must not report the aliased parameters."""
+        src_layer = SimpleTransformerLayer()
+        dest_layer = MTPStyleLayer()
+        self._alias(
+            dest_layer,
+            src_layer,
+            ["transformer_layer_weights", "transformer_layer_weights"],
         )
-        with self.assertRaises(RuntimeError):
-            PipelineLayer._alias_shared_layer_by_attrs(
-                None, dest_layer, src_layer, ["transformer_layer_weights"]
-            )
+        src_params = dict(src_layer.named_parameters())
+        for name, param in dest_layer.transformer_layer.named_parameters():
+            self.assertIs(param, src_params[name])
+
+    def test_shape_mismatch_raises(self):
+        src_layer = SimpleTransformerLayer()
+        dest_layer = SimpleTransformerLayer()
+        dest_layer.linear1 = nn.Linear(hidden_size, hidden_size * 2)
+        with self.assertRaises(RuntimeError) as cm:
+            self._alias(dest_layer, src_layer, ["transformer_layer_weights"])
+        self.assertIn("shape_mismatch", str(cm.exception))
 
     def test_name_mismatch_raises(self):
         """The source carries the attribute but not the destination's names."""
@@ -469,10 +591,25 @@ class TestAliasSharedLayerByAttrs(unittest.TestCase):
                 return self.other.named_parameters()
 
         dest_layer = MTPStyleLayer()
-        with self.assertRaises(RuntimeError):
-            PipelineLayer._alias_shared_layer_by_attrs(
-                None, dest_layer, Renamed(), ["transformer_layer_weights"]
-            )
+        with self.assertRaises(RuntimeError) as cm:
+            self._alias(dest_layer, Renamed(), ["transformer_layer_weights"])
+        self.assertIn("name_missing", str(cm.exception))
+
+    def test_param_outside_the_layer_tree_raises(self):
+        """The attribute yields a parameter that is not in the layer's tree."""
+
+        class _DetachedAttr:
+            def __init__(self, param):
+                self.weight = param
+
+            def named_parameters(self):
+                return []
+
+        src_layer = nn.Linear(hidden_size, hidden_size)
+        dest_layer = _DetachedAttr(nn.Linear(hidden_size, hidden_size).weight)
+        with self.assertRaises(RuntimeError) as cm:
+            self._alias(dest_layer, src_layer, ["weight"])
+        self.assertIn("not_in_layer_tree", str(cm.exception))
 
 
 class TestChunkRegistrationDedup(unittest.TestCase):
@@ -494,7 +631,7 @@ class TestChunkRegistrationDedup(unittest.TestCase):
 
 
 class TestPpSyncParamsOrder(unittest.TestCase):
-    """The pp sync list is ordered by the color (which carries the comm key).
+    """The pp sync list is ordered by the comm key ``pp_layers`` records.
 
     Ordering by the attribute name alone leaves the relative order of two shared
     layers to the local parameter order, which differs between pipeline stages
@@ -522,24 +659,39 @@ class TestPpSyncParamsOrder(unittest.TestCase):
             params, _ = HybridParallelOptimizer._get_pp_sync_params(
                 opt, parameters_list
             )
-        return [p.color["color"] for p in params]
+        return [p.color["comm_key"] for p in params]
 
     @staticmethod
-    def _param(color_name):
+    def _param(comm_key, color_name=None):
         from types import SimpleNamespace
 
         return SimpleNamespace(
-            color={"color": color_name, "shared_weight_name": "w"}
+            color={
+                "color": color_name or f"@SHARED_WEIGHT_{comm_key}",
+                "comm_key": comm_key,
+                "shared_weight_name": "w",
+            }
         )
 
-    def test_order_follows_the_color_not_the_input(self):
-        a = self._param("@SHARED_WEIGHT_A")
-        b = self._param("@SHARED_WEIGHT_B")
+    def test_order_follows_the_comm_key_not_the_input(self):
+        a = self._param("LAYER_NAME:a,STAGES:0_1")
+        b = self._param("LAYER_NAME:b,STAGES:0_1")
         self.assertEqual(
-            self._run([b, a]), ["@SHARED_WEIGHT_A", "@SHARED_WEIGHT_B"]
+            self._run([b, a]),
+            ["LAYER_NAME:a,STAGES:0_1", "LAYER_NAME:b,STAGES:0_1"],
         )
         self.assertEqual(
-            self._run([a, b]), ["@SHARED_WEIGHT_A", "@SHARED_WEIGHT_B"]
+            self._run([a, b]),
+            ["LAYER_NAME:a,STAGES:0_1", "LAYER_NAME:b,STAGES:0_1"],
+        )
+
+    def test_order_ignores_the_display_color(self):
+        """The display string must not decide the order."""
+        a = self._param("LAYER_NAME:a,STAGES:0_1", "@SHARED_WEIGHT_zzz")
+        b = self._param("LAYER_NAME:b,STAGES:0_1", "@SHARED_WEIGHT_aaa")
+        self.assertEqual(
+            self._run([b, a]),
+            ["LAYER_NAME:a,STAGES:0_1", "LAYER_NAME:b,STAGES:0_1"],
         )
 
 

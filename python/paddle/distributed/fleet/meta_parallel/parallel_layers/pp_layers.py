@@ -43,7 +43,7 @@ import math
 import os
 import re
 import warnings
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from functools import partial
 
 import paddle
@@ -726,6 +726,7 @@ class PipelineLayer(nn.Layer):
                                     "color": f"{SHARED_WEIGHT_SYNC_PREFIX}_{comm_key}",
                                     "group": hcg.get_sharding_parallel_group(),
                                     "shared_weight_name": weight_attr,
+                                    "comm_key": comm_key,
                                     "broadcast_group": group,
                                 }
                             else:
@@ -761,6 +762,7 @@ class PipelineLayer(nn.Layer):
                                         moe_color["shared_weight_name"] = (
                                             weight_attr
                                         )
+                                        moe_color["comm_key"] = comm_key
                                         moe_color["broadcast_group"] = group
                                     else:
                                         # Dense param inside the shared layer: no pre-existing
@@ -768,6 +770,7 @@ class PipelineLayer(nn.Layer):
                                             "color": f"{SHARED_WEIGHT_SYNC_PREFIX}_share_dense_{comm_key}",
                                             "group": hcg.get_sharding_parallel_group(),
                                             "shared_weight_name": weight_attr,
+                                            "comm_key": comm_key,
                                             "broadcast_group": group,
                                         }
         return shared_comm
@@ -1018,18 +1021,21 @@ class PipelineLayer(nn.Layer):
     def _alias_shared_layer(self, dest_layer, src_layer, attrs=None):
         """Alias parameters of layer to share weights with src_layer.
 
-        With ``attrs`` (the ``shared_weight_attr`` names the destination
-        descriptor declares) both sides are resolved through the same attribute,
-        so the names line up whatever the two layers are: an MTP layer's
-        ``transformer_layer_weights`` is relative to its ``transformer_layer``
-        while a backbone layer's is relative to the layer itself. An attribute
-        the source does not carry is skipped -- ``shared_comm`` synchronizes that
-        one across stages instead.
+        ``attrs`` holds the ``shared_weight_attr`` names the destination
+        descriptor declares, and the only production call site
+        (``_build_layer_impl``) always passes it: both sides are resolved
+        through the same attribute, so the names line up whatever the two
+        layers are -- an MTP layer's ``transformer_layer_weights`` is relative
+        to its ``transformer_layer`` while a backbone layer's is relative to
+        the layer itself. An attribute the source does not carry is skipped --
+        ``shared_comm`` synchronizes that one across stages instead.
 
-        Without ``attrs`` the legacy scope is used: all parameters in
-        layer.transformer_layer with the corresponding parameters from src_layer,
-        matched by name and shape. This makes both layers share the same parameter
-        memory. Asserts that all parameters are successfully aliased.
+        ``attrs=None`` is a compatibility entry, kept only for engines and
+        overrides that still call this with two arguments. It uses the legacy
+        scope: all parameters in layer.transformer_layer with the corresponding
+        parameters from src_layer, matched by name and shape. This makes both
+        layers share the same parameter memory. Asserts that all parameters are
+        successfully aliased.
 
         Args:
             dest_layer: Destination layer whose shared parameters will be replaced.
@@ -1080,17 +1086,31 @@ class PipelineLayer(nn.Layer):
         located by identity in the layer's own tree, which keeps the write
         independent of how deep the attribute's names start.
         """
+        if isinstance(attrs, str):
+            attrs = [attrs]
+        # Aliasing one attribute twice would look up parameters the first pass
+        # already replaced and report them as missing.
+        attrs = list(dict.fromkeys(attrs))
+
         full_name_of = {
             id(param): name for name, param in dest_layer.named_parameters()
         }
-        aliased = missing = shape_mismatch = 0
+        aliased = 0
+        failures = []
         for attr in attrs:
             src_obj = getattr(src_layer, attr, None)
-            dst_obj = getattr(dest_layer, attr, None)
-            if src_obj is None or dst_obj is None:
+            if src_obj is None:
                 # The source does not carry this attribute: shared_comm keeps it
                 # in sync across stages instead of the alias.
                 continue
+            dst_obj = getattr(dest_layer, attr, None)
+            if dst_obj is None:
+                raise AttributeError(
+                    f"{dest_layer} declares shared attribute '{attr}' in "
+                    f"shared_weight_attr but does not have it, while "
+                    f"{src_layer} does. The first shared instance raises the "
+                    f"same error, so the alias must not skip it silently."
+                )
             source_params = (
                 {attr: src_obj}
                 if isinstance(src_obj, paddle.Tensor)
@@ -1104,14 +1124,14 @@ class PipelineLayer(nn.Layer):
             for param_name, dest_param in dest_named:
                 source_param = source_params.get(param_name)
                 if source_param is None:
-                    missing += 1
+                    failures.append((attr, param_name, "name_missing"))
                     continue
                 if tuple(source_param.shape) != tuple(dest_param.shape):
-                    shape_mismatch += 1
+                    failures.append((attr, param_name, "shape_mismatch"))
                     continue
                 full_name = full_name_of.get(id(dest_param))
                 if full_name is None:
-                    missing += 1
+                    failures.append((attr, param_name, "not_in_layer_tree"))
                     continue
                 name_parts = full_name.split(".")
                 parent_module = dest_layer
@@ -1124,12 +1144,17 @@ class PipelineLayer(nn.Layer):
                     setattr(parent_module, leaf_param_name, source_param)
                 aliased += 1
 
-        total_params = aliased + missing + shape_mismatch
-        if total_params and aliased != total_params:
+        if failures:
+            counts = Counter(reason for _, _, reason in failures)
+            examples = ", ".join(
+                f"{attr}.{name}: {reason}"
+                for attr, name, reason in failures[:3]
+            )
             raise RuntimeError(
                 f"{dest_layer} can't be aliased to {src_layer} through "
-                f"{list(attrs)}, miss parameters:{missing}, "
-                f"wrong shape parameters:{shape_mismatch}"
+                f"{attrs}: {aliased} parameters aliased, {len(failures)} failed "
+                f"({', '.join(f'{r}:{c}' for r, c in sorted(counts.items()))})."
+                f" Examples: {examples}"
             )
 
     def _build_layer_impl(self, start, end):
