@@ -71,14 +71,16 @@ for report in "${shard_root}"/shard-*/python-coverage-full.info; do
 done
 
 if [ ${#cpp_reports[@]} -eq 0 ] && [ ${#python_lcov_args[@]} -eq 0 ]; then
-    # No coverage data of any kind was produced (e.g. a CI-only PR): skip
-    # codecov upload and both gates.
-    echo "No coverage data was produced by any shard; skip coverage check."
-    echo "true" >"${skip_file}" || exit 101
-    if [ -n "${ut_failed_shards}" ]; then
-        exit 8
-    fi
-    exit 0
+    # Shards that ran tests always produce python coverage reports, and a
+    # CI-only PR still uploads them. Seeing no report of any kind means
+    # reports were lost between the shard machines and here; skipping
+    # silently would hide that. Dump what is actually visible, then fail.
+    echo "No coverage data was produced by any shard; dumping shard dir for diagnosis:"
+    ls -la "${shard_root}" 2>&1 || true
+    ls -la "${shard_root}"/shard-*/ 2>&1 || true
+    find "${shard_root}" \( -name '*.info' -o -name '*.tar' -o -name '*.txt' \) 2>&1 | head -50 || true
+    echo "ERROR: no shard coverage reports visible on the collect machine"
+    exit 101
 fi
 
 function gen_full_report() {
