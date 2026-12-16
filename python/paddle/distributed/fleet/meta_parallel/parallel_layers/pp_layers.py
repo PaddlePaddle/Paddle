@@ -286,7 +286,11 @@ class PipelineLayerChunk(nn.Layer):
         # For 1f1b scheduler, it will call append method of a List.
         # For interleave scheduler, it will call append method of this class.
         if isinstance(sublayer, nn.Layer):
-            self.add_sublayer(str(len(self.run_function)), sublayer)
+            # A shared layer that occurs twice in one chunk (the same instance
+            # replayed by a later desc) must be registered once: a second name
+            # would put the same tensors in the state dict twice.
+            if not any(sublayer is sub for sub in self._sub_layers.values()):
+                self.add_sublayer(str(len(self.run_function)), sublayer)
         self.run_function.append(sublayer)
 
     def extend(self, layer_list):
@@ -1011,18 +1015,31 @@ class PipelineLayer(nn.Layer):
         paddle.set_rng_state(orig_rng_state)
         get_rng_state_tracker().set_states_tracker(orig_rng_tracker)
 
-    def _alias_shared_layer(self, dest_layer, src_layer):
+    def _alias_shared_layer(self, dest_layer, src_layer, attrs=None):
         """Alias parameters of layer to share weights with src_layer.
 
-        Replaces all parameters in layer.transformer_layer with the corresponding
-        parameters from src_layer, matched by name and shape. This makes both layers
-        share the same parameter memory. Asserts that all parameters are successfully
-        aliased.
+        With ``attrs`` (the ``shared_weight_attr`` names the destination
+        descriptor declares) both sides are resolved through the same attribute,
+        so the names line up whatever the two layers are: an MTP layer's
+        ``transformer_layer_weights`` is relative to its ``transformer_layer``
+        while a backbone layer's is relative to the layer itself. An attribute
+        the source does not carry is skipped -- ``shared_comm`` synchronizes that
+        one across stages instead.
+
+        Without ``attrs`` the legacy scope is used: all parameters in
+        layer.transformer_layer with the corresponding parameters from src_layer,
+        matched by name and shape. This makes both layers share the same parameter
+        memory. Asserts that all parameters are successfully aliased.
 
         Args:
-            layer: Destination layer whose transformer_layer parameters will be replaced.
+            dest_layer: Destination layer whose shared parameters will be replaced.
             src_layer: Source layer providing the shared parameters.
+            attrs: ``shared_weight_attr`` names of the destination descriptor.
         """
+        if attrs is not None:
+            self._alias_shared_layer_by_attrs(dest_layer, src_layer, attrs)
+            return
+
         source_params = dict(src_layer.named_parameters())
 
         dest_module = dest_layer.transformer_layer
@@ -1054,6 +1071,66 @@ class PipelineLayer(nn.Layer):
         assert total_params == aliased_count, (
             f"{dest_layer} can't be aliased to {src_layer}, miss parameters:{missing_count}, wrong shape parameters:{shape_mismatch_count}"
         )
+
+    def _alias_shared_layer_by_attrs(self, dest_layer, src_layer, attrs):
+        """Alias every parameter the destination declares through ``attrs``.
+
+        The attribute decides the scope on both sides, so the names are in the
+        same namespace whatever the layers are. The destination parameter is
+        located by identity in the layer's own tree, which keeps the write
+        independent of how deep the attribute's names start.
+        """
+        full_name_of = {
+            id(param): name for name, param in dest_layer.named_parameters()
+        }
+        aliased = missing = shape_mismatch = 0
+        for attr in attrs:
+            src_obj = getattr(src_layer, attr, None)
+            dst_obj = getattr(dest_layer, attr, None)
+            if src_obj is None or dst_obj is None:
+                # The source does not carry this attribute: shared_comm keeps it
+                # in sync across stages instead of the alias.
+                continue
+            source_params = (
+                {attr: src_obj}
+                if isinstance(src_obj, paddle.Tensor)
+                else dict(src_obj)
+            )
+            dest_named = (
+                [(attr, dst_obj)]
+                if isinstance(dst_obj, paddle.Tensor)
+                else list(dst_obj)
+            )
+            for param_name, dest_param in dest_named:
+                source_param = source_params.get(param_name)
+                if source_param is None:
+                    missing += 1
+                    continue
+                if tuple(source_param.shape) != tuple(dest_param.shape):
+                    shape_mismatch += 1
+                    continue
+                full_name = full_name_of.get(id(dest_param))
+                if full_name is None:
+                    missing += 1
+                    continue
+                name_parts = full_name.split(".")
+                parent_module = dest_layer
+                for submodule_name in name_parts[:-1]:
+                    parent_module = getattr(parent_module, submodule_name)
+                leaf_param_name = name_parts[-1]
+                if leaf_param_name in parent_module._parameters:
+                    parent_module._parameters[leaf_param_name] = source_param
+                else:
+                    setattr(parent_module, leaf_param_name, source_param)
+                aliased += 1
+
+        total_params = aliased + missing + shape_mismatch
+        if total_params and aliased != total_params:
+            raise RuntimeError(
+                f"{dest_layer} can't be aliased to {src_layer} through "
+                f"{list(attrs)}, miss parameters:{missing}, "
+                f"wrong shape parameters:{shape_mismatch}"
+            )
 
     def _build_layer_impl(self, start, end):
         if self._num_virtual_pipeline_stages > 1 or self._use_dualpipev:
@@ -1119,7 +1196,9 @@ class PipelineLayer(nn.Layer):
                         if self._num_virtual_pipeline_stages == 1:
                             self.add_sublayer(str(layer_index), instance)
                         self._alias_shared_layer(
-                            instance, self.shared_layers[layer.layer_name]
+                            instance,
+                            self.shared_layers[layer.layer_name],
+                            layer.shared_weight_attr,
                         )
                     run_function.append(instance)
                 else:

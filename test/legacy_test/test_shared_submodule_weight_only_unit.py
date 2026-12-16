@@ -20,6 +20,7 @@ import paddle
 from paddle import nn
 from paddle.distributed.fleet.meta_parallel.parallel_layers.pp_layers import (
     PipelineLayer,
+    PipelineLayerChunk,
     SharedLayerDesc,
 )
 from paddle.nn import Layer
@@ -403,6 +404,142 @@ class TestConstructSharedCommNWay(unittest.TestCase):
         self.assertTrue(
             any("x" in str(w.message) for w in caught),
             "expected a warning naming the skipped single-stage attr",
+        )
+
+
+class TestAliasSharedLayerByAttrs(unittest.TestCase):
+    """``_alias_shared_layer`` driven by the descriptor's ``shared_weight_attr``."""
+
+    def test_dispatches_to_the_attr_path(self):
+        dest_layer = MTPStyleLayer()
+        src_layer = SimpleTransformerLayer()
+        pipe = MagicMock()
+        PipelineLayer._alias_shared_layer(
+            pipe, dest_layer, src_layer, ["transformer_layer_weights"]
+        )
+        pipe._alias_shared_layer_by_attrs.assert_called_once_with(
+            dest_layer, src_layer, ["transformer_layer_weights"]
+        )
+
+    def test_both_sides_resolved_through_the_attr(self):
+        """MTP-style dest and backbone-style src line up through the attribute."""
+        src_layer = SimpleTransformerLayer()
+        dest_layer = MTPStyleLayer()
+        PipelineLayer._alias_shared_layer_by_attrs(
+            None, dest_layer, src_layer, ["transformer_layer_weights"]
+        )
+        src_params = dict(src_layer.named_parameters())
+        for name, param in dest_layer.transformer_layer.named_parameters():
+            self.assertIs(param, src_params[name])
+
+    def test_attr_missing_on_source_is_skipped(self):
+        """The source does not carry the attribute: nothing is aliased, no error."""
+        src_layer = nn.Linear(hidden_size, hidden_size)
+        dest_layer = MTPStyleLayer()
+        before = dict(dest_layer.transformer_layer.named_parameters())
+        PipelineLayer._alias_shared_layer_by_attrs(
+            None, dest_layer, src_layer, ["transformer_layer_weights"]
+        )
+        after = dict(dest_layer.transformer_layer.named_parameters())
+        for name, param in before.items():
+            self.assertIs(param, after[name])
+
+    def test_shape_mismatch_raises(self):
+        src_layer = SimpleTransformerLayer()
+        dest_layer = MTPStyleLayer()
+        dest_layer.transformer_layer = nn.Sequential(
+            nn.Linear(hidden_size, hidden_size * 2),
+            nn.Linear(hidden_size * 2, hidden_size),
+        )
+        with self.assertRaises(RuntimeError):
+            PipelineLayer._alias_shared_layer_by_attrs(
+                None, dest_layer, src_layer, ["transformer_layer_weights"]
+            )
+
+    def test_name_mismatch_raises(self):
+        """The source carries the attribute but not the destination's names."""
+
+        class Renamed(Layer):
+            def __init__(self):
+                super().__init__()
+                self.other = nn.Linear(hidden_size, hidden_size)
+
+            @property
+            def transformer_layer_weights(self):
+                return self.other.named_parameters()
+
+        dest_layer = MTPStyleLayer()
+        with self.assertRaises(RuntimeError):
+            PipelineLayer._alias_shared_layer_by_attrs(
+                None, dest_layer, Renamed(), ["transformer_layer_weights"]
+            )
+
+
+class TestChunkRegistrationDedup(unittest.TestCase):
+    """A shared layer occurring twice in one chunk is registered once."""
+
+    def test_same_instance_registered_once(self):
+        chunk = PipelineLayerChunk()
+        layer = SimpleTransformerLayer()
+        chunk.append(layer)
+        chunk.append(layer)
+        self.assertEqual(len(chunk.run_function), 2)
+        self.assertEqual(len(chunk._sub_layers), 1)
+
+    def test_distinct_instances_both_registered(self):
+        chunk = PipelineLayerChunk()
+        chunk.append(SimpleTransformerLayer())
+        chunk.append(SimpleTransformerLayer())
+        self.assertEqual(len(chunk._sub_layers), 2)
+
+
+class TestPpSyncParamsOrder(unittest.TestCase):
+    """The pp sync list is ordered by the color (which carries the comm key).
+
+    Ordering by the attribute name alone leaves the relative order of two shared
+    layers to the local parameter order, which differs between pipeline stages
+    under VPP and makes two ranks enter their broadcast groups in opposite
+    orders.
+    """
+
+    def _run(self, parameters_list):
+        from types import SimpleNamespace
+
+        from paddle.distributed.fleet.meta_optimizers.dygraph_optimizer.hybrid_parallel_optimizer import (
+            HybridParallelOptimizer,
+        )
+
+        opt = MagicMock()
+        opt._hcg.get_pipe_parallel_group.return_value = SimpleNamespace(
+            nranks=2
+        )
+        opt._pp_filter_fn.side_effect = lambda p: True
+        fake_fleet = MagicMock()
+        fake_fleet._user_defined_strategy.hybrid_configs = {
+            "pp_configs": SimpleNamespace(sync_param=True, sync_moment=False)
+        }
+        with patch('paddle.distributed.fleet.fleet', fake_fleet):
+            params, _ = HybridParallelOptimizer._get_pp_sync_params(
+                opt, parameters_list
+            )
+        return [p.color["color"] for p in params]
+
+    @staticmethod
+    def _param(color_name):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            color={"color": color_name, "shared_weight_name": "w"}
+        )
+
+    def test_order_follows_the_color_not_the_input(self):
+        a = self._param("@SHARED_WEIGHT_A")
+        b = self._param("@SHARED_WEIGHT_B")
+        self.assertEqual(
+            self._run([b, a]), ["@SHARED_WEIGHT_A", "@SHARED_WEIGHT_B"]
+        )
+        self.assertEqual(
+            self._run([a, b]), ["@SHARED_WEIGHT_A", "@SHARED_WEIGHT_B"]
         )
 
 

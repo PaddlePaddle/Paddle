@@ -1127,7 +1127,13 @@ class HybridParallelOptimizer:
         if pp_configs and (pp_configs.sync_param or pp_configs.sync_moment):
             params = sorted(
                 [p for p in parameters_list if self._pp_filter_fn(p)],
-                key=lambda p: p.color["shared_weight_name"],
+                # Sort by the color string, which carries the shared layer's comm
+                # key. The attribute name alone is the same for every layer that
+                # declares it, so the relative order of two shared layers would
+                # fall back to the local parameter order -- and under VPP each
+                # rank holds two chunks, so two ranks can enter their broadcast
+                # groups in opposite orders and deadlock.
+                key=lambda p: p.color["color"],
             )
         return params, pp_configs
 
