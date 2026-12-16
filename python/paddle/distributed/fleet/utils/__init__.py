@@ -45,34 +45,14 @@ def recompute(
         function(paddle.nn.Layer): layer of sequence of layers that describes part of forward pass of the model
               whose intermediate activations will be released to save memory in forward stage and will be recomputed
               in backward stage for gradient calculation.
-        *args(Tensor): inputs to the function. Reentrant recompute recursively
-            flattens the whole call -- top-level Tensors, ``tuple`` / ``list`` /
-            ``dict`` / ``namedtuple`` / dataclasses, and objects implementing
-            ``__recompute_tree__`` (returning ``(tensors, rebuild)``) -- and gives
-            every Tensor its own gradient slot. Non-tensor values (``int`` /
-            ``str`` / ``None`` / handles / layers) are kept by reference.
-            ``stop_gradient=True`` inputs occupy a slot but return ``None`` in
-            backward, so they neither produce gradients nor crash. An input the
-            segment produces no gradient for (never used, or only reaching
-            ``stop_gradient=True`` outputs / non-differentiable ops) yields
-            ``None`` when it is a plain leaf, and falls back to a zero
-            gradient when it has an upstream producer (value-wise equivalent
-            to eager's "no contribution").
+        *args(Tensor): inputs to the function.
         **kwargs(Dict): Kwargs should only contain two kinds of key-value params, the one is part of function's key-value params,
-            and the other contains 'preserve_rng_state', 'preserve_external_rng_state', 'use_reentrant' and 'offload_indices'.
-            The key-value pair of preserve_rng_state is used to indicate whether to save the forward rng. If it is True,
-            then the last forward rng value will be restored when the forward recalculation of backpropagation is performed,
-            its default value is True.
-            The key-value pair of preserve_external_rng_state is used to indicate whether to save and restore the external
-            random number generator states (numpy.random and python random). If your forward function does not use numpy.random
-            or python random, you can set this to False to improve performance. Its default value is True.
-            The key-value pair of use_reentrant is used to indicate which implementation of recompute you will be used.
-            'use_reentrant=True' means to use the PyLayer implementation of recompute, 'use_reentrant=False' means to
-            use the Hook implementation of recompute, its default value is True.
-            The key-value pair of offload_indices is only meaningful when use_reentrant=True: indices into the
-            *flattened* leaf list (see ``*args`` above) whose tensors are offloaded to CPU during forward and
-            restored in backward, saving device memory. Indices refer to the flattened leaves, so for a call
-            ``recompute(fn, x, [y, z], w)`` the leaves are ``[x, y, z, w]`` and offloading ``[3]`` offloads ``w``.
+                        and the other contains ``preserve_rng_state`` and ``use_reentrant``. the key-value pair of ``preserve_rng_state``,
+                        which is used to indicate whether to save the forward rng. If it is True, then the last forward rng value
+                        will be restored when the forward recalculation of backpropagation is performed, its default value is True.
+                        the key-value pair of ``use_reentrant`` is used to indicate which implementation of recompute you will be used.
+                        ``use_reentrant=True`` means to use the PyLayer implementation of recompute, ``use_reentrant=False`` means to
+                        use the Hook implementation of recompute, its default value is True.
     Returns:
         Output of function on args.
 
