@@ -33,7 +33,7 @@ mkdir -p "${PADDLE_ROOT}/build" || exit 101
 cd "${PADDLE_ROOT}/build" || exit 101
 mkdir -p coverage_files
 
-shard_root=${CFS_DIR}/coverage_shard/${PR_ID}/${COMMIT_ID}
+shard_root=${CFS_DIR}/coverage/${PR_ID}/${COMMIT_ID}
 skip_file="${PADDLE_ROOT}/build/coverage.skip"
 # Judge reads these flags from a separate docker exec; pass them through the
 # mounted build dir instead of the environment.
