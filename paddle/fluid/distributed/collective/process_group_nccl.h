@@ -239,9 +239,13 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // before Flush() on a later point of the stream. num_blocks is the number of
   // thread blocks per launch; 0 means one block per put. A launch takes at
   // most 32 puts; longer lists are split into launches on the same stream.
+  // context_offset shifts the starting GIN context index modulo the
+  // communicator's context count so consecutive small puts can spread across
+  // contexts.
   void Put(const std::vector<PutArgs>& puts,
            gpuStream_t stream,
-           int num_blocks = 0);
+           int num_blocks = 0,
+           int context_offset = 0);
 
   // Increments peer counters on `stream`: through an LSA atomic add
   // (__threadfence_system() then atomicAdd_system) for peers in this rank's

@@ -1,3 +1,5 @@
+cc_test(gin_gather_route_test SRCS gin_gather_route_test.cc)
+
 if(WITH_GPU)
   nv_test(
     gin_overlap_sum_test

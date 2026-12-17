@@ -60,9 +60,13 @@
 // An expert bucket has PUT (to every other rank of the expert group) and
 // FINAL_SUM (with an expert credit). A Muon 2D bucket also has GATHER: after
 // FINAL_SUM this rank's shard is written to the same offset of the owner's
-// send window (CopyToPeers + IncrementPeerCounter within the node, Put across
-// nodes; each adds 1 to an arrival counter of the owner); the owner waits for
-// all shards in FinishStep().
+// send window. For multi-node, multi-rank-per-node dense 2D buckets, each
+// non-owner node first copies its shards intra-node to the local rank
+// matching the owner's rank_in_node (the relay), which then sends one
+// contiguous same-rail Put of ranks_per_node shards to the owner; otherwise
+// each rank writes directly to the owner (CopyToPeers within the node, Put
+// across nodes). Each arrival adds 1 to a counter, and the owner waits for all
+// shards in FinishStep().
 //
 // Rules
 //   - Each op starts at the next unreleased bucket of the fixed release order
@@ -91,6 +95,7 @@
 #include <vector>
 
 #include "paddle/common/macros.h"
+#include "paddle/fluid/distributed/collective/gin_overlap/gather_route.h"
 
 namespace paddle {
 namespace distributed {
@@ -256,11 +261,7 @@ class GinGradCommScheduler {
 
   struct GatherEntry {
     GinGatherDesc gather_desc;
-    bool is_owner{false};
-    // Owner only: senders on other nodes and node-local indices of the
-    // senders on this node.
-    int num_inter_senders{0};
-    std::vector<int> intra_senders;
+    GinGatherRoute route;
   };
 
   void InitGroup(int kind,
@@ -288,6 +289,7 @@ class GinGradCommScheduler {
   void SubmitDenseFinalSum(int bucket);
   void SubmitExpertFinalSum(int bucket);
   void SubmitGatherPut(int entry, cudaEvent_t wait_event);
+  void DispatchGather(int entry, cudaEvent_t wait_event);
   void JoinBucket(int bucket, cudaStream_t stream) const;
   void Submit(int op, int bucket, const std::function<void()>& submit);
 
@@ -298,6 +300,8 @@ class GinGradCommScheduler {
   bool ReleasePut();
   bool ReleaseFinalSum(bool in_proxy);
   bool ReleaseGather(cudaEvent_t mark);
+  bool BlockedRelayGather(int entry, Blocker* blocker) const;
+  bool ReleaseRelayGathers();
   void AfterFinalSum(int bucket, bool in_proxy);
 
   bool IsStepDone() const;
@@ -373,6 +377,9 @@ class GinGradCommScheduler {
   int consumed_slot_{-1};
   std::vector<int> gather_pending_;
   std::vector<int> gather_put_entries_;
+  int next_gather_put_ctx_offset_{0};
+  std::vector<cudaEvent_t> relay_wait_event_;
+  std::vector<int> relay_gather_pending_;
   // ---- per-step, caller thread only
   std::vector<unsigned char> reported_;
   int num_reported_{0};

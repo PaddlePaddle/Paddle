@@ -98,6 +98,9 @@ class TestShardingGinOverlap(test_base.CommunicationTestDistBase):
     def test_muon_default_config(self):
         self._run_case(sharding_case.GIN_MUON_CASE)
 
+    def test_muon_extra_grad_scale(self):
+        self._run_case(sharding_case.GIN_MUON_EXTRA_GRAD_SCALE_CASE)
+
     def tearDown(self):
         super().tearDown()
 
