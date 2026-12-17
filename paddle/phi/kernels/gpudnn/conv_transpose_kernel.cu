@@ -498,8 +498,7 @@ void ConvTransposeRawGPUDNNKernelV8(const Context& dev_ctx,
   dev_ctx.template Alloc<T>(out);
   dummy_input.ShareDataWith(*out);
 
-  DenseTensor* filter_grad_ptr = nullptr;
-
+  // This backward-data operation implements the transposed-convolution forward.
   ConvCudnnGradKernel<T, Context>(dev_ctx,
                                   dummy_input,
                                   filter,
@@ -511,9 +510,29 @@ void ConvTransposeRawGPUDNNKernelV8(const Context& dev_ctx,
                                   groups,
                                   data_format,
                                   out,
-                                  filter_grad_ptr);
+                                  /*filter_grad=*/nullptr);
 }
 #endif
+
+inline void CheckCudnnTransposeOutputPadding(
+    const std::vector<int>& output_padding, const std::vector<int>& strides) {
+  // cuDNN derives the transposed output from the forward conv shape relation,
+  // which cannot express output_padding >= stride; an unchecked call aborts the
+  // process inside cudnn_frontend.
+  for (size_t i = 0; i < output_padding.size() && i < strides.size(); ++i) {
+    PADDLE_ENFORCE_LT(
+        output_padding[i],
+        strides[i],
+        common::errors::InvalidArgument(
+            "The cuDNN conv_transpose kernel requires output_padding < stride "
+            "in every spatial dimension, but received output_padding[%d] = %d "
+            "and strides[%d] = %d.",
+            i,
+            output_padding[i],
+            i,
+            strides[i]));
+  }
+}
 
 template <typename T, typename Context>
 void Conv2dTransposeGPUDNNKernel(const Context& dev_ctx,
@@ -528,6 +547,7 @@ void Conv2dTransposeGPUDNNKernel(const Context& dev_ctx,
                                  const std::vector<int>& dilations,
                                  const std::string& data_format,
                                  DenseTensor* out) {
+  CheckCudnnTransposeOutputPadding(output_padding, strides);
 #ifdef PADDLE_WITH_CUDNN_FRONTEND
   if (dynload::IsCudnnFrontendEnabled())
     ConvTransposeRawGPUDNNKernelV8<T, Context>(dev_ctx,
@@ -579,6 +599,22 @@ void Conv3dTransposeGPUDNNKernel(const Context& dev_ctx,
                                  const std::vector<int>& dilations,
                                  const std::string& data_format,
                                  DenseTensor* out) {
+  CheckCudnnTransposeOutputPadding(output_padding, strides);
+#ifdef PADDLE_WITH_CUDNN_FRONTEND
+  if (dynload::IsCudnnFrontendEnabled()) {
+    ConvTransposeRawGPUDNNKernelV8<T, Context>(dev_ctx,
+                                               x,
+                                               filter,
+                                               strides,
+                                               paddings,
+                                               padding_algorithm,
+                                               groups,
+                                               dilations,
+                                               data_format,
+                                               out);
+    return;
+  }
+#endif
   ConvTransposeRawGPUDNNKernel<T, Context>(dev_ctx,
                                            x,
                                            filter,

@@ -442,7 +442,8 @@ void ConvTransposeGradRawGPUDNNKernelV8(const Context& dev_ctx,
 
   // compute dfilter (Filter Gradient)
   if (dfilter) {
-    DenseTensor* null_input_grad = nullptr;
+    // Transposed-convolution weight gradients use the cuDNN backward-filter
+    // plan even when the equivalent ordinary convolution has a native backend.
     ConvCudnnGradKernel<T, Context>(dev_ctx,
                                     dout,
                                     filter,
@@ -453,7 +454,7 @@ void ConvTransposeGradRawGPUDNNKernelV8(const Context& dev_ctx,
                                     dilations_,
                                     groups,
                                     data_format,
-                                    null_input_grad,
+                                    /*input_grad=*/nullptr,
                                     dfilter);
   }
 }
@@ -1168,6 +1169,23 @@ void Conv3dTransposeGradGPUDNNKernel(const Context& dev_ctx,
                                      const std::string& data_format,
                                      DenseTensor* dx,
                                      DenseTensor* dfilter) {
+#ifdef PADDLE_WITH_CUDNN_FRONTEND
+  if (dynload::IsCudnnFrontendEnabled()) {
+    ConvTransposeGradRawGPUDNNKernelV8<T, Context>(dev_ctx,
+                                                   x,
+                                                   filter,
+                                                   dout,
+                                                   strides,
+                                                   paddings_,
+                                                   padding_algorithm,
+                                                   groups,
+                                                   dilations_,
+                                                   data_format,
+                                                   dx,
+                                                   dfilter);
+    return;
+  }
+#endif
   ConvTransposeGradRawGPUDNNKernel<T, Context>(dev_ctx,
                                                x,
                                                filter,

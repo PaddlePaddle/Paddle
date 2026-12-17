@@ -1475,14 +1475,11 @@ def conv2d_transpose(
 
     op_type = 'conv2d_transpose'
     num_filters = weight.shape[1]
-    use_accuracy_compatible = paddle.get_flags(
-        ["FLAGS_use_accuracy_compatible_kernel"]
-    ).get("FLAGS_use_accuracy_compatible_kernel", False)
     if (
-        not use_accuracy_compatible
-        and num_channels == groups
+        num_channels == groups
         and num_channels != 1
         and num_filters == 1
+        and not use_cudnn
     ):
         op_type = 'depthwise_conv2d_transpose'
         use_cudnn = False
