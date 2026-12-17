@@ -230,6 +230,15 @@ class GinGradCommScheduler {
   // Number of steps finished by FinishStep().
   int64_t CompletedSteps() const;
 
+  // Reconfigures the release orders and per-bucket recv-pool slots / depths
+  // between steps (must be called while idle after FinishStep() and after a
+  // global device sync + barrier over the sharding group so no peer is still
+  // reading old recv slots). Only recv_offset and depth fields of `buckets`
+  // may change; monotonic host-window counters and step_ are preserved.
+  void ReconfigureOrder(const std::vector<GinBucketDesc>& buckets,
+                        const std::vector<int>& dense_order,
+                        const std::vector<int>& expert_order);
+
  private:
   DISABLE_COPY_AND_ASSIGN(GinGradCommScheduler);
 
@@ -267,7 +276,8 @@ class GinGradCommScheduler {
   void InitGroup(int kind,
                  ProcessGroupNCCL* pg,
                  const GinGroupWindows& windows);
-  void CheckTables(const GinGradCommSchedulerConfig& config) const;
+  void CheckTables(const std::vector<GinBucketDesc>& buckets,
+                   const std::vector<int>& expert_order) const;
   void CreateStreamsAndEvents(int num_window_marks, int num_tail_marks);
   void DestroyStreamsAndEvents();
 
