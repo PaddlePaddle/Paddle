@@ -890,7 +890,8 @@ class Layer:
                 >>> import paddle.nn as nn
                 >>> paddle.seed(2023)
 
-                >>> net = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+                >>> zero = nn.initializer.Constant(0.0)
+                >>> net = nn.Sequential(nn.Linear(2, 2, bias_attr=zero), nn.Linear(2, 2, bias_attr=zero))
 
                 >>> def init_weights(layer):
                 ...     if type(layer) == nn.Linear:
@@ -1194,7 +1195,7 @@ class Layer:
                 >>> class MyLayer(paddle.nn.Layer):
                 ...     def __init__(self):
                 ...         super().__init__()
-                ...         self._linear = paddle.nn.Linear(1, 1)
+                ...         self._linear = paddle.nn.Linear(1, 1, bias_attr=paddle.nn.initializer.Constant(0.0))
                 ...         w_tmp = self.create_parameter([1, 1])
                 ...         self.add_parameter("w_tmp", w_tmp)
                 ...
@@ -1378,7 +1379,7 @@ class Layer:
                 >>> import paddle
                 >>> paddle.seed(100)
 
-                >>> linear = paddle.nn.Linear(1, 1)
+                >>> linear = paddle.nn.Linear(1, 1, bias_attr=paddle.nn.initializer.Constant(0.0))
                 >>> print(linear.parameters())
                 [Parameter containing:
                 Tensor(shape=[1, 1], dtype=float32, place=Place(cpu), stop_gradient=False,
@@ -1592,7 +1593,7 @@ class Layer:
                 >>> import paddle
                 >>> paddle.seed(100)
 
-                >>> fc1 = paddle.nn.Linear(10, 3)
+                >>> fc1 = paddle.nn.Linear(10, 3, bias_attr=paddle.nn.initializer.Constant(0.0))
                 >>> fc2 = paddle.nn.Linear(3, 10, bias_attr=False)
                 >>> model = paddle.nn.Sequential(fc1, fc2)
                 >>> for name, param in model.named_parameters():
@@ -2314,7 +2315,7 @@ class Layer:
                 >>> class MyLayer(paddle.nn.Layer):
                 ...     def __init__(self):
                 ...         super().__init__()
-                ...         self._linear = paddle.nn.Linear(1, 1)
+                ...         self._linear = paddle.nn.Linear(1, 1, bias_attr=paddle.nn.initializer.Constant(0.0))
                 ...         w_tmp = self.create_parameter([1, 1])
                 ...         self.add_parameter("w_tmp", w_tmp)
                 ...

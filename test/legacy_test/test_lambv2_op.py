@@ -212,7 +212,9 @@ class TestLambOpMultiPrecision(unittest.TestCase):
                     x = paddle.static.data(
                         name='x', shape=[None, 10], dtype='float32'
                     )
-                    linear = paddle.nn.Linear(10, 2)
+                    linear = paddle.nn.Linear(
+                        10, 2, bias_attr=paddle.nn.initializer.Constant(0.0)
+                    )
                     hidden = linear(x)
                     loss = paddle.mean(hidden)
 
@@ -284,7 +286,9 @@ class TestLambOpMultiPrecision(unittest.TestCase):
                 x = paddle.static.data(
                     name='x', shape=[None, 10], dtype='float32'
                 )
-                linear = paddle.nn.Linear(10, 2)
+                linear = paddle.nn.Linear(
+                    10, 2, bias_attr=paddle.nn.initializer.Constant(0.0)
+                )
                 original_optimizer = paddle.optimizer.Lamb(
                     learning_rate=0.001, parameters=linear.parameters()
                 )

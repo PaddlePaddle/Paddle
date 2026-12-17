@@ -77,7 +77,10 @@ class LinearTestCase(unittest.TestCase):
             return
         paddle.seed(100)
         linear = paddle.nn.Linear(
-            2, 3, weight_attr=paddle.nn.initializer.Normal(0, 1.0)
+            2,
+            3,
+            weight_attr=paddle.nn.initializer.Normal(0, 1.0),
+            bias_attr=False,
         )
         paddle.nn.utils._stride_column(linear.weight)
         expect = [
