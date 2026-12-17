@@ -28,6 +28,7 @@
 #include "paddle/phi/backends/context_pool.h"
 #include "paddle/phi/backends/dynload/cudnn.h"
 #include "paddle/phi/backends/gpu/cuda/cudnn_desc.h"
+#include "paddle/phi/backends/gpu/cuda/cudnn_workspace_helper.h"
 #include "paddle/phi/common/backend.h"
 #include "paddle/phi/common/data_type.h"
 #include "paddle/phi/core/dense_tensor.h"
@@ -383,10 +384,14 @@ void FusedConv2dAddActKernel(const Context& dev_ctx,
                         "FLAGS_cudnn_deterministic True at same time."));
 
   size_t workspace_size_limit = 0;
-  if (FLAGS_conv_workspace_size_limit > 0 || workspace_size_MB > 0) {
-    int64_t max_user_size =
-        std::max(static_cast<int64_t>(FLAGS_conv_workspace_size_limit),
-                 static_cast<int64_t>(workspace_size_MB));
+  int64_t flag_workspace_limit =
+      FLAGS_conv_workspace_size_limit ==
+              phi::backends::gpu::kUnspecifiedConvWorkspaceSizeLimit
+          ? phi::backends::gpu::kDefaultConvWorkspaceSizeLimitMB
+          : FLAGS_conv_workspace_size_limit;
+  if (flag_workspace_limit > 0 || workspace_size_MB > 0) {
+    int64_t max_user_size = std::max(static_cast<int64_t>(flag_workspace_limit),
+                                     static_cast<int64_t>(workspace_size_MB));
     workspace_size_limit = max_user_size * 1024 * 1024;
   }
 
