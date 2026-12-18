@@ -300,6 +300,12 @@ class TestEigvalshBatchAPI(TestEigvalshAPI):
 
 
 class TestEigvalshAPIError(unittest.TestCase):
+    def test_invalid_uplo_in_dynamic_mode(self):
+        with dygraph_guard():
+            x = paddle.to_tensor([[2.0, 1.0], [1.0, 2.0]])
+            with self.assertRaisesRegex(ValueError, "UPLO"):
+                paddle.linalg.eigvalsh(x, UPLO="__invalid__")
+
     def test_error(self):
         main_prog = paddle.static.Program()
         startup_prog = paddle.static.Program()

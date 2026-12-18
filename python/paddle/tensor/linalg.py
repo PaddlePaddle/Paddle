@@ -4087,11 +4087,14 @@ def eigvalsh(
             Tensor(shape=[2], dtype=float32, place=Place(cpu), stop_gradient=True,
             [0.17157286, 5.82842731])
     """
+    if UPLO not in ('L', 'U'):
+        raise ValueError(f"UPLO must be L or U. But received UPLO is: {UPLO}")
+
     if in_dynamic_mode():
         values, _ = _C_ops.eigvalsh(x, UPLO, x.stop_gradient)
         return values
 
-    def __check_input(x, UPLO):
+    def __check_input(x):
         x_shape = list(x.shape)
         if len(x.shape) < 2:
             raise ValueError(
@@ -4102,18 +4105,14 @@ def eigvalsh(
             raise ValueError(
                 f"The input matrix must be batches of square matrices. But received x's dimension: {x_shape}"
             )
-        if UPLO != 'L' and UPLO != 'U':
-            raise ValueError(
-                f"UPLO must be L or U. But received UPLO is: {UPLO}"
-            )
 
     if in_pir_mode():
-        __check_input(x, UPLO)
+        __check_input(x)
         values, _ = _C_ops.eigvalsh(x, UPLO, x.stop_gradient)
         return values
 
     else:
-        __check_input(x, UPLO)
+        __check_input(x)
 
         helper = LayerHelper('eigvalsh', **locals())
         check_variable_and_dtype(
