@@ -17,6 +17,7 @@ import warnings
 from unittest.mock import MagicMock, patch
 
 import paddle
+import paddle.distributed as dist
 from paddle import nn
 from paddle.distributed.fleet.meta_parallel.parallel_layers.pp_layers import (
     PipelineLayer,
@@ -735,9 +736,14 @@ class TestBuildLayerWiring(unittest.TestCase):
                 ]
                 super().__init__(layers=layers, **kwargs)
 
-        net = _Net(
-            topology=CommunicateTopology(["data", "pipe", "model"], [1, 1, 1])
-        )
+        # PipelineLayer reads dist.ParallelEnv().device_id, which only a build
+        # with a device sets; pin it so this test also runs on CPU-only builds.
+        with patch.object(dist.ParallelEnv, "device_id", 0):
+            net = _Net(
+                topology=CommunicateTopology(
+                    ["data", "pipe", "model"], [1, 1, 1]
+                )
+            )
         src_params = dict(net.shared_layers["shared"].named_parameters())
         mtp = next(
             layer
