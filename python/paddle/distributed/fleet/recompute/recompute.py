@@ -439,50 +439,100 @@ def _rebuild_dict(node, keys, rs):
     return rebuild
 
 
+def _rebuild_list(node, rs):
+    """Rebuild a list (or subclass) with replacement values.
+
+    ``type(node) is list`` -- plain lists are rebuilt with a comprehension.
+    List subclasses cannot be rebuilt with ``type(node)(generator)``: a
+    non-default ``__init__`` may not accept an iterable, so that would throw or
+    build a wrong object. A shallow copy + ``clear()`` + per-element ``append``
+    preserves the subclass (and its extra state) without re-running
+    construction, mirroring the dict-subclass path.
+    """
+
+    if type(node) is list:
+
+        def rebuild(it):
+            return [r(it) for r in rs]
+
+        return rebuild
+
+    def rebuild(it):
+        clone = copy.copy(node)
+        clone.clear()
+        for r in rs:
+            clone.append(r(it))
+        return clone
+
+    return rebuild
+
+
 def _rc_flatten(args, kwargs, flatten_containers=False):
-    """Return ``(leaves, spec)``: the Tensor inputs of the call, in order.
+    """Return ``(leaves, spec)``: the call's Tensor inputs, in order.
 
-    By default nested containers (``dict`` / dataclass / ``list`` /
-    ``namedtuple`` and non-top-level ``tuple``) are NOT flattened: they are
-    kept by reference as a constant slot, matching the historical reentrant
-    recompute contract -- no gradient slot, no ``save_for_backward`` hold, no
-    rebuild. Only:
+    Flattening rules:
 
-    * a ``paddle.Tensor`` argument (or a direct Tensor element of a top-level
-      plain tuple) becomes a leaf, matching the historical contract (a
-      ``stop_gradient=True`` top-level Tensor still occupies a slot and
-      returns ``None`` in backward);
-    * an object implementing ``__recompute_tree__`` (returning
-      ``(tensors, rebuild)``) opts in to flattening by default -- its exposed
-      grad-requiring tensors become leaves;
-    * a container carrying ``__recompute_flatten__ = True`` (class or instance
-      attribute, e.g. on a dataclass or a dict/list/tuple subclass) opts in to
-      recursive flattening of its subtree;
-    * ``recompute(..., flatten_containers=True)`` opts the whole call in to
-      recursive flattening of every generic container.
+    * Default: nested containers (``dict`` / dataclass / ``list`` /
+      ``namedtuple`` / non-top-level ``tuple``) stay by reference. They are a
+      constant slot: no gradient slot, no ``save_for_backward`` hold, no
+      rebuild. This is the historical reentrant contract.
+    * A ``paddle.Tensor`` argument becomes a leaf. So does a direct Tensor
+      element of a top-level plain tuple. A ``stop_gradient=True`` top-level
+      Tensor still takes a slot and returns ``None`` in backward.
+    * An object with ``__recompute_tree__`` (returns ``(tensors, rebuild)``) is
+      always flattened. Its grad-requiring tensors become leaves. Takes
+      precedence over the flags below.
+    * A container with ``__recompute_flatten__ = True`` (class or instance
+      attribute) opts its whole subtree in.
+    * ``recompute(..., flatten_containers=True)`` opts every container in.
 
-    Once a node opts in, its subtree is traversed deterministically and
-    losslessly. Only Tensors that participate in autograd
-    (``stop_gradient=False``) become leaves: a ``stop_gradient=True`` Tensor
-    has no gradient to carry across the segment, so turning it into a PyLayer
-    input would only add a gradient slot and a ``save_for_backward`` hold
-    (which blocks pipeline-parallel ``_clear_dataptr`` release). Such
-    constants stay by reference in the rebuilt structure instead -- same
-    value, same identity, no slot. Non-tensor values (``int`` / ``str`` /
-    ``None`` / functions / handles) are constant slots kept by reference too
-    (equivalent to the old behavior of ``ctx.inputs.append(arg)``).
+    Which Tensors become leaves:
 
-    ``unflatten`` hands out the leaves 1:1 in the order they were collected, so
-    the pack side and the restore side can never disagree.
+    * Only ``stop_gradient=False`` Tensors. A ``stop_gradient=True`` Tensor has
+      no gradient to carry, so a slot would only add a hold that blocks
+      pipeline-parallel ``_clear_dataptr`` release; it stays by reference.
+    * Non-tensor values (``int`` / ``str`` / ``None`` / functions / handles)
+      stay by reference too. Same as the old ``ctx.inputs.append(arg)``.
+
+    ``unflatten`` hands out leaves 1:1 in collection order. Pack and restore
+    sides cannot disagree.
+
+    Two guards:
+
+    * Cycle detection. A path-scoped set of container ``id()``s catches a
+      container that directly or transitively contains itself. It raises a
+      clear ``ValueError`` instead of a ``RecursionError``. Path-scoped means a
+      container shared by two siblings (a DAG) is still flattened in both.
+    * Dedup. An ``id()``-keyed cache gives a Tensor reachable by two paths one
+      slot and one hold. Aliases reuse the cell, filled once on first use.
     """
     leaves = []
+    # id(tensor) -> single-slot cell, filled once in unflatten then reused.
+    leaf_cells = {}
+    # Container ids on the current recursion path (cycle detection only).
+    path = set()
 
-    def visit(node, flatten, leaf_always=False):
+    def _leaf(node):
+        # One slot per distinct Tensor; aliases share a filled-once cell.
+        key = id(node)
+        cell = leaf_cells.get(key)
+        if cell is None:
+            cell = [None]
+            leaf_cells[key] = cell
+            leaves.append(node)
+
+            def thunk(it, cell=cell):
+                cell[0] = next(it)
+                return cell[0]
+
+            return thunk
+        return lambda it, cell=cell: cell[0]
+
+    def visit(node, flatten):
         if isinstance(node, paddle.Tensor):
-            if leaf_always or not node.stop_gradient:
-                leaves.append(node)
-                return lambda it: next(it)
-            # stop_gradient=True: no gradient to carry across the segment.
+            if not node.stop_gradient:
+                return _leaf(node)
+            # stop_gradient=True: no gradient to carry; keep by reference.
             return lambda it: node
         hook = getattr(node, "__recompute_tree__", None)
         if hook is not None:
@@ -517,34 +567,58 @@ def _rc_flatten(args, kwargs, flatten_containers=False):
         if is_container and (
             flatten or getattr(node, "__recompute_flatten__", False)
         ):
-            if is_dataclass:
-                names = [f.name for f in dataclasses.fields(node)]
-                rs = [visit(getattr(node, n), True) for n in names]
-                return _rebuild_dataclass(node, names, rs)
-            if isinstance(node, dict):
-                keys = list(node)
-                rs = [visit(node[k], True) for k in keys]
-                return _rebuild_dict(node, keys, rs)
-            if isinstance(node, tuple) and hasattr(node, "_fields"):
-                rs = [visit(v, True) for v in node]
-                return lambda it: type(node)(*[r(it) for r in rs])
-            # list / tuple
-            rs = [visit(v, True) for v in node]
-            return lambda it: type(node)(r(it) for r in rs)
+            # Cycle guard. A self-containing container would recurse forever.
+            # Path-scoped: a DAG shared by siblings is still fine; only a
+            # container on its own ancestor chain trips it.
+            cid = id(node)
+            if cid in path:
+                raise ValueError(
+                    f"recompute flatten: cyclic container of type "
+                    f"{type(node).__name__} detected (a container directly or "
+                    f"transitively contains itself); cannot flatten it into "
+                    f"gradient slots"
+                )
+            path.add(cid)
+            try:
+                if is_dataclass:
+                    names = [f.name for f in dataclasses.fields(node)]
+                    rs = [visit(getattr(node, n), True) for n in names]
+                    return _rebuild_dataclass(node, names, rs)
+                if isinstance(node, dict):
+                    keys = list(node)
+                    rs = [visit(node[k], True) for k in keys]
+                    return _rebuild_dict(node, keys, rs)
+                if isinstance(node, tuple) and hasattr(node, "_fields"):
+                    # namedtuple: positional __new__ matches fields, lossless.
+                    rs = [visit(v, True) for v in node]
+                    return lambda it: type(node)(*[r(it) for r in rs])
+                if isinstance(node, list):
+                    # Plain list: comprehension. List subclass: shallow copy +
+                    # refill. Both via _rebuild_list, never type(node)(gen).
+                    rs = [visit(v, True) for v in node]
+                    return _rebuild_list(node, rs)
+                if type(node) is tuple:
+                    rs = [visit(v, True) for v in node]
+                    return lambda it: tuple(r(it) for r in rs)
+                # Tuple subclass without _fields: __new__ signature unknown and
+                # tuples are immutable, so type(node)(gen) may throw or build a
+                # wrong object. Keep by reference (subtree not flattened).
+                return lambda it: node
+            finally:
+                path.discard(cid)
 
         if type(node) is tuple:
-            # Top-level plain tuple keeps its legacy contract: element-wise
-            # Tensors get gradient slots, non-tensors stay constant slots;
-            # nested containers inside it still require opt-in above.
+            # Top-level plain tuple, legacy contract: element Tensors get slots,
+            # non-tensors stay constant. Nested containers still need opt-in.
             rs = [visit(v, flatten) for v in node]
             return lambda it: tuple(r(it) for r in rs)
 
         return lambda it: node  # constant slot: kept by reference
 
     def visit_top(node):
-        # Top-level Tensor and direct Tensor elements of a top-level plain
-        # tuple keep their legacy slot (including stop_gradient=True), so the
-        # slot layout / offload_indices of existing calls is unchanged.
+        # Top-level Tensor and top-level tuple Tensor elements keep the legacy
+        # slot (including stop_gradient=True). Slot layout / offload_indices of
+        # existing calls stays unchanged.
         if isinstance(node, paddle.Tensor):
             leaves.append(node)
             return lambda it: next(it)
@@ -558,8 +632,13 @@ def _rc_flatten(args, kwargs, flatten_containers=False):
             return lambda it: tuple(r(it) for r in rs)
         return visit(node, flatten_containers)
 
-    r_args = [visit_top(a) for a in args]
-    r_kw = {k: visit_top(v) for k, v in kwargs.items()}
+    try:
+        r_args = [visit_top(a) for a in args]
+        r_kw = {k: visit_top(v) for k, v in kwargs.items()}
+    finally:
+        # Drop the recursive closures so they don't retain tensor leaves until
+        # cyclic GC runs (some training loops disable it).
+        visit_top = visit = None
 
     def unflatten(tensors):
         it = iter(tensors)
@@ -753,37 +832,32 @@ class RecomputeFunction(PyLayer):
                     forward_outputs_with_grad, backward_inputs_with_grad
                 )
 
-            # One gradient slot per flattened leaf, in the same order.
-            # A leaf the segment never reads (common once whole containers are
-            # flattened) -- or reads only through an internal detach / a
-            # stop_gradient=True output / a non-differentiable op -- has no
-            # replay grad, matching the eager semantics where the leaf's grad
-            # stays None. Some Paddle builds report that missing grad as an
-            # empty shape=[0] tensor instead of None; both must read as "no
-            # replay grad" (an empty tensor returned from backward would be
-            # held by the outer graph as this input's incoming gradient and
-            # dereferenced later with no storage behind it). Handing None back
-            # is safe only for a true leaf of the outer graph: when the input
-            # has an upstream producer, the outer backward dereferences the
-            # None slot and crashes, so hand back a zero gradient instead (see
-            # the fallback below).
+            # One gradient slot per flattened leaf, in the same order. A "no
+            # replay grad" is reported either as None or, on some Paddle
+            # builds, as an empty shape=[0] tensor; both mean the same here (an
+            # empty tensor handed back would be held by the outer graph as this
+            # input's incoming gradient and dereferenced later with no storage).
             grads = []
             for i, leaf in enumerate(detached):
+                # Case 1: constant input, no gradient slot.
                 if leaf.stop_gradient:
                     grads.append(None)
                     continue
                 leaf_grad = leaf._grad_ivar()
+                # Case 2: a real gradient was produced; note numel() != 0 also
+                # filters out the empty shape=[0] "missing grad" tensor.
                 if leaf_grad is not None and leaf_grad.numel() != 0:
                     grads.append(leaf_grad)
                     continue
+                # Case 3: true outer-graph leaf with no grad -> None is safe and
+                # matches eager semantics.
                 if is_autograd_leaf[i]:
                     grads.append(None)
                     continue
-                # Non-leaf unconsumed input: zero-gradient fallback. Value-wise
-                # equivalent to eager's "no contribution" (the input does not
-                # participate in the segment), and avoids handing None/empty
-                # slots to outer GradNodes which crash dereferencing them.
-                # The None-ness difference (zeros vs None) has no effect on
+                # Case 4: non-leaf unconsumed input. Handing None/empty back to
+                # an outer GradNode crashes it dereferencing the slot, so give a
+                # zero gradient instead. Value-wise equal to eager's "no
+                # contribution"; the zeros-vs-None difference has no effect on
                 # training numerics.
                 grads.append(paddle.zeros_like(leaf))
 

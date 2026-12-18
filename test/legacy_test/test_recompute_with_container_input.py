@@ -29,7 +29,9 @@ both inside the segment and directly in the outer loss.
 """
 
 import dataclasses
+import gc
 import unittest
+import weakref
 from collections import namedtuple
 
 import numpy as np
@@ -153,6 +155,27 @@ def _seg(q, k, v, core_ctx, extra, const):
 
 
 class TestRecomputeContainerInput(unittest.TestCase):
+    def test_input_released_without_cyclic_gc(self):
+        def run():
+            x = paddle.to_tensor([2.0, 3.0], stop_gradient=False)
+            y = recompute(
+                lambda hidden_states: hidden_states.square(),
+                hidden_states=x,
+                preserve_rng_state=False,
+            )
+            y.sum().backward()
+            self.assertEqual(x.grad.tolist(), [4.0, 6.0])
+            return weakref.ref(x)
+
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            ref = run()
+            self.assertIsNone(ref())
+        finally:
+            if was_enabled:
+                gc.enable()
+
     def _run(self, use_recompute, dual_consumer=False):
         paddle.seed(0)
         x_src = paddle.rand([2, 4, 8])
