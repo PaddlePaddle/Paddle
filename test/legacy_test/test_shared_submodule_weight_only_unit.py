@@ -639,7 +639,7 @@ class TestPpSyncParamsOrder(unittest.TestCase):
     orders.
     """
 
-    def _run(self, parameters_list):
+    def _run_params(self, parameters_list):
         from types import SimpleNamespace
 
         from paddle.distributed.fleet.meta_optimizers.dygraph_optimizer.hybrid_parallel_optimizer import (
@@ -659,17 +659,20 @@ class TestPpSyncParamsOrder(unittest.TestCase):
             params, _ = HybridParallelOptimizer._get_pp_sync_params(
                 opt, parameters_list
             )
-        return [p.color["comm_key"] for p in params]
+        return params
+
+    def _run(self, parameters_list):
+        return [p.color["comm_key"] for p in self._run_params(parameters_list)]
 
     @staticmethod
-    def _param(comm_key, color_name=None):
+    def _param(comm_key, color_name=None, attr="w"):
         from types import SimpleNamespace
 
         return SimpleNamespace(
             color={
                 "color": color_name or f"@SHARED_WEIGHT_{comm_key}",
                 "comm_key": comm_key,
-                "shared_weight_name": "w",
+                "shared_weight_name": attr,
             }
         )
 
@@ -692,6 +695,32 @@ class TestPpSyncParamsOrder(unittest.TestCase):
         self.assertEqual(
             self._run([b, a]),
             ["LAYER_NAME:a,STAGES:0_1", "LAYER_NAME:b,STAGES:0_1"],
+        )
+
+    def test_order_inside_a_comm_key_follows_the_attr_name(self):
+        """One key aggregates every attr living on the same stages.
+
+        Those params share one broadcast group, so their relative order must not
+        fall back to the local parameter order: two stages can build the same key
+        from different layer classes, and pairing the broadcasts by position
+        would swap their parameters silently.
+        """
+        key = "LAYER_NAME:a,STAGES:0_1"
+        first = self._param(key, attr="a")
+        second = self._param(key, attr="b")
+        self.assertEqual(
+            [
+                p.color["shared_weight_name"]
+                for p in self._run_params([second, first])
+            ],
+            ["a", "b"],
+        )
+        self.assertEqual(
+            [
+                p.color["shared_weight_name"]
+                for p in self._run_params([first, second])
+            ],
+            ["a", "b"],
         )
 
 

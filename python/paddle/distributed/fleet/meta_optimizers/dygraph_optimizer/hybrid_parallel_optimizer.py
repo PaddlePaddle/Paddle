@@ -1134,7 +1134,17 @@ class HybridParallelOptimizer:
                 # local parameter order -- and under VPP each rank holds two
                 # chunks, so two ranks can enter their broadcast groups in
                 # opposite orders and deadlock.
-                key=lambda p: p.color["comm_key"],
+                # The attribute name stays as the second key: one comm key
+                # aggregates every attr that lives on the same set of stages,
+                # and all of them share one broadcast group, so the order
+                # inside a key must not fall back to the local parameter order
+                # either -- two stages can build the same key from different
+                # layer classes, and pairing the broadcasts by position would
+                # then swap their parameters silently.
+                key=lambda p: (
+                    p.color["comm_key"],
+                    p.color["shared_weight_name"],
+                ),
             )
         return params, pp_configs
 
