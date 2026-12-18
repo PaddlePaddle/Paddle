@@ -83,6 +83,25 @@ def _write_aliased_param(root_module, full_name, source_param):
         setattr(parent_module, leaf_param_name, source_param)
 
 
+def _format_alias_failures(dest_layer, src_layer, aliased, failures, scope):
+    """Report an alias that could not alias every parameter of ``scope``.
+
+    ``failures`` holds ``(attr, param_name, reason)`` triples. Both alias
+    scopes report the same way -- counts per reason plus a few examples -- and
+    only name a different scope; what they raise is up to the caller.
+    """
+    counts = Counter(reason for _, _, reason in failures)
+    examples = ", ".join(
+        f"{attr}.{name}: {reason}" for attr, name, reason in failures[:3]
+    )
+    return (
+        f"{dest_layer} can't be aliased to {src_layer} through {scope}: "
+        f"{aliased} parameters aliased, {len(failures)} failed "
+        f"({', '.join(f'{r}:{c}' for r, c in sorted(counts.items()))})."
+        f" Examples: {examples}"
+    )
+
+
 class LayerDesc:
     def __init__(self, layer_func_or_spec, *inputs, **kwargs):
         self.kwargs = kwargs
@@ -1077,23 +1096,30 @@ class PipelineLayer(nn.Layer):
         dest_module = dest_layer.transformer_layer
         dest_named_params = list(dest_module.named_parameters())
         aliased_count = 0
-        shape_mismatch_count = 0
-        missing_count = 0
+        failures = []
         for param_name, dest_param in dest_named_params:
             source_param = source_params.get(param_name)
             if source_param is None:
-                missing_count += 1
+                failures.append(
+                    ("transformer_layer", param_name, "name_missing")
+                )
                 continue
             if tuple(source_param.shape) != tuple(dest_param.shape):
-                shape_mismatch_count += 1
+                failures.append(
+                    ("transformer_layer", param_name, "shape_mismatch")
+                )
                 continue
 
             _write_aliased_param(dest_module, param_name, source_param)
             aliased_count += 1
 
         total_params = len(dest_named_params)
-        assert total_params == aliased_count, (
-            f"{dest_layer} can't be aliased to {src_layer}, miss parameters:{missing_count}, wrong shape parameters:{shape_mismatch_count}"
+        assert total_params == aliased_count, _format_alias_failures(
+            dest_layer,
+            src_layer,
+            aliased_count,
+            failures,
+            "transformer_layer",
         )
 
     def _alias_shared_layer_by_attrs(self, dest_layer, src_layer, attrs):
@@ -1168,16 +1194,10 @@ class PipelineLayer(nn.Layer):
                 aliased += 1
 
         if failures:
-            counts = Counter(reason for _, _, reason in failures)
-            examples = ", ".join(
-                f"{attr}.{name}: {reason}"
-                for attr, name, reason in failures[:3]
-            )
             raise RuntimeError(
-                f"{dest_layer} can't be aliased to {src_layer} through "
-                f"{attrs}: {aliased} parameters aliased, {len(failures)} failed "
-                f"({', '.join(f'{r}:{c}' for r, c in sorted(counts.items()))})."
-                f" Examples: {examples}"
+                _format_alias_failures(
+                    dest_layer, src_layer, aliased, failures, attrs
+                )
             )
 
     def _build_layer_impl(self, start, end):

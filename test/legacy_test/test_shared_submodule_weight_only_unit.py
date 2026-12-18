@@ -94,20 +94,21 @@ class TestAliasSharedLayerEdgeCases(unittest.TestCase):
         """Dest has params with different shapes than src -> assertion error."""
         src_layer = SimpleTransformerLayer()
         dest_layer = MTPStyleLayer()
-        # Replace transformer_layer with different-shaped linears
-        dest_layer.transformer_layer = nn.Sequential(
-            nn.Linear(hidden_size, hidden_size * 2),
-            nn.Linear(hidden_size * 2, hidden_size),
+        # Same parameter names as the source, different shapes.
+        dest_layer.transformer_layer.linear1 = nn.Linear(
+            hidden_size, hidden_size * 2
         )
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(AssertionError) as cm:
             PipelineLayer._alias_shared_layer(None, dest_layer, src_layer)
+        self.assertIn("shape_mismatch", str(cm.exception))
 
     def test_missing_param_asserts(self):
         """Src missing params that dest has -> assertion error."""
         src_layer = nn.Linear(hidden_size, hidden_size)
         dest_layer = MTPStyleLayer()
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(AssertionError) as cm:
             PipelineLayer._alias_shared_layer(None, dest_layer, src_layer)
+        self.assertIn("name_missing", str(cm.exception))
 
     def test_setattr_fallback_path(self):
         """When param not in _parameters dict, uses setattr."""
