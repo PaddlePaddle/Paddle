@@ -1,3 +1,6 @@
+default_install_hook_types: [pre-commit, commit-msg]
+# Keep file checks and author/committer verification out of commit-msg.
+default_stages: [pre-commit, pre-merge-commit, pre-push, manual]
 # Exclude all third-party libraries and auto-generated files globally
 exclude: |
   (?x)^(
@@ -58,6 +61,22 @@ repos:
             paddle/utils/.*|
             paddle/cinn/utils/registry.h
           )$
+      - id: github-identity
+        name: github-identity
+        description: Check that the commit email is a verified email of the GitHub account.
+        entry: python ./tools/codestyle/check_github_identity.py
+        language: python
+        language_version: python3
+        always_run: true
+        pass_filenames: false
+      - id: commit-msg-identity
+        name: commit-msg-identity
+        description: Check the message for the local hostname and verify co-author identities.
+        entry: python ./tools/codestyle/check_github_identity.py --commit-msg
+        language: python
+        language_version: python3
+        stages: [commit-msg]
+        always_run: true
   - repo: https://github.com/PFCCLab/typos-pre-commit-mirror.git
     rev: v1.48.0
     hooks:

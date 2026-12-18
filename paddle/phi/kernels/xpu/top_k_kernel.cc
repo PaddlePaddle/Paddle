@@ -33,13 +33,36 @@ void TopkKernel(const Context& dev_ctx,
   using XPUType = typename XPUTypeTrait<T>::Type;
   using XPUTypeINT64 = typename XPUTypeTrait<int64_t>::Type;
 
+  const auto& in_dims = x.dims();
+  // Normalize axis and read k once, before the empty-output early return, so
+  // Tensor k gets the same bound check on CPU/CUDA/XPU. Unknown dims (-1) are
+  // skipped in the same way as TopKInferMeta.
+  int normalized_axis = axis;
+  if (in_dims.size() > 0 && normalized_axis < 0) {
+    normalized_axis += in_dims.size();
+  }
+  int64_t k = k_scalar.to<int64_t>();
+  if (in_dims.size() > 0 && normalized_axis >= 0 &&
+      normalized_axis < in_dims.size()) {
+    const int64_t axis_size = in_dims[normalized_axis];
+    if (axis_size >= 0) {
+      PADDLE_ENFORCE_LE(
+          k,
+          axis_size,
+          errors::InvalidArgument(
+              "topk cannot select k = %d elements from an axis of size %d "
+              "(selected index k out of range).",
+              static_cast<int>(k),
+              axis_size));
+    }
+  }
+
   if (out && out->numel() == 0) {
     dev_ctx.template Alloc<T>(out);
     dev_ctx.template Alloc<int64_t>(indices);
     return;
   }
 
-  const auto& in_dims = x.dims();
   if (in_dims.size() == 0) {
     Copy<Context>(dev_ctx, x, dev_ctx.GetPlace(), false, out);
     dev_ctx.template Alloc<int64_t>(indices);
@@ -47,12 +70,8 @@ void TopkKernel(const Context& dev_ctx,
     return;
   }
 
-  // axis < 0, calculate the real axis
-  if (axis < 0) {
-    axis += in_dims.size();
-  }
+  axis = normalized_axis;
 
-  int64_t k = k_scalar.to<int64_t>();
   // out shape [-1]
   if (k_scalar.FromTensor()) {
     auto out_dims_ = out->dims();
@@ -88,7 +107,6 @@ void TopkKernel(const Context& dev_ctx,
   //     errors::External(
   //         "XPU API does not support unsorted topk operation currently."
   //         " Operator will be supported in future update."));
-  if (axis < 0) axis += in_dims.size();
 
   if (axis + 1 == in_dims.size()) {
     const int64_t row =
