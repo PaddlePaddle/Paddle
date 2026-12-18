@@ -1127,7 +1127,29 @@ class HybridParallelOptimizer:
         if pp_configs and (pp_configs.sync_param or pp_configs.sync_moment):
             params = sorted(
                 [p for p in parameters_list if self._pp_filter_fn(p)],
-                key=lambda p: p.color["shared_weight_name"],
+                # Sort by the comm key pp_layers recorded, so every rank enters
+                # the broadcast groups in the same order. The attribute name
+                # alone is the same for every layer that declares it, so the
+                # relative order of two shared layers would fall back to the
+                # local parameter order -- and under VPP each rank holds two
+                # chunks, so two ranks can enter their broadcast groups in
+                # opposite orders and deadlock.
+                # The attribute name stays as the second key: one comm key
+                # aggregates every attr that lives on the same set of stages,
+                # and all of them share one broadcast group, so the order
+                # inside a key must not fall back to the local parameter order
+                # either -- two stages can build the same key from different
+                # layer classes, and pairing the broadcasts by position would
+                # then swap their parameters silently.
+                # The parameter's name inside the attribute is the third key:
+                # an attr returning named_parameters() gives all of its
+                # parameters the same first two keys, and the name is the only
+                # part of them that is the same on every stage.
+                key=lambda p: (
+                    p.color["comm_key"],
+                    p.color["shared_weight_name"],
+                    p.color["param_name"],
+                ),
             )
         return params, pp_configs
 
