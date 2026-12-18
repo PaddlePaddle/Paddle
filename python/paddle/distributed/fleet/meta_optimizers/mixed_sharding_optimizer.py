@@ -683,6 +683,15 @@ class MixedShardingOptimizer:
 
             build_grad_comm_scheduler(self)
 
+        try:
+            from paddle.distributed.communication.gin_overlap import (
+                profiler as _gin_profiler,
+            )
+
+            _gin_profiler.maybe_enable(self)
+        except ImportError:
+            pass
+
     # ------------------------------------------------------------------
     # 2D partition (V1-style greedy)
     # ------------------------------------------------------------------
@@ -1356,13 +1365,21 @@ class MixedShardingOptimizer:
 
     def reduce_gradients(self, parameter_list, hcg):
         """Reduce gradients: reduce for 2D params, reduce-scatter for 1D params."""
+        from .sharding_event_hook import get_sharding_event_hook
+
+        hook = get_sharding_event_hook()
         if (
             paddle.is_compiled_with_xpu()
             and os.getenv("XPU_CDNN_CLUSTER_PARALLEL") is not None
         ):
             paddle.device.synchronize()
 
-        with framework.no_grad():
+        with (
+            hook.reduce_gradients(
+                gin_mode=getattr(self, "_gin_scheduler", None) is not None
+            ),
+            framework.no_grad(),
+        ):
             if self._gin_scheduler is not None:
                 # Report the buckets not reported in the backward pass (2D
                 # and 1D), wait for the step, then reset the buckets. A bucket
@@ -1377,15 +1394,17 @@ class MixedShardingOptimizer:
                 for comm_buffer in self._comm_buffer_list:
                     comm_buffer._comm_grads()
                 finish_step(self)
-                for comm_buffer in self.comm_buffer_2d:
-                    comm_buffer.scale_grads()
-                for comm_buffer in self._comm_buffer_list:
-                    comm_buffer.scale_grads()
-                for comm_buffer in self.comm_buffer_2d:
-                    if comm_buffer._dst == self._global_rank:
+                with hook.scale_grads():
+                    for comm_buffer in self.comm_buffer_2d:
+                        comm_buffer.scale_grads()
+                    for comm_buffer in self._comm_buffer_list:
+                        comm_buffer.scale_grads()
+                with hook.extra_grad_scale():
+                    for comm_buffer in self.comm_buffer_2d:
+                        if comm_buffer._dst == self._global_rank:
+                            comm_buffer.apply_extra_grad_scale()
+                    for comm_buffer in self._comm_buffer_list:
                         comm_buffer.apply_extra_grad_scale()
-                for comm_buffer in self._comm_buffer_list:
-                    comm_buffer.apply_extra_grad_scale()
                 return
 
             # --- 2D params: reduce to owner rank via each color's group ---
@@ -1542,13 +1561,14 @@ class MixedShardingOptimizer:
                     comm_buffer._comm_grads()
 
             # wait for all comm_buffer tasks to finish
-            if self._use_fuse_gradients:
-                if not self.use_group_call_opt or self.comm_overlap:
-                    for comm_buffer in self.comm_buffer_2d:
-                        comm_buffer.scale_grads()
+            with hook.scale_grads():
+                if self._use_fuse_gradients:
+                    if not self.use_group_call_opt or self.comm_overlap:
+                        for comm_buffer in self.comm_buffer_2d:
+                            comm_buffer.scale_grads()
 
-            for comm_buffer in self._comm_buffer_list:
-                comm_buffer.scale_grads()
+                for comm_buffer in self._comm_buffer_list:
+                    comm_buffer.scale_grads()
 
     def filter_parameters(self, parameter_list, hcg):
         """Filter parameters: return local 2D params + initialized 1D slices."""
@@ -1565,54 +1585,67 @@ class MixedShardingOptimizer:
     # ------------------------------------------------------------------
     def _broadcast_2d_params(self, rank2params, comm_group):
         """Broadcast 2D params from owner ranks within comm_group."""
-        broadcast_tasks = []
-        for rank, params in rank2params.items():
-            src_rank = comm_group.ranks[rank]
+        from .sharding_event_hook import get_sharding_event_hook
 
-            if len(params) == 0:
-                continue
+        hook = get_sharding_event_hook()
+        nbytes = 0
+        if hook.enabled:
+            for params in rank2params.values():
+                for p in params:
+                    nbytes += int(np.prod(p.shape)) * core.size_of_dtype(
+                        p.dtype
+                    )
+        with hook.sync_2d_bcast(nbytes=nbytes):
+            broadcast_tasks = []
+            for rank, params in rank2params.items():
+                src_rank = comm_group.ranks[rank]
 
-            dtype_groups = {}
-            for p in params:
-                dtype_groups.setdefault(p.dtype, []).append(p)
+                if len(params) == 0:
+                    continue
 
-            with framework.no_grad():
-                for dtype, group_params in dtype_groups.items():
-                    # Calculate total size and build param-to-offset mapping
-                    param_sizes = [np.prod(p.shape) for p in group_params]
-                    total_size = sum(param_sizes)
+                dtype_groups = {}
+                for p in params:
+                    dtype_groups.setdefault(p.dtype, []).append(p)
 
-                    param_buffer = paddle.empty(shape=[total_size], dtype=dtype)
-                    offset = 0
+                with framework.no_grad():
+                    for dtype, group_params in dtype_groups.items():
+                        # Calculate total size and build param-to-offset mapping
+                        param_sizes = [np.prod(p.shape) for p in group_params]
+                        total_size = sum(param_sizes)
 
-                    for param in group_params:
-                        param_shape = param.shape
-                        stop_gradient = param.stop_gradient
-                        param.stop_gradient = True
-                        param.flatten_()
+                        param_buffer = paddle.empty(
+                            shape=[total_size], dtype=dtype
+                        )
+                        offset = 0
 
-                        paddle.assign(
-                            param,
+                        for param in group_params:
+                            param_shape = param.shape
+                            stop_gradient = param.stop_gradient
+                            param.stop_gradient = True
+                            param.flatten_()
+
+                            paddle.assign(
+                                param,
+                                param_buffer._slice(
+                                    offset, offset + np.prod(param_shape)
+                                ),
+                            )
+
+                            param.get_tensor()._set_dims(param_shape)
+                            param.stop_gradient = stop_gradient
                             param_buffer._slice(
                                 offset, offset + np.prod(param_shape)
-                            ),
+                            )._share_buffer_to(param)
+
+                            offset += np.prod(param_shape)
+                        task = paddle.distributed.broadcast(
+                            param_buffer,
+                            src=src_rank,
+                            group=comm_group,
+                            sync_op=False,
                         )
-
-                        param.get_tensor()._set_dims(param_shape)
-                        param.stop_gradient = stop_gradient
-                        param_buffer._slice(
-                            offset, offset + np.prod(param_shape)
-                        )._share_buffer_to(param)
-
-                        offset += np.prod(param_shape)
-                    task = paddle.distributed.broadcast(
-                        param_buffer,
-                        src=src_rank,
-                        group=comm_group,
-                        sync_op=False,
-                    )
-                    broadcast_tasks.append(task)
-        return broadcast_tasks
+                        broadcast_tasks.append(task)
+            return broadcast_tasks
 
     def reorder_params(self, comm_list):
         """Reorder and flatten parameters into contiguous buffers for communication.
@@ -1689,9 +1722,11 @@ class MixedShardingOptimizer:
 
     def _sharding_sync_parameters(self):
         """Sync parameters: broadcast 2D, all-gather 1D."""
+        from .sharding_event_hook import get_sharding_event_hook
+
         comm_group = self._hcg.get_sharding_parallel_group()
 
-        with framework.no_grad():
+        with get_sharding_event_hook().sync_params(), framework.no_grad():
             all_tasks = []
 
             # --- 2D params: broadcast from owner via each color's group ---
@@ -1823,38 +1858,41 @@ class MixedShardingOptimizer:
 
     def clear_grad(self, set_to_zero=True):
         """Clear gradients for all parameters."""
+        from .sharding_event_hook import get_sharding_event_hook
 
-        def clear_grad_func(p):
-            if hasattr(p, "main_grad") and p.main_grad is not None:
-                assert p._grad_ivar() is None
-                if set_to_zero:
-                    p.main_grad.zero_()
-                else:
-                    p.main_grad._clear()
-                    p.main_grad = None
-            elif not hasattr(p, "main_grad"):
-                if self.tensor_fusion:
+        with get_sharding_event_hook().clear_grad():
+
+            def clear_grad_func(p):
+                if hasattr(p, "main_grad") and p.main_grad is not None:
+                    assert p._grad_ivar() is None
                     if set_to_zero:
-                        p.grad.zero_()
+                        p.main_grad.zero_()
                     else:
-                        p.grad._clear()
-                        p.grad = None
-                else:
-                    p.clear_gradient(set_to_zero)
+                        p.main_grad._clear()
+                        p.main_grad = None
+                elif not hasattr(p, "main_grad"):
+                    if self.tensor_fusion:
+                        if set_to_zero:
+                            p.grad.zero_()
+                        else:
+                            p.grad._clear()
+                            p.grad = None
+                    else:
+                        p.clear_gradient(set_to_zero)
 
-        for p in self._parameter_list:
-            clear_grad_func(p)
+            for p in self._parameter_list:
+                clear_grad_func(p)
 
-        if self.sd_release_grads and not self.pp_overlap:
-            # 1D params are managed by comm buffers
-            for comm_buffer in self._comm_buffer_list:
-                if comm_buffer.need_reduce_scale_sync():
-                    comm_buffer._clear_grad_storage()
-            # 2D params are managed by comm buffers
-            if self._use_fuse_gradients:
-                for comm_buffer in self.comm_buffer_2d:
+            if self.sd_release_grads and not self.pp_overlap:
+                # 1D params are managed by comm buffers
+                for comm_buffer in self._comm_buffer_list:
                     if comm_buffer.need_reduce_scale_sync():
                         comm_buffer._clear_grad_storage()
+                # 2D params are managed by comm buffers
+                if self._use_fuse_gradients:
+                    for comm_buffer in self.comm_buffer_2d:
+                        if comm_buffer.need_reduce_scale_sync():
+                            comm_buffer._clear_grad_storage()
 
     # ------------------------------------------------------------------
     # Optimizer step
@@ -1955,73 +1993,82 @@ class MixedShardingOptimizer:
 
     def step(self):
         """Optimizer step: update local 2D params and 1D slices, then sync."""
-        self.reset_param_storage()
+        from .sharding_event_hook import get_sharding_event_hook
 
-        self._collect_comm_buffers()
-        self._assign_slice_grad()
+        hook = get_sharding_event_hook()
+        with hook.optimizer_step():
+            self.reset_param_storage()
 
-        self.set_grad_clip_info()
+            self._collect_comm_buffers()
+            with hook.assign_grad():
+                self._assign_slice_grad()
 
-        if not isinstance(self._origin_parameter_list[0], dict):
-            params_grads = []
+            self.set_grad_clip_info()
 
-            # --- All 2D params on this rank (all colors): full tensors ---
-            # Pass the original param directly to the optimizer.
-            # Sub-optimizers handle both shapes, e.g. Muon:
-            #   - 2D [H, I]: standard Newton-Schulz
-            #   - 3D [n_experts, H, I]: per-expert Newton-Schulz loop
-            # Keeping the original param name avoids registering _expert_N
-            # accumulator keys absent from model_sharded_state_dict, which
-            # would break sharded_state_dict (checkpoint save).
-            for color_key, rank2params in self._rank2params_2d_by_color.items():
-                group_info = self._color_to_group_info.get(color_key, {})
-                color_rank = group_info.get("rank", 0)
-                world_size = group_info.get("world_size", 1)
-                rank_key = color_rank if world_size > 1 else 0
-                for param in rank2params.get(rank_key, []):
+            if not isinstance(self._origin_parameter_list[0], dict):
+                params_grads = []
+
+                # --- All 2D params on this rank (all colors): full tensors ---
+                # Pass the original param directly to the optimizer.
+                # Sub-optimizers handle both shapes, e.g. Muon:
+                #   - 2D [H, I]: standard Newton-Schulz
+                #   - 3D [n_experts, H, I]: per-expert Newton-Schulz loop
+                # Keeping the original param name avoids registering _expert_N
+                # accumulator keys absent from model_sharded_state_dict, which
+                # would break sharded_state_dict (checkpoint save).
+                for (
+                    color_key,
+                    rank2params,
+                ) in self._rank2params_2d_by_color.items():
+                    group_info = self._color_to_group_info.get(color_key, {})
+                    color_rank = group_info.get("rank", 0)
+                    world_size = group_info.get("world_size", 1)
+                    rank_key = color_rank if world_size > 1 else 0
+                    for param in rank2params.get(rank_key, []):
+                        if param.stop_gradient:
+                            continue
+                        grad_var = param._grad_ivar()
+                        if (
+                            hasattr(param, "main_grad")
+                            and param.main_grad is not None
+                        ):
+                            grad_var = param.main_grad
+                        if grad_var is not None:
+                            params_grads.append((param, grad_var))
+
+                # --- 1D params: slice params (element-wise shards) ---
+                for param in self._params_1d:
                     if param.stop_gradient:
                         continue
-                    grad_var = param._grad_ivar()
+                    if param.name not in self._slice_params:
+                        continue
+                    slice_p = self._slice_params[param.name]
+                    # A 1D parameter whose element-wise shard is empty on this rank
+                    # (numel < sharding_world_size, or a padding split that leaves
+                    # this rank nothing) keeps its placeholder tensor and is never
+                    # filled by reduce-scatter. Updating it would create
+                    # accumulators on an uninitialized tensor and pollute the
+                    # following all-gather.
+                    if not slice_p._is_initialized():
+                        continue
+                    grad_var = slice_p._grad_ivar()
                     if (
-                        hasattr(param, "main_grad")
-                        and param.main_grad is not None
+                        hasattr(slice_p, "main_grad")
+                        and slice_p.main_grad is not None
                     ):
-                        grad_var = param.main_grad
+                        grad_var = slice_p.main_grad
                     if grad_var is not None:
-                        params_grads.append((param, grad_var))
+                        params_grads.append((slice_p, grad_var))
 
-            # --- 1D params: slice params (element-wise shards) ---
-            for param in self._params_1d:
-                if param.stop_gradient:
-                    continue
-                if param.name not in self._slice_params:
-                    continue
-                slice_p = self._slice_params[param.name]
-                # A 1D parameter whose element-wise shard is empty on this rank
-                # (numel < sharding_world_size, or a padding split that leaves
-                # this rank nothing) keeps its placeholder tensor and is never
-                # filled by reduce-scatter. Updating it would create
-                # accumulators on an uninitialized tensor and pollute the
-                # following all-gather.
-                if not slice_p._is_initialized():
-                    continue
-                grad_var = slice_p._grad_ivar()
-                if (
-                    hasattr(slice_p, "main_grad")
-                    and slice_p.main_grad is not None
-                ):
-                    grad_var = slice_p.main_grad
-                if grad_var is not None:
-                    params_grads.append((slice_p, grad_var))
+                with hook.apply_opt():
+                    self._apply_optimize(
+                        loss=None,
+                        startup_program=None,
+                        params_grads=params_grads,
+                    )
 
-            self._apply_optimize(
-                loss=None,
-                startup_program=None,
-                params_grads=params_grads,
-            )
-
-        # Sync parameters across sharding ranks
-        self._sharding_sync_parameters()
+            # Sync parameters across sharding ranks
+            self._sharding_sync_parameters()
 
     # ------------------------------------------------------------------
     # State dict (checkpoint save/load)

@@ -392,10 +392,44 @@ def _train(config, initial_weights, micro_batches):
             handled,
             {p.name for p in model.parameters()},
         )
-    for step_inputs in micro_batches:
-        for inputs in step_inputs:
+    for step_index, step_inputs in enumerate(micro_batches):
+        scheduler = (
+            getattr(record.sharding_optimizer, "_gin_scheduler", None)
+            if config.gin_overlap
+            else None
+        )
+        if scheduler is not None:
+            if step_index == 0:
+                assert not scheduler.is_profiling()
+            elif step_index == 1:
+                scheduler.set_profiling(True)
+                assert scheduler.is_profiling()
+                scheduler.record_profile_anchor()
+            elif step_index == 2:
+                scheduler.set_profiling(False)
+                assert not scheduler.is_profiling()
+        for micro_index, inputs in enumerate(step_inputs):
             loss = model(paddle.to_tensor(inputs)).square().mean()
             loss.backward()
+            if scheduler is not None and step_index == 1:
+                gin_core = paddle.base.core.gin_overlap
+                if micro_index == 0:
+                    # Partial mask before buckets are full: exercises window
+                    # blockers (not-ready / prev-pending / op-not-selected).
+                    scheduler.release(
+                        gin_core.INTRA_COPY | gin_core.INTRA_SUM, 16, 0
+                    )
+                elif micro_index == len(step_inputs) - 1:
+                    all_ops = (
+                        gin_core.INTRA_COPY
+                        | gin_core.INTRA_SUM
+                        | gin_core.PUT
+                        | gin_core.FINAL_SUM
+                        | gin_core.GATHER
+                    )
+                    scheduler.release(all_ops, 16, 64)
+        if scheduler is not None and step_index == 1:
+            scheduler.record_profile_bwd_end()
         if extra_scales is not None and not config.gin_overlap:
             with paddle.no_grad():
                 for param in model.parameters():
@@ -405,9 +439,79 @@ def _train(config, initial_weights, micro_batches):
         _current_all_gather_batches.clear()
         optimizer.step()
         optimizer.clear_grad()
+        if scheduler is not None:
+            prof = scheduler.get_step_profile()
+            if step_index == 1:
+                _assert_step_profile(
+                    prof,
+                    expected_step=step_index + 1,
+                    num_buckets=len(record.sharding_optimizer._gin_buckets),
+                    expect_2d=(config.optimizer == "muon"),
+                )
+            else:
+                assert prof is None, (step_index, prof)
         record.all_gather_batches.append(list(_current_all_gather_batches))
         record.params.append([param.numpy() for param in model.parameters()])
     return record
+
+
+def _assert_step_profile(prof, expected_step, num_buckets, expect_2d):
+    """Checks the GPU-event step profile returned by get_step_profile()."""
+    gin_core = paddle.base.core.gin_overlap
+    partial_mask = gin_core.INTRA_COPY | gin_core.INTRA_SUM
+    all_ops_mask = (
+        gin_core.INTRA_COPY
+        | gin_core.INTRA_SUM
+        | gin_core.PUT
+        | gin_core.FINAL_SUM
+        | gin_core.GATHER
+    )
+    assert prof is not None, "expected step profile when profiling is enabled"
+    assert prof["step"] == expected_step, prof["step"]
+    assert prof["num_buckets"] == num_buckets, prof["num_buckets"]
+    assert prof["bwd_end_ms"] is not None and prof["bwd_end_ms"] >= 0.0, prof
+    assert prof["finish_end_ms"] >= prof["bwd_end_ms"], prof
+    assert prof["finish_cpu_ms"]["total_ms"] >= 0.0, prof["finish_cpu_ms"]
+    assert len(prof["windows"]) >= 2, prof["windows"]
+    w0, w1 = prof["windows"][0], prof["windows"][1]
+    assert w0["gpu_ms"] is not None and w0["gpu_ms"] >= 0.0, w0
+    assert w0["ops_mask"] == partial_mask, w0
+    assert w0["intra_blocks"] == 16 and w0["final_blocks"] == 0, w0
+    assert w0["released"] == [0] * 7, w0
+    assert w0["blockers"] == [
+        gin_core.PROF_BLOCKER_NOT_READY,
+        gin_core.PROF_BLOCKER_PREV_OP_PENDING,
+        gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
+        gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
+        gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
+        gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
+    ], w0
+    assert w1["gpu_ms"] is not None and w1["gpu_ms"] >= w0["gpu_ms"], (w0, w1)
+    assert w1["ops_mask"] == all_ops_mask, w1
+    assert w1["intra_blocks"] == 16 and w1["final_blocks"] == 64, w1
+    assert len(w1["released"]) == 7 and len(w1["blockers"]) == 6, w1
+    assert 1 <= w1["released"][0] <= num_buckets, w1
+    assert w1["blockers"][3] == gin_core.PROF_BLOCKER_DONE, w1
+    assert w1["blockers"][5] == gin_core.PROF_BLOCKER_DONE, w1
+    assert len(prof["buckets"]) == num_buckets, len(prof["buckets"])
+    saw_2d = False
+    for bp in prof["buckets"]:
+        assert bp["ready_ms"] is not None and bp["ready_ms"] >= 0.0, bp
+        ops = bp["ops"]
+        assert "intra_copy" in ops and "intra_sum" in ops, bp
+        assert "put" in ops and "final_sum" in ops, bp
+        for op_name, rec in ops.items():
+            expected_len = 5 if op_name in ("intra_sum", "final_sum") else 4
+            assert len(rec) == expected_len, (op_name, rec)
+            assert rec[1] >= rec[0], (op_name, rec)
+            if expected_len == 5:
+                assert rec[4] > 0, (op_name, rec)
+        if bp["is_2d"]:
+            saw_2d = True
+            if not bp["is_owner"]:
+                assert "gather" in ops, bp
+    if expect_2d:
+        assert saw_2d, "expected at least one 2D bucket in Muon profile"
 
 
 def _assert_bitwise_equal(actual, expected, what):
