@@ -1421,6 +1421,34 @@ def _build_manager(model, hcg, buffer_cls=_RecordingFusionBuffer, **kwargs):
 
 
 class TestCheckpointModel(unittest.TestCase):
+    def test_selected_linear_does_not_split_another_unit(self):
+        # A latent projection is a Linear, as are projections *inside* attention.
+        attention = paddle.nn.Sequential(
+            paddle.nn.Linear(4, 4), paddle.nn.Linear(4, 4)
+        )
+        latent = paddle.nn.Linear(4, 2)
+        units = paddle.nn.LayerList([attention, latent])
+        hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
+        manager = _build_manager(
+            units,
+            hcg,
+            fsdp_module_groups=(hcg.get_sharding_parallel_group(), None),
+        )
+        self.assertTrue(manager.is_fsdp_unit(attention))
+        self.assertTrue(manager.is_fsdp_unit(latent))
+        self.assertFalse(manager.is_fsdp_unit(attention[0]))
+        unit_ids = {
+            p.name: group.fsdp_unit_id
+            for group in manager.buffer_groups
+            for p in group.params
+        }
+        self.assertEqual(
+            len({unit_ids[p.name] for p in attention.parameters()}), 1
+        )
+        self.assertNotEqual(
+            unit_ids[attention[0].weight.name], unit_ids[latent.weight.name]
+        )
+
     def test_enclosing_model_visits_wrapped_sublayer(self):
         model = paddle.nn.Layer()
         model.block = paddle.nn.Linear(2, 2, bias_attr=False)
@@ -2025,6 +2053,30 @@ def _hfsdp_group(outer_rank, outer_owner, nranks=2, **kwargs):
         outer_owner=outer_owner,
         **kwargs,
     )
+
+
+class TestPrewarmOuterGradGroup(unittest.TestCase):
+    """Selected stage1 modules warm their outer group once at init."""
+
+    def _all_reduce_groups(self, outer):
+        hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
+        groups = (hcg.get_sharding_parallel_group(), outer)
+        with (
+            mock.patch.object(paddle.distributed, "broadcast"),
+            mock.patch.object(fsf.FSDPBufferManager, "_assign_outer_owners"),
+            mock.patch.object(paddle.distributed, "all_reduce") as all_reduce,
+        ):
+            _build_manager(
+                paddle.nn.Linear(4, 4), hcg, fsdp_module_groups=groups
+            )
+        return [call.kwargs["group"] for call in all_reduce.call_args_list]
+
+    def test_warms_outer_group_once(self):
+        outer = _hfsdp_outer(0, [0, 8])
+        self.assertEqual(self._all_reduce_groups(outer), [outer])
+
+    def test_no_outer_group_no_warm(self):
+        self.assertEqual(self._all_reduce_groups(None), [])
 
 
 class _GatherSent(Exception):

@@ -163,7 +163,6 @@ def _fully_shard_manual_parallel(
     fsdp_degree=None,
 ):
     layers = module._layers if isinstance(module, MetaParallelBase) else module
-    unit_types = None
     fsdp_module_groups = None
     if stage1_optimizer is not None:
         if optimizer is not None:
@@ -176,8 +175,7 @@ def _fully_shard_manual_parallel(
             raise TypeError(
                 "stage1_optimizer must be a MixedInnerOptimizer before Stage1 wrapping."
             )
-        # One optimizer carries one context: a second call would overwrite it
-        # and leave the first selection updated by nobody.
+        # A second call would overwrite the first selection's context.
         bound = getattr(stage1_optimizer, "_fsdp_module_context", None)
         if bound is not None:
             raise ValueError(
@@ -192,7 +190,7 @@ def _fully_shard_manual_parallel(
             raise ValueError(
                 "Selected parameters must be a nonempty proper subset of optimizer parameters."
             )
-        # The sharding shell reads the outer flag; the owning sub creates the master.
+        # BF16 needs an FP32 master in both the shell and the owning sub.
         if any(
             p.dtype != paddle.float32
             and not (
@@ -205,16 +203,11 @@ def _fully_shard_manual_parallel(
             raise ValueError(
                 "Selected modules require FP32 parameters or BF16 parameters with FP32 master weights."
             )
-        if mp_policy.grad_comm_dtype not in (
-            None,
-            paddle.float32,
-        ) or mp_policy.reduce_dtype not in (None, paddle.float32):
+        comm_dtypes = {mp_policy.grad_comm_dtype, mp_policy.reduce_dtype}
+        if comm_dtypes - {None, paddle.float32}:
             raise ValueError(
                 "Selected stage1 requires FP32 FSDP gradient shards."
             )
-        # A LayerList can select disjoint attention blocks from the real model.
-        units = layers if isinstance(layers, paddle.nn.LayerList) else (layers,)
-        unit_types = {type(unit).__name__ for unit in units}
         fsdp_module_groups = _build_fsdp_module_groups(fsdp_degree)
         optimizer = stage1_optimizer
     if optimizer is not None:
@@ -226,7 +219,6 @@ def _fully_shard_manual_parallel(
     multi_precision = getattr(inner, "_multi_precision", True)
     layers._fsdp_context = FullyShardFusion(
         layers,
-        fsdp_unit_layers=unit_types,
         fsdp_module_groups=fsdp_module_groups,
         enable_tensor_fusion_and_overlap=enable_tensor_fusion_and_overlap,
         mp_policy=mp_policy,
@@ -242,9 +234,8 @@ def _fully_shard_manual_parallel(
     if stage1_optimizer is not None:
         layers._fsdp_context._bind_mixed_routes(stage1_optimizer)
         stage1_optimizer._fsdp_module_context = layers._fsdp_context
-        # Stage1 steps on the fused buffers of the selected params, never on
-        # the params themselves. Drop them in place: ``_param_groups`` is the
-        # same list, and the sharding shell built after fully_shard reads it.
+        # Stage1 steps the fused buffers instead. Edit in place because
+        # ``_param_groups`` shares this list.
         stage1_optimizer._parameter_list[:] = [
             p
             for p in stage1_optimizer._parameter_list
@@ -313,10 +304,9 @@ def fully_shard(
         module (Layer): The neural network module to be wrapped with fully sharded data parallelism.
         fsdp_degree (int, optional): Dense shard group size for stage1_optimizer.
             Defaults to the full sharding group.
-        stage1_optimizer (MixedInnerOptimizer, optional): In manual parallel mode,
-            register the selected modules with the original optimizer before wrapping it
-            for Stage1. Pass multiple modules together in one LayerList. Standalone
-            AdamW is unsupported. Stage1 updates both selected shards and remaining parameters.
+        stage1_optimizer (MixedInnerOptimizer, optional): Manual parallel only.
+            Register the selected modules (one LayerList) with this optimizer
+            before it is wrapped for Stage1.
         mesh (dist.ProcessMesh, optional): The process mesh defining the device arrangement for sharding.
             Defaults to None, which uses the default mesh.
         reshard_after_forward (bool | int | None, optional): Controls when to reshard the parameters after forward pass.

@@ -554,6 +554,13 @@ class FSDPBufferManager:
             'Qwen3VLTextDecoderLayer',
             'Qwen3MoeDecoderLayer',
         ]
+        # Match selected instances, not types, so nested Linears stay put.
+        self._selected_unit_ids = None
+        if fsdp_module_groups is not None:
+            units = (
+                model if isinstance(model, paddle.nn.LayerList) else (model,)
+            )
+            self._selected_unit_ids = {id(layer) for layer in units}
         # Get tie_param_name if using tie_weights
         self.tie_param_name = None
         if hasattr(self.model, "get_input_embeddings"):
@@ -796,6 +803,11 @@ class FSDPBufferManager:
             self.tp_group = self.hcg.get_model_parallel_group()
             self.sp_grad_slices = _sp_grad_slices(self.buffer_groups)
 
+        # Init NCCL now; at the first grad reduction memory is full (OOM).
+        outer = fsdp_module_groups[1] if fsdp_module_groups else None
+        if outer is not None:
+            paddle.distributed.all_reduce(paddle.zeros([1]), group=outer)
+
     def _comm_stream(self, group):
         if group.nranks <= 1:
             return None
@@ -901,6 +913,8 @@ class FSDPBufferManager:
                 group.params_buffer.data_buffer._clear_data()
 
     def is_fsdp_unit(self, layer):
+        if self._selected_unit_ids is not None:
+            return id(layer) in self._selected_unit_ids
         unit_names = self.fsdp_unit_layers
         return any(cls.__name__ in unit_names for cls in type(layer).__mro__)
 
@@ -1859,9 +1873,8 @@ class FSDPCommManager:
         else:
             task.wait()
 
-        # Stage1 can start reductions before the Trainer knows the token count.
-        # Consume the scale once before clipping. Every reduction applied
-        # grad_scale (AVG only for 1/nranks), so dividing it out gives the sum.
+        # Stage1 reduces before the token count is known, so scale here. Each
+        # reduction applied grad_scale once; dividing it out gives the sum.
         sum_scale, self.grad_sum_scale = self.grad_sum_scale, None
         if sum_scale is not None:
             for group in self.buffer_manager.buffer_groups:
