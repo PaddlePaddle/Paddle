@@ -1913,7 +1913,8 @@ class CosineEmbeddingLoss(Layer):
     r"""
     This interface is used to construct a callable object of the ``CosineEmbeddingLoss`` class.
     The CosineEmbeddingLoss layer measures the cosine_embedding loss between input predictions ``input1``, ``input2``
-    and target labels ``label`` with values 1 or 0. This is used for measuring whether two inputs are similar or
+    and target labels ``label`` with values 1 or -1, where 1 indicates similar inputs and -1 indicates dissimilar
+    inputs. This is used for measuring whether two inputs are similar or
     dissimilar and is typically used for learning nonlinear embeddings or semi-supervised learning.
     The cosine embedding loss can be described as:
 
@@ -1925,7 +1926,7 @@ class CosineEmbeddingLoss(Layer):
     If label = -1, then the loss value can be calculated as follow:
 
     .. math::
-        Out = max(0, cos(input1, input2)) - margin
+        Out = max(0, cos(input1, input2) - margin)
 
     The operator cos can be described as follow:
      .. math::
