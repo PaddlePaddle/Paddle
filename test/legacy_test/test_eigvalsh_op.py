@@ -305,8 +305,15 @@ class TestEigvalshAPIError(unittest.TestCase):
             x = paddle.to_tensor([[2.0, 1.0], [1.0, 2.0]])
             with self.assertRaisesRegex(ValueError, "UPLO"):
                 paddle.linalg.eigvalsh(x, UPLO="__invalid__")
+            with self.assertRaisesRegex(ValueError, "UPLO"):
+                paddle._C_ops.eigvalsh(x, "__invalid__", True)
 
     def test_error(self):
+        for guard in (paddle.pir_utils.IrGuard, paddle.pir_utils.OldIrGuard):
+            with self.subTest(mode=guard.__name__), guard():
+                self._check_static_errors()
+
+    def _check_static_errors(self):
         main_prog = paddle.static.Program()
         startup_prog = paddle.static.Program()
         with paddle.static.program_guard(main_prog, startup_prog):
@@ -326,8 +333,11 @@ class TestEigvalshAPIError(unittest.TestCase):
             input_x = paddle.static.data(
                 name='x_3', shape=[4, 4], dtype="float32"
             )
-            uplo = 'R'
-            self.assertRaises(ValueError, paddle.linalg.eigvalsh, input_x, uplo)
+            with self.assertRaisesRegex(ValueError, "UPLO"):
+                paddle.linalg.eigvalsh(input_x, UPLO="R")
+            if paddle.framework.in_pir_mode():
+                with self.assertRaisesRegex(ValueError, "UPLO"):
+                    paddle._C_ops.eigvalsh(input_x, "R", True)
 
             # x_data cannot be integer
             input_x = paddle.static.data(
