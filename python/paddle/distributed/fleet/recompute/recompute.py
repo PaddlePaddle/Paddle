@@ -715,6 +715,18 @@ class RecomputeFunction(PyLayer):
         spec, leaves = args[0], list(args[1:])
         ctx.spec = spec
 
+        # offload_indices indexes the flattened leaf list (Tensors only).
+        n_leaves = len(leaves)
+        for i in ctx.offload_indices:
+            if not 0 <= i < n_leaves:
+                raise ValueError(
+                    f"offload_indices entry {i} is out of range: the call "
+                    f"flattened to {n_leaves} Tensor leaf slot(s), valid "
+                    f"indices are 0..{n_leaves - 1}. offload_indices indexes "
+                    f"the flattened leaf list, not the original argument "
+                    f"list."
+                )
+
         with _recompute_segment(ctx), paddle.no_grad(), _recompute_context:
             outputs = run_function(*spec.args, **spec.kwargs)
 
