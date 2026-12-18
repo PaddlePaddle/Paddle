@@ -40,8 +40,6 @@ limitations under the License. */
 
 #include "paddle/common/flags.h"
 
-COMMON_DECLARE_bool(use_accuracy_compatible_kernel);
-
 namespace phi {
 
 template <typename T, typename Context>
@@ -412,15 +410,31 @@ void ConvTransposeGradRawGPUDNNKernelV8(const Context& dev_ctx,
                                         const std::string& data_format,
                                         DenseTensor* dx,
                                         DenseTensor* dfilter) {
+  // Resolve "SAME" / "VALID" against the spatial dims of x, as
+  // ConvTransposeInferMeta does. The conv kernels reused below would resolve
+  // them against the transposed output instead, which gives different
+  // paddings once output_size / output_padding enlarges that output.
+  std::vector<int> paddings_ = paddings;
+  std::vector<int> dilations_ = dilations;
+  const bool channel_last = (data_format == "NHWC" || data_format == "NDHWC");
+  const auto& x_dims = x.dims();
+  const DDim x_data_dims = channel_last
+                               ? slice_ddim(x_dims, 1, x_dims.size() - 1)
+                               : slice_ddim(x_dims, 2, x_dims.size());
+  const std::vector<int> ksize =
+      vectorize<int>(slice_ddim(filter.dims(), 2, filter.dims().size()));
+  UpdatePaddingAndDilation(
+      &paddings_, &dilations_, padding_algorithm, x_data_dims, strides, ksize);
+
   // compute dx (Input Gradient)
   if (dx) {
     ConvCudnnKernel<T, Context>(dev_ctx,
                                 dout,
                                 filter,
                                 strides,
-                                paddings,
-                                padding_algorithm,
-                                dilations,
+                                paddings_,
+                                "EXPLICIT",
+                                dilations_,
                                 groups,
                                 data_format,
                                 dx);
@@ -428,18 +442,19 @@ void ConvTransposeGradRawGPUDNNKernelV8(const Context& dev_ctx,
 
   // compute dfilter (Filter Gradient)
   if (dfilter) {
-    DenseTensor* null_input_grad = nullptr;
+    // Transposed-convolution weight gradients use the cuDNN backward-filter
+    // plan even when the equivalent ordinary convolution has a native backend.
     ConvCudnnGradKernel<T, Context>(dev_ctx,
                                     dout,
                                     filter,
                                     x,
                                     strides,
-                                    paddings,
-                                    padding_algorithm,
-                                    dilations,
+                                    paddings_,
+                                    "EXPLICIT",
+                                    dilations_,
                                     groups,
                                     data_format,
-                                    null_input_grad,
+                                    /*input_grad=*/nullptr,
                                     dfilter);
   }
 }
@@ -461,7 +476,7 @@ void Conv2dTransposeGradGPUDNNKernel(const Context& dev_ctx,
                                      DenseTensor* dx,
                                      DenseTensor* dfilter) {
 #ifdef PADDLE_WITH_CUDNN_FRONTEND
-  if (dynload::IsCudnnFrontendEnabled() && FLAGS_use_accuracy_compatible_kernel)
+  if (dynload::IsCudnnFrontendEnabled())
     ConvTransposeGradRawGPUDNNKernelV8<T, Context>(dev_ctx,
                                                    x,
                                                    filter,
@@ -1154,6 +1169,23 @@ void Conv3dTransposeGradGPUDNNKernel(const Context& dev_ctx,
                                      const std::string& data_format,
                                      DenseTensor* dx,
                                      DenseTensor* dfilter) {
+#ifdef PADDLE_WITH_CUDNN_FRONTEND
+  if (dynload::IsCudnnFrontendEnabled()) {
+    ConvTransposeGradRawGPUDNNKernelV8<T, Context>(dev_ctx,
+                                                   x,
+                                                   filter,
+                                                   dout,
+                                                   strides,
+                                                   paddings_,
+                                                   padding_algorithm,
+                                                   groups,
+                                                   dilations_,
+                                                   data_format,
+                                                   dx,
+                                                   dfilter);
+    return;
+  }
+#endif
   ConvTransposeGradRawGPUDNNKernel<T, Context>(dev_ctx,
                                                x,
                                                filter,

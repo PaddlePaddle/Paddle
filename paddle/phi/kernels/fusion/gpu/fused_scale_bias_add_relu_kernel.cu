@@ -203,34 +203,13 @@ void FusedScaleBiasAddReluKernel(const Context& dev_ctx,
   cudnn_frontend::feature_vector_t feature_vector;
   phi::autotune::BuildFeatureVector(&feature_vector, dim_x, fuse_dual);
 
-  if (plan_cache.FindPlan(feature_vector, handle)) {
-    const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
-    int64_t workspace_size = 0;
-    plan_cache.GetPlanAndWorkspaceSize(
-        feature_vector, &cached_plan, &workspace_size, handle);
-    helper::ExecutePlan(handle,
-                        &workspace_handle,
-                        &data_ptrs,
-                        &uids,
-                        cached_plan->get_raw_desc(),
-                        workspace_size);
-    return;
-  }
-
-  auto plans = helper::FindExecutionPlans(&op_graph,
-                                          exhaustive_search,
-                                          deterministic,
-                                          &data_ptrs,
-                                          &uids,
-                                          handle,
-                                          &workspace_handle);
-
-  helper::ExecutePlansAndCache(handle,
+  helper::QueryCacheAndExecute(handle,
                                &workspace_handle,
+                               &op_graph,
                                &data_ptrs,
                                &uids,
-                               &plans,
                                exhaustive_search,
+                               deterministic,
                                feature_vector,
                                &plan_cache);
 }
