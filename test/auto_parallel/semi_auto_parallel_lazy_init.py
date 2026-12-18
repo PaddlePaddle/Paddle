@@ -145,6 +145,12 @@ class TestSemiAutoParallelLazyInit:
             param.initialize()
             assert param._is_initialized()
 
+        assert linear.bias.shape == [11]
+        assert linear.bias.process_mesh == self._mesh_bias
+        assert linear.bias.placements == self._placements_bias
+        local_bias = linear.bias._local_value().numpy()
+        assert (abs(local_bias) <= 1 / 11**0.5).all()
+        assert (local_bias != 0).any()
         if dist.get_rank() == 0:
             assert linear.weight._local_shape == [11, 6]
             assert linear.bias._local_shape == [6]

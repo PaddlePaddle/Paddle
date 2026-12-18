@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, overload
 
 import numpy as np
@@ -35,6 +36,7 @@ from ...utils import convert_to_list
 from .. import functional as F
 from ..functional.conv import _update_padding_nd
 from ..initializer import Normal
+from .common import _default_bias_initializer
 from .layers import Layer
 
 if TYPE_CHECKING:
@@ -201,6 +203,9 @@ class _ConvNd(Layer):
             shape=[self._out_channels],
             is_bias=True,
             dtype=self._dtype,
+            default_initializer=_default_bias_initializer(
+                math.prod(filter_shape[1:]), self.weight.dtype
+            ),
             device=self._device,
         )
 
@@ -335,9 +340,11 @@ class Conv1D(_ConvNd):
             and the :math:`std` is :math:`(\frac{2.0 }{filter\_elem\_num})^{0.5}`. Default: None.
         bias_attr (ParamAttr or bool, optional): The attribute for the bias of conv1d.
             If it is set to False, no bias will be added to the output units.
-            If it is set to None or one attribute of ParamAttr, conv1d
-            will create ParamAttr as bias_attr. If the Initializer of the bias_attr
-            is not set, the bias is initialized zero. Default: None.
+            By default, the bias is sampled uniformly from
+            ``[-1/sqrt(fan_in), 1/sqrt(fan_in)]``, where ``fan_in`` is
+            ``in_channels // groups`` times the product of the kernel dimensions.
+            For zero fan-in or non-floating-point types, the bias is initialized to zero.
+            Default: None.
 
     Attribute:
 
@@ -383,7 +390,7 @@ class Conv1D(_ConvNd):
             ...     dtype="float32",
             ... )
 
-            >>> conv = Conv1D(3, 2, 3)
+            >>> conv = Conv1D(3, 2, 3, bias_attr=False)
             >>> conv.weight.set_value(w)
             >>> y = conv(x)
             >>> print(y)
@@ -560,9 +567,11 @@ class Conv1DTranspose(_ConvNd):
             is not set, the parameter is initialized with Xavier. Default: None.
         bias_attr (ParamAttr|bool, optional): The parameter attribute for the bias of conv1d_transpose.
             If it is set to False, no bias will be added to the output units.
-            If it is set to None or one attribute of ParamAttr, conv1d_transpose
-            will create ParamAttr as bias_attr. If the Initializer of the bias_attr
-            is not set, the bias is initialized zero. Default: None.
+            By default, the bias is sampled uniformly from
+            ``[-1/sqrt(fan_in), 1/sqrt(fan_in)]``, where ``fan_in`` is
+            ``out_channels // groups`` times the product of the kernel dimensions.
+            For zero fan-in or non-floating-point types, the bias is initialized to zero.
+            Default: None.
         data_format(str, optional): Data format that specifies the layout of input.
             It can be "NCL" or "NLC". Default: "NCL".
 
@@ -606,7 +615,7 @@ class Conv1DTranspose(_ConvNd):
             >>> print(w.shape)
             paddle.Size([2, 1, 2])
 
-            >>> conv = Conv1DTranspose(2, 1, 2)
+            >>> conv = Conv1DTranspose(2, 1, 2, bias_attr=False)
             >>> conv.weight.set_value(w)
             >>> y = conv(x)
             >>> print(y)
@@ -776,9 +785,11 @@ class Conv2D(_ConvNd):
             :math:`(\frac{2.0 }{filter\_elem\_num})^{0.5}`. The default value is None.
         bias_attr(ParamAttr|bool, optional): The parameter attribute for the bias of conv2d.
             If it is set to False, no bias will be added to the output units.
-            If it is set to None or one attribute of ParamAttr, conv2d
-            will create ParamAttr as bias_attr. If the Initializer of the bias_attr
-            is not set, the bias is initialized zero. The default value is None.
+            By default, the bias is sampled uniformly from
+            ``[-1/sqrt(fan_in), 1/sqrt(fan_in)]``, where ``fan_in`` is
+            ``in_channels // groups`` times the product of the kernel dimensions.
+            For zero fan-in or non-floating-point types, the bias is initialized to zero.
+            Default: None.
         data_format(str, optional): Data format that specifies the layout of input.
             It can be "NCHW" or "NHWC". Default: "NCHW".
     Attribute:
@@ -997,9 +1008,11 @@ class Conv2DTranspose(_ConvNd):
             is not set, the parameter is initialized with Xavier. Default: None.
         bias_attr(ParamAttr|bool, optional): The attribute for the bias of conv2d_transpose.
             If it is set to False, no bias will be added to the output units.
-            If it is set to None or one attribute of ParamAttr, conv2d_transpose
-            will create ParamAttr as bias_attr. If the Initializer of the bias_attr
-            is not set, the bias is initialized zero. Default: None.
+            By default, the bias is sampled uniformly from
+            ``[-1/sqrt(fan_in), 1/sqrt(fan_in)]``, where ``fan_in`` is
+            ``out_channels // groups`` times the product of the kernel dimensions.
+            For zero fan-in or non-floating-point types, the bias is initialized to zero.
+            Default: None.
         data_format(str, optional): Data format that specifies the layout of input.
             It can be "NCHW" or "NHWC". Default: "NCHW".
 
@@ -1219,9 +1232,11 @@ class Conv3D(_ConvNd):
             :math:`(\frac{2.0 }{filter\_elem\_num})^{0.5}`. The default value is None.
         bias_attr(ParamAttr|bool, optional): The parameter attribute for the bias of conv3d.
             If it is set to False, no bias will be added to the output units.
-            If it is set to None or one attribute of ParamAttr, conv3d
-            will create ParamAttr as bias_attr. If the Initializer of the bias_attr
-            is not set, the bias is initialized zero. The default value is None.
+            By default, the bias is sampled uniformly from
+            ``[-1/sqrt(fan_in), 1/sqrt(fan_in)]``, where ``fan_in`` is
+            ``in_channels // groups`` times the product of the kernel dimensions.
+            For zero fan-in or non-floating-point types, the bias is initialized to zero.
+            Default: None.
         data_format(str, optional): Data format that specifies the layout of input.
             It can be "NCDHW" or "NDHWC". Default: "NCDHW".
 
@@ -1423,9 +1438,11 @@ class Conv3DTranspose(_ConvNd):
             is not set, the parameter is initialized with Xavier. Default: None.
         bias_attr(ParamAttr|bool, optional): The parameter attribute for the bias of conv3d_transpose.
             If it is set to False, no bias will be added to the output units.
-            If it is set to None or one attribute of ParamAttr, conv3d_transpose
-            will create ParamAttr as bias_attr. If the Initializer of the bias_attr
-            is not set, the bias is initialized zero. Default: None.
+            By default, the bias is sampled uniformly from
+            ``[-1/sqrt(fan_in), 1/sqrt(fan_in)]``, where ``fan_in`` is
+            ``out_channels // groups`` times the product of the kernel dimensions.
+            For zero fan-in or non-floating-point types, the bias is initialized to zero.
+            Default: None.
         data_format(str, optional): Data format that specifies the layout of input.
             It can be "NCDHW" or "NDHWC". Default: "NCDHW".
 

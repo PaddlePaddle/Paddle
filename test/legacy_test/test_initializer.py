@@ -120,6 +120,69 @@ class TestConstantInitializer(unittest.TestCase):
         self.test_constant_initializer("uint16")
 
 
+class TestDefaultBiasInitializer(unittest.TestCase):
+    def test_uniform_bias(self):
+        # Keep weight initialization identical when comparing seeded draws.
+        cases = [
+            (paddle.nn.Linear, (8, 32), {}, 8),
+            (paddle.nn.Conv2D, (8, 32, (2, 3)), {'groups': 2}, 4 * 2 * 3),
+            (
+                paddle.nn.Conv2DTranspose,
+                (8, 32, (2, 3)),
+                {'groups': 2},
+                16 * 2 * 3,
+            ),
+        ]
+        with dygraph_guard():
+            for layer, args, kwargs, fan_in in cases:
+                with self.subTest(layer=layer):
+                    bound = 1.0 / math.sqrt(fan_in)
+                    paddle.seed(2026)
+                    actual = layer(*args, **kwargs).bias.numpy()
+                    paddle.seed(2026)
+                    expected = layer(
+                        *args,
+                        **kwargs,
+                        bias_attr=paddle.nn.initializer.Uniform(-bound, bound),
+                    ).bias.numpy()
+                    np.testing.assert_array_equal(actual, expected)
+                    self.assertTrue(np.any(actual != 0))
+                    self.assertLessEqual(np.abs(actual).max(), bound)
+
+    def test_zero_bias(self):
+        with dygraph_guard():
+            linear = paddle.nn.Linear(0, 4)
+            np.testing.assert_array_equal(linear.bias.numpy(), 0)
+            conv = paddle.nn.Conv2D(
+                2,
+                4,
+                3,
+                dtype='int8',
+                weight_attr=paddle.nn.initializer.Constant(1),
+            )
+            np.testing.assert_array_equal(conv.bias.numpy(), 0)
+
+    def test_bias_override(self):
+        init = paddle.nn.initializer
+        attr = paddle.ParamAttr(initializer=init.Constant(2))
+        with dygraph_guard():
+            init.set_global_initializer(None, init.Constant(3))
+            try:
+                for layer, args in (
+                    (paddle.nn.Linear, (8, 4)),
+                    (paddle.nn.Conv2D, (8, 4, 3)),
+                ):
+                    with self.subTest(layer=layer):
+                        self.assertIsNone(layer(*args, bias_attr=False).bias)
+                        np.testing.assert_array_equal(
+                            layer(*args).bias.numpy(), 3
+                        )
+                        explicit = layer(*args, bias_attr=attr)
+                        np.testing.assert_array_equal(explicit.bias.numpy(), 2)
+            finally:
+                init.set_global_initializer(None)
+
+
 class TestUniformInitializer(unittest.TestCase):
     def test_uniform_initializer_default_value(self, dtype="float32"):
         """Test the uniform initializer with default value"""
@@ -2188,6 +2251,7 @@ class TestDiracInitializer1(unittest.TestCase):
             self.out_channels,
             self.kernel_size,
             weight_attr=self.weight_attr,
+            bias_attr=paddle.nn.initializer.Constant(0.0),
         )
         weight_dygraph = conv.weight.numpy()
 
@@ -2201,6 +2265,7 @@ class TestDiracInitializer1(unittest.TestCase):
                 self.out_channels,
                 self.kernel_size,
                 weight_attr=self.weight_attr,
+                bias_attr=paddle.nn.initializer.Constant(0.0),
             )
 
             output = conv(inp)
@@ -2235,6 +2300,7 @@ class TestDiracInitializer1(unittest.TestCase):
             self.out_channels,
             self.kernel_size,
             weight_attr=self.weight_attr,
+            bias_attr=paddle.nn.initializer.Constant(0.0),
         )
         weight_dygraph = conv.weight.numpy()
 
@@ -2249,6 +2315,7 @@ class TestDiracInitializer1(unittest.TestCase):
                     self.out_channels,
                     self.kernel_size,
                     weight_attr=self.weight_attr,
+                    bias_attr=paddle.nn.initializer.Constant(0.0),
                 )
 
                 output = conv(inp)
