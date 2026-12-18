@@ -501,6 +501,19 @@ void DecompProgram::decomp_block(
     }
     bool enable_prim =
         has_decomp_rule(*op) && enable_decomp_by_filter(op->name());
+    if (enable_prim && op->name() == "pd_op.batch_norm_") {
+      auto x = op->operand_source(0);
+      auto use_global_stats =
+          op->attribute<pir::BoolAttribute>("use_global_stats");
+      auto data_format = op->attribute<pir::StrAttribute>("data_format");
+      // Preserve the original batch norm kernel for this global-stats path.
+      if (use_global_stats && use_global_stats.data() && data_format &&
+          data_format.AsString() == "NCHW" &&
+          GetValueDims(x).size() == 4 &&
+          GetValueDtype(x) == phi::DataType::FLOAT32) {
+        enable_prim = false;
+      }
+    }
     if (enable_prim && check_decomp_dynamic_shape(op) &&
         (!FLAGS_prim_enable_dynamic ||
          dynamic_shape_blacklist.find(op->name()) !=
