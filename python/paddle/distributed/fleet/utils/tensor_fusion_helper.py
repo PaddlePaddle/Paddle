@@ -791,18 +791,29 @@ class FusedCommBuffer:
         slice_buffer = full_buffer._slice(begin, end)
         if group.nranks == 1:
             return
-        if sync:
-            # default sync_op is False, so we need to wait here.
-            # this will call distributed_py.cc in paddle. In distributed_py.cc, there defines two all gather function, their parameters are different.
-            group.process_group.all_gather(slice_buffer, full_buffer).wait()
-        else:
-            # default sync_op is False, so we don't need to to set sync_op = false here.
-            task = group.process_group.all_gather(slice_buffer, full_buffer)
+        from paddle.distributed.fleet.meta_optimizers.sharding_event_hook import (
+            get_sharding_event_hook,
+        )
 
-            self.sync_param_task = task
-            for param in self.params:
-                assert param.name not in param2task
-                param2task[param.name] = task
+        hook = get_sharding_event_hook()
+        nbytes = (
+            full_buffer._numel() * full_buffer.element_size()
+            if hook.enabled
+            else 0
+        )
+        with hook.sync_1d_allgather(nbytes=nbytes):
+            if sync:
+                # default sync_op is False, so we need to wait here.
+                # this will call distributed_py.cc in paddle. In distributed_py.cc, there defines two all gather function, their parameters are different.
+                group.process_group.all_gather(slice_buffer, full_buffer).wait()
+            else:
+                # default sync_op is False, so we don't need to to set sync_op = false here.
+                task = group.process_group.all_gather(slice_buffer, full_buffer)
+
+                self.sync_param_task = task
+                for param in self.params:
+                    assert param.name not in param2task
+                    param2task[param.name] = task
 
     @property
     def params(self):
@@ -1306,35 +1317,54 @@ def fused_all_gather(buckets, fuse_mb):
     param_storage of a bucket is [rank 0 part, rank 1 part, ...], so a bucket with part_numel elements per part
     takes columns [column, column + part_numel) of each row of recv[nranks, total] and row r goes to
     param_storage[r * part_numel, (r + 1) * part_numel)."""
-    limit = fuse_mb * 2**20
-    groups = {}
-    for b in buckets:
-        if (
-            not b.need_reduce_scale_sync()
-            or b._act != HOOK_ACTION.REDUCE_SCATTER
-            or b._comm_group.nranks <= 1
-        ):
-            continue
-        groups.setdefault(
-            (b._comm_group.id, str(b.param_storage.dtype)), []
-        ).append(b)
-    for group_buckets in groups.values():
-        group = group_buckets[0]._comm_group
-        nranks, rank = group.nranks, max(group.rank, 0)
-        chunk, nbytes = [], 0
-        for b in [*group_buckets, None]:
-            if b is not None:
-                bucket_bytes = (
-                    b.param_storage._numel() * b.param_storage.element_size()
-                )
-                if not chunk or nbytes + bucket_bytes <= limit:
-                    chunk.append(b)
-                    nbytes += bucket_bytes
-                    continue
-            _all_gather_chunk(chunk, group, nranks, rank)
-            if b is None:
-                break
-            chunk, nbytes = [b], bucket_bytes
+    from paddle.distributed.fleet.meta_optimizers.sharding_event_hook import (
+        get_sharding_event_hook,
+    )
+
+    hook = get_sharding_event_hook()
+    total_nbytes = 0
+    if hook.enabled:
+        for b in buckets:
+            if (
+                not b.need_reduce_scale_sync()
+                or b._act != HOOK_ACTION.REDUCE_SCATTER
+                or b._comm_group.nranks <= 1
+            ):
+                continue
+            ps = getattr(b, "param_storage", None)
+            if ps is not None:
+                total_nbytes += ps._numel() * ps.element_size()
+    with hook.sync_1d_allgather(nbytes=total_nbytes):
+        limit = fuse_mb * 2**20
+        groups = {}
+        for b in buckets:
+            if (
+                not b.need_reduce_scale_sync()
+                or b._act != HOOK_ACTION.REDUCE_SCATTER
+                or b._comm_group.nranks <= 1
+            ):
+                continue
+            groups.setdefault(
+                (b._comm_group.id, str(b.param_storage.dtype)), []
+            ).append(b)
+        for group_buckets in groups.values():
+            group = group_buckets[0]._comm_group
+            nranks, rank = group.nranks, max(group.rank, 0)
+            chunk, nbytes = [], 0
+            for b in [*group_buckets, None]:
+                if b is not None:
+                    bucket_bytes = (
+                        b.param_storage._numel()
+                        * b.param_storage.element_size()
+                    )
+                    if not chunk or nbytes + bucket_bytes <= limit:
+                        chunk.append(b)
+                        nbytes += bucket_bytes
+                        continue
+                _all_gather_chunk(chunk, group, nranks, rank)
+                if b is None:
+                    break
+                chunk, nbytes = [b], bucket_bytes
 
 
 def _all_gather_chunk(chunk, group, nranks, rank):

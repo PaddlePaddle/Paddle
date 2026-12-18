@@ -755,6 +755,15 @@ class DygraphShardingOptimizerV2:
 
             build_grad_comm_scheduler(self)
 
+        try:
+            from paddle.distributed.communication.gin_overlap import (
+                profiler as _gin_profiler,
+            )
+
+            _gin_profiler.maybe_enable(self)
+        except ImportError:
+            pass
+
     def rebuild(self):
         """rebuild DygraphShardingOptimizerV2."""
         if getattr(self, "_gin_scheduler", None) is not None:
@@ -987,34 +996,37 @@ class DygraphShardingOptimizerV2:
         """
         should clear grad for all parameters in model
         """
-        if not self.sd_release_grads:
-            assert set_to_zero, "should not erase grad buffer"
+        from ..sharding_event_hook import get_sharding_event_hook
 
-        def clear_grad_func(p):
-            if hasattr(p, "main_grad") and p.main_grad is not None:
-                assert p._grad_ivar() is None
-                if set_to_zero:
-                    p.main_grad.zero_()
-                else:
-                    p.main_grad._clear()
-                    p.main_grad = None
-            elif not hasattr(p, "main_grad"):
-                if self.tensor_fusion:
+        with get_sharding_event_hook().clear_grad():
+            if not self.sd_release_grads:
+                assert set_to_zero, "should not erase grad buffer"
+
+            def clear_grad_func(p):
+                if hasattr(p, "main_grad") and p.main_grad is not None:
+                    assert p._grad_ivar() is None
                     if set_to_zero:
-                        p.grad.zero_()
+                        p.main_grad.zero_()
                     else:
-                        p.grad._clear()
-                        p.grad = None
-                else:
-                    p.clear_gradient(set_to_zero)
+                        p.main_grad._clear()
+                        p.main_grad = None
+                elif not hasattr(p, "main_grad"):
+                    if self.tensor_fusion:
+                        if set_to_zero:
+                            p.grad.zero_()
+                        else:
+                            p.grad._clear()
+                            p.grad = None
+                    else:
+                        p.clear_gradient(set_to_zero)
 
-        for p in self._parameter_list:
-            clear_grad_func(p)
+            for p in self._parameter_list:
+                clear_grad_func(p)
 
-        if self.sd_release_grads and not self.pp_overlap:
-            for comm_buffer in self._comm_buffer_list:
-                if comm_buffer.need_reduce_scale_sync():
-                    comm_buffer._clear_grad_storage()
+            if self.sd_release_grads and not self.pp_overlap:
+                for comm_buffer in self._comm_buffer_list:
+                    if comm_buffer.need_reduce_scale_sync():
+                        comm_buffer._clear_grad_storage()
 
     def filter_parameters(self, parameter_list, hcg):
         parameter_list = [
@@ -1026,6 +1038,9 @@ class DygraphShardingOptimizerV2:
         return parameter_list
 
     def reduce_gradients(self, parameter_list, hcg):
+        from ..sharding_event_hook import get_sharding_event_hook
+
+        hook = get_sharding_event_hook()
         # TODO merge grad / nrank with dp
         logger.debug("sharding start gradients sync")
         # sync here to guarantee cdnn_cluster parallel correct.
@@ -1035,7 +1050,12 @@ class DygraphShardingOptimizerV2:
         ):
             paddle.device.synchronize()
 
-        with framework.no_grad():
+        with (
+            hook.reduce_gradients(
+                gin_mode=getattr(self, "_gin_scheduler", None) is not None
+            ),
+            framework.no_grad(),
+        ):
             for comm_buffer in self._comm_buffer_list:
                 if self.sd_release_grads and comm_buffer.grad_storage is None:
                     if comm_buffer.need_reduce_scale_sync():
@@ -1057,10 +1077,12 @@ class DygraphShardingOptimizerV2:
                 for comm_buffer in self._comm_buffer_list:
                     comm_buffer._comm_grads()
                 finish_step(self)
-                for comm_buffer in self._comm_buffer_list:
-                    comm_buffer.scale_grads()
-                for comm_buffer in self._comm_buffer_list:
-                    comm_buffer.apply_extra_grad_scale()
+                with hook.scale_grads():
+                    for comm_buffer in self._comm_buffer_list:
+                        comm_buffer.scale_grads()
+                with hook.extra_grad_scale():
+                    for comm_buffer in self._comm_buffer_list:
+                        comm_buffer.apply_extra_grad_scale()
             else:
                 for comm_buffer in self._comm_buffer_list:
                     if not self.comm_overlap:
@@ -1188,11 +1210,16 @@ class DygraphShardingOptimizerV2:
         """
         sync parameter across sharding group
         """
+        from ..sharding_event_hook import get_sharding_event_hook
+
         if self._enable_timer:
             self.timers("sync-parameters").start()
 
         logger.debug("sharding start sync parameters")
-        with framework.no_grad():
+        with (
+            get_sharding_event_hook().sync_params(sync_2d_bytes=0),
+            framework.no_grad(),
+        ):
             if self._all_gather_overlap_forward:
                 param2task = {}
                 for comm_buffer in self._comm_buffer_list:
@@ -1287,64 +1314,73 @@ class DygraphShardingOptimizerV2:
         assert param_num == len(self._parameter_list)
 
     def step(self):
-        # TODO Check whether the model trainable param changed and update state accordingly
-        # hack for pp comm overlap
-        self.reset_param_storage()
+        from ..sharding_event_hook import get_sharding_event_hook
 
-        if self._all_gather_overlap_forward:
-            # Clear the pre forward hook in the optimizer step.
-            for hook_remove in self._forward_pre_hook_remove_helper:
-                hook_remove.remove()
-            self._forward_pre_hook_remove_helper = []
+        hook = get_sharding_event_hook()
+        with hook.optimizer_step():
+            # TODO Check whether the model trainable param changed and update state accordingly
+            # hack for pp comm overlap
+            self.reset_param_storage()
 
-        self._collect_comm_buffers()
-        self._assign_slice_grad()
+            if self._all_gather_overlap_forward:
+                # Clear the pre forward hook in the optimizer step.
+                for hook_remove in self._forward_pre_hook_remove_helper:
+                    hook_remove.remove()
+                self._forward_pre_hook_remove_helper = []
 
-        if not isinstance(self._parameter_list[0], dict):
-            params_grads = []
-            for param in self._parameter_list:
-                if (
-                    hasattr(param, "regularizer")
-                    and param.regularizer is not None
-                ):
-                    raise ValueError(
-                        f"param {param.name} should not has the regularizer attribute"
+            self._collect_comm_buffers()
+            with hook.assign_grad():
+                self._assign_slice_grad()
+
+            if not isinstance(self._parameter_list[0], dict):
+                params_grads = []
+                for param in self._parameter_list:
+                    if (
+                        hasattr(param, "regularizer")
+                        and param.regularizer is not None
+                    ):
+                        raise ValueError(
+                            f"param {param.name} should not has the regularizer attribute"
+                        )
+                    if param.stop_gradient:
+                        continue
+                    # update on slice
+                    assert param.name in self._slice_params
+                    param = self._slice_params[param.name]
+                    grad_var = param._grad_ivar()
+                    if (
+                        hasattr(param, "main_grad")
+                        and param.main_grad is not None
+                    ):
+                        grad_var = param.main_grad
+                    if grad_var is not None:
+                        params_grads.append((param, grad_var))
+
+                if self._enable_timer:
+                    self.timers("apply-optimize").start()
+
+                with hook.apply_opt():
+                    self._apply_optimize(
+                        loss=None,
+                        startup_program=None,
+                        params_grads=params_grads,
                     )
-                if param.stop_gradient:
-                    continue
-                # update on slice
-                assert param.name in self._slice_params
-                param = self._slice_params[param.name]
-                grad_var = param._grad_ivar()
-                if hasattr(param, "main_grad") and param.main_grad is not None:
-                    grad_var = param.main_grad
-                if grad_var is not None:
-                    params_grads.append((param, grad_var))
+                if self._enable_timer:
+                    self.timers("apply-optimize").stop()
 
-            if self._enable_timer:
-                self.timers("apply-optimize").start()
+            # sync parameters across sharding ranks
+            if not self._all_gather_overlap_forward:
+                self._sharding_sync_parameters()
+            else:
+                # Reset the status of the bucket. The parameter is SHARDED.
+                for comm_buffer in self._comm_buffer_list:
+                    comm_buffer.status = FusedCommBuffer.Status.SHARDED
+                    comm_buffer.sync_param_task = None
 
-            self._apply_optimize(
-                loss=None,
-                startup_program=None,
-                params_grads=params_grads,
-            )
-            if self._enable_timer:
-                self.timers("apply-optimize").stop()
-
-        # sync parameters across sharding ranks
-        if not self._all_gather_overlap_forward:
-            self._sharding_sync_parameters()
-        else:
-            # Reset the status of the bucket. The parameter is SHARDED.
-            for comm_buffer in self._comm_buffer_list:
-                comm_buffer.status = FusedCommBuffer.Status.SHARDED
-                comm_buffer.sync_param_task = None
-
-            self._try_start_bucket_param_sync()
-            if not self.has_register_forward_hook:
-                self._register_pre_forward_hooks()
-                self.has_register_forward_hook = True
+                self._try_start_bucket_param_sync()
+                if not self.has_register_forward_hook:
+                    self._register_pre_forward_hooks()
+                    self.has_register_forward_hook = True
 
     @framework.dygraph_only
     def set_state_dict(self, state_dict):
