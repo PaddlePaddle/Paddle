@@ -308,12 +308,15 @@ def create_dct(
 
     Args:
         n_mfcc (int): Number of mel frequency cepstral coefficients.
-        n_mels (int): Number of mel filterbanks.
+        n_mels (int): Positive number of mel filterbanks.
         norm (Optional[str], optional): Normalization type. Defaults to 'ortho'.
         dtype (str, optional): The data type of the return matrix. Defaults to 'float32'.
 
     Returns:
         Tensor: The DCT matrix with shape `(n_mels, n_mfcc)`.
+
+    Raises:
+        ValueError: If n_mels is zero or negative.
 
     Examples:
         .. code-block:: pycon
@@ -323,6 +326,9 @@ def create_dct(
             >>> n_mels = 257
             >>> dct = paddle.audio.functional.create_dct(n_mfcc, n_mels)
     """
+    if n_mels <= 0:
+        raise ValueError(f"n_mels must be positive, but got {n_mels}.")
+
     n = paddle.arange(n_mels, dtype=dtype)
     k = paddle.arange(n_mfcc, dtype=dtype).unsqueeze(1)
     dct = paddle.cos(
