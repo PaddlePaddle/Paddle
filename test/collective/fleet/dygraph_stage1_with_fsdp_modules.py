@@ -192,8 +192,6 @@ def train(
                 inner._route[group.params_buffer.data_buffer.name]
                 is inner._route[group.params[0].name]
             )
-        with check.assertRaisesRegex(ValueError, "already has selected"):
-            fully_shard(units, stage1_optimizer=inner)
         ctx.bind_checkpoint_model(model)
         ctx.bind_checkpoint_model(
             model
@@ -216,6 +214,10 @@ def train(
             else:
                 second = x.flip([0])
             train_model(second).square().mean().backward()
+        if local:
+            # Trainer grad loops skip selected params by main_grad is None.
+            for param in units.parameters():
+                assert param.main_grad is None and param.grad is None
         if not keep_whole and not local:
             # Stage1 averages across ranks. Normalize only Attention here
             # to match FSDP's global token divisor on each step.

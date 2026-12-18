@@ -165,22 +165,11 @@ def _fully_shard_manual_parallel(
     layers = module._layers if isinstance(module, MetaParallelBase) else module
     fsdp_module_groups = None
     if stage1_optimizer is not None:
-        if optimizer is not None:
-            raise ValueError(
-                "Pass either optimizer or stage1_optimizer, not both."
-            )
         from paddle.optimizer.mixed_inner_optimizer import MixedInnerOptimizer
 
         if not isinstance(stage1_optimizer, MixedInnerOptimizer):
             raise TypeError(
                 "stage1_optimizer must be a MixedInnerOptimizer before Stage1 wrapping."
-            )
-        # A second call would overwrite the first selection's context.
-        bound = getattr(stage1_optimizer, "_fsdp_module_context", None)
-        if bound is not None:
-            raise ValueError(
-                "stage1_optimizer already has selected modules; pass them "
-                "all in one LayerList instead of calling fully_shard twice."
             )
         fsdp_params = layers.parameters()
         fsdp_param_ids = {id(p) for p in fsdp_params}
@@ -436,8 +425,6 @@ def fully_shard(
                 "hsdp_outer is manual parallel only; auto parallel mode does "
                 f"not support hsdp_outer={hsdp_outer!r}."
             )
-        if stage1_optimizer is not None:
-            raise ValueError("Selected stage1 requires manual parallel mode.")
         return _fully_shard_auto_parallel(*args)
     else:
         return _fully_shard_manual_parallel(

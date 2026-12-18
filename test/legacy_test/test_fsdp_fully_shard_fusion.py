@@ -1449,6 +1449,41 @@ class TestCheckpointModel(unittest.TestCase):
             unit_ids[attention[0].weight.name], unit_ids[latent.weight.name]
         )
 
+    def test_selected_rejects_expert_color_and_shared_params(self):
+        hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
+        groups = (hcg.get_sharding_parallel_group(), None)
+        expert = paddle.nn.Linear(4, 4)
+        expert.weight.color = {"color": "moe_expert"}
+        with self.assertRaisesRegex(ValueError, "only dense"):
+            _build_manager(
+                paddle.nn.LayerList([expert]), hcg, fsdp_module_groups=groups
+            )
+        outer = paddle.nn.Sequential(paddle.nn.Linear(4, 4))
+        with self.assertRaisesRegex(ValueError, "share parameter"):
+            _build_manager(
+                paddle.nn.LayerList([outer, outer[0]]),
+                hcg,
+                fsdp_module_groups=groups,
+            )
+
+    def test_mix_precision_layer_defers_to_later_fsdp_hook(self):
+        from paddle.distributed.fleet.utils.mix_precision_utils import (
+            MixPrecisionLayer,
+        )
+
+        layer = paddle.nn.Linear(2, 2)
+        MixPrecisionLayer(layer, dtype="bfloat16")
+        weight = layer.weight
+        weight._fsdp_grad_hooked = True
+        received = []
+        weight._register_grad_hook(
+            lambda grad: received.append(grad._is_initialized())
+        )
+        layer(paddle.ones([1, 2])).sum().backward()
+        self.assertEqual(received, [True])
+        self.assertIsNone(weight.main_grad)
+        self.assertIsNotNone(layer.bias.main_grad)
+
     def test_enclosing_model_visits_wrapped_sublayer(self):
         model = paddle.nn.Layer()
         model.block = paddle.nn.Linear(2, 2, bias_attr=False)

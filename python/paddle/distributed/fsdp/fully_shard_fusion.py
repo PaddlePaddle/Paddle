@@ -574,6 +574,13 @@ class FSDPBufferManager:
         for unit_id, m in enumerate(self.model.modules()):
             if self.is_fsdp_unit(m):
                 for p in m.parameters():
+                    if (
+                        fsdp_module_groups is not None
+                        and p.name in param_to_unit_id
+                    ):
+                        raise ValueError(
+                            f"Selected stage1 modules share parameter {p.name}."
+                        )
                     param_to_unit_id[p.name] = unit_id
 
         keyed_params = OrderedDict()
@@ -583,7 +590,11 @@ class FSDPBufferManager:
             )
             color = getattr(param, "color", None)
             if fsdp_module_groups is not None:
-                if is_expert:
+                # MTP experts are marked only by color.
+                if is_expert or (
+                    isinstance(color, dict)
+                    and color.get("color") in ("moe_expert", "moe_weight_no_hook")
+                ):
                     raise ValueError(
                         "Selected stage1 modules must contain only dense parameters."
                     )
