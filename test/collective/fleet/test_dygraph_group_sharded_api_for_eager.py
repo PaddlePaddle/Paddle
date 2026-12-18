@@ -32,6 +32,9 @@ class TestDygraphGroupSharded(TestMultipleAccelerators):
     def test_dygraph_group_fsdp(self):
         self.run_mnist_2accelerators('dygraph_group_fsdp.py')
 
+    def test_stage1_with_fsdp_modules(self):
+        self.run_mnist_2accelerators('dygraph_stage1_with_fsdp_modules.py')
+
     # check dygraph fsdp fp8 param gather with expert weights sharded.
     def test_dygraph_group_fsdp_fp8(self):
         self.run_mnist_2accelerators('dygraph_group_fsdp_fp8.py')

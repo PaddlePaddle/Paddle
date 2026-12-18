@@ -618,6 +618,23 @@ class TestPrefetchByLayer(unittest.TestCase):
         cm._free_params_buffer(buf)
         self.assertEqual(cm.buffer_cnt_in_using, 0)
 
+    def test_release_oldest_ready_unit_skips_recompute(self):
+        cm = _make_comm_manager(_LAYOUT, release_earlier_units=True)
+        buffers = [g.params_buffer for g in cm.buffer_manager.buffer_groups]
+        for buf in buffers:
+            buf.status = fsf.BufferState.READY
+            cm._count_gathered(buf)
+        cm._bwd_pending[0] = {"weight"}
+        cm.release_oldest_ready_unit()
+        self.assertEqual(cm.buffer_cnt_in_using, 8)
+        cm._bwd_pending.clear()
+        cm.release_oldest_ready_unit()
+        self.assertEqual(cm.buffer_cnt_in_using, 6)
+        self.assertEqual(
+            [buf.status for buf in buffers],
+            [fsf.BufferState.FREED] * 2 + [fsf.BufferState.READY] * 6,
+        )
+
     def test_grad_queue_bounded_by_count(self):
         cm = _make_comm_manager(_LAYOUT)
         waited = []
@@ -1403,6 +1420,101 @@ def _build_manager(model, hcg, buffer_cls=_RecordingFusionBuffer, **kwargs):
         return fsf.FSDPBufferManager(model, **kwargs)
 
 
+class TestCheckpointModel(unittest.TestCase):
+    def test_selected_linear_does_not_split_another_unit(self):
+        # A latent projection is a Linear, as are projections *inside* attention.
+        attention = paddle.nn.Sequential(
+            paddle.nn.Linear(4, 4), paddle.nn.Linear(4, 4)
+        )
+        latent = paddle.nn.Linear(4, 2)
+        units = paddle.nn.LayerList([attention, latent])
+        hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
+        manager = _build_manager(
+            units,
+            hcg,
+            fsdp_module_groups=(hcg.get_sharding_parallel_group(), None),
+        )
+        self.assertTrue(manager.is_fsdp_unit(attention))
+        self.assertTrue(manager.is_fsdp_unit(latent))
+        self.assertFalse(manager.is_fsdp_unit(attention[0]))
+        unit_ids = {
+            p.name: group.fsdp_unit_id
+            for group in manager.buffer_groups
+            for p in group.params
+        }
+        self.assertEqual(
+            len({unit_ids[p.name] for p in attention.parameters()}), 1
+        )
+        self.assertNotEqual(
+            unit_ids[attention[0].weight.name], unit_ids[latent.weight.name]
+        )
+
+    def test_selected_rejects_expert_color_and_shared_params(self):
+        hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
+        groups = (hcg.get_sharding_parallel_group(), None)
+        expert = paddle.nn.Linear(4, 4)
+        expert.weight.color = {"color": "moe_expert"}
+        with self.assertRaisesRegex(ValueError, "only dense"):
+            _build_manager(
+                paddle.nn.LayerList([expert]), hcg, fsdp_module_groups=groups
+            )
+        outer = paddle.nn.Sequential(paddle.nn.Linear(4, 4))
+        with self.assertRaisesRegex(ValueError, "share parameter"):
+            _build_manager(
+                paddle.nn.LayerList([outer, outer[0]]),
+                hcg,
+                fsdp_module_groups=groups,
+            )
+
+    def test_mix_precision_layer_defers_to_later_fsdp_hook(self):
+        from paddle.distributed.fleet.utils.mix_precision_utils import (
+            MixPrecisionLayer,
+        )
+
+        layer = paddle.nn.Linear(2, 2)
+        MixPrecisionLayer(layer, dtype="bfloat16")
+        weight = layer.weight
+        weight._fsdp_grad_hooked = True
+        received = []
+        weight._register_grad_hook(
+            lambda grad: received.append(grad._is_initialized())
+        )
+        layer(paddle.ones([1, 2])).sum().backward()
+        self.assertEqual(received, [True])
+        self.assertIsNone(weight.main_grad)
+        self.assertIsNotNone(layer.bias.main_grad)
+
+    def test_enclosing_model_visits_wrapped_sublayer(self):
+        model = paddle.nn.Layer()
+        model.blocks = paddle.nn.LayerList(
+            [paddle.nn.Linear(2, 2, bias_attr=False)]
+        )
+        model.head = paddle.nn.Linear(2, 1, bias_attr=False)
+        hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
+        with (
+            mock.patch.object(
+                fsf.fleet, "get_hybrid_communicate_group", return_value=hcg
+            ),
+            mock.patch.object(
+                fsf, "get_current_device_type", return_value="gpu"
+            ),
+        ):
+            fsdp = fsf.FullyShardFusion(
+                model.blocks,
+                fsdp_module_groups=(hcg.get_sharding_parallel_group(), None),
+            )
+        fsdp.bind_checkpoint_model(model)
+        state = model.sharded_state_dict("root.")
+        self.assertEqual(
+            set(state), {"root.blocks.0.weight", "root.head.weight"}
+        )
+        self.assertTrue(state["root.blocks.0.weight"].is_flattened)
+        self.assertFalse(model.blocks[0].weight._is_initialized())
+        self.assertEqual(
+            model.blocks.sharded_state_dict, fsdp.sharded_state_dict
+        )
+
+
 class TestCpGradDiv(unittest.TestCase):
     """The grads buffer divisor must sum cp-partial grads over cp."""
 
@@ -1646,6 +1758,21 @@ class TestFinishGradsSyncLayoutConversion(unittest.TestCase):
             paddle.assign(grad.reshape([2, 2]).T.flatten(), grad)
 
         return mock.Mock(side_effect=convert)
+
+    def test_late_token_scale_after_async_reduction(self):
+        cm, buf, (param,) = self._build(sharded=True)
+        self._seed_grad(buf, param)
+        cm.reduce_grads()
+        cm.grad_sum_scale = 0.25
+        task = mock.Mock()
+        with mock.patch.object(cm, "reduce_grads") as reduce:
+            cm.finish_grads_sync(task)
+            reduce.assert_not_called()
+        task.wait.assert_called_once()
+        self.assertIsNone(cm.grad_sum_scale)
+        np.testing.assert_array_equal(
+            buf.data_buffer.numpy()[:4], [0.25, 0.5, 0.75, 1.0]
+        )
 
     def test_repeated_sync_without_backward_converts_once(self):
         for sharded in (False, True):
@@ -1965,6 +2092,32 @@ def _hfsdp_group(outer_rank, outer_owner, nranks=2, **kwargs):
         outer_owner=outer_owner,
         **kwargs,
     )
+
+
+class TestPrewarmOuterGradGroup(unittest.TestCase):
+    """Selected stage1 modules warm their outer group once at init."""
+
+    def _all_reduce_groups(self, outer):
+        hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
+        groups = (hcg.get_sharding_parallel_group(), outer)
+        with (
+            mock.patch.object(paddle.distributed, "broadcast"),
+            mock.patch.object(fsf.FSDPBufferManager, "_assign_outer_owners"),
+            mock.patch.object(paddle.distributed, "all_reduce") as all_reduce,
+        ):
+            _build_manager(
+                paddle.nn.LayerList([paddle.nn.Linear(4, 4)]),
+                hcg,
+                fsdp_module_groups=groups,
+            )
+        return [call.kwargs["group"] for call in all_reduce.call_args_list]
+
+    def test_warms_outer_group_once(self):
+        outer = _hfsdp_outer(0, [0, 8])
+        self.assertEqual(self._all_reduce_groups(outer), [outer])
+
+    def test_no_outer_group_no_warm(self):
+        self.assertEqual(self._all_reduce_groups(None), [])
 
 
 class _GatherSent(Exception):
@@ -2341,11 +2494,37 @@ class TestHfsdpFullyShardFusion(unittest.TestCase):
 
     def _fsdp(self, groups):
         fsdp = object.__new__(fsf.FullyShardFusion)
+        fsdp._grad_sync_task = None
         fsdp.buffer_manager = types.SimpleNamespace(
             buffer_groups=groups, hcg=None, is_fsdp_unit=lambda layer: True
         )
         fsdp.comm_manager = mock.Mock()
         return fsdp
+
+    def test_fused_state_requires_an_exact_owner(self):
+        fsdp = self._fsdp([])
+        fsdp._shard_descs = {
+            "fuse_params_0": {"q": (0, 2, slice(0, 2), (2,), (2,), (0,))}
+        }
+        fsdp._whole_state_descs = {}
+        moment = paddle.to_tensor([1.0, 2.0])
+        state = {"fuse_params_0_moment1_0": moment, "LR_Scheduler": {}}
+        opt = paddle.optimizer.AdamW(parameters=[paddle.nn.Linear(1, 1).weight])
+        with mock.patch.object(opt, "state_dict", return_value=state):
+            saved = fsdp.optimizer_sharded_state_dict(opt)
+            self.assertEqual(set(saved), {"q.moment1_0"})
+            np.testing.assert_array_equal(
+                saved["q.moment1_0"].local_tensor.numpy(), moment.numpy()
+            )
+            for name in (
+                "fuse_params_0_unknown_0",
+                "fuse_params_0_extra_moment1_0",
+            ):
+                with (
+                    mock.patch.dict(state, {name: moment}),
+                    self.assertRaisesRegex(NotImplementedError, name),
+                ):
+                    fsdp.optimizer_sharded_state_dict(opt)
 
     def _whole_groups(self):
         def group(owner):
@@ -2378,6 +2557,46 @@ class TestHfsdpFullyShardFusion(unittest.TestCase):
         fsdp._unbind_whole_shard_view.assert_called_once_with(
             owner.params[0], owner
         )
+
+    def test_whole_p2p_batches_by_process_group(self):
+        ns = types.SimpleNamespace
+        dense = ns(id=2, rank=0, ranks=[2, 3], nranks=2)
+        expert = ns(id=1, rank=1, ranks=[0, 2], nranks=2)
+
+        def group(pg, owner):
+            return fsf.BufferGroup(
+                keep_whole=True,
+                whole_owner_rank=owner,
+                fsdp_group=pg,
+                params_buffer=ns(is_sharded=True, data_buffer=paddle.ones([2])),
+                grads_buffer=ns(data_buffer=paddle.ones([2])),
+            )
+
+        groups = [group(dense, 0), group(expert, 0), group(dense, 1)]
+        fsdp = self._fsdp(groups)
+        dist = paddle.distributed
+        waited = []
+
+        def batch(ops):
+            pg = ops[0].group
+            self.assertTrue(all(op.group is pg for op in ops))
+            self.assertTrue(all(op.peer == pg.ranks[1 - pg.rank] for op in ops))
+            return [_FakeTask(waited, (pg.id, [op.op for op in ops]))]
+
+        with mock.patch.object(dist, "batch_isend_irecv", batch):
+            fsdp.whole_params_grads()
+            self.assertEqual(
+                waited,
+                [
+                    (1, [dist.isend] * 2),
+                    (2, [dist.irecv] * 2 + [dist.isend] * 2),
+                ],
+            )
+            waited.clear()
+            fsdp.broadcast_whole_params()
+            self.assertEqual(
+                waited, [(1, [dist.irecv]), (2, [dist.isend, dist.irecv])]
+            )
 
     def test_whole_optimizer_state_only_on_owner(self):
         owner, replica = self._whole_groups()

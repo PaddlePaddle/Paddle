@@ -52,6 +52,9 @@ class MixPrecisionLayer(nn.Layer):
         # Hook used for back-prop and grad-merge.
         @paddle.autograd.no_grad()
         def param_hook(tmp_grad):
+            # fully_shard applied later owns this grad.
+            if getattr(param, "_fsdp_grad_hooked", False):
+                return
             assert param.grad is None, (
                 f"In main_grad node, param.grad should be None, but find param[{param.name}] has grad."
             )

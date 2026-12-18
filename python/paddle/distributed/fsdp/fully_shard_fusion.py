@@ -514,6 +514,7 @@ class FSDPBufferManager:
         grad_comm_dtype=None,
         fp8_main_dtype=paddle.float32,
         hsdp_outer="no_shard",
+        fsdp_module_groups=None,
     ):
         self.model = model
         self.grad_comm_dtype = grad_comm_dtype
@@ -553,6 +554,10 @@ class FSDPBufferManager:
             'Qwen3VLTextDecoderLayer',
             'Qwen3MoeDecoderLayer',
         ]
+        # Match selected instances, not types, so nested Linears stay put.
+        self._selected_unit_ids = None
+        if fsdp_module_groups is not None:
+            self._selected_unit_ids = {id(layer) for layer in model}
         # Get tie_param_name if using tie_weights
         self.tie_param_name = None
         if hasattr(self.model, "get_input_embeddings"):
@@ -566,6 +571,13 @@ class FSDPBufferManager:
         for unit_id, m in enumerate(self.model.modules()):
             if self.is_fsdp_unit(m):
                 for p in m.parameters():
+                    if (
+                        fsdp_module_groups is not None
+                        and p.name in param_to_unit_id
+                    ):
+                        raise ValueError(
+                            f"Selected stage1 modules share parameter {p.name}."
+                        )
                     param_to_unit_id[p.name] = unit_id
 
         keyed_params = OrderedDict()
@@ -574,7 +586,18 @@ class FSDPBufferManager:
                 param, "expert", False
             )
             color = getattr(param, "color", None)
-            if isinstance(color, dict) and color.get("group") is not None:
+            if fsdp_module_groups is not None:
+                # MTP experts are marked only by color.
+                if is_expert or (
+                    isinstance(color, dict)
+                    and color.get("color")
+                    in ("moe_expert", "moe_weight_no_hook")
+                ):
+                    raise ValueError(
+                        "Selected stage1 modules must contain only dense parameters."
+                    )
+                fsdp_group = fsdp_module_groups[0]
+            elif isinstance(color, dict) and color.get("group") is not None:
                 fsdp_group = color["group"]
             elif is_expert:
                 fsdp_group = self._ep_fsdp_group
@@ -716,7 +739,9 @@ class FSDPBufferManager:
             )
             # HSDP: buffers on the HCG inner group replicate over the outer.
             is_expert = group.is_expert_param
-            if group.fsdp_group is self.hcg.get_fsdp_inner_group(is_expert):
+            if fsdp_module_groups is not None:
+                group.outer_group = fsdp_module_groups[1]
+            elif group.fsdp_group is self.hcg.get_fsdp_inner_group(is_expert):
                 group.outer_group = self.hcg.get_fsdp_outer_group(is_expert)
             if group.outer_group is not None:
                 paddle.distributed.broadcast(
@@ -786,6 +811,11 @@ class FSDPBufferManager:
         if getattr(self.hcg, "get_model_parallel_world_size", lambda: 1)() > 1:
             self.tp_group = self.hcg.get_model_parallel_group()
             self.sp_grad_slices = _sp_grad_slices(self.buffer_groups)
+
+        # Init NCCL now; at the first grad reduction memory is full (OOM).
+        outer = fsdp_module_groups[1] if fsdp_module_groups else None
+        if outer is not None:
+            paddle.distributed.all_reduce(paddle.zeros([1]), group=outer)
 
     def _comm_stream(self, group):
         if group.nranks <= 1:
@@ -892,6 +922,8 @@ class FSDPBufferManager:
                 group.params_buffer.data_buffer._clear_data()
 
     def is_fsdp_unit(self, layer):
+        if self._selected_unit_ids is not None:
+            return id(layer) in self._selected_unit_ids
         unit_names = self.fsdp_unit_layers
         return any(cls.__name__ in unit_names for cls in type(layer).__mro__)
 
@@ -909,6 +941,7 @@ class FSDPCommManager:
         reshard_policy="after_forward",
         reshard_filter="all",
         keep_non_unit_gathered=False,
+        release_earlier_units=False,
     ):
         if reshard_policy not in self.RESHARD_POLICIES:
             raise ValueError(
@@ -944,6 +977,9 @@ class FSDPCommManager:
             if g.params_buffer.is_sharded and g.fsdp_unit_id is not None
         )
         groups_per_unit = max(2, max(unit_sizes.values(), default=0))
+        self._last_unit_id = (
+            max(unit_sizes, default=None) if release_earlier_units else None
+        )
         self._first_unit_id = min(
             (
                 g.fsdp_unit_id
@@ -1444,6 +1480,25 @@ class FSDPCommManager:
             if group.params_buffer.status == BufferState.USING:
                 group.params_buffer.status = BufferState.READY
 
+    def release_oldest_ready_unit(self):
+        # Recompute re-enters the forward hook during backward.
+        if self._bwd_pending:
+            return
+        ready = defaultdict(list)
+        for group in self.buffer_manager.buffer_groups:
+            buf = group.params_buffer
+            if (
+                group.fsdp_unit_id not in (None, self._last_unit_id)
+                and buf.is_sharded
+                and not buf.keep_gathered
+                and buf.fp8 is None
+                and buf.status == BufferState.READY
+            ):
+                ready[group.fsdp_unit_id].append(buf)
+        if ready:
+            for buf in ready[min(ready)]:
+                self._free_params_buffer(buf)
+
     def reset_params_buffer_status(self):
         self._last_backward_unit_id = None
         self._non_unit_ready = False
@@ -1721,7 +1776,7 @@ class FSDPCommManager:
         while len(self.grad_reduce_queue) > queue_limit:
             self._retire_grad_comm()
 
-    def finish_grads_sync(self):
+    def reduce_grads(self):
         # Wait for all async reduce_scatter tasks, call before optimizer.step()
         self._wait_for_grad_comm(queue_limit=0)
         pending = []
@@ -1820,6 +1875,12 @@ class FSDPCommManager:
                 self.buffer_manager.sp_grad_slices,
                 self.buffer_manager.tp_group,
             )
+
+    def finish_grads_sync(self, task=None):
+        if task is None:
+            self.reduce_grads()
+        else:
+            task.wait()
 
         # set_grad_sum_scale: every path above applied grad_scale exactly once
         # (AVG only when it equals 1/nranks), so dividing it out gives the sum.
@@ -1941,6 +2002,7 @@ class FullyShardFusion:
         reshard_filter="all",
         keep_non_unit_gathered=False,
         hsdp_outer="no_shard",
+        fsdp_module_groups=None,
     ):
         self.model = model
         self.mp_policy = mp_policy
@@ -1953,6 +2015,7 @@ class FullyShardFusion:
             else mp_policy.grad_comm_dtype,
             fp8_main_dtype=fp8_main_dtype,
             hsdp_outer=hsdp_outer,
+            fsdp_module_groups=fsdp_module_groups,
         )
         self.comm_manager = FSDPCommManager(
             self.buffer_manager,
@@ -1962,9 +2025,13 @@ class FullyShardFusion:
             reshard_policy=reshard_policy,
             reshard_filter=reshard_filter,
             keep_non_unit_gathered=keep_non_unit_gathered,
+            release_earlier_units=fsdp_module_groups is not None,
         )
+        self._grad_sync_stream = None
+        self._grad_sync_task = None
         self.register_tensor_fusion_hooks(self.model)
-        register_fsdp_context(self)
+        if fsdp_module_groups is None:
+            register_fsdp_context(self)
         # fused buffer name -> {structured param name: slice info in the local shard}
         self._shard_descs = {}
         # Keep-whole param name -> how its per-param optimizer state maps onto the checkpoint
@@ -1976,6 +2043,13 @@ class FullyShardFusion:
         self.model.sharded_state_dict = self.sharded_state_dict
         self._model_full = self.model.full
         self.model.full = self.full
+
+    def bind_checkpoint_model(self, model):
+        """Use the enclosing model's checkpoint keys for a selected layer set."""
+        if model.sharded_state_dict == self.sharded_state_dict:
+            return
+        self._checkpoint_model_description = model.sharded_state_dict
+        model.sharded_state_dict = self.sharded_state_dict
 
     def _base_sharded_state_dict(self, structured_name_prefix):
         """Model descriptions of every param; fused params get a scratch view since their storage is cleared."""
@@ -1997,9 +2071,18 @@ class FullyShardFusion:
             view = _view_slice(scratch[param.dtype], 0, numel)
             view.get_tensor()._set_dims(shape)
             param.get_tensor()._share_data_with(view.get_tensor())
+        previous = None
         try:
-            return self._model_sharded_state_dict(structured_name_prefix)
+            describe = getattr(self, "_checkpoint_model_description", None)
+            if describe is None:
+                return self._model_sharded_state_dict(structured_name_prefix)
+            # The enclosing model may visit this sublayer. Don't re-enter FSDP.
+            previous = self.model.sharded_state_dict
+            self.model.sharded_state_dict = self._model_sharded_state_dict
+            return describe(structured_name_prefix)
         finally:
+            if previous is not None:
+                self.model.sharded_state_dict = previous
             for param, shape, _ in cleared:
                 stop_gradient = param.stop_gradient
                 param._clear_data()
@@ -2044,6 +2127,7 @@ class FullyShardFusion:
             ).append(key)
 
         result = dict(base)
+        self.model_checkpoint_keys = set()
         self._shard_descs = {}
         self._whole_state_descs = {}
         hcg = self.buffer_manager.hcg
@@ -2106,6 +2190,7 @@ class FullyShardFusion:
                     global_offset,
                 )
                 param_slice_info[struct_names[0]] = slice_info
+                self.model_checkpoint_keys.update(struct_names)
                 for struct_name in struct_names:
                     result[struct_name] = self._create_sharded_weight(
                         struct_name, weight, slice_info
@@ -2425,8 +2510,16 @@ class FullyShardFusion:
                             param.get_tensor()._set_dims(_shape)
                     cm._free_params_buffer(params_buffer)
 
+    def owns_checkpoint_master(self, name):
+        return name in self._shard_descs or name in self._whole_state_descs
+
     def optimizer_sharded_state_dict(self, optimizer):
         """Split the state keyed by ``fuse_params_<gid>`` into per-param flattened shards."""
+        sharded, _ = self.split_optimizer_state_dict(optimizer)
+        return sharded
+
+    def split_optimizer_state_dict(self, optimizer):
+        """Return FSDP checkpoint shards and the remaining raw optimizer state."""
         if not self._shard_descs:
             self.sharded_state_dict()
 
@@ -2491,35 +2584,32 @@ class FullyShardFusion:
         state_dict = dict(optimizer.state_dict())
         master_weights = state_dict.pop("master_weights", None)
 
+        # A Stage1 parameter can share a prefix with a fused buffer.
+        stage1_names = set()
+        if getattr(inner, "_fsdp_module_context", None) is self:
+            stage1_names = {p.name for p in inner._parameter_list}
+        fused_prefixes = tuple(name + "_" for name in self._shard_descs)
+        remaining = {}
         sharded_state = {}
         for vname, tensor in state_dict.items():
-            owner = next(
-                (
-                    name
-                    for name in self._shard_descs
-                    if vname.startswith(name + "_")
-                ),
-                None,
-            )
-            if owner is None:
-                base_name, tag = _split_optimizer_state_name(vname)
-                desc = self._whole_state_descs.get(base_name)
-                if desc is not None:
-                    key = f"{desc[0]}.{tag}"
-                    sharded_state[key] = self._whole_state_sharded_weight(
-                        key, tensor, desc
-                    )
-                continue
             base_name, tag = _split_optimizer_state_name(vname)
-            if base_name != owner:
-                raise NotImplementedError(
-                    f"FSDP cannot save optimizer state '{vname}' of "
-                    f"{type(inner).__name__} on fused buffer '{owner}': the "
-                    "accumulator is not declared through a '_*_acc*_str' "
-                    "attribute, and skipping it would silently reset the state "
-                    "on load."
+            if base_name not in self._shard_descs:
+                desc = self._whole_state_descs.get(base_name)
+                if desc is None:
+                    if base_name not in stage1_names and vname.startswith(
+                        fused_prefixes
+                    ):
+                        raise NotImplementedError(
+                            f"Cannot identify fused optimizer state {vname!r}."
+                        )
+                    remaining[vname] = tensor
+                    continue
+                key = f"{desc[0]}.{tag}"
+                sharded_state[key] = self._whole_state_sharded_weight(
+                    key, tensor, desc
                 )
-            param_slice_info = self._shard_descs[owner]
+                continue
+            param_slice_info = self._shard_descs[base_name]
             if int(tensor.numel()) == 1:
                 for struct_name in param_slice_info:
                     key = f"{struct_name}.{tag}"
@@ -2543,7 +2633,8 @@ class FullyShardFusion:
                     key, main, slice_info
                 )
 
-        if master_weights:
+        if master_weights is not None:
+            remaining_masters = {}
             for base_name, tensor in master_weights.items():
                 desc = self._whole_state_descs.get(base_name)
                 if desc is not None:
@@ -2554,6 +2645,7 @@ class FullyShardFusion:
                     continue
                 param_slice_info = self._shard_descs.get(base_name)
                 if param_slice_info is None:
+                    remaining_masters[base_name] = tensor
                     continue
                 for struct_name, slice_info in param_slice_info.items():
                     key = f"{struct_name}.w_0"
@@ -2561,7 +2653,9 @@ class FullyShardFusion:
                         key, tensor, slice_info
                     )
 
-        return sharded_state
+            remaining["master_weights"] = remaining_masters
+
+        return sharded_state, remaining
 
     def set_grad_accum_steps(self, steps):
         steps = max(int(steps), 1)
@@ -2583,10 +2677,30 @@ class FullyShardFusion:
         """
         self.comm_manager.grad_sum_scale = float(scale)
 
+    def start_grad_sync(self):
+        """Overlap final FSDP reductions with Stage1 after the last backward."""
+        if self._grad_sync_task is not None:
+            raise RuntimeError("Previous FSDP gradient sync is still pending")
+        if self._grad_sync_stream is None:
+            if not paddle.device.get_device().startswith("gpu"):
+                return
+            self._grad_sync_stream = paddle.device.Stream()
+        grads = (
+            group.grads_buffer.data_buffer
+            for group in self.buffer_manager.buffer_groups
+            if group.grads_buffer is not None
+            and group.grads_buffer.data_buffer is not None
+        )
+        self._grad_sync_task = run_on_stream(
+            self._grad_sync_stream, grads, self.comm_manager.reduce_grads
+        )
+
     def comm_sync_and_reset_status(self):
         # The step must not overwrite buffers still being broadcast.
         self.comm_manager.wait_outer_params()
-        self.comm_manager.finish_grads_sync()
+        task = self._grad_sync_task
+        self.comm_manager.finish_grads_sync(task)
+        self._grad_sync_task = None
         self.comm_manager.reset_params_buffer_status()
         self.comm_manager.need_zero_grads = True
         self.comm_manager.mark_outer_stale()
@@ -2594,79 +2708,54 @@ class FullyShardFusion:
         for param in self.model.parameters():
             if param.trainable:
                 param.main_grad = None
-        # Sync so comm-stream buffers freed in backward return to the pool before
-        paddle.device.synchronize()
+        # The task's event already orders the optimizer after the comm stream.
+        if task is None:
+            paddle.device.synchronize()
 
-    @paddle.autograd.no_grad()
-    def _p2p_gather_full(self, shard, fsdp_group, owner_local):
-        ranks = fsdp_group.ranks
-        my = paddle.distributed.get_rank()
-        owner_global = ranks[owner_local]
-        if my != owner_global:
-            for w in paddle.distributed.batch_isend_irecv(
-                [
-                    paddle.distributed.P2POp(
-                        paddle.distributed.isend,
-                        shard,
-                        owner_global,
-                        fsdp_group,
-                    )
-                ]
-            ):
-                w.wait()
+    @staticmethod
+    def _p2p_gather_full(ops, group, shard):
+        """Queue receives directly into the owner's full buffer."""
+        dist = paddle.distributed
+        pg, owner = group.fsdp_group, group.whole_owner_rank
+        if pg.rank != owner:
+            ops.append(dist.P2POp(dist.isend, shard, pg.ranks[owner], pg))
             return None
-        s = shard.shape[0]
-        recv = {}
-        ops = []
-        for i, r in enumerate(ranks):
-            if r == my:
-                continue
-            buf = paddle.empty([s], dtype=shard.dtype)
-            recv[i] = buf
-            ops.append(
-                paddle.distributed.P2POp(
-                    paddle.distributed.irecv, buf, r, fsdp_group
-                )
-            )
-        if ops:
-            for w in paddle.distributed.batch_isend_irecv(ops):
-                w.wait()
-        pieces = [shard if r == my else recv[i] for i, r in enumerate(ranks)]
-        return paddle.concat(pieces)
 
-    @paddle.autograd.no_grad()
-    def _p2p_scatter_full(self, full, shard, fsdp_group, owner_local):
-        """Scatter the owner's updated full tensor back to each rank's shard."""
-        ranks = fsdp_group.ranks
-        my = paddle.distributed.get_rank()
-        owner_global = ranks[owner_local]
-        s = shard.shape[0]
-        if my != owner_global:
-            buf = paddle.empty([s], dtype=shard.dtype)
-            for w in paddle.distributed.batch_isend_irecv(
-                [
-                    paddle.distributed.P2POp(
-                        paddle.distributed.irecv, buf, owner_global, fsdp_group
-                    )
-                ]
-            ):
-                w.wait()
-            paddle.assign(buf, shard)
+        width = shard.shape[0]
+        full = paddle.empty([width * pg.nranks], dtype=shard.dtype)
+        for i, peer in enumerate(pg.ranks):
+            piece = _view_slice(full, i * width, (i + 1) * width)
+            if i == owner:
+                paddle.assign(shard, piece)
+            else:
+                ops.append(dist.P2POp(dist.irecv, piece, peer, pg))
+        return full
+
+    @staticmethod
+    def _p2p_scatter_full(ops, group):
+        """Queue the owner's updated weights for each rank's shard."""
+        dist = paddle.distributed
+        pg, owner = group.fsdp_group, group.whole_owner_rank
+        shard = group.params_buffer.data_buffer
+        if pg.rank != owner:
+            ops.append(dist.P2POp(dist.irecv, shard, pg.ranks[owner], pg))
             return
-        ops = []
-        for i, r in enumerate(ranks):
-            piece = full[i * s : (i + 1) * s]
-            if r == my:
+
+        width = shard.shape[0]
+        full = group._whole_param_full
+        for i, peer in enumerate(pg.ranks):
+            piece = _view_slice(full, i * width, (i + 1) * width)
+            if i == owner:
                 paddle.assign(piece, shard)
             else:
-                ops.append(
-                    paddle.distributed.P2POp(
-                        paddle.distributed.isend, piece.clone(), r, fsdp_group
-                    )
-                )
-        if ops:
-            for w in paddle.distributed.batch_isend_irecv(ops):
-                w.wait()
+                ops.append(dist.P2POp(dist.isend, piece, peer, pg))
+
+    @staticmethod
+    def _run_p2p_batches(batches):
+        # Coalescing is per process group. Keep the same order across ranks.
+        for gid in sorted(batches):
+            for task in paddle.distributed.batch_isend_irecv(batches[gid]):
+                task.wait()
 
     def _clip_slice_param(self, param, group):
         """``param`` itself, or a stand-in when this rank's copy must not count.
@@ -2723,7 +2812,7 @@ class FullyShardFusion:
 
     @paddle.autograd.no_grad()
     def whole_params_grads(self):
-        my_rank = paddle.distributed.get_rank()
+        batches = defaultdict(list)
         out = []
         for group in self.buffer_manager.buffer_groups:
             if not group.keep_whole or group.grads_buffer is None:
@@ -2735,47 +2824,28 @@ class FullyShardFusion:
                 continue
             owner = group.whole_owner_rank
             params_buffer = group.params_buffer
-            grads_buffer = group.grads_buffer
+            param_full = params_buffer.data_buffer
+            grad_full = group.grads_buffer.data_buffer
             if params_buffer.is_sharded and owner is not None:
-                param_full = self._p2p_gather_full(
-                    params_buffer.data_buffer, group.fsdp_group, owner
-                )
-                grad_full = self._p2p_gather_full(
-                    grads_buffer.data_buffer, group.fsdp_group, owner
-                )
-                if group.fsdp_group.ranks[owner] != my_rank:
-                    continue
+                ops = batches[group.fsdp_group.id]
+                param_full = self._p2p_gather_full(ops, group, param_full)
+                grad_full = self._p2p_gather_full(ops, group, grad_full)
                 group._whole_param_full = param_full
-                for param in group.params:
-                    if not param.trainable:
-                        continue
-                    offset = params_buffer.param_offsets[param.name]
-                    numel = param._numel()
-                    view = _view_slice(param_full, offset, offset + numel)
-                    view.get_tensor()._set_dims(param.shape)
-                    param.get_tensor()._share_data_with(view.get_tensor())
-                    grad = _view_slice(grad_full, offset, offset + numel)
-                    grad.get_tensor()._set_dims(param.shape)
-                    out.append((param, grad))
+            if owner is not None and group.fsdp_group.rank != owner:
                 continue
-            if owner is not None:
-                if group.fsdp_group.ranks[owner] != my_rank:
-                    continue
+            # Bind views now; the optimizer reads them after the batches finish.
             for param in group.params:
                 if not param.trainable:
                     continue
                 offset = params_buffer.param_offsets[param.name]
                 numel = param._numel()
-                view = _view_slice(
-                    params_buffer.data_buffer, offset, offset + numel
-                )
+                view = _view_slice(param_full, offset, offset + numel)
                 view.get_tensor()._set_dims(param.shape)
                 param.get_tensor()._share_data_with(view.get_tensor())
-                grad = _view_slice(
-                    grads_buffer.data_buffer, offset, offset + numel
-                )
+                grad = _view_slice(grad_full, offset, offset + numel)
                 grad.get_tensor()._set_dims(param.shape)
                 out.append((param, grad))
+        self._run_p2p_batches(batches)
         return out
 
     @staticmethod
@@ -2829,6 +2899,8 @@ class FullyShardFusion:
 
     @paddle.autograd.no_grad()
     def broadcast_whole_params(self):
+        batches = defaultdict(list)
+        sharded = []
         for group in self.buffer_manager.buffer_groups:
             if not group.outer_owned:
                 continue
@@ -2839,22 +2911,9 @@ class FullyShardFusion:
                 continue
             if not group.keep_whole or group.whole_owner_rank is None:
                 continue
-            params_buffer = group.params_buffer
-            if params_buffer.is_sharded:
-                full = getattr(group, "_whole_param_full", None)
-                self._p2p_scatter_full(
-                    full,
-                    params_buffer.data_buffer,
-                    group.fsdp_group,
-                    group.whole_owner_rank,
-                )
-                group._whole_param_full = None
-                for param in group.params:
-                    stop_gradient = param.stop_gradient
-                    shape = param.shape
-                    param._clear_data()
-                    param.stop_gradient = stop_gradient
-                    param.get_tensor()._set_dims(shape)
+            if group.params_buffer.is_sharded:
+                self._p2p_scatter_full(batches[group.fsdp_group.id], group)
+                sharded.append(group)
                 continue
             paddle.distributed.broadcast(
                 group.params_buffer.data_buffer,
@@ -2862,6 +2921,15 @@ class FullyShardFusion:
                 group=group.fsdp_group,
                 sync_op=True,
             )
+        self._run_p2p_batches(batches)
+        for group in sharded:
+            group._whole_param_full = None
+            for param in group.params:
+                stop_gradient = param.stop_gradient
+                shape = param.shape
+                param._clear_data()
+                param.stop_gradient = stop_gradient
+                param.get_tensor()._set_dims(shape)
 
     @paddle.autograd.no_grad()
     def _bind_expert_main_grads(self, params):
@@ -2959,6 +3027,13 @@ class FullyShardFusion:
                 param.name
                 for param in sublayers.parameters(include_sublayers=recursive)
             }
+            last_unit = comm_manager._last_unit_id
+            bm = self.buffer_manager
+            at_boundary = last_unit is not None and any(
+                bm.buffer_groups[bm.param_to_buffer_id[name]].fsdp_unit_id
+                == last_unit
+                for name in own_param_names
+            )
 
             @paddle.autograd.no_grad()
             def shard_comm(layer, inputs, outputs):
@@ -2973,6 +3048,8 @@ class FullyShardFusion:
                     # its gradient has been reduced.
                     params = [p for p in params if p.name not in exposed]
                 comm_manager.shard_params(params)
+                if at_boundary:
+                    comm_manager.release_oldest_ready_unit()
 
             return shard_comm
 
