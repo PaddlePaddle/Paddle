@@ -870,5 +870,27 @@ class TestElementwiseModOp_Stride_ZeroSize1(TestElementwiseModOp_Stride):
         self.y_trans = np.transpose(self.y, self.perm)
 
 
+class TestRemainderIntTensorFloatScalar(unittest.TestCase):
+    def test_float_scalar_promotes_int_tensor(self):
+        for dtype in ('int8', 'int16', 'int32', 'int64', 'uint8'):
+            with self.subTest(dtype=dtype):
+                x = paddle.to_tensor([5, -7], dtype=dtype)
+                out = paddle.remainder(x, 2.5)
+                self.assertEqual(out.dtype, paddle.get_default_dtype())
+                np.testing.assert_allclose(out.numpy(), [0.0, 0.5], rtol=1e-5)
+
+    def test_float_tensor_stays_float64(self):
+        x = paddle.to_tensor([5.0, -7.0], dtype='float64')
+        out = paddle.remainder(x, 2.5)
+        self.assertEqual(out.dtype, paddle.float64)
+        np.testing.assert_allclose(out.numpy(), [0.0, 0.5], rtol=1e-5)
+
+    def test_int_scalar_keeps_int_dtype(self):
+        x = paddle.to_tensor([5, 7], dtype='int32')
+        out = paddle.remainder(x, 2)
+        self.assertEqual(out.dtype, paddle.int32)
+        np.testing.assert_array_equal(out.numpy(), [1, 1])
+
+
 if __name__ == '__main__':
     unittest.main()
