@@ -721,6 +721,41 @@ class TestCompareOutAndParamAlias(unittest.TestCase):
                 )
 
 
+class TestCompareMixedDtypePromotion(unittest.TestCase):
+    """Comparison ops promote an integer operand to the floating dtype."""
+
+    OPS = [
+        (paddle.equal, numpy.equal),
+        (paddle.not_equal, numpy.not_equal),
+        (paddle.greater_equal, numpy.greater_equal),
+        (paddle.less_equal, numpy.less_equal),
+        (paddle.less_than, numpy.less_than),
+    ]
+
+    def _check(self, int_dtype, float_dtype):
+        x = numpy.array([[1, 2], [3, 4]], dtype=int_dtype)
+        y = numpy.array([[1.0, 2.5], [3.0, 4.5]], dtype=float_dtype)
+        expected_x = x.astype(float_dtype)
+        for api, np_api in self.OPS:
+            out = api(paddle.to_tensor(x), paddle.to_tensor(y))
+            np.testing.assert_array_equal(
+                out.numpy(), np_api(expected_x, y)
+            )
+
+    def test_int32_float32(self):
+        self._check(numpy.int32, numpy.float32)
+
+    def test_int64_float64(self):
+        self._check(numpy.int64, numpy.float64)
+
+    def test_same_dtype_unchanged(self):
+        x = numpy.array([1, 2, 3], dtype=numpy.int32)
+        y = numpy.array([1, 2, 4], dtype=numpy.int32)
+        for api, np_api in self.OPS:
+            out = api(paddle.to_tensor(x), paddle.to_tensor(y))
+            np.testing.assert_array_equal(out.numpy(), np_api(x, y))
+
+
 if __name__ == '__main__':
     paddle.enable_static()
     unittest.main()
