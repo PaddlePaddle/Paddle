@@ -1643,11 +1643,18 @@ class SyncBatchNorm(_BatchNormBase):
              will create ParamAttr as bias_attr. If the Initializer of the bias_attr
              is not set, the bias is initialized zero. If it is set to False, this layer will not
              have trainable bias parameter. Default: None.
-        data_format(str, optional): Specify the input data format, the data format can be "NCHW" or "NHWC", where `N` is batch size, `C` is the number of the feature map, `H` is the height of the feature map, `W` is the width of the feature map. Default: NCHW.
+        data_format(str, optional): Input data layout. Use ``"NC"`` for 2-D inputs,
+            ``"NCL"`` or ``"NLC"`` for 3-D inputs, ``"NCHW"`` or ``"NHWC"`` for
+            4-D inputs, and ``"NCDHW"`` or ``"NDHWC"`` for 5-D inputs.
+            ``N`` is the batch size, ``C`` is the number of channels, and
+            ``L``, ``D``, ``H``, and ``W`` are the length, depth, height, and width.
+            ``"NCHW"`` is the default and also accepts channels-first inputs of
+            ranks 2, 3, and 5. ``"NHWC"`` also accepts channels-last inputs of
+            ranks 2, 3, and 5.
         name(str|None, optional): Name for the BatchNorm, default is None. For more information, please refer to :ref:`api_guide_Name`..
 
     Shapes:
-        - input: Tensor that the dimension from 2 to 5.
+        - input: 2-D to 5-D Tensor on a GPU. The operator has no CPU kernel.
         - output: Tensor with the same shape as input.
 
     Examples:
