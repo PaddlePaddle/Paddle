@@ -33,6 +33,11 @@ class VMMAutoGrowthBestFitMultiPoolAllocatorV2 : public Allocator {
       const std::shared_ptr<VMMAutoGrowthBestFitAllocatorV2>& large_allocator,
       size_t small_allocation_threshold,
       const GPUPlace& place);
+  VMMAutoGrowthBestFitMultiPoolAllocatorV2(
+      const std::shared_ptr<VMMAutoGrowthBestFitAllocatorV2>& small_allocator,
+      const std::shared_ptr<Allocator>& large_pool_allocator,
+      size_t small_allocation_threshold,
+      const GPUPlace& place);
 
   bool IsAllocThreadSafe() const override { return true; }
   void Accept(AllocatorVisitor* visitor) override { visitor->Visit(this); }
@@ -71,6 +76,9 @@ class VMMAutoGrowthBestFitMultiPoolAllocatorV2 : public Allocator {
       const {
     return large_allocator_;
   }
+  const std::shared_ptr<Allocator>& large_pool_allocator() const {
+    return large_pool_allocator_;
+  }
 
  protected:
   phi::Allocation* AllocateImpl(size_t size) override;
@@ -81,14 +89,18 @@ class VMMAutoGrowthBestFitMultiPoolAllocatorV2 : public Allocator {
  private:
   struct AllocationRoute {
     PoolType pool_type;
-    VMMAutoGrowthBestFitAllocatorV2* allocator;
+    Allocator* allocator;
   };
 
   // Requests are split into small/large pools by a fixed threshold.
   AllocationRoute RouteAllocation(size_t size) const;
 
   std::shared_ptr<VMMAutoGrowthBestFitAllocatorV2> small_allocator_;
+  // Non-null when the large pool is a V2 best-fit allocator; null when a
+  // custom large pool (e.g. DualEndVirtualMemoryAutoGrowthBestFitAllocator)
+  // is plugged in.
   std::shared_ptr<VMMAutoGrowthBestFitAllocatorV2> large_allocator_;
+  std::shared_ptr<Allocator> large_pool_allocator_;
   size_t small_allocation_threshold_;
   GPUPlace place_;
 };
