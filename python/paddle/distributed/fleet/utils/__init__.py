@@ -45,52 +45,33 @@ def recompute(
         function(paddle.nn.Layer): layer of sequence of layers that describes part of forward pass of the model
               whose intermediate activations will be released to save memory in forward stage and will be recomputed
               in backward stage for gradient calculation.
-        *args(Tensor): inputs to the function. Reentrant recompute flattens the
-            top-level call and gives each Tensor argument its own gradient slot.
-            Nested containers (``dict`` / ``list`` / ``namedtuple`` /
-            dataclasses) are NOT flattened by default: they are passed through
-            by reference as a constant slot, preserving object identity across
-            replay and allocating no extra gradient-slot buffers. Flattening is
-            opt-in:
-            objects implementing ``__recompute_tree__`` (returning
-            ``(tensors, rebuild)``) are flattened by default; a container marked
-            with ``__recompute_flatten__ = True`` (class/instance attribute) or
-            a call using ``flatten_containers=True`` is flattened recursively so
-            every reachable grad-requiring Tensor gets its own gradient slot.
-            Once flattened, only ``stop_gradient=False`` Tensors become leaves;
-            ``stop_gradient=True`` Tensors have no gradient to carry and stay by
-            reference (same object, no slot / ``save_for_backward`` hold). Use
-            ``__recompute_tree__`` for finer explicit selection of leaves.
-            Non-tensor values (``int`` / ``str`` / ``None`` / handles / layers)
-            are kept by reference.
-            Top-level ``stop_gradient=True`` Tensor inputs occupy a slot but
-            return ``None`` in backward, so they neither produce gradients nor
-            crash. An input the segment produces no gradient for (never used, or
-            only reaching ``stop_gradient=True`` outputs / non-differentiable
-            ops) yields ``None`` when it is a plain leaf, and falls back to a
-            zero gradient when it has an upstream producer (value-wise
-            equivalent to eager's "no contribution").
-        **kwargs(Dict): Kwargs should only contain two kinds of key-value params, the one is part of function's key-value params,
-            and the other contains 'preserve_rng_state', 'preserve_external_rng_state', 'use_reentrant', 'offload_indices' and 'flatten_containers'.
-            The key-value pair of preserve_rng_state is used to indicate whether to save the forward rng. If it is True,
-            then the last forward rng value will be restored when the forward recalculation of backpropagation is performed,
-            its default value is True.
-            The key-value pair of preserve_external_rng_state is used to indicate whether to save and restore the external
-            random number generator states (numpy.random and python random). If your forward function does not use numpy.random
-            or python random, you can set this to False to improve performance. Its default value is True.
-            The key-value pair of use_reentrant is used to indicate which implementation of recompute you will be used.
-            'use_reentrant=True' means to use the PyLayer implementation of recompute, 'use_reentrant=False' means to
-            use the Hook implementation of recompute, its default value is True.
-            The key-value pair of offload_indices is only meaningful when use_reentrant=True: indices into the
-            leaf list (top-level tensor arguments, the grad-requiring tensors exposed by opt-in flattened
-            containers, plus top-level tuple Tensor elements) whose tensors are offloaded to CPU during
-            forward and restored in backward, saving device memory.
-            The key-value pair of flatten_containers is only meaningful when use_reentrant=True: when True,
-            recursively flattens every generic container (dict / list / tuple / namedtuple / dataclass) passed
-            to the call so each reachable grad-requiring Tensor gets its own gradient slot; stop_gradient=True
-            tensors stay by reference with no slot. Its default value is False;
-            objects implementing ``__recompute_tree__`` are always flattened, and individual containers can
-            opt in with ``__recompute_flatten__ = True``.
+        *args(Tensor): inputs to the function. Reentrant recompute gives each
+            top-level Tensor its own gradient slot. Nested containers
+            (``dict`` / ``list`` / ``tuple`` / ``namedtuple`` / dataclass) stay
+            by reference as a constant slot: no extra buffer, identity preserved
+            across replay. They opt into recursive flattening via
+            ``__recompute_tree__`` (returns ``(tensors, rebuild)``; always
+            flattened, takes precedence), ``__recompute_flatten__ = True``, or a
+            call with ``flatten_containers=True``. Once flattened, only
+            ``stop_gradient=False`` Tensors become leaves; everything else stays
+            by reference. An input with no gradient in the segment yields
+            ``None`` if it is a plain leaf, or a zero gradient if it has an
+            upstream producer.
+        **kwargs(Dict): either the function's own key-value params, or:
+            preserve_rng_state (bool, default True): save/restore the forward
+                rng so the recomputed forward matches.
+            preserve_external_rng_state (bool, default True): also save/restore
+                ``numpy.random`` and ``python random`` states; set False when
+                unused to speed up.
+            use_reentrant (bool, default True): True = PyLayer implementation,
+                False = Hook implementation.
+            offload_indices (list[int], reentrant only): indices into the leaf
+                list (top-level Tensor args, grad-requiring Tensors from opt-in
+                flattening, top-level tuple Tensor elements) to offload to CPU
+                in forward and restore in backward.
+            flatten_containers (bool, default False, reentrant only): recursively
+                flatten every generic container so each reachable
+                grad-requiring Tensor gets its own slot.
     Returns:
         Output of function on args.
 
