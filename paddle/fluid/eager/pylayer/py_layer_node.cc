@@ -235,7 +235,31 @@ GradNodePyLayer::operator()(
                 {paddle::pybind::UnSafeGetTensorFromPyObject(obj)});
           } else if (obj == Py_None) {
             VLOG(4) << "Got None for Tensor with pos: " << i;
-            grad_out.push_back({paddle::Tensor()});
+            // Returning None for a non-stop_gradient input means "no
+            // gradient contribution". A plain leaf keeps its None slot (the
+            // outer backward handles it); a non-leaf input would hand an
+            // empty tensor to its upstream GradNode and crash dereferencing
+            // it (e.g. in ScaleGradNode), so materialize a zero gradient from
+            // the recorded forward-input meta. Falls back to the empty tensor
+            // when meta is unavailable.
+            if (i < forward_inputs_is_leaf_.size() &&
+                !forward_inputs_is_leaf_[i].empty() &&
+                forward_inputs_is_leaf_[i][0]) {
+              grad_out.push_back({paddle::Tensor()});
+            } else if (i < forward_inputs_meta_.size() &&
+                       !forward_inputs_meta_[i].empty() &&
+                       forward_inputs_meta_[i][0].dims.size() != -1) {
+              paddle::Tensor tensor_tmp;
+              auto dense_tensor = std::make_shared<phi::DenseTensor>();
+              dense_tensor->set_meta(forward_inputs_meta_[i][0]);
+              tensor_tmp.set_impl(dense_tensor);
+              grad_out.push_back({paddle::experimental::zeros_like(
+                  tensor_tmp,
+                  tensor_tmp.dtype(),
+                  forward_inputs_place_[i][0])});
+            } else {
+              grad_out.push_back({paddle::Tensor()});
+            }
           } else {
             PADDLE_THROW(common::errors::InvalidArgument(
                 "%s : We can only support Tensor or None for backward output, "
