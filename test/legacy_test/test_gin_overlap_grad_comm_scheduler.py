@@ -73,6 +73,10 @@ def same_on_every_rank_all_reduce(tensor, op=None, group=None):
     """all_reduce when every rank holds this rank's values: MAX and MIN leave the tensor as it is."""
 
 
+def same_on_every_rank_broadcast_object_list(object_list, src=0, group=None):
+    """broadcast_object_list when every rank holds this rank's values: leaves object_list unchanged."""
+
+
 class FakeProcessGroup:
     """process_group of a fake group: the window API of _GroupWindows, and an all_gather whose row r is the sent
     tensor + 1000 * r (so the test can tell which rank a gathered value came from)."""
@@ -195,6 +199,7 @@ class SingleProcessTestCase(unittest.TestCase):
         for patcher in (
             mock.patch.object(gcs, "_LIB", FAKE_LIB),
             mock.patch.object(gcs.dist, "all_reduce", same_on_every_rank_all_reduce),
+            mock.patch.object(gcs.dist, "broadcast_object_list", same_on_every_rank_broadcast_object_list),
             mock.patch.object(gcs.dist, "barrier", lambda group=None: None),
             mock.patch.object(gcs.dist, "get_rank", lambda: 0),
             mock.patch.object(gcs.dist, "in_auto_parallel_align_mode", lambda: False),
@@ -1134,12 +1139,16 @@ class RecordingScheduler:
         self.kwargs = kwargs
         self.ready = []
         self.finish_timeouts = []
+        self.reconfigured = []
 
     def bucket_ready(self, bucket_index, scale):
         self.ready.append((bucket_index, scale))
 
     def finish_step(self, timeout):
         self.finish_timeouts.append(timeout)
+
+    def reconfigure_order(self, **kwargs):
+        self.reconfigured.append(kwargs)
 
 
 def sharding_config(**overrides):
@@ -1584,6 +1593,131 @@ class TestStepCalls(unittest.TestCase):
             gcs.finish_step(opt)
         self.assertEqual(opt._gin_scheduler.finish_timeouts, [12.0])
         self.assertIsInstance(opt._gin_scheduler.finish_timeouts[0], float)
+
+
+class TestDynamicReleaseOrder(BuildTestCase):
+    def _report_order(self, opt, order):
+        for idx in order:
+            gcs.bucket_ready(opt._gin_buckets[idx], gcs.dist.ReduceOp.AVG)
+
+    def test_step1_different_order_reconfigures_once_and_clears_recorder(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        # Initial orders: dense [2, 0, 1], expert [4, 3] (kind indices [1, 0])
+        self.assertEqual(built.kwargs["dense_order"], [2, 0, 1])
+        self.assertEqual(built.kwargs["expert_order"], [4, 3])
+        # Step 1 completes in reversed order for both dense and expert
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        gcs.finish_step(opt)
+
+        self.assertEqual(len(built.reconfigured), 1)
+        reconf = built.reconfigured[0]
+        self.assertEqual(reconf["dense_order"], [0, 1, 2])
+        self.assertEqual(reconf["expert_order"], [3, 4])
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_layout.dense_order, [0, 1, 2])
+        self.assertEqual(new_layout.expert_order, [0, 1])
+        self.assertEqual(reconf["buckets"], new_layout.bucket_table())
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        for b in opt._gin_buckets:
+            self.assertIsNone(b._gin_order_recorder)
+
+        # Step 2 does not reconfigure again
+        for b in opt._gin_buckets:
+            b._gin_reported = False
+        self._report_order(opt, [2, 1, 0, 4, 3])
+        gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+
+    def test_step1_matching_order_skips_reconfigure(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [2, 0, 1, 4, 3])
+        gcs.finish_step(opt)
+        self.assertEqual(built.reconfigured, [])
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        for b in opt._gin_buckets:
+            self.assertIsNone(b._gin_order_recorder)
+
+    def test_step1_incomplete_order_raises(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 3])
+        with self.assertRaisesRegex(RuntimeError, "not a valid permutation"):
+            gcs.finish_step(opt)
+        self.assertEqual(built.reconfigured, [])
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        self.assertEqual(opt._gin_scheduler_state[0].dense_order, [2, 0, 1])
+        self.assertEqual(opt._gin_scheduler_state[0].expert_order, [1, 0])
+
+    def test_step1_non_permutation_broadcast_raises(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 2, 3, 4])
+
+        def dup(payload, src=0, group=None):
+            payload[0] = [0, 0, 1]
+            payload[1] = [0, 1]
+
+        with (
+            mock.patch.object(gcs.dist, "broadcast_object_list", dup),
+            self.assertRaisesRegex(RuntimeError, "not a valid permutation"),
+        ):
+            gcs.finish_step(opt)
+        self.assertEqual(built.reconfigured, [])
+
+    def test_rank0_order_is_broadcast_to_peers(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        # Local rank observes [1, 2, 0] / [0, 1], but rank 0 broadcasts [0, 2, 1] / [0, 1]
+        self._report_order(opt, [1, 2, 0, 3, 4])
+        broadcast_calls = []
+
+        def fake_broadcast(payload, src=0, group=None):
+            broadcast_calls.append((src, group))
+            payload[0] = [0, 2, 1]
+            payload[1] = [0, 1]
+
+        with mock.patch.object(
+            gcs.dist, "broadcast_object_list", fake_broadcast
+        ):
+            gcs.finish_step(opt)
+        self.assertEqual(broadcast_calls, [(self.world.ranks[0], self.world)])
+        self.assertEqual(len(built.reconfigured), 1)
+        self.assertEqual(built.reconfigured[0]["dense_order"], [0, 2, 1])
+        self.assertEqual(built.reconfigured[0]["expert_order"], [3, 4])
+
+    def test_dense_only_reconfigure_without_expert_group(self):
+        opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 2])
+        gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+        self.assertEqual(built.reconfigured[0]["dense_order"], [0, 1, 2])
+        self.assertEqual(built.reconfigured[0]["expert_order"], [])
+        self.assertIsNone(opt._gin_scheduler_state[2])
+
+    def test_reconfigure_recomputes_recv_pool_ring_on_small_pool(self):
+        # Small intra/inter pool where order changes ring offsets and depths
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=gib(4096 + 4096),
+            gin_overlap_expert_recv_pool_gb=gib(4096),
+        )
+        opt = self.v2_opt(
+            dense_numels=[256, 1024, 512], expert_numels=[128, 256]
+        )
+        built = gcs.build_grad_comm_scheduler(opt)
+        old_table = built.kwargs["buckets"]
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+        new_table = built.reconfigured[0]["buckets"]
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_table, new_layout.bucket_table())
+        self.assertNotEqual(new_table, old_table)
+        # Immutable fields (kind, send_offset, signal_offset, shard_numel, arrive_offset) stay identical
+        for old_row, new_row in zip(old_table, new_table):
+            self.assertEqual(old_row[:5], new_row[:5])
 
 
 def param_storage_bucket(

@@ -61,6 +61,16 @@ GinGroupWindows ToWindows(const WindowsTuple& windows) {
   return result;
 }
 
+std::vector<GinBucketDesc> ParseBuckets(
+    const std::vector<BucketTuple>& buckets) {
+  std::vector<GinBucketDesc> parsed;
+  parsed.reserve(buckets.size());
+  for (const auto& [kind, send, sig, numel, arr, r0, r1, d0, d1] : buckets) {
+    parsed.push_back({kind, send, sig, numel, arr, {r0, r1}, {d0, d1}});
+  }
+  return parsed;
+}
+
 std::unique_ptr<GinGradCommScheduler> CreateScheduler(
     ProcessGroupNCCL* dense_group,
     ProcessGroupNCCL* expert_group,
@@ -80,20 +90,7 @@ std::unique_ptr<GinGradCommScheduler> CreateScheduler(
   config.expert_group = expert_group;
   config.dense_windows = ToWindows(dense_windows);
   config.expert_windows = ToWindows(expert_windows);
-  config.buckets.reserve(buckets.size());
-  for (const BucketTuple& bucket_tuple : buckets) {
-    GinBucketDesc bucket_desc;
-    bucket_desc.kind = std::get<0>(bucket_tuple);
-    bucket_desc.send_offset = std::get<1>(bucket_tuple);
-    bucket_desc.signal_offset = std::get<2>(bucket_tuple);
-    bucket_desc.shard_numel = std::get<3>(bucket_tuple);
-    bucket_desc.arrive_offset = std::get<4>(bucket_tuple);
-    bucket_desc.recv_offset[0] = std::get<5>(bucket_tuple);
-    bucket_desc.recv_offset[1] = std::get<6>(bucket_tuple);
-    bucket_desc.depth[0] = std::get<7>(bucket_tuple);
-    bucket_desc.depth[1] = std::get<8>(bucket_tuple);
-    config.buckets.push_back(bucket_desc);
-  }
+  config.buckets = ParseBuckets(buckets);
   config.dense_order = dense_order;
   config.expert_order = expert_order;
   config.credit_intra_offset = credit_intra_offset;
@@ -178,7 +175,20 @@ void BindGinOverlapApi(py::module* m) {
            &GinGradCommScheduler::FinishStep,
            py::arg("timeout_s"),
            py::call_guard<py::gil_scoped_release>())
-      .def("completed_steps", &GinGradCommScheduler::CompletedSteps);
+      .def("completed_steps", &GinGradCommScheduler::CompletedSteps)
+      .def(
+          "reconfigure_order",
+          [](GinGradCommScheduler& self,
+             const std::vector<BucketTuple>& buckets,
+             const std::vector<int>& dense_order,
+             const std::vector<int>& expert_order) {
+            std::vector<GinBucketDesc> parsed = ParseBuckets(buckets);
+            py::gil_scoped_release release;
+            self.ReconfigureOrder(parsed, dense_order, expert_order);
+          },
+          py::arg("buckets"),
+          py::arg("dense_order"),
+          py::arg("expert_order"));
 }
 
 }  // namespace pybind

@@ -21,8 +21,11 @@ Layout
     grad_storage of its buckets, 256 B aligned each), a recv window (the recv pool) and a host window (the u64
     counters).
   - Recv pool: dense = [intra-node segment][inter-node segment], expert = [expert segment]. Each segment is a ring:
-    buckets take one slot each in the fixed release order and wrap to the start when the rest does not fit. The
+    buckets take one slot each in the release order and wrap to the start when the rest does not fit. The
     predecessor distance d of a slot (1..n, n = the bucket itself one step earlier) gives the credit target.
+    Step 1 starts with an estimated release order from parameter positions and records the actual bucket completion
+    order; after Step 1 finishes, the scheduler reconfigures the release order and recv-pool ring layout in place
+    without reallocating windows.
   - Host window, dense group: one signal counter per dense bucket; 16 intra-node credits; one inter-node credit per
     node; 16 intra-node arrival counters per dense bucket; the dense 2D-gather arrival counters. Expert group: one
     signal counter per expert bucket; one expert credit per group rank; the expert 2D-gather arrival counters.
@@ -1081,12 +1084,14 @@ def build_grad_comm_scheduler(opt):
     )
     # keep the windows alive as long as the scheduler
     scheduler_state = (layout, dense_windows, expert_windows)
+    order_recorder = []
 
     hook_kw = {"use_comm": True} if is_v2 else {}
     for b in dense + expert:
         b._gin_scheduler = new_scheduler
         b._gin_reported = False
         b._gin_extra_grad_scale = None
+        b._gin_order_recorder = order_recorder
         for param in b._params:
             param._register_backward_hook(
                 opt._create_backward_hook(b, param, **hook_kw)
@@ -1094,6 +1099,12 @@ def build_grad_comm_scheduler(opt):
     opt._gin_scheduler = new_scheduler
     opt._gin_scheduler_state = scheduler_state
     opt._gin_buckets = dense + expert
+    opt._gin_dynamic_order_state = {
+        "recorder": order_recorder,
+        "world": world,
+        "num_dense": num_dense,
+        "num_expert": len(expert),
+    }
     dist.barrier(group=world)
     windows = "; ".join(
         f"{group_windows.layout.what} group send {group_windows.send._numel() * 4 / 2**30:.3f} + recv "
@@ -1136,6 +1147,163 @@ def bucket_ready(bucket, reduce_op):
     )
     bucket._gin_scheduler.bucket_ready(bucket._gin_bucket_index, scale)
     bucket._gin_reported = True
+    recorder = getattr(bucket, "_gin_order_recorder", None)
+    if recorder is not None:
+        recorder.append(bucket._gin_bucket_index)
+
+
+def _order_diff_stats(old_order, new_order):
+    """Returns (moved_positions, inversions) between two permutations of the
+    same bucket ids."""
+    if not old_order:
+        return 0, 0
+    moved = sum(1 for a, b in zip(old_order, new_order) if a != b)
+    new_pos = {b: i for i, b in enumerate(new_order)}
+    ranks = [new_pos[b] for b in old_order]
+    inversions = 0
+    for i in range(len(ranks)):
+        ri = ranks[i]
+        for j in range(i + 1, len(ranks)):
+            if ri > ranks[j]:
+                inversions += 1
+    return moved, inversions
+
+
+def _reconfigure_release_order(opt):
+    """After Step 1 completes, broadcasts rank 0's observed bucket completion
+    order across the sharding group, recomputes recv-pool ring offsets/depths,
+    and updates the live GinGradCommScheduler in place without reallocating
+    NVSHMEM windows or resetting monotonic host counters."""
+    state = getattr(opt, "_gin_dynamic_order_state", None)
+    if state is None:
+        return
+    opt._gin_dynamic_order_state = None
+    for b in opt._gin_buckets:
+        b._gin_order_recorder = None
+
+    recorder = state["recorder"]
+    world = state["world"]
+    num_dense = state["num_dense"]
+    num_expert = state["num_expert"]
+
+    observed_dense = [idx for idx in recorder if idx < num_dense]
+    observed_expert = [idx - num_dense for idx in recorder if idx >= num_dense]
+    payload = [observed_dense, observed_expert]
+    dist.broadcast_object_list(payload, src=world.ranks[0], group=world)
+    new_dense_order, new_expert_order = payload
+
+    if (
+        len(new_dense_order) != num_dense
+        or len(new_expert_order) != num_expert
+        or sorted(new_dense_order) != list(range(num_dense))
+        or sorted(new_expert_order) != list(range(num_expert))
+    ):
+        raise RuntimeError(
+            "gin_overlap: Step-1 observed bucket order is not a valid "
+            f"permutation (dense {len(new_dense_order)}/{num_dense}: "
+            f"{new_dense_order}; expert {len(new_expert_order)}/{num_expert}: "
+            f"{new_expert_order})"
+        )
+
+    old_layout, dense_windows, expert_windows = opt._gin_scheduler_state
+    if (
+        new_dense_order == old_layout.dense_order
+        and new_expert_order == old_layout.expert_order
+    ):
+        if world.rank == 0:
+            logger.info(
+                "[gin_overlap] Step-1 observed release order matches initial "
+                "order; skipping reconfigure."
+            )
+        return
+
+    new_layout = _Layout(
+        old_layout.dense,
+        old_layout.expert,
+        old_layout.dense_numels,
+        old_layout.expert_numels,
+        (new_dense_order, new_expert_order),
+        _sharding_configs(),
+    )
+
+    # Send offsets, host layout, and window capacities must stay compatible
+    # with the already-aliased grad_storage and registered NVSHMEM windows.
+    incompatible = (
+        new_layout.dense_send != old_layout.dense_send
+        or new_layout.expert_send != old_layout.expert_send
+        or new_layout.dense_recv_bytes > dense_windows.recv._numel() * 4
+        or new_layout.dense_host_bytes > dense_windows.host_bytes
+        or new_layout.credit != old_layout.credit
+        or new_layout.intra_arrive != old_layout.intra_arrive
+        or new_layout.gather_dense != old_layout.gather_dense
+        or new_layout.gather_expert != old_layout.gather_expert
+        or (
+            expert_windows is not None
+            and (
+                new_layout.expert_recv_bytes > expert_windows.recv._numel() * 4
+                or new_layout.expert_host_bytes > expert_windows.host_bytes
+            )
+        )
+    )
+    if incompatible:
+        raise RuntimeError(
+            "gin_overlap: reconfigured release order layout is incompatible "
+            "with the existing send/recv/host windows"
+        )
+
+    # Wait until every rank's Step-1 GPU ops (all side streams + compute
+    # stream + recv-pool reads) have globally finished before switching
+    # recv-pool slot offsets and predecessor depths for Step 2.
+    paddle.device.synchronize()
+    dist.barrier(group=world)
+    paddle.device.synchronize()
+
+    opt._gin_scheduler.reconfigure_order(
+        buckets=new_layout.bucket_table(),
+        dense_order=new_layout.dense_order,
+        expert_order=[num_dense + i for i in new_layout.expert_order],
+    )
+    opt._gin_scheduler_state = (new_layout, dense_windows, expert_windows)
+
+    if world.rank == 0:
+        d_moved, d_inv = _order_diff_stats(
+            old_layout.dense_order, new_layout.dense_order
+        )
+        e_moved, e_inv = _order_diff_stats(
+            old_layout.expert_order, new_layout.expert_order
+        )
+        old_same_step = [
+            sum(
+                1
+                for d in old_layout.distance[i].values()
+                if d < (num_dense if i < 2 else num_expert)
+            )
+            for i in range(3)
+        ]
+        new_same_step = [
+            sum(
+                1
+                for d in new_layout.distance[i].values()
+                if d < (num_dense if i < 2 else num_expert)
+            )
+            for i in range(3)
+        ]
+        new_min_depth = [
+            min(new_layout.distance[i].values(), default=-1) for i in range(3)
+        ]
+        logger.info(
+            f"[gin_overlap] release order reconfigured after Step 1 "
+            f"(global rank {dist.get_rank()}): "
+            f"dense moved={d_moved}/{num_dense} inversions_fixed={d_inv} "
+            f"old={old_layout.dense_order} -> new={new_layout.dense_order}; "
+            f"expert moved={e_moved}/{num_expert} inversions_fixed={e_inv} "
+            f"old={old_layout.expert_order} -> new={new_layout.expert_order}; "
+            f"same-step predecessors (intra/inter/expert): "
+            f"{old_same_step[0]}/{old_same_step[1]}/{old_same_step[2]} -> "
+            f"{new_same_step[0]}/{new_same_step[1]}/{new_same_step[2]}; "
+            f"new min ring depths (intra/inter/expert): "
+            f"{new_min_depth[0]}/{new_min_depth[1]}/{new_min_depth[2]}"
+        )
 
 
 def finish_step(opt):
@@ -1143,3 +1311,5 @@ def finish_step(opt):
     opt._gin_scheduler.finish_step(
         float(_sharding_configs().gin_overlap_timeout)
     )
+    if getattr(opt, "_gin_dynamic_order_state", None) is not None:
+        _reconfigure_release_order(opt)
