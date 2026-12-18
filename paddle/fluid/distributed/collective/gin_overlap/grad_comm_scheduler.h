@@ -84,6 +84,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -188,6 +189,87 @@ struct GinGradCommSchedulerConfig {
   int num_tail_marks{1024};
 };
 
+// Op index ordering across profiling arrays returned by GetStepProfile().
+enum GinProfOp : int {
+  kGinProfIntraCopy = 0,
+  kGinProfIntraSum = 1,
+  kGinProfPut = 2,
+  kGinProfFinalSum = 3,
+  kGinProfGather = 4,
+  kGinProfNumOps = 5,
+};
+
+struct GinOpProfile {
+  bool recorded{false};
+  float start_ms{0.f};
+  float end_ms{0.f};
+  bool in_proxy{false};
+  int window_id{-1};
+  int blocks{0};
+};
+
+struct GinBucketProfile {
+  int bucket{0};
+  int kind{kGinDenseBucket};
+  int64_t shard_bytes{0};
+  int64_t total_bytes{0};
+  bool is_2d{false};
+  bool is_owner{false};
+  bool has_ready{false};
+  float ready_ms{0.f};
+  std::array<GinOpProfile, kGinProfNumOps> ops;
+};
+
+// Blocker codes stored in GinWindowProfile::blockers (1..6 match remote
+// counters: intra_credit, intra_arrive, inter_credit, expert_credit,
+// inter_signal, expert_signal).
+enum GinProfBlocker : int {
+  kGinProfBlockerDone = -1,
+  kGinProfBlockerNotReady = 0,
+  kGinProfBlockerIntraCredit = 1,
+  kGinProfBlockerIntraArrive = 2,
+  kGinProfBlockerInterCredit = 3,
+  kGinProfBlockerExpertCredit = 4,
+  kGinProfBlockerInterSignal = 5,
+  kGinProfBlockerExpertSignal = 6,
+  kGinProfBlockerPrevOpPending = 7,
+  kGinProfBlockerOpNotSelected = 8,
+};
+
+struct GinWindowProfile {
+  int window_id{0};
+  bool has_gpu_ms{false};
+  float gpu_ms{0.f};
+  int ops_mask{0};
+  int intra_blocks{0};
+  int final_blocks{0};
+  // [intra_copy, intra_sum, dense_put, expert_put, dense_final_sum,
+  //  expert_final_sum, gather]
+  std::array<int, 7> released{};
+  // First GinProfBlocker code per queue [ic, is, dput, eput, dfsum, efsum].
+  std::array<int, 6> blockers{};
+};
+
+struct GinStepProfile {
+  bool valid{false};
+  int64_t step{0};
+  int num_buckets{0};
+  int num_dense{0};
+  int num_expert{0};
+  int dense_ranks_per_node{1};
+  int dense_num_nodes{1};
+  int expert_size{0};
+  bool has_bwd_end{false};
+  float bwd_end_ms{0.f};
+  float finish_end_ms{0.f};
+  double proxy_wait_cpu_ms{0.0};
+  double wait_owned_gathers_cpu_ms{0.0};
+  double join_flush_cpu_ms{0.0};
+  double finish_total_cpu_ms{0.0};
+  std::vector<GinBucketProfile> buckets;
+  std::vector<GinWindowProfile> windows;
+};
+
 class GinGradCommScheduler {
  public:
   explicit GinGradCommScheduler(const GinGradCommSchedulerConfig& config);
@@ -238,6 +320,14 @@ class GinGradCommScheduler {
   void ReconfigureOrder(const std::vector<GinBucketDesc>& buckets,
                         const std::vector<int>& dense_order,
                         const std::vector<int>& expert_order);
+
+  // Dynamic per-step GPU-event profiling API (disabled by default; events are
+  // lazily allocated on first enable).
+  void SetProfiling(bool enabled);
+  bool IsProfiling() const;
+  void RecordProfileAnchor();
+  void RecordProfileBwdEnd();
+  GinStepProfile GetStepProfile();
 
  private:
   DISABLE_COPY_AND_ASSIGN(GinGradCommScheduler);
@@ -325,7 +415,30 @@ class GinGradCommScheduler {
   void ResetStep();
   void Fail(int op, int bucket, const std::string& what);
   std::string ErrorText() const;
+  enum class OpQueue : int {
+    kIntraCopy = 0,
+    kIntraSum = 1,
+    kDensePut = 2,
+    kDenseFinalSum = 3,
+    kExpertPut = 4,
+    kExpertFinalSum = 5,
+  };
+
+  bool CheckOpQueueBlocker(OpQueue queue, int bucket, Blocker* blocker) const;
   std::string StuckReportLocked() const;
+  void InitProfileEventsLocked();
+  void DestroyProfileEvents();
+  void ActivateStepProfileLocked(cudaStream_t compute_stream,
+                                 bool record_anchor = true);
+  void RecordOpProfileStart(int op_idx, int bucket, cudaStream_t stream);
+  void RecordOpProfileEnd(int op_idx,
+                          int bucket,
+                          cudaStream_t stream,
+                          int blocks = 0);
+  void SnapshotProfileLocked(double proxy_wait_cpu_ms,
+                             double wait_owned_gathers_cpu_ms,
+                             double join_flush_cpu_ms,
+                             double finish_total_cpu_ms);
 
   int device_id_{0};
   Group groups_[2];
@@ -415,6 +528,49 @@ class GinGradCommScheduler {
   std::string err_what_;
   // Submission in progress: op * activity scale + bucket + 1, 0 = none.
   std::atomic<int> activity_{0};
+
+  // ---- dynamic GPU-event profiling state (lazily allocated on first enable)
+  static constexpr int kMaxProfWindows = 512;
+  bool profile_enabled_{false};
+  bool step_prof_active_{false};
+  bool prof_events_initialized_{false};
+  bool prof_anchor_recorded_{false};
+  bool prof_bwd_end_recorded_{false};
+  bool prof_in_proxy_{false};
+  int prof_current_window_{-1};
+
+  cudaEvent_t prof_anchor_event_{nullptr};
+  cudaEvent_t prof_bwd_end_event_{nullptr};
+  cudaEvent_t prof_finish_end_event_{nullptr};
+  std::vector<cudaEvent_t> prof_ready_events_;
+  std::array<std::vector<cudaEvent_t>, kGinProfNumOps> prof_op_start_events_;
+  std::array<std::vector<cudaEvent_t>, kGinProfNumOps> prof_op_end_events_;
+  std::vector<cudaEvent_t> prof_window_mark_events_;
+
+  // Live per-step profiling metadata (single writer while proxy runs).
+  std::vector<unsigned char> prof_ready_recorded_;
+  std::array<std::vector<unsigned char>, kGinProfNumOps> prof_op_recorded_;
+  std::array<std::vector<unsigned char>, kGinProfNumOps> prof_op_in_proxy_;
+  std::array<std::vector<int>, kGinProfNumOps> prof_op_window_;
+  std::array<std::vector<int>, kGinProfNumOps> prof_op_blocks_;
+  std::vector<GinWindowProfile> prof_windows_;
+
+  // Snapshot saved at end of FinishStep() for GetStepProfile() to read.
+  struct ProfSnapshot {
+    bool valid{false};
+    int64_t step{0};
+    bool bwd_end_recorded{false};
+    double proxy_wait_cpu_ms{0.0};
+    double wait_owned_gathers_cpu_ms{0.0};
+    double join_flush_cpu_ms{0.0};
+    double finish_total_cpu_ms{0.0};
+    std::vector<unsigned char> ready_recorded;
+    std::array<std::vector<unsigned char>, kGinProfNumOps> op_recorded;
+    std::array<std::vector<unsigned char>, kGinProfNumOps> op_in_proxy;
+    std::array<std::vector<int>, kGinProfNumOps> op_window;
+    std::array<std::vector<int>, kGinProfNumOps> op_blocks;
+    std::vector<GinWindowProfile> windows;
+  } last_prof_;
 
   std::thread proxy_;
 };
