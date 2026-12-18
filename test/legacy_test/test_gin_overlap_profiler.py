@@ -480,6 +480,8 @@ class TestGinOverlapProfiler(unittest.TestCase):
             with open(os.path.join(gin_dir, "meta_rank_0.json")) as f:
                 meta0 = json.load(f)
             self.assertTrue(meta0["gin_overlap"])
+            self.assertTrue(meta0["cpp_profile_enabled"])
+            self.assertTrue(meta0["cpp_profile_syncs_per_sampled_step"])
             self.assertTrue(meta0["gin_layout"]["dynamic_reconfigured"])
             self.assertEqual(meta0["gin_layout"]["initial_dense_order"], [0, 1])
             self.assertEqual(meta0["gin_layout"]["dense_order"], [1, 0])
@@ -502,6 +504,8 @@ class TestGinOverlapProfiler(unittest.TestCase):
             with open(os.path.join(base_dir, "meta_rank_0.json")) as f:
                 base_meta0 = json.load(f)
             self.assertFalse(base_meta0["gin_overlap"])
+            self.assertFalse(base_meta0["cpp_profile_enabled"])
+            self.assertFalse(base_meta0["cpp_profile_syncs_per_sampled_step"])
             self.assertEqual(base_meta0["rank"], 0)
             self.assertEqual(base_meta0["world_size"], 2)
             self.assertEqual(len(base_meta0["buffers"]), 2)
