@@ -23,7 +23,7 @@
 COMMON_DECLARE_bool(check_nan_inf);
 COMMON_DECLARE_bool(check_cuda_error);
 COMMON_DECLARE_bool(enable_unique_name);
-COMMON_DECLARE_string(tensor_md5_checksum_output_path);
+COMMON_DECLARE_string(tensor_checksum_output_path);
 COMMON_DECLARE_string(dump_api_python_stack_path);
 
 #define SEPARATOR "=========================="
@@ -97,9 +97,8 @@ paddle::Tensor add_n_ad_func(const std::vector<paddle::Tensor>& x,
   if (VLOG_IS_ON(6) || FLAGS_enable_unique_name) {
     egr::SetTensorName(unique_api_name, "out", &out);
   }
-  if (!FLAGS_tensor_md5_checksum_output_path.empty()) {
-    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path,
-                                     out);
+  if (!FLAGS_tensor_checksum_output_path.empty()) {
+    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path, out);
   }
   // Get Output AutoGradMeta
   egr::AutogradMeta* out_autograd_meta = egr::EagerUtils::autograd_meta(&out);
