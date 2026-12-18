@@ -249,7 +249,9 @@ class TestRecomputeContainerInput(unittest.TestCase):
         q.stop_gradient = False
         x = paddle.rand([2, 4, 8])
         x.stop_gradient = False
-        rope = paddle.ones([2, 4, 8])  # stop_gradient=True -> slot returns None
+        rope = paddle.ones(
+            [2, 4, 8]
+        )  # stop_gradient=True -> kept by reference, grad stays None
         ctx = _CoreCtx(
             layer_number=0,
             indexer=_IndexerCtx(x=x, qr=rope, input_ids=None),
@@ -272,12 +274,13 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIsNotNone(x.grad)
         self.assertIsNone(rope.grad)
 
-    def test_unread_tensor_in_container_requires_stop_gradient(self):
-        """A ``stop_gradient=False`` tensor inside a dataclass / dict that the
-        segment never reads receives a zero gradient in backward (value-wise
+    def test_unread_tensor_in_container_zero_grad_fallback(self):
+        """An unread ``stop_gradient=False`` tensor inside a flattened
+        dataclass / dict receives a zero gradient in backward (value-wise
         equivalent to eager's no contribution), and its producer gets zero
-        grad. Marking the unused tensor ``stop_gradient=True`` behaves the same
-        and read-input gradients still match the eager baseline."""
+        grad. Marking the unused tensor ``stop_gradient=True`` instead leaves
+        its producer with no grad at all. In both cases the read inputs still
+        match the eager baseline."""
 
         @dataclasses.dataclass
         class _Ctx:
@@ -362,7 +365,7 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIsNone(rc["u_src"])
         self.assertIsNone(eager["u_src"])
 
-    def test_gradless_leaf_slot_matches_eager_or_rejects(self):
+    def test_gradless_leaf_slot_matches_eager(self):
         """A ``stop_gradient=False`` leaf the segment produces no gradient for
         -- never read, read only through an internal ``.detach()`` / a
         non-differentiable op, or only reaching a ``stop_gradient=True``
@@ -585,8 +588,10 @@ class TestRecomputeContainerInput(unittest.TestCase):
     def test_dict_subclass_rebuild(self):
         """defaultdict / Counter as recompute inputs: ``type(node)(generator)``
         would raise TypeError / mis-treat them as plain elements; the
-        copy+clear+rebuild-by-key path must preserve ``default_factory`` and
-        the counts."""
+        copy+clear+rebuild-by-key path must preserve the subclass type,
+        ``default_factory`` and the counts. The rebuilt objects are handed to
+        ``seg`` on the backward replay, so the asserts inside ``seg`` fail if
+        the rebuild drops any of these (e.g. falls back to a plain dict)."""
         from collections import Counter, defaultdict
 
         paddle.seed(0)
@@ -598,6 +603,14 @@ class TestRecomputeContainerInput(unittest.TestCase):
         cnt = Counter({"scale": 3})
 
         def seg(qq, extra, counter):
+            # Rebuild fidelity: subclass type, default_factory and counts must
+            # survive; a missing key must still yield default_factory().
+            self.assertIs(type(extra), defaultdict)
+            self.assertIs(extra.default_factory, float)
+            self.assertEqual(extra["n"], 2)
+            self.assertEqual(extra["missing"], 0.0)
+            self.assertIs(type(counter), Counter)
+            self.assertEqual(counter["scale"], 3)
             return qq + extra["e"] * extra["n"] + qq * counter["scale"]
 
         out = recompute(seg, q, dd, cnt, flatten_containers=True)
@@ -699,6 +712,29 @@ class TestRecomputeContainerInput(unittest.TestCase):
                 rtol=1e-5,
                 atol=1e-7,
                 err_msg=f"{name} offload recompute != eager",
+            )
+
+    def test_offload_indices_out_of_range_rejected(self):
+        """``offload_indices`` indexes the flattened leaf list. An index that
+        was valid for the old (unflattened) argument list but exceeds
+        ``len(leaves)`` must raise ``ValueError`` up front, not silently no-op
+        in forward then crash with IndexError in backward."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        a = paddle.rand([2, 4, 8])
+        a.stop_gradient = False
+        w = paddle.rand([2, 4, 8])
+        w.stop_gradient = False
+        # leaves of recompute(_seg_offload, q, [a], w) == [q, a, w] -> 3 slots.
+        with self.assertRaises(ValueError):
+            recompute(
+                _seg_offload,
+                q,
+                [a],
+                w,
+                offload_indices=[3],
+                flatten_containers=True,
             )
 
     def test_default_container_not_flattened_preserves_identity(self):
@@ -849,6 +885,138 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIs(seen[1], const)
         self.assertIsNotNone(q.grad)
         self.assertIsNone(const.grad)
+
+    def test_nested_tuple_in_top_level_tuple_flattened_by_default(self):
+        """A plain tuple nested inside a top-level tuple keeps the legacy slot
+        behavior even without ``flatten_containers``: its grad-requiring
+        Tensor elements still become leaves, so gradients match the eager
+        baseline. This is the documented "top-level tuple Tensors are always
+        expanded" contract applied recursively to a nested plain tuple."""
+
+        def run(use_recompute):
+            paddle.seed(0)
+            a_src = paddle.rand([2, 4, 8])
+            a_src.stop_gradient = False
+            b_src = paddle.rand([2, 4, 8])
+            b_src.stop_gradient = False
+            c_src = paddle.rand([2, 4, 8])
+            c_src.stop_gradient = False
+            a = a_src * 2.0
+            b = b_src * 3.0
+            c = c_src * 4.0
+
+            def seg(top):
+                a_, (b_, c_) = top
+                return (
+                    a_.sum(-1, keepdim=True)
+                    + b_.sum(-1, keepdim=True)
+                    + c_.sum(-1, keepdim=True)
+                )
+
+            if use_recompute:
+                out = recompute(seg, (a, (b, c)))
+            else:
+                out = seg((a, (b, c)))
+            out.sum().backward()
+            return {
+                "a_src": a_src.grad.numpy(),
+                "b_src": b_src.grad.numpy(),
+                "c_src": c_src.grad.numpy(),
+            }
+
+        eager = run(False)
+        rc = run(True)
+        for name in ("a_src", "b_src", "c_src"):
+            np.testing.assert_allclose(
+                rc[name],
+                eager[name],
+                rtol=1e-5,
+                atol=1e-7,
+                err_msg=f"{name} nested-tuple recompute != eager",
+            )
+
+    def test_cyclic_container_raises_value_error(self):
+        """A container that directly or transitively contains itself is
+        rejected with a clear ``ValueError`` when flattening is requested,
+        rather than a ``RecursionError`` from unbounded recursion."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+
+        # dict that contains itself under a second key.
+        d = {"q": q}
+        d["self"] = d
+        with self.assertRaises(ValueError):
+            recompute(
+                lambda qq, dd: qq + dd["q"],
+                q,
+                d,
+                flatten_containers=True,
+            )
+
+        # list that contains itself as its own element.
+        lst = [q]
+        lst.append(lst)
+        with self.assertRaises(ValueError):
+            recompute(
+                lambda qq, ll: qq + ll[0],
+                q,
+                lst,
+                flatten_containers=True,
+            )
+
+    def test_shared_container_reachable_by_two_paths(self):
+        """A container reachable through two sibling paths (a DAG) is flattened
+        in both, and a Tensor shared by both paths is deduped to a single
+        gradient slot (one hold, same object). Gradients match the eager
+        baseline."""
+        seen = []
+
+        def run(use_recompute):
+            paddle.seed(0)
+            q_src = paddle.rand([2, 4, 8])
+            q_src.stop_gradient = False
+            s_src = paddle.rand([2, 4, 8])
+            s_src.stop_gradient = False
+            q = q_src * 2.0
+            shared = s_src * 3.0
+            box = {"v": shared}  # the same dict reachable via both elements
+
+            def seg(qq, top):
+                left, right = top
+                if use_recompute:
+                    seen.append((left, right))
+                return (
+                    qq.sum(-1, keepdim=True)
+                    + left["v"].sum(-1, keepdim=True)
+                    + right["v"].sum(-1, keepdim=True)
+                )
+
+            if use_recompute:
+                out = recompute(seg, q, (box, box), flatten_containers=True)
+            else:
+                out = seg(q, (box, box))
+            out.sum().backward()
+            return {
+                "q_src": q_src.grad.numpy(),
+                "s_src": s_src.grad.numpy(),
+            }
+
+        eager = run(False)
+        rc = run(True)
+        for name in ("q_src", "s_src"):
+            np.testing.assert_allclose(
+                rc[name],
+                eager[name],
+                rtol=1e-5,
+                atol=1e-7,
+                err_msg=f"{name} shared-container recompute != eager",
+            )
+        # forward + backward replay: the Tensor shared by both paths is the
+        # same object (deduped to a single gradient slot), not two copies.
+        self.assertEqual(len(seen), 2)
+        for left, right in seen:
+            self.assertIs(left["v"], right["v"])
 
 
 if __name__ == "__main__":
