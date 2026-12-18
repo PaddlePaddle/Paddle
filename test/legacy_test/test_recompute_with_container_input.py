@@ -15,9 +15,10 @@
 """Recompute parameter-scan regression: containers in the segment call.
 
 ``recompute`` (reentrant) does NOT flatten nested containers by default: a
-dict / dataclass / list / namedtuple is kept by reference as a constant slot
-(preserving object identity across replay and allocating no gradient-slot
-buffers for its tensors). Flattening is opt-in: objects implementing
+dict / dataclass / list / tuple / namedtuple is kept by reference as a constant
+slot (preserving object identity across replay and allocating no gradient-slot
+buffers for its tensors). Only a top-level tuple's direct Tensor elements are
+expanded. Flattening is opt-in: objects implementing
 ``__recompute_tree__`` are flattened by default, while generic containers opt
 in via ``__recompute_flatten__ = True`` or ``recompute(..., flatten_containers=True)``.
 Once flattened, every reachable grad-requiring (``stop_gradient=False``) Tensor
@@ -886,14 +887,34 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIsNotNone(q.grad)
         self.assertIsNone(const.grad)
 
-    def test_nested_tuple_in_top_level_tuple_flattened_by_default(self):
-        """A plain tuple nested inside a top-level tuple keeps the legacy slot
-        behavior even without ``flatten_containers``: its grad-requiring
-        Tensor elements still become leaves, so gradients match the eager
-        baseline. This is the documented "top-level tuple Tensors are always
-        expanded" contract applied recursively to a nested plain tuple."""
+    def test_nested_tuple_flattened_only_with_opt_in(self):
+        """A plain tuple nested inside a top-level tuple is kept by reference by
+        default: only the top-level tuple's direct Tensor elements become leaf
+        slots, the nested tuple is not flattened. With ``flatten_containers=True``
+        the nested tuple's Tensors are expanded into leaf slots too. Either way
+        the gradients match the eager baseline; the difference is the leaf /
+        slot count (a by-reference constant still carries gradient through the
+        recompute replay, it just holds no dedicated slot)."""
 
-        def run(use_recompute):
+        from paddle.distributed.fleet.recompute.recompute import _rc_flatten
+
+        a = paddle.rand([2, 4, 8])
+        a.stop_gradient = False
+        b = paddle.rand([2, 4, 8])
+        b.stop_gradient = False
+        c = paddle.rand([2, 4, 8])
+        c.stop_gradient = False
+        # Default: only the direct top-level tuple element `a` is a leaf. The
+        # single argument is the tuple (a, (b, c)); _rc_flatten takes the arg
+        # tuple, so it is wrapped as ((a, (b, c)),).
+        leaves, _ = _rc_flatten(((a, (b, c)),), {}, flatten_containers=False)
+        self.assertEqual(len(leaves), 1)
+        self.assertIs(leaves[0], a)
+        # Opt-in: the nested tuple's Tensors are expanded into leaves too.
+        leaves, _ = _rc_flatten(((a, (b, c)),), {}, flatten_containers=True)
+        self.assertEqual(len(leaves), 3)
+
+        def run(use_recompute, flatten):
             paddle.seed(0)
             a_src = paddle.rand([2, 4, 8])
             a_src.stop_gradient = False
@@ -914,7 +935,7 @@ class TestRecomputeContainerInput(unittest.TestCase):
                 )
 
             if use_recompute:
-                out = recompute(seg, (a, (b, c)))
+                out = recompute(seg, (a, (b, c)), flatten_containers=flatten)
             else:
                 out = seg((a, (b, c)))
             out.sum().backward()
@@ -924,16 +945,17 @@ class TestRecomputeContainerInput(unittest.TestCase):
                 "c_src": c_src.grad.numpy(),
             }
 
-        eager = run(False)
-        rc = run(True)
-        for name in ("a_src", "b_src", "c_src"):
-            np.testing.assert_allclose(
-                rc[name],
-                eager[name],
-                rtol=1e-5,
-                atol=1e-7,
-                err_msg=f"{name} nested-tuple recompute != eager",
-            )
+        eager = run(use_recompute=False, flatten=False)
+        for flatten in (False, True):
+            rc = run(use_recompute=True, flatten=flatten)
+            for name in ("a_src", "b_src", "c_src"):
+                np.testing.assert_allclose(
+                    rc[name],
+                    eager[name],
+                    rtol=1e-5,
+                    atol=1e-7,
+                    err_msg=f"{name} nested-tuple(flatten={flatten}) != eager",
+                )
 
     def test_cyclic_container_raises_value_error(self):
         """A container that directly or transitively contains itself is

@@ -46,10 +46,12 @@ def recompute(
               whose intermediate activations will be released to save memory in forward stage and will be recomputed
               in backward stage for gradient calculation.
         *args(Tensor): inputs to the function. Reentrant recompute gives each
-            top-level Tensor its own gradient slot. Nested containers
-            (``dict`` / ``list`` / ``tuple`` / ``namedtuple`` / dataclass) stay
-            by reference as a constant slot: no extra buffer, identity preserved
-            across replay. They opt into recursive flattening via
+            top-level Tensor its own gradient slot; a direct Tensor element of a
+            top-level tuple also gets a slot. Other nested containers (``dict`` /
+            ``list`` / ``tuple`` / ``namedtuple`` / dataclass) stay by reference
+            as a constant slot: no extra buffer, identity preserved across
+            replay. This includes a plain tuple nested inside a top-level tuple.
+            They opt into recursive flattening via
             ``__recompute_tree__`` (returns ``(tensors, rebuild)``; always
             flattened, takes precedence), ``__recompute_flatten__ = True``, or a
             call with ``flatten_containers=True``. Once flattened, only

@@ -473,12 +473,15 @@ def _rc_flatten(args, kwargs, flatten_containers=False):
     Flattening rules:
 
     * Default: nested containers (``dict`` / dataclass / ``list`` /
-      ``namedtuple`` / non-top-level ``tuple``) stay by reference. They are a
-      constant slot: no gradient slot, no ``save_for_backward`` hold, no
-      rebuild. This is the historical reentrant contract.
-    * A ``paddle.Tensor`` argument becomes a leaf. So does a direct Tensor
-      element of a top-level plain tuple. A ``stop_gradient=True`` top-level
-      Tensor still takes a slot and returns ``None`` in backward.
+      ``namedtuple`` / plain ``tuple``) stay by reference. They are a constant
+      slot: no gradient slot, no ``save_for_backward`` hold, no rebuild. This is
+      the historical reentrant contract.
+    * A ``paddle.Tensor`` argument becomes a leaf, and so does a direct Tensor
+      element of a top-level plain tuple (the legacy top-level tuple expansion).
+      A plain tuple nested inside another container is NOT expanded by default;
+      it flattens only when ``flatten_containers`` / a marker opts it in. A
+      ``stop_gradient=True`` top-level Tensor still takes a slot and returns
+      ``None`` in backward.
     * An object with ``__recompute_tree__`` (returns ``(tensors, rebuild)``) is
       always flattened. Its grad-requiring tensors become leaves. Takes
       precedence over the flags below.
@@ -607,12 +610,11 @@ def _rc_flatten(args, kwargs, flatten_containers=False):
             finally:
                 path.discard(cid)
 
-        if type(node) is tuple:
-            # Top-level plain tuple, legacy contract: element Tensors get slots,
-            # non-tensors stay constant. Nested containers still need opt-in.
-            rs = [visit(v, flatten) for v in node]
-            return lambda it: tuple(r(it) for r in rs)
-
+        # Default (no flatten / no opt-in marker): every non-top-level container
+        # stays by reference as a constant slot. This includes a plain tuple
+        # nested inside a top-level tuple -- only the top-level tuple's direct
+        # Tensor elements are expanded (handled in visit_top); a nested tuple is
+        # flattened only when flatten_containers / a marker opts it in.
         return lambda it: node  # constant slot: kept by reference
 
     def visit_top(node):
