@@ -14,12 +14,18 @@
 
 """Recompute parameter-scan regression: containers in the segment call.
 
-``recompute`` (reentrant) flattens the whole call -- dataclasses, dicts,
-nested tuples, namedtuples and ``__recompute_tree__`` objects -- and gives every
-Tensor its own gradient slot (see ``_rc_flatten``). These tests assert that the
-flattened path is elementwise identical to the eager (no-recompute) baseline for
-every container shape, including the residual shape where a container Tensor is
-consumed both inside the segment and directly in the outer loss.
+``recompute`` (reentrant) does NOT flatten nested containers by default: a
+dict / dataclass / list / namedtuple is kept by reference as a constant slot
+(preserving object identity across replay and allocating no gradient-slot
+buffers for its tensors). Flattening is opt-in: objects implementing
+``__recompute_tree__`` are flattened by default, while generic containers opt
+in via ``__recompute_flatten__ = True`` or ``recompute(..., flatten_containers=True)``.
+Once flattened, every reachable grad-requiring (``stop_gradient=False``) Tensor
+gets its own gradient slot while ``stop_gradient=True`` Tensors stay by
+reference (no slot / ``save_for_backward`` hold, identity preserved); the
+flattened path must be elementwise identical to the eager (no-recompute)
+baseline, including the residual shape where a container Tensor is consumed
+both inside the segment and directly in the outer loss.
 """
 
 import dataclasses
@@ -171,7 +177,16 @@ class TestRecomputeContainerInput(unittest.TestCase):
         )
         extra = {"e": e, "n": 2}
         if use_recompute:
-            out = recompute(lambda *a: _seg(*a), q, k, k, core_ctx, extra, 1)
+            out = recompute(
+                lambda *a: _seg(*a),
+                q,
+                k,
+                k,
+                core_ctx,
+                extra,
+                1,
+                flatten_containers=True,
+            )
         else:
             out = _seg(q, k, k, core_ctx, extra, 1)
         loss = out.sum()
@@ -227,6 +242,7 @@ class TestRecomputeContainerInput(unittest.TestCase):
             q,
             q,
             ctx,
+            flatten_containers=True,
         )
         out.sum().backward()
         self.assertIsNotNone(q.grad)
@@ -270,7 +286,13 @@ class TestRecomputeContainerInput(unittest.TestCase):
             ctx = _Ctx(read=r, unused=u)
             extra = {"read": r * 4.0}
             if use_recompute:
-                out = recompute(lambda *a: seg(*a), q, ctx, extra)
+                out = recompute(
+                    lambda *a: seg(*a),
+                    q,
+                    ctx,
+                    extra,
+                    flatten_containers=True,
+                )
             else:
                 out = seg(q, ctx, extra)
             out.sum().backward()
@@ -452,7 +474,14 @@ class TestRecomputeContainerInput(unittest.TestCase):
             _FrozenCtx(layer_number=3, indexer=idx),
             _CtxWithInitVar(layer_number=3, indexer=idx),
         ):
-            out = recompute(lambda *a: seg(*a), q, q, q, ctx)
+            out = recompute(
+                lambda *a: seg(*a),
+                q,
+                q,
+                q,
+                ctx,
+                flatten_containers=True,
+            )
             out.sum().backward()
             self.assertIsNotNone(q.grad)
             self.assertIsNotNone(x.grad)
@@ -493,7 +522,14 @@ class TestRecomputeContainerInput(unittest.TestCase):
             mkw = kw * 7.0
             if use_recompute:
                 out = recompute(
-                    _seg_containers, q_src, k_src, pair, tup, lst, mykw=mkw
+                    _seg_containers,
+                    q_src,
+                    k_src,
+                    pair,
+                    tup,
+                    lst,
+                    mykw=mkw,
+                    flatten_containers=True,
                 )
             else:
                 out = _seg_containers(q_src, k_src, pair, tup, lst, mykw=mkw)
@@ -541,7 +577,7 @@ class TestRecomputeContainerInput(unittest.TestCase):
         def seg(qq, extra, counter):
             return qq + extra["e"] * extra["n"] + qq * counter["scale"]
 
-        out = recompute(seg, q, dd, cnt)
+        out = recompute(seg, q, dd, cnt, flatten_containers=True)
         out.sum().backward()
         self.assertIsNotNone(q.grad)
         self.assertIsNotNone(e.grad)
@@ -617,7 +653,11 @@ class TestRecomputeContainerInput(unittest.TestCase):
             w = paddle.rand([2, 4, 8])
             w.stop_gradient = False
             if use_recompute:
-                kw = {"offload_indices": [2]} if offload else {}
+                kw = (
+                    {"offload_indices": [2], "flatten_containers": True}
+                    if offload
+                    else {"flatten_containers": True}
+                )
                 out = recompute(_seg_offload, q, [a, b], w, **kw)
             else:
                 out = _seg_offload(q, [a, b], w)
@@ -637,6 +677,155 @@ class TestRecomputeContainerInput(unittest.TestCase):
                 atol=1e-7,
                 err_msg=f"{name} offload recompute != eager",
             )
+
+    def test_default_container_not_flattened_preserves_identity(self):
+        """Default (no flatten): a plain dict / dataclass is kept by reference
+        across forward and backward replay instead of being rebuilt from
+        leaves, so container-level state and tensor object identity survive."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        e = paddle.rand([2, 4, 8])
+        e.stop_gradient = False
+        extra = {"e": e, "n": 2}
+        seen = []
+
+        def seg(qq, d):
+            seen.append(d)
+            return qq + d["e"] * d["n"]
+
+        out = recompute(seg, q, extra)
+        out.sum().backward()
+        self.assertEqual(len(seen), 2)  # forward + backward replay
+        self.assertIs(seen[0], seen[1])
+        self.assertIsNotNone(q.grad)
+        np.testing.assert_allclose(
+            e.grad.numpy(),
+            np.full([2, 4, 8], 2.0, dtype="float32"),
+            rtol=1e-5,
+            atol=1e-7,
+        )
+
+    def test_default_unread_nested_tensor_has_no_grad_slot(self):
+        """Default (no flatten): an unread tensor inside an unmarked container
+        is not a PyLayer leaf, so no zero-gradient fallback buffer is allocated
+        and its producer receives no gradient (eager semantics)."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        u_src = paddle.rand([2, 4, 8])
+        u_src.stop_gradient = False
+        unused = u_src * 3.0
+
+        def seg(qq, d):
+            return qq.sum(-1, keepdim=True)
+
+        out = recompute(seg, q, {"unused": unused})
+        out.sum().backward()
+        self.assertIsNotNone(q.grad)
+        self.assertIsNone(u_src.grad)
+
+    def test_container_opt_in_marker(self):
+        """Manual opt-in: ``__recompute_flatten__ = True`` on a dataclass class
+        or a dict subclass flattens that container's tensors into leaf slots
+        without a call-level flag."""
+
+        @dataclasses.dataclass
+        class _MarkedCtx:
+            __recompute_flatten__ = True
+            x: paddle.Tensor
+
+        class _MarkedDict(dict):
+            __recompute_flatten__ = True
+
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        x_src = paddle.rand([2, 4, 8])
+        x_src.stop_gradient = False
+        d_src = paddle.rand([2, 4, 8])
+        d_src.stop_gradient = False
+        ctx = _MarkedCtx(x=x_src * 2.0)
+        d = _MarkedDict(e=d_src * 3.0)
+
+        def seg(qq, c, dd):
+            return qq + c.x + dd["e"]
+
+        out = recompute(seg, q, ctx, d)
+        out.sum().backward()
+        self.assertIsNotNone(q.grad)
+        np.testing.assert_allclose(
+            x_src.grad.numpy(),
+            np.full([2, 4, 8], 2.0, dtype="float32"),
+            rtol=1e-5,
+            atol=1e-7,
+        )
+        np.testing.assert_allclose(
+            d_src.grad.numpy(),
+            np.full([2, 4, 8], 3.0, dtype="float32"),
+            rtol=1e-5,
+            atol=1e-7,
+        )
+
+    def test_flattened_container_skips_stop_gradient_leaves(self):
+        """When a container is flattened, only grad-requiring tensors become
+        PyLayer leaves; ``stop_gradient=True`` tensors have no gradient to
+        carry and stay by reference in the rebuilt structure (same object
+        across replay, no slot / ``save_for_backward`` hold)."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        x_src = paddle.rand([2, 4, 8])
+        x_src.stop_gradient = False
+        x = x_src * 2.0
+        const = paddle.ones([2, 4, 8])  # stop_gradient=True
+        ctx = _CoreCtx(
+            layer_number=3,
+            indexer=_IndexerCtx(x=x, qr=const, input_ids=const),
+            rope=const,
+        )
+        seen = []
+
+        def seg(qq, cctx):
+            seen.append(cctx.rope)
+            seen.append(cctx.indexer.qr)
+            return (
+                (cctx.indexer.x * qq).sum(-1, keepdim=True)
+                + cctx.rope * 0.0
+                + cctx.indexer.qr * 0.0
+            )
+
+        out = recompute(seg, q, ctx, flatten_containers=True)
+        out.sum().backward()
+        self.assertEqual(len(seen), 4)  # forward + backward replay
+        for t in seen:
+            self.assertIs(t, const)
+        self.assertIsNotNone(q.grad)
+        self.assertIsNotNone(x_src.grad)
+        self.assertIsNone(const.grad)
+
+    def test_recompute_tree_skips_stop_gradient_leaf(self):
+        """``__recompute_tree__`` exposed tensors follow the same rule: a
+        ``stop_gradient=True`` tensor is rebuilt by reference, not detached
+        into a leaf slot."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        const = paddle.ones([2, 4, 8])  # stop_gradient=True
+        holder = _TensorHolder(const)
+        seen = []
+
+        def seg(qq, h):
+            seen.append(h.t)
+            return qq + h.t * 0.0
+
+        out = recompute(seg, q, holder)
+        out.sum().backward()
+        self.assertEqual(len(seen), 2)
+        self.assertIs(seen[0], const)
+        self.assertIs(seen[1], const)
+        self.assertIsNotNone(q.grad)
+        self.assertIsNone(const.grad)
 
 
 if __name__ == "__main__":
