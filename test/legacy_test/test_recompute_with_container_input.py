@@ -1018,6 +1018,53 @@ class TestRecomputeContainerInput(unittest.TestCase):
         for left, right in seen:
             self.assertIs(left["v"], right["v"])
 
+    def test_top_level_tensor_deduped_with_container_member(self):
+        """A grad-requiring Tensor passed both as a top-level argument and
+        inside a flattened container shares the id()-keyed dedup cache: one
+        gradient slot / one hold, not two (which would double the
+        save_for_backward hold for a large tensor). A ``stop_gradient=True``
+        top-level Tensor still keeps its own legacy slot."""
+        from paddle.distributed.fleet.recompute.recompute import _rc_flatten
+
+        x = paddle.rand([2, 4, 8])
+        x.stop_gradient = False
+        # top-level arg + flattened dict member -> a single slot.
+        leaves, _ = _rc_flatten((x, {"x": x}), {}, flatten_containers=True)
+        self.assertEqual(len(leaves), 1)
+        self.assertIs(leaves[0], x)
+        # top-level arg + top-level tuple element -> still a single slot.
+        leaves, _ = _rc_flatten((x, (x,)), {}, flatten_containers=True)
+        self.assertEqual(len(leaves), 1)
+        # stop_gradient=True top-level Tensors keep the legacy per-arg slot.
+        c = paddle.ones([2, 4, 8])  # stop_gradient=True
+        leaves, _ = _rc_flatten((c, c), {}, flatten_containers=False)
+        self.assertEqual(len(leaves), 2)
+
+        # End to end: gradients still match the eager baseline.
+
+        def run(use_recompute):
+            paddle.seed(0)
+            x_src = paddle.rand([2, 4, 8])
+            x_src.stop_gradient = False
+            x = x_src * 2.0
+            box = {"x": x}  # same Tensor as the top-level arg
+
+            def seg(t, d):
+                return t.sum(-1, keepdim=True) + d["x"].sum(-1, keepdim=True)
+
+            if use_recompute:
+                out = recompute(seg, x, box, flatten_containers=True)
+            else:
+                out = seg(x, box)
+            out.sum().backward()
+            return x_src.grad.numpy()
+
+        eager = run(False)
+        rc = run(True)
+        np.testing.assert_allclose(
+            rc, eager, rtol=1e-5, atol=1e-7, err_msg="dedup recompute != eager"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
