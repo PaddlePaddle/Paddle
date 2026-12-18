@@ -2281,11 +2281,6 @@ class MixedShardingOptimizer:
                     )
 
         if fsdp_ctx is not None:
-            overlap = sharded_state.keys() & fsdp_state.keys()
-            if overlap:
-                raise ValueError(
-                    f"Duplicate Stage1/FSDP checkpoint keys: {sorted(overlap)}"
-                )
             sharded_state.update(fsdp_state)
 
         return sharded_state

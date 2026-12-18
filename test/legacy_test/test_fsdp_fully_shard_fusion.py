@@ -1486,7 +1486,9 @@ class TestCheckpointModel(unittest.TestCase):
 
     def test_enclosing_model_visits_wrapped_sublayer(self):
         model = paddle.nn.Layer()
-        model.block = paddle.nn.Linear(2, 2, bias_attr=False)
+        model.blocks = paddle.nn.LayerList(
+            [paddle.nn.Linear(2, 2, bias_attr=False)]
+        )
         model.head = paddle.nn.Linear(2, 1, bias_attr=False)
         hcg = _FakeHcg(sharding_nranks=1, cp_degree=1)
         with (
@@ -1498,16 +1500,18 @@ class TestCheckpointModel(unittest.TestCase):
             ),
         ):
             fsdp = fsf.FullyShardFusion(
-                model.block,
+                model.blocks,
                 fsdp_module_groups=(hcg.get_sharding_parallel_group(), None),
             )
         fsdp.bind_checkpoint_model(model)
         state = model.sharded_state_dict("root.")
-        self.assertEqual(set(state), {"root.block.weight", "root.head.weight"})
-        self.assertTrue(state["root.block.weight"].is_flattened)
-        self.assertFalse(model.block.weight._is_initialized())
         self.assertEqual(
-            model.block.sharded_state_dict, fsdp.sharded_state_dict
+            set(state), {"root.blocks.0.weight", "root.head.weight"}
+        )
+        self.assertTrue(state["root.blocks.0.weight"].is_flattened)
+        self.assertFalse(model.blocks[0].weight._is_initialized())
+        self.assertEqual(
+            model.blocks.sharded_state_dict, fsdp.sharded_state_dict
         )
 
 
@@ -2102,7 +2106,9 @@ class TestPrewarmOuterGradGroup(unittest.TestCase):
             mock.patch.object(paddle.distributed, "all_reduce") as all_reduce,
         ):
             _build_manager(
-                paddle.nn.Linear(4, 4), hcg, fsdp_module_groups=groups
+                paddle.nn.LayerList([paddle.nn.Linear(4, 4)]),
+                hcg,
+                fsdp_module_groups=groups,
             )
         return [call.kwargs["group"] for call in all_reduce.call_args_list]
 

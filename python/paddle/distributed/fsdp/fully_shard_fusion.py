@@ -557,10 +557,7 @@ class FSDPBufferManager:
         # Match selected instances, not types, so nested Linears stay put.
         self._selected_unit_ids = None
         if fsdp_module_groups is not None:
-            units = (
-                model if isinstance(model, paddle.nn.LayerList) else (model,)
-            )
-            self._selected_unit_ids = {id(layer) for layer in units}
+            self._selected_unit_ids = {id(layer) for layer in model}
         # Get tie_param_name if using tie_weights
         self.tie_param_name = None
         if hasattr(self.model, "get_input_embeddings"):
@@ -593,7 +590,8 @@ class FSDPBufferManager:
                 # MTP experts are marked only by color.
                 if is_expert or (
                     isinstance(color, dict)
-                    and color.get("color") in ("moe_expert", "moe_weight_no_hook")
+                    and color.get("color")
+                    in ("moe_expert", "moe_weight_no_hook")
                 ):
                     raise ValueError(
                         "Selected stage1 modules must contain only dense parameters."
@@ -1884,8 +1882,8 @@ class FSDPCommManager:
         else:
             task.wait()
 
-        # Stage1 reduces before the token count is known, so scale here. Each
-        # reduction applied grad_scale once; dividing it out gives the sum.
+        # set_grad_sum_scale: every path above applied grad_scale exactly once
+        # (AVG only when it equals 1/nranks), so dividing it out gives the sum.
         sum_scale, self.grad_sum_scale = self.grad_sum_scale, None
         if sum_scale is not None:
             for group in self.buffer_manager.buffer_groups:
@@ -2516,7 +2514,7 @@ class FullyShardFusion:
         return name in self._shard_descs or name in self._whole_state_descs
 
     def optimizer_sharded_state_dict(self, optimizer):
-        """Export the optimizer state for parameters managed by FSDP."""
+        """Split the state keyed by ``fuse_params_<gid>`` into per-param flattened shards."""
         sharded, _ = self.split_optimizer_state_dict(optimizer)
         return sharded
 

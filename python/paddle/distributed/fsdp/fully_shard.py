@@ -417,8 +417,6 @@ def fully_shard(
         comm_unit_size,
     )
 
-    if fsdp_degree is not None and stage1_optimizer is None:
-        raise ValueError("fsdp_degree requires stage1_optimizer.")
     if in_auto_parallel_mode():
         if hsdp_outer != "no_shard":
             raise NotImplementedError(
