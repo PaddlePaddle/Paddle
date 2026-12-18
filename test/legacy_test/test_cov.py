@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from itertools import product
 
 import numpy as np
 from op_test import get_device, get_places
@@ -286,6 +287,60 @@ class Cov_Test9(Cov_Test3):
         self.aweightshape = [10]
         self.fw_s = 1.0
         self.aw_s = -1.0
+
+
+class Cov_Test_LargeOffset(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(paddle.set_device, paddle.get_device())
+        paddle.set_device('cpu')
+
+    def test_timestamp_variance(self):
+        for offsets in (
+            [0, 1, 3],
+            [0, 1, 1],
+            [0, 4, 8, 9, 15],
+            [0, 10, 20],
+            [0, 0, 0],
+        ):
+            with self.subTest(offsets=offsets):
+                x = paddle.to_tensor(
+                    1_000_000_000 + np.array(offsets), dtype='float64'
+                )
+                actual = paddle.linalg.cov(x)
+                self.assertEqual(actual.shape, [])
+                np.testing.assert_allclose(
+                    actual.item(), np.var(offsets, ddof=1), rtol=1e-12
+                )
+
+    def test_covariance_matrix(self):
+        offsets = np.array([[0, 1, 3], [4, 1, 0]])
+        offset_cases = [
+            ('float32', 10_000, 1e-6),
+            ('float64', 1_000_000_000, 1e-12),
+        ]
+        weights = product((None, [1, 2, 2]), (None, [0.5, 1.0, 2.0]))
+        for (dtype, shift, tol), (fw, aw), rowvar, ddof in product(
+            offset_cases, weights, (True, False), (True, False)
+        ):
+            with self.subTest(
+                dtype=dtype, fweights=fw, aweights=aw, rowvar=rowvar, ddof=ddof
+            ):
+                data = (offsets + np.array([[shift], [-shift]])).astype(dtype)
+                x = paddle.to_tensor(data if rowvar else data.T)
+                actual = paddle.linalg.cov(
+                    x,
+                    rowvar=rowvar,
+                    ddof=ddof,
+                    fweights=None if fw is None else paddle.to_tensor(fw),
+                    aweights=None
+                    if aw is None
+                    else paddle.to_tensor(aw, dtype=dtype),
+                ).numpy()
+                expected = numpy_cov(
+                    offsets, ddof=ddof, fweights=fw, aweights=aw
+                )
+                np.testing.assert_equal(actual.shape, expected.shape)
+                np.testing.assert_allclose(actual, expected, rtol=tol)
 
 
 class Cov_Test_ZeroSize(unittest.TestCase):
