@@ -955,5 +955,16 @@ class TestPool1D_API_ZeroSize(unittest.TestCase):
             self.check_lp_dygraph_results(place)
 
 
+class TestMaxPool1dInvalidPadding(unittest.TestCase):
+    def test_padding_larger_than_half_kernel(self):
+        x = paddle.randn([2, 4, 8])
+        with self.assertRaises(ValueError):
+            paddle.nn.functional.max_pool1d(x, 2, padding=2)
+
+    def test_valid_padding_still_works(self):
+        x = paddle.randn([2, 4, 8])
+        out = paddle.nn.functional.max_pool1d(x, 2, stride=2, padding=1)
+        self.assertEqual(out.shape[-1], 5)
+
 if __name__ == '__main__':
     unittest.main()
