@@ -171,6 +171,12 @@ def _fully_shard_manual_parallel(
             raise TypeError(
                 "stage1_optimizer must be a MixedInnerOptimizer before Stage1 wrapping."
             )
+        # A second call would overwrite the first selection's context.
+        if getattr(stage1_optimizer, "_fsdp_module_context", None) is not None:
+            raise ValueError(
+                "stage1_optimizer already has selected modules; pass them "
+                "all in one LayerList instead of calling fully_shard twice."
+            )
         fsdp_params = layers.parameters()
         fsdp_param_ids = {id(p) for p in fsdp_params}
         if not fsdp_param_ids or not fsdp_param_ids < {

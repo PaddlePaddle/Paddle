@@ -192,6 +192,8 @@ def train(
                 inner._route[group.params_buffer.data_buffer.name]
                 is inner._route[group.params[0].name]
             )
+        with check.assertRaisesRegex(ValueError, "already has selected"):
+            fully_shard(units, stage1_optimizer=inner)
         ctx.bind_checkpoint_model(model)
         ctx.bind_checkpoint_model(
             model
