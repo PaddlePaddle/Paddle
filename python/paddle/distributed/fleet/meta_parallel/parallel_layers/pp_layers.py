@@ -65,6 +65,24 @@ from .spec_utils import LayerSpec, build_spec_layer
 __all__ = []
 
 
+def _write_aliased_param(root_module, full_name, source_param):
+    """Point the parameter registered at ``full_name`` in ``root_module`` at
+    ``source_param``.
+
+    Both alias scopes write the same way; only the module the name is relative
+    to differs.
+    """
+    name_parts = full_name.split(".")
+    parent_module = root_module
+    for submodule_name in name_parts[:-1]:
+        parent_module = getattr(parent_module, submodule_name)
+    leaf_param_name = name_parts[-1]
+    if leaf_param_name in parent_module._parameters:
+        parent_module._parameters[leaf_param_name] = source_param
+    else:
+        setattr(parent_module, leaf_param_name, source_param)
+
+
 class LayerDesc:
     def __init__(self, layer_func_or_spec, *inputs, **kwargs):
         self.kwargs = kwargs
@@ -719,6 +737,11 @@ class PipelineLayer(nn.Layer):
                             )
                             hcg = fleet.get_hybrid_communicate_group()
                             # shared_weight_name is set by the user, must be unique globally
+                            # param_name is the parameter's name inside the attribute, so
+                            # the pp sync list can order the parameters of one attribute
+                            # the same way on every stage (an attribute returning
+                            # named_parameters() gives them all the same comm key and
+                            # attribute name).
                             if isinstance(shared_param, paddle.Tensor):
                                 # Single Tensor shared attr (e.g. embedding/lm_head weight):
                                 # keep the original behavior.
@@ -727,13 +750,14 @@ class PipelineLayer(nn.Layer):
                                     "group": hcg.get_sharding_parallel_group(),
                                     "shared_weight_name": weight_attr,
                                     "comm_key": comm_key,
+                                    "param_name": "",
                                     "broadcast_group": group,
                                 }
                             else:
                                 # named_parameters() generator: (name, param) pairs,
                                 # e.g. transformer_layer_weights for mtp_shared_last_layer,
                                 # which may mix dense params and MoE expert params.
-                                for _, param in list(shared_param):
+                                for param_name, param in list(shared_param):
                                     if getattr(param, 'is_moe_param', False):
                                         # MoE expert shared parameter: it must already carry a
                                         # color dict whose 'group' (moe_grad_group) is assigned
@@ -763,6 +787,7 @@ class PipelineLayer(nn.Layer):
                                             weight_attr
                                         )
                                         moe_color["comm_key"] = comm_key
+                                        moe_color["param_name"] = param_name
                                         moe_color["broadcast_group"] = group
                                     else:
                                         # Dense param inside the shared layer: no pre-existing
@@ -771,6 +796,7 @@ class PipelineLayer(nn.Layer):
                                             "group": hcg.get_sharding_parallel_group(),
                                             "shared_weight_name": weight_attr,
                                             "comm_key": comm_key,
+                                            "param_name": param_name,
                                             "broadcast_group": group,
                                         }
         return shared_comm
@@ -1062,15 +1088,7 @@ class PipelineLayer(nn.Layer):
                 shape_mismatch_count += 1
                 continue
 
-            name_parts = param_name.split(".")
-            parent_module = dest_module
-            for submodule_name in name_parts[:-1]:
-                parent_module = getattr(parent_module, submodule_name)
-            leaf_param_name = name_parts[-1]
-            if leaf_param_name in parent_module._parameters:
-                parent_module._parameters[leaf_param_name] = source_param
-            else:
-                setattr(parent_module, leaf_param_name, source_param)
+            _write_aliased_param(dest_module, param_name, source_param)
             aliased_count += 1
 
         total_params = len(dest_named_params)
@@ -1095,6 +1113,14 @@ class PipelineLayer(nn.Layer):
         full_name_of = {
             id(param): name for name, param in dest_layer.named_parameters()
         }
+        # Two attributes may reach the same destination parameter (one returns
+        # a Tensor, another returns named_parameters() that contains it). Once
+        # the first one replaced it, the destination slot holds that attribute's
+        # source parameter, so the second one enumerates the source parameter
+        # and can no longer find it in the layer tree. Remember which source
+        # parameters were written: the same source again is idempotent, a
+        # different one is a conflict.
+        written_sources = {}
         aliased = 0
         failures = []
         for attr in attrs:
@@ -1123,6 +1149,10 @@ class PipelineLayer(nn.Layer):
             )
             for param_name, dest_param in dest_named:
                 source_param = source_params.get(param_name)
+                if id(dest_param) in written_sources:
+                    if written_sources[id(dest_param)] is not source_param:
+                        failures.append((attr, param_name, "already_aliased"))
+                    continue
                 if source_param is None:
                     failures.append((attr, param_name, "name_missing"))
                     continue
@@ -1133,15 +1163,8 @@ class PipelineLayer(nn.Layer):
                 if full_name is None:
                     failures.append((attr, param_name, "not_in_layer_tree"))
                     continue
-                name_parts = full_name.split(".")
-                parent_module = dest_layer
-                for submodule_name in name_parts[:-1]:
-                    parent_module = getattr(parent_module, submodule_name)
-                leaf_param_name = name_parts[-1]
-                if leaf_param_name in parent_module._parameters:
-                    parent_module._parameters[leaf_param_name] = source_param
-                else:
-                    setattr(parent_module, leaf_param_name, source_param)
+                _write_aliased_param(dest_layer, full_name, source_param)
+                written_sources[id(source_param)] = source_param
                 aliased += 1
 
         if failures:

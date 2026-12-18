@@ -1141,9 +1141,14 @@ class HybridParallelOptimizer:
                 # either -- two stages can build the same key from different
                 # layer classes, and pairing the broadcasts by position would
                 # then swap their parameters silently.
+                # The parameter's name inside the attribute is the third key:
+                # an attr returning named_parameters() gives all of its
+                # parameters the same first two keys, and the name is the only
+                # part of them that is the same on every stage.
                 key=lambda p: (
                     p.color["comm_key"],
                     p.color["shared_weight_name"],
+                    p.color["param_name"],
                 ),
             )
         return params, pp_configs

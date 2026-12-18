@@ -468,13 +468,16 @@ class TestConstructSharedCommNWay(unittest.TestCase):
         comm_key = "LAYER_NAME:shared,STAGES:0_1"
         # Single Tensor attr.
         self.assertEqual(layer.w.color["comm_key"], comm_key)
+        self.assertEqual(layer.w.color["param_name"], "")
         # Dense named_parameters attr.
-        for _, param in layer.dense:
+        for name, param in layer.dense:
             self.assertEqual(param.color["comm_key"], comm_key)
+            self.assertEqual(param.color["param_name"], name)
         # MoE named_parameters attr: the group of the expert parallel setup
         # must survive.
-        for _, param in layer.experts:
+        for name, param in layer.experts:
             self.assertEqual(param.color["comm_key"], comm_key)
+            self.assertEqual(param.color["param_name"], name)
             self.assertIs(param.color["group"], layer.moe_group)
 
 
@@ -611,6 +614,141 @@ class TestAliasSharedLayerByAttrs(unittest.TestCase):
             self._alias(dest_layer, src_layer, ["weight"])
         self.assertIn("not_in_layer_tree", str(cm.exception))
 
+    def test_two_attrs_reaching_the_same_param_are_idempotent(self):
+        """A Tensor attr and a named_parameters() attr over the same parameter.
+
+        The first attribute replaces the destination parameter, so the second
+        one enumerates the source parameter and can no longer find it in the
+        layer tree; it must not report that as a failure.
+        """
+
+        class _OverlappingAttrs(Layer):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(hidden_size, hidden_size)
+
+            @property
+            def weight(self):
+                return self.linear.weight
+
+            @property
+            def layer_weights(self):
+                return self.linear.named_parameters()
+
+        src_layer = _OverlappingAttrs()
+        dest_layer = _OverlappingAttrs()
+        self._alias(dest_layer, src_layer, ["weight", "layer_weights"])
+        self.assertIs(dest_layer.linear.weight, src_layer.linear.weight)
+        self.assertIs(dest_layer.linear.bias, src_layer.linear.bias)
+
+    def test_two_attrs_reaching_the_same_param_with_another_source_conflict(
+        self,
+    ):
+        """The second attribute maps an already aliased parameter elsewhere."""
+
+        class _Src(Layer):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(hidden_size, hidden_size)
+                self.other = nn.Linear(hidden_size, hidden_size)
+
+            @property
+            def weight(self):
+                return self.linear.weight
+
+            @property
+            def layer_weights(self):
+                return [("linear.weight", self.other.weight)]
+
+        class _Dest(Layer):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(hidden_size, hidden_size)
+
+            @property
+            def weight(self):
+                return self.linear.weight
+
+            @property
+            def layer_weights(self):
+                return self.linear.named_parameters()
+
+        with self.assertRaises(RuntimeError) as cm:
+            self._alias(_Dest(), _Src(), ["weight", "layer_weights"])
+        self.assertIn("already_aliased", str(cm.exception))
+
+    def test_narrow_attr_aliases_only_what_it_reaches(self):
+        """``shared_submodule_weight_only`` follows the attribute, not the module.
+
+        An attribute narrower than ``transformer_layer`` shares only the
+        parameters it reaches; the rest stay independent copies, and
+        ``shared_comm`` does not synchronize them either.
+        """
+
+        class _NarrowAttrLayer(Layer):
+            def __init__(self):
+                super().__init__()
+                self.transformer_layer = SimpleTransformerLayer()
+
+            @property
+            def first_weight(self):
+                return self.transformer_layer.linear1.weight
+
+        src_layer = _NarrowAttrLayer()
+        dest_layer = _NarrowAttrLayer()
+        self._alias(dest_layer, src_layer, ["first_weight"])
+        self.assertIs(
+            dest_layer.transformer_layer.linear1.weight,
+            src_layer.transformer_layer.linear1.weight,
+        )
+        self.assertIsNot(
+            dest_layer.transformer_layer.linear1.bias,
+            src_layer.transformer_layer.linear1.bias,
+        )
+        self.assertIsNot(
+            dest_layer.transformer_layer.linear2.weight,
+            src_layer.transformer_layer.linear2.weight,
+        )
+
+
+class TestBuildLayerWiring(unittest.TestCase):
+    """``_build_layer_impl`` hands the descriptor's attribute to the alias."""
+
+    def test_two_shared_descs_alias_through_the_declared_attr(self):
+        from paddle.distributed.fleet.base.topology import CommunicateTopology
+
+        class _Net(PipelineLayer):
+            def __init__(self, **kwargs):
+                layers = [
+                    SharedLayerDesc(
+                        "shared",
+                        SimpleTransformerLayer,
+                        shared_weight_attr="transformer_layer_weights",
+                        shared_submodule_weight_only=True,
+                    ),
+                    SharedLayerDesc(
+                        "shared",
+                        MTPStyleLayer,
+                        shared_weight_attr="transformer_layer_weights",
+                        shared_submodule_weight_only=True,
+                    ),
+                ]
+                super().__init__(layers=layers, **kwargs)
+
+        net = _Net(
+            topology=CommunicateTopology(["data", "pipe", "model"], [1, 1, 1])
+        )
+        src_params = dict(net.shared_layers["shared"].named_parameters())
+        mtp = next(
+            layer
+            for layer in net.run_function
+            if isinstance(layer, MTPStyleLayer)
+        )
+        for name, param in mtp.transformer_layer.named_parameters():
+            self.assertIs(param, src_params[name])
+        # The MTP layer's own projection is outside the declared scope.
+        self.assertIsNot(mtp.proj.weight, src_params.get("proj.weight"))
+
 
 class TestChunkRegistrationDedup(unittest.TestCase):
     """A shared layer occurring twice in one chunk is registered once."""
@@ -665,7 +803,7 @@ class TestPpSyncParamsOrder(unittest.TestCase):
         return [p.color["comm_key"] for p in self._run_params(parameters_list)]
 
     @staticmethod
-    def _param(comm_key, color_name=None, attr="w"):
+    def _param(comm_key, color_name=None, attr="w", param_name=""):
         from types import SimpleNamespace
 
         return SimpleNamespace(
@@ -673,6 +811,7 @@ class TestPpSyncParamsOrder(unittest.TestCase):
                 "color": color_name or f"@SHARED_WEIGHT_{comm_key}",
                 "comm_key": comm_key,
                 "shared_weight_name": attr,
+                "param_name": param_name,
             }
         )
 
@@ -721,6 +860,25 @@ class TestPpSyncParamsOrder(unittest.TestCase):
                 for p in self._run_params([first, second])
             ],
             ["a", "b"],
+        )
+
+    def test_order_inside_an_attr_follows_the_param_name(self):
+        """An attr returning named_parameters() gives all of them one key.
+
+        The first two keys are then equal for every parameter of the attribute,
+        so the parameter's name inside the attribute is what keeps the order
+        the same on every stage.
+        """
+        key = "LAYER_NAME:a,STAGES:0_1"
+        first = self._param(key, attr="w", param_name="linear_0.weight")
+        second = self._param(key, attr="w", param_name="linear_1.weight")
+        self.assertEqual(
+            [p.color["param_name"] for p in self._run_params([second, first])],
+            ["linear_0.weight", "linear_1.weight"],
+        )
+        self.assertEqual(
+            [p.color["param_name"] for p in self._run_params([first, second])],
+            ["linear_0.weight", "linear_1.weight"],
         )
 
 
