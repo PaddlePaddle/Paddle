@@ -24,7 +24,13 @@ paddle.enable_static()
 
 
 def batch_norm_net1(x, r_m, r_v, w, b):
-    return paddle.nn.functional.batch_norm(x, r_m, r_v, w, b, training=False)
+    # use_global_stats=False keeps the op decomposable so the shape check
+    # exercises the prim decomposition path. The global-stats NCHW FP32 4D
+    # path keeps the native kernel (decomp_trans.cc) and is covered by
+    # test_batch_norm_global_stats_decomp.py.
+    return paddle.nn.functional.batch_norm(
+        x, r_m, r_v, w, b, use_global_stats=False
+    )
 
 
 class TestBuildOp(unittest.TestCase):
