@@ -616,10 +616,13 @@ def _rc_flatten(args, kwargs, flatten_containers=False):
         return lambda it: node  # constant slot: kept by reference
 
     def visit_top(node):
-        # Top-level Tensor and top-level tuple Tensor elements keep the legacy
-        # slot (including stop_gradient=True). Slot layout / offload_indices of
-        # existing calls stays unchanged.
+        # A grad-requiring top-level Tensor shares the id()-keyed dedup cache,
+        # so a Tensor that is both a top-level arg and a flattened container
+        # member takes one slot / one hold. A stop_gradient=True top-level
+        # Tensor keeps the legacy dedicated slot (backward returns None for it).
         if isinstance(node, paddle.Tensor):
+            if not node.stop_gradient:
+                return _leaf(node)
             leaves.append(node)
             return lambda it: next(it)
         if type(node) is tuple:
