@@ -45,14 +45,35 @@ def recompute(
         function(paddle.nn.Layer): layer of sequence of layers that describes part of forward pass of the model
               whose intermediate activations will be released to save memory in forward stage and will be recomputed
               in backward stage for gradient calculation.
-        *args(Tensor): inputs to the function.
-        **kwargs(Dict): Kwargs should only contain two kinds of key-value params, the one is part of function's key-value params,
-                        and the other contains ``preserve_rng_state`` and ``use_reentrant``. the key-value pair of ``preserve_rng_state``,
-                        which is used to indicate whether to save the forward rng. If it is True, then the last forward rng value
-                        will be restored when the forward recalculation of backpropagation is performed, its default value is True.
-                        the key-value pair of ``use_reentrant`` is used to indicate which implementation of recompute you will be used.
-                        ``use_reentrant=True`` means to use the PyLayer implementation of recompute, ``use_reentrant=False`` means to
-                        use the Hook implementation of recompute, its default value is True.
+        *args(Tensor): inputs to the function. Reentrant recompute gives each
+            top-level Tensor its own gradient slot; a direct Tensor element of a
+            top-level tuple also gets a slot. Other nested containers (``dict`` /
+            ``list`` / ``tuple`` / ``namedtuple`` / dataclass) stay by reference
+            as a constant slot: no extra buffer, identity preserved across
+            replay. This includes a plain tuple nested inside a top-level tuple.
+            They opt into recursive flattening via
+            ``__recompute_tree__`` (returns ``(tensors, rebuild)``; always
+            flattened, takes precedence), ``__recompute_flatten__ = True``, or a
+            call with ``flatten_containers=True``. Once flattened, only
+            ``stop_gradient=False`` Tensors become leaves; everything else stays
+            by reference. An input with no gradient in the segment yields
+            ``None`` if it is a plain leaf, or a zero gradient if it has an
+            upstream producer.
+        **kwargs(Dict): either the function's own key-value params, or:
+            preserve_rng_state (bool, default True): save/restore the forward
+                rng so the recomputed forward matches.
+            preserve_external_rng_state (bool, default True): also save/restore
+                ``numpy.random`` and ``python random`` states; set False when
+                unused to speed up.
+            use_reentrant (bool, default True): True = PyLayer implementation,
+                False = Hook implementation.
+            offload_indices (list[int], reentrant only): indices into the leaf
+                list (top-level Tensor args, grad-requiring Tensors from opt-in
+                flattening, top-level tuple Tensor elements) to offload to CPU
+                in forward and restore in backward.
+            flatten_containers (bool, default False, reentrant only): recursively
+                flatten every generic container so each reachable
+                grad-requiring Tensor gets its own slot.
     Returns:
         Output of function on args.
 
