@@ -15,9 +15,22 @@
 """Event-driven profiler for sharding-stage1 and gin_overlap training runs.
 
 Listens to Paddle's ``PipelineEventHook`` and ``ShardingEventHook`` plus the
-C++ ``GinGradCommScheduler`` GPU-event profiling API, collecting non-blocking
-per-step timing records for both baseline and ``gin_overlap`` runs with zero
-hot-path synchronization.
+C++ ``GinGradCommScheduler`` GPU-event profiling API, collecting per-step
+timing records for both baseline and ``gin_overlap`` runs.
+
+Synchronization behavior:
+    - Python-side events (``PipelineEventHook`` and ``ShardingEventHook``) use
+      non-blocking CUDA event recording with deferred ``Event.query()``
+      draining (zero hot-path synchronization on all non-sampled steps, on all
+      baseline runs, and on ``gin_overlap`` runs with ``GIN_PROFILE_CPP=0``).
+    - When ``GIN_PROFILE_CPP=1`` (default) and a C++ ``GinGradCommScheduler``
+      is active, ``get_step_profile()`` is called once at ``clear_grad_end``
+      of each sampled step (before the next step reuses the C++ event slots),
+      performing one ``cudaEventSynchronize`` on the step's ``FinishStep`` end
+      event. Set ``GIN_PROFILE_CPP=0`` for strictly zero host-device
+      synchronization during sampled steps. This setting is recorded in
+      ``meta_rank_<r>.json`` under ``cpp_profile_enabled`` and
+      ``cpp_profile_syncs_per_sampled_step``.
 
 Environment variables:
     GIN_PROFILE: Set to ``"1"`` to enable profiling (default ``"0"``).
@@ -27,7 +40,8 @@ Environment variables:
     GIN_PROFILE_OUT: Output directory for ``meta_rank_<r>.json`` and
         ``step_rank_<r>.jsonl`` (default ``"./gin_profile"``).
     GIN_PROFILE_CPP: Set to ``"0"`` to disable C++ ``GinGradCommScheduler``
-        side-stream GPU-event profiling (default ``"1"``).
+        side-stream GPU-event profiling and its per-sampled-step
+        ``cudaEventSynchronize`` (default ``"1"``).
 """
 
 from __future__ import annotations
@@ -866,6 +880,10 @@ def _dump_meta(opt) -> None:
         "init_wall": time.time(),
         "optimizer_cls": type(opt).__name__,
         "gin_overlap": _gin_mode,
+        "cpp_profile_enabled": bool(_cpp_prof_enabled and _gin_mode),
+        "cpp_profile_syncs_per_sampled_step": bool(
+            _cpp_prof_enabled and _gin_mode
+        ),
         "comm_overlap": bool(getattr(opt, "comm_overlap", False)),
         "use_group_call_opt": bool(getattr(opt, "use_group_call_opt", False)),
         "comm_buffer_size_MB": int(getattr(opt, "comm_buffer_size_MB", 0)),
@@ -976,6 +994,10 @@ def _sharding_listener(event: str, payload: dict) -> None:
                 and _scheduler is not None
                 and hasattr(_scheduler, "get_step_profile")
             ):
+                # Read C++ side-stream timings before the next step reuses the
+                # scheduler's single set of profile events. Note: C++
+                # GetStepProfile() synchronizes on prof_finish_end_event_
+                # (set GIN_PROFILE_CPP=0 to avoid host-device syncs).
                 try:
                     c["gin_cpp_profile"] = _scheduler.get_step_profile()
                 except Exception:
