@@ -278,6 +278,15 @@ class TestAssignOut_(unittest.TestCase):
 
 
 class TestAssignOpErrorApi(unittest.TestCase):
+    def test_invalid_input_dygraph(self):
+        with base.dygraph.guard():
+            out = paddle.ones([1])
+            with self.assertRaises(TypeError):
+                paddle.assign('invalid_tensor', out)
+            np.testing.assert_array_equal(out.numpy(), [1.0])
+            with self.assertRaises(TypeError):
+                paddle.assign('invalid_tensor')
+
     def test_errors(self):
         paddle.enable_static()
         with paddle.static.program_guard(
