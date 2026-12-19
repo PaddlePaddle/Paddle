@@ -25,6 +25,7 @@
 #include "glog/logging.h"
 
 #ifdef PADDLE_WITH_CUDA
+#include "paddle/phi/core/memory/allocation/dual_end_virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/stream_safe_cuda_allocator.h"
 #include "paddle/phi/core/memory/allocation/virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_allocator_v2.h"
@@ -75,12 +76,22 @@ void AllocatorVisitor::Visit(VMMAutoGrowthBestFitAllocatorV2* allocator) {
 }
 
 void AllocatorVisitor::Visit(
+    DualEndVirtualMemoryAutoGrowthBestFitAllocator* allocator) {
+  // Default: no-op. The dual-end allocator owns its shared block list directly;
+  // only visitors that specifically inspect block layout (e.g.
+  // AllBlocksInfoVisitor) override this. Recursing into the low-end underlying
+  // AlignedAllocator would not expose the shared blocks, so we skip it here to
+  // keep other visitors' behavior identical to the plain-Allocator fallback.
+  (void)allocator;
+}
+
+void AllocatorVisitor::Visit(
     VMMAutoGrowthBestFitMultiPoolAllocatorV2* allocator) {
   if (allocator->small_allocator()) {
     allocator->small_allocator()->Accept(this);
   }
-  if (allocator->large_allocator()) {
-    allocator->large_allocator()->Accept(this);
+  if (allocator->large_pool_allocator()) {
+    allocator->large_pool_allocator()->Accept(this);
   }
 }
 
@@ -166,8 +177,9 @@ void AllBlocksInfoVisitor::Visit(
   if (pool_filter_ != PoolFilter::kLargeOnly && allocator->small_allocator()) {
     allocator->small_allocator()->Accept(this);
   }
-  if (pool_filter_ != PoolFilter::kSmallOnly && allocator->large_allocator()) {
-    allocator->large_allocator()->Accept(this);
+  if (pool_filter_ != PoolFilter::kSmallOnly &&
+      allocator->large_pool_allocator()) {
+    allocator->large_pool_allocator()->Accept(this);
   }
 }
 
@@ -186,6 +198,14 @@ void AllBlocksInfoVisitor::Visit(
 }
 
 void AllBlocksInfoVisitor::Visit(VMMAutoGrowthBestFitAllocatorV2* allocator) {
+  auto info = allocator->SnapshotBlockInfo();
+  if (!info.empty()) {
+    all_blocks_info_.push_back(std::move(info));
+  }
+}
+
+void AllBlocksInfoVisitor::Visit(
+    DualEndVirtualMemoryAutoGrowthBestFitAllocator* allocator) {
   auto info = allocator->SnapshotBlockInfo();
   if (!info.empty()) {
     all_blocks_info_.push_back(std::move(info));
@@ -253,8 +273,8 @@ void VmmTensorPartsVisitor::Visit(
   if (found_) {
     return;
   }
-  if (allocator->large_allocator()) {
-    allocator->large_allocator()->Accept(this);
+  if (allocator->large_pool_allocator()) {
+    allocator->large_pool_allocator()->Accept(this);
   }
 }
 #endif
