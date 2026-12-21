@@ -17,6 +17,7 @@
 #include "paddle/phi/common/amp_type_traits.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/cpu/conv_util.h"
+#include "paddle/phi/kernels/elementwise_add_kernel.h"
 #include "paddle/phi/kernels/full_kernel.h"
 #include "paddle/phi/kernels/funcs/batch_norm_utils.h"
 #include "paddle/phi/kernels/funcs/common_shape.h"
@@ -384,6 +385,32 @@ void DepthwiseConv3dBiasKernel(const Context& dev_ctx,
       paddings.erase(paddings.begin() + i + 1);
     }
   }
+
+#if defined(CUDNN_VERSION) && CUDNN_VERSION_MIN(8, 2, 0) && \
+    !defined(PADDLE_WITH_HIP)
+  if (UseCudnnDepthwiseCompatible<Context>(
+          dev_ctx, input, filter, strides, dilations, data_format)) {
+    ConvCudnnKernel<T>(dev_ctx,
+                       input,
+                       filter,
+                       strides_t,
+                       paddings_t,
+                       padding_algorithm,
+                       dilations_t,
+                       groups,
+                       data_format,
+                       out);
+    if (bias && bias->initialized() && bias->numel() > 0) {
+      DenseTensor bias_view;
+      bias_view.ShareDataWith(*bias);
+      const int64_t channels = out->dims()[c_out_idx];
+      bias_view.Resize(channel_last ? make_ddim({1, 1, 1, 1, channels})
+                                    : make_ddim({1, channels, 1, 1, 1}));
+      AddKernel<T, Context>(dev_ctx, *out, bias_view, out);
+    }
+    return;
+  }
+#endif
 
   LaunchDepthwiseConv3dCompatible<T, Context>(dev_ctx,
                                               input,

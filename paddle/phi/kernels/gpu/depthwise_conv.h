@@ -128,10 +128,12 @@ bool UseCudnnDepthwiseCompatible(const Context& dev_ctx,
                                  const std::vector<int>& strides,
                                  const std::vector<int>& dilations,
                                  const std::string& data_format) {
-  // cudnn_enabled / compiledWithCuDNN; depthwise_conv2d_bias is 2-D only.
-  if (!dynload::HasCUDNN() || input.dims().size() != 4) {
+  // cudnn_enabled / compiledWithCuDNN; is_depthwise() covers 4-D and 5-D.
+  const int ndim = input.dims().size();
+  if (!dynload::HasCUDNN() || (ndim != 4 && ndim != 5)) {
     return false;
   }
+  const bool channel_last = data_format == "NHWC" || data_format == "NDHWC";
   // Align torch 2.12's dispatch behavior for tensors beyond 32-bit indexing.
   // This only picks the backend; whether such a tensor actually runs is
   // decided by the size checks of the cuDNN path it lands on.
@@ -139,8 +141,8 @@ bool UseCudnnDepthwiseCompatible(const Context& dev_ctx,
   if (input.numel() >= kIntMax || filter.numel() >= kIntMax) {
     const int version = phi::backends::gpu::DnnVersion();
     // 64-bit channels-last depthwise is broken in cuDNN 9.11 - 9.14
-    if (data_format == "NHWC" && input.dtype() != DataType::FLOAT64 &&
-        version > 91000 && version < 91500) {
+    if (channel_last && input.dtype() != DataType::FLOAT64 && version > 91000 &&
+        version < 91500) {
       return false;
     }
 #ifdef PADDLE_WITH_CUDNN_FRONTEND
@@ -161,8 +163,15 @@ bool UseCudnnDepthwiseCompatible(const Context& dev_ctx,
 #endif
   }
 
-  if (data_format == "NHWC") {
+  // Channels-last (ChannelsLast / ChannelsLast3d) inputs except FP64 always
+  // use cuDNN.
+  if (channel_last) {
     return input.dtype() != DataType::FLOAT64;
+  }
+  // kernel_cond requires a 4-D input: 5-D contiguous depthwise always stays on
+  // the native kernel.
+  if (ndim != 4) {
+    return false;
   }
   // kernel_cond of use_cudnn_depthwise for contiguous inputs:
   // supportsDepthwiseConvolutionWithCuDNN (Volta or later), FP16 input and

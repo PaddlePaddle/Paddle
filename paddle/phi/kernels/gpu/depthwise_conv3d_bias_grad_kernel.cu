@@ -652,10 +652,12 @@ void LaunchDepthwiseConv3dBackwardCompatible(const Context& dev_ctx,
   // Bias Gradient
   if (bias_grad) {
     dev_ctx.template Alloc<T>(bias_grad);
-    // Reduce N(0), D(2), H(3), W(4) -> C(1) for NCDHW
-    std::vector<int64_t> reduce_dims = {0, 2, 3, 4};
+    // Reduce out_grad in its own layout
+    std::vector<int64_t> reduce_dims = channel_last
+                                           ? std::vector<int64_t>{0, 1, 2, 3}
+                                           : std::vector<int64_t>{0, 2, 3, 4};
     SumKernel<T, Context>(dev_ctx,
-                          out_grad_ncdhw,
+                          out_grad,
                           IntArray(reduce_dims),
                           CppTypeToDataType<T>::Type(),
                           false,
@@ -730,6 +732,39 @@ void DepthwiseConv3dBiasGradKernel(const Context& dev_ctx,
       paddings.erase(paddings.begin() + i + 1);
     }
   }
+
+#if defined(CUDNN_VERSION) && CUDNN_VERSION_MIN(8, 2, 0) && \
+    !defined(PADDLE_WITH_HIP)
+  if (UseCudnnDepthwiseCompatible<Context>(
+          dev_ctx, input, filter, strides, dilations, data_format)) {
+    ConvCudnnGradKernel<T>(dev_ctx,
+                           input,
+                           filter,
+                           out_grad,
+                           strides_t,
+                           paddings_t,
+                           padding_algorithm,
+                           dilations_t,
+                           groups,
+                           data_format,
+                           input_grad,
+                           filter_grad);
+    if (bias_grad) {
+      dev_ctx.template Alloc<T>(bias_grad);
+      // Reduce out_grad in its own layout.
+      std::vector<int64_t> reduce_dims = data_format == "NDHWC"
+                                             ? std::vector<int64_t>{0, 1, 2, 3}
+                                             : std::vector<int64_t>{0, 2, 3, 4};
+      SumKernel<T, Context>(dev_ctx,
+                            out_grad,
+                            IntArray(reduce_dims),
+                            CppTypeToDataType<T>::Type(),
+                            false,
+                            bias_grad);
+    }
+    return;
+  }
+#endif
 
   LaunchDepthwiseConv3dBackwardCompatible<T, Context>(dev_ctx,
                                                       input,
