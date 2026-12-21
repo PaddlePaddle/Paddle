@@ -1,3 +1,10 @@
+# Keep file checks and author/committer verification out of commit-msg, so
+# that installing the commit-msg hook does not run every other hook twice.
+# NOTE: CI pins pre-commit 2.17.0, which only knows the legacy stage names
+# (`commit`/`merge-commit`/`push`); `pre-commit`/`pre-merge-commit`/`pre-push`
+# were introduced in pre-commit 3.2. Newer pre-commit still accepts the legacy
+# names and maps them to the modern ones.
+default_stages: [commit, merge-commit, push, manual]
 # Exclude all third-party libraries and auto-generated files globally
 exclude: |
   (?x)^(
@@ -54,6 +61,22 @@ repos:
             paddle/utils/.*|
             paddle/cinn/utils/registry.h
           )$
+      # Install with:
+      #   pre-commit install --hook-type pre-commit --hook-type commit-msg
+      - id: check_commit_email
+        name: check_commit_email (pre-commit)
+        entry: python ./ci/hooks/check_commit_email.py --pending
+        language: python
+        language_version: python3
+        always_run: true
+        pass_filenames: false
+      - id: check_commit_email_msg
+        name: check_commit_email (commit-msg)
+        entry: python ./ci/hooks/check_commit_email.py
+        language: python
+        language_version: python3
+        stages: [commit-msg]
+        always_run: true
   - repo: https://github.com/PFCCLab/typos-pre-commit-mirror.git
     rev: v1.45.0
     hooks:
