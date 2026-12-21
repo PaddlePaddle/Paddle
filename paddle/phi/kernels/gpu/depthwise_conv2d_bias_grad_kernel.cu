@@ -467,30 +467,30 @@ void LaunchDepthwiseConv2dBackwardCompatible(const Context& dev_ctx,
   }
 
     if (kW == 5 && kH == 5) {
-      if (dW == 1 && dH == 1)
+      if (strideW == 1 && strideH == 1)
         LAUNCH_INPUT_KERNEL(5, 1)
-      else if (dW == 2 && dH == 2)
+      else if (strideW == 2 && strideH == 2)
         LAUNCH_INPUT_KERNEL(5, 2)
       else
         LAUNCH_INPUT_KERNEL(5, 0)
     } else if (kW == 3 && kH == 3) {
-      if (dW == 1 && dH == 1)
+      if (strideW == 1 && strideH == 1)
         LAUNCH_INPUT_KERNEL(3, 1)
-      else if (dW == 2 && dH == 2)
+      else if (strideW == 2 && strideH == 2)
         LAUNCH_INPUT_KERNEL(3, 2)
       else
         LAUNCH_INPUT_KERNEL(3, 0)
     } else if (kW == 1 && kH == 1) {
-      if (dW == 1 && dH == 1)
+      if (strideW == 1 && strideH == 1)
         LAUNCH_INPUT_KERNEL(1, 1)
-      else if (dW == 2 && dH == 2)
+      else if (strideW == 2 && strideH == 2)
         LAUNCH_INPUT_KERNEL(1, 2)
       else
         LAUNCH_INPUT_KERNEL(1, 0)
     } else {
-      if (dW == 1 && dH == 1)
+      if (strideW == 1 && strideH == 1)
         LAUNCH_INPUT_KERNEL(0, 1)
-      else if (dW == 2 && dH == 2)
+      else if (strideW == 2 && strideH == 2)
         LAUNCH_INPUT_KERNEL(0, 2)
       else
         LAUNCH_INPUT_KERNEL(0, 0)
