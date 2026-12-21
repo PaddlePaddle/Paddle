@@ -597,6 +597,38 @@ void DepthwiseConv2dBiasGradKernel(const Context& dev_ctx,
     }
   }
 
+#if defined(CUDNN_VERSION) && CUDNN_VERSION_MIN(8, 2, 0) && \
+    !defined(PADDLE_WITH_HIP)
+  if (UseCudnnDepthwiseCompatible<Context>(
+          dev_ctx, input, filter, strides, dilations, data_format)) {
+    ConvCudnnGradKernel<T>(dev_ctx,
+                           input,
+                           filter,
+                           out_grad,
+                           strides_t,
+                           paddings_t,
+                           padding_algorithm,
+                           dilations_t,
+                           groups,
+                           data_format,
+                           input_grad,
+                           filter_grad);
+    if (bias_grad) {
+      // Reduce out_grad in its own layout, like PyTorch's grad_output.sum().
+      std::vector<int64_t> reduce_dims = channel_last
+                                             ? std::vector<int64_t>{0, 1, 2}
+                                             : std::vector<int64_t>{0, 2, 3};
+      SumKernel<T, Context>(dev_ctx,
+                            out_grad,
+                            IntArray(reduce_dims),
+                            CppTypeToDataType<T>::Type(),
+                            false,
+                            bias_grad);
+    }
+    return;
+  }
+#endif
+
   LaunchDepthwiseConv2dBackwardCompatible<T, Context>(dev_ctx,
                                                       input,
                                                       filter,

@@ -14,12 +14,16 @@ limitations under the License. */
 
 #pragma once
 #include <cstdint>
+#include <limits>
+#include <string>
 #include <vector>
 
+#include "glog/logging.h"
 #include "paddle/common/enforce.h"
 #include "paddle/common/hostdevice.h"
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/backends/gpu/gpu_device_function.h"
+#include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/backends/gpu/gpu_primitives.h"
 #include "paddle/phi/kernels/funcs/cub.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
@@ -116,6 +120,102 @@ struct DWConvParams {
     return true;
   }
 };
+
+template <typename Context>
+bool UseCudnnDepthwiseCompatible(const Context& dev_ctx,
+                                 const DenseTensor& input,
+                                 const DenseTensor& filter,
+                                 const std::vector<int>& strides,
+                                 const std::vector<int>& dilations,
+                                 const std::string& data_format) {
+  // cudnn_enabled / compiledWithCuDNN; depthwise_conv2d_bias is 2-D only.
+  if (!dynload::HasCUDNN() || input.dims().size() != 4) {
+    return false;
+  }
+  // Align torch 2.12's dispatch behavior for tensors beyond 32-bit indexing.
+  // This only picks the backend; whether such a tensor actually runs is
+  // decided by the size checks of the cuDNN path it lands on.
+  constexpr int64_t kIntMax = std::numeric_limits<int>::max();
+  if (input.numel() >= kIntMax || filter.numel() >= kIntMax) {
+    const int version = phi::backends::gpu::DnnVersion();
+    // 64-bit channels-last depthwise is broken in cuDNN 9.11 - 9.14
+    if (data_format == "NHWC" && input.dtype() != DataType::FLOAT64 &&
+        version > 91000 && version < 91500) {
+      return false;
+    }
+#ifdef PADDLE_WITH_CUDNN_FRONTEND
+    if (version < 90300 || !dynload::IsCudnnFrontendEnabled()) {
+      LOG_FIRST_N(WARNING, 1)
+          << "cuDNN cannot be used if the V8 API is not enabled or before "
+             "cuDNN version 9.3+. Upgrade cuDNN or set "
+             "FLAGS_enable_cudnn_frontend=1 to use cuDNN";
+      return false;
+    }
+    return true;
+#else
+    LOG_FIRST_N(WARNING, 1) << "cuDNN cannot be used since Paddle is built "
+                               "without cuDNN frontend (V8 API). "
+                               "Rebuild with WITH_CUDNN_FRONTEND=ON and cuDNN "
+                               "9.3+ to use cuDNN";
+    return false;
+#endif
+  }
+
+  if (data_format == "NHWC") {
+    return input.dtype() != DataType::FLOAT64;
+  }
+  // kernel_cond of use_cudnn_depthwise for contiguous inputs:
+  // supportsDepthwiseConvolutionWithCuDNN (Volta or later), FP16 input and
+  // weight, no dilation, square stride or 1-D (H == 1), at least 32 channels.
+  if (!IsVoltaOrLater(dev_ctx) || input.dtype() != DataType::FLOAT16) {
+    return false;
+  }
+  for (int d : dilations) {
+    if (d != 1) return false;
+  }
+  const int64_t batch = input.dims()[0];
+  const int64_t channels = input.dims()[1];
+  const int64_t height = input.dims()[2];
+  const int64_t width = input.dims()[3];
+  if ((strides[0] != strides[1] && height != 1) || channels < 32) {
+    return false;
+  }
+
+  // check_cudnn_depthwise_workload_with_filter (torch's heuristic for
+  // cuDNN >= 8.2), which only looks at the width stride.
+  const int stride = strides[1];
+  // 1-D conv: cuDNN for every stride-1 conv.
+  if (height == 1 && stride == 1) {
+    return true;
+  }
+  // 2-D conv: square 1x1 / 3x3 / 5x5 filters only, and width >= 7 (the input
+  // height is not checked, to keep the heuristic small).
+  const int64_t ksize = filter.dims()[3];
+  if (filter.dims()[2] != ksize || (ksize != 1 && ksize != 3 && ksize != 5) ||
+      width < 7) {
+    return false;
+  }
+  // Only stride 1 and 2 are considered; cuDNN for every stride-1 conv.
+  if (stride == 1) {
+    return true;
+  }
+  if (stride != 2) {
+    return false;
+  }
+  // Stride 2, batch 1 (performs well in most cases): 1x1 needs width <= 28,
+  // 3x3 / 5x5 always use cuDNN.
+  if (batch == 1) {
+    return ksize != 1 || width <= 28;
+  }
+  // Stride 2, batch > 1: 1x1 needs batch <= 16, >= 128 channels and
+  // width <= 7.
+  if (ksize == 1) {
+    return batch <= 16 && channels >= 128 && width <= 7;
+  }
+  // Stride 2, batch > 1, 3x3 / 5x5: >= 512 channels, or >= 256 channels with
+  // width >= 28.
+  return channels >= 512 || (channels >= 256 && width >= 28);
+}
 
 }  // namespace phi
 
