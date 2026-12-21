@@ -301,7 +301,7 @@ def get_complete_pp_mesh(mesh):
             pp_mesh = global_mesh.get_mesh_with_dim("pp", i)
             if process_id in pp_mesh.process_ids:
                 return pp_mesh
-        AssertionError(
+        raise AssertionError(
             f"Current mesh: {mesh} not found in global mesh {global_mesh}"
         )
     else:
