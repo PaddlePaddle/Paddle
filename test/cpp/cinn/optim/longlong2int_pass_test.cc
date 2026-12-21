@@ -23,16 +23,8 @@
 namespace cinn {
 namespace optim {
 
-// The pass narrows index exprs from int64 to int32 in place. When only one
-// side of a Select (or of a Min/Max) is narrowed, the node is left with
-// branches of different types, and Select::type() then aborts with
-// "Type of Select must be same". The pass has to unify the types again.
-
 TEST(LongLong2Int, SelectBranchesAreUnified) {
-  // A var whose name starts with `S` is a symbol, so the Min below is a
-  // dynamic index expr and gets narrowed to int32 by the pass.
   ir::Var S0("S0", Int(64));
-  // Nothing narrows a plain var, so this branch stays int64.
   ir::Var x("x", Int(64));
   ir::Var flag("flag", Bool());
 
@@ -101,6 +93,59 @@ TEST(LongLong2Int, MaxOperandsAreUnified) {
   ASSERT_NE(node, nullptr);
   EXPECT_EQ(node->a().type(), node->b().type());
   EXPECT_EQ(result.type(), node->a().type());
+}
+
+TEST(LongLong2Int, SharedLoopVarStaysNarrowed) {
+  ir::Var S0("S0", Int(64));
+  ir::Var S1("S1", Int(64));
+  ir::Var i("i", Int(64));  // loop var, narrowed by the stmt pass
+  ir::Var x("x", Int(64));  // nothing narrows a plain var
+  ir::Var flag("flag", Bool());
+  ir::Var flag2("flag2", Bool());
+
+  Expr symbol = S0;
+  Expr other_symbol = S1;
+  Expr loop_var = i;
+  Expr untouched = x;
+  Expr condition = flag;
+  Expr condition2 = flag2;
+
+  Expr already_unified =
+      ir::Select::Make(condition2,
+                       ir::Min::Make(ir::Add::Make(loop_var, symbol), Expr(1)),
+                       ir::Min::Make(other_symbol, Expr(1)));
+  // The true branch is a dynamic index expr and gets narrowed, while the
+  // false branch stays int64, so the branches have to be unified again.
+  Expr mixed =
+      ir::Select::Make(condition,
+                       ir::Min::Make(ir::Add::Make(loop_var, symbol), Expr(1)),
+                       untouched);
+
+  ir::stmt::BlockRef body(std::vector<ir::stmt::StmtRef>{
+      ir::stmt::Evaluate(already_unified), ir::stmt::Evaluate(mixed)});
+  ir::stmt::For for_stmt(
+      i, Expr(0), Expr(10), ir::ForType::Serial, ir::DeviceAPI::Host, body);
+  ir::stmt::BlockRef block(std::vector<ir::stmt::StmtRef>{for_stmt});
+  ASSERT_TRUE(TryCastLonglong2Int(block, true));
+
+  auto result_for = block->stmts()[0].as<ir::stmt::For>();
+  ASSERT_NE(result_for, nullptr);
+  EXPECT_EQ(result_for->loop_var()->type(), Int(32));
+  EXPECT_EQ(i->type(), Int(32));
+
+  auto stmts = result_for->body()->stmts();
+  Expr first = stmts[0].as<ir::stmt::Evaluate>()->value();
+  Expr second = stmts[1].as<ir::stmt::Evaluate>()->value();
+  auto first_node = first.As<ir::Select>();
+  auto second_node = second.As<ir::Select>();
+  ASSERT_NE(first_node, nullptr);
+  ASSERT_NE(second_node, nullptr);
+
+  EXPECT_EQ(second_node->true_value.type(), second_node->false_value.type());
+  // Select::type() enforces that both branches share one type, so it aborts
+  // when the shared loop var was widened after this Select was unified.
+  EXPECT_NO_THROW(first.type());
+  EXPECT_EQ(first_node->true_value.type(), first_node->false_value.type());
 }
 
 }  // namespace optim
