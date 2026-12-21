@@ -135,6 +135,12 @@ class CastLonglong2IntMutator : public ir::IRMutator<> {
     }
     ir::IRMutator<>::Visit(&node->true_value, &node->true_value);
     ir::IRMutator<>::Visit(&node->false_value, &node->false_value);
+    // Narrowing the branches in place can leave them with different types
+    auto promote_args = std::move(
+        ir::TryElevateInt32ToInt64({node->true_value, node->false_value}));
+    node->true_value = promote_args.at(0);
+    node->false_value = promote_args.at(1);
+    node->set_type(node->true_value.type());
   }
   void Visit(const ir::Min* op, Expr* expr) override {
     auto node = expr->As<ir::Min>();
@@ -151,6 +157,9 @@ class CastLonglong2IntMutator : public ir::IRMutator<> {
       ir::IRMutator<>::Visit(&node->a(), &node->a());
       ir::IRMutator<>::Visit(&node->b(), &node->b());
     }
+    // Narrowing the operands in place can leave them with different types
+    ir::TryElevateInt32ToInt64_((*expr)->operands);
+    node->set_type(node->a().type());
   }
   void Visit(const ir::Max* op, Expr* expr) override {
     auto node = expr->As<ir::Max>();
@@ -161,6 +170,9 @@ class CastLonglong2IntMutator : public ir::IRMutator<> {
       ir::IRMutator<>::Visit(&node->a(), &node->a());
       ir::IRMutator<>::Visit(&node->b(), &node->b());
     }
+    // Narrowing the operands in place can leave them with different types
+    ir::TryElevateInt32ToInt64_((*expr)->operands);
+    node->set_type(node->a().type());
   }
   void Visit(const ir::Call* op, Expr* expr) override {
     auto node = expr->As<ir::Call>();
