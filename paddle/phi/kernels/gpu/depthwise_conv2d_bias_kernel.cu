@@ -41,69 +41,73 @@ inline uint32_t GET_BLOCKS(
 }
 
 template <int kSize, typename T, typename IndexT>
-__global__ void DWConv2dFwdKernel(const T* __restrict__ input,
-                                  T* __restrict__ output,
-                                  const T* __restrict__ weight,
-                                  const T* __restrict__ bias,
-                                  bool biasEnabled,
-                                  IndexT totalElements,
-                                  const int outputChannels,
-                                  const int depthwiseMultiplier,
-                                  const int inputWidth,
-                                  const int inputHeight,
-                                  const int outputWidth,
-                                  const int outputHeight,
-                                  const int kernelWidth,
-                                  const int kernelHeight,
-                                  const int strideWidth,
-                                  const int strideHeight,
-                                  const int padWidth,
-                                  const int padHeight,
-                                  const int dilationWidth,
-                                  const int dilationHeight) {
+__global__ __launch_bounds__(CUDA_NUM_THREADS) void DWConv2dFwdKernel(
+    const T* __restrict__ input,
+    T* __restrict__ output,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
+    bool biasEnabled,
+    IndexT totalElements,
+    const int outputChannels,
+    const int depthwiseMultiplier,
+    const int inputWidth,
+    const int inputHeight,
+    const int outputWidth,
+    const int outputHeight,
+    const int kernelWidth,
+    const int kernelHeight,
+    const int strideWidth,
+    const int strideHeight,
+    const int padWidth,
+    const int padHeight,
+    const int dilationWidth,
+    const int dilationHeight) {
   using AccT = typename MPTypeTrait<T>::Type;
   const int KW_LIMIT = (kSize != 0) ? kSize : kernelWidth;
   const int KH_LIMIT = (kSize != 0) ? kSize : kernelHeight;
 
-  for (int64_t linearIndex =
+  for (int64_t index =
            static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       linearIndex < totalElements;
-       linearIndex += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-    int64_t indtmp1 = static_cast<int64_t>(linearIndex) / outputWidth;
-    const int64_t w = static_cast<int64_t>(linearIndex) - indtmp1 * outputWidth;
-    int64_t indtmp2 = indtmp1 / outputHeight;
-    const int64_t h = indtmp1 - indtmp2 * outputHeight;
+       index < totalElements;
+       index += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const IndexT linearIndex = static_cast<IndexT>(index);
+    IndexT indtmp1 = linearIndex / outputWidth;
+    const IndexT w = linearIndex - indtmp1 * outputWidth;
+    IndexT indtmp2 = indtmp1 / outputHeight;
+    const IndexT h = indtmp1 - indtmp2 * outputHeight;
     indtmp1 = indtmp2;
     indtmp2 = indtmp1 / outputChannels;
-    const int64_t c = indtmp1 - indtmp2 * outputChannels;
-    const int64_t n = indtmp2;
+    const IndexT c = indtmp1 - indtmp2 * outputChannels;
+    const IndexT n = indtmp2;
 
-    int64_t inputChannel = c;
-    int64_t inputChannels = outputChannels;
+    IndexT inputChannel = c;
+    IndexT inputChannels = outputChannels;
     if (depthwiseMultiplier != 1) {
       inputChannel /= depthwiseMultiplier;
       inputChannels /= depthwiseMultiplier;
     }
 
-    int64_t weightOffset = static_cast<int64_t>(c) * kernelHeight * kernelWidth;
+    IndexT weightOffset = static_cast<IndexT>(c) * kernelHeight * kernelWidth;
     AccT value = biasEnabled ? static_cast<AccT>(bias[c]) : AccT(0);
-    const int64_t offset0 =
-        (static_cast<int64_t>(n) * inputChannels + inputChannel) * inputHeight *
+    const IndexT offset0 =
+        (static_cast<IndexT>(n) * inputChannels + inputChannel) * inputHeight *
         inputWidth;
 
+#pragma unroll
     for (int kH = 0; kH < KH_LIMIT; ++kH) {
+#pragma unroll
       for (int kW = 0; kW < KW_LIMIT; ++kW) {
-        const int64_t h_in = -static_cast<int64_t>(padHeight) +
-                             static_cast<int64_t>(h) * strideHeight +
-                             static_cast<int64_t>(kH) * dilationHeight;
-        const int64_t w_in = -static_cast<int64_t>(padWidth) +
-                             static_cast<int64_t>(w) * strideWidth +
-                             static_cast<int64_t>(kW) * dilationWidth;
+        const IndexT h_in = -static_cast<IndexT>(padHeight) +
+                            static_cast<IndexT>(h) * strideHeight +
+                            static_cast<IndexT>(kH) * dilationHeight;
+        const IndexT w_in = -static_cast<IndexT>(padWidth) +
+                            static_cast<IndexT>(w) * strideWidth +
+                            static_cast<IndexT>(kW) * dilationWidth;
 
         if ((h_in >= 0) && (h_in < inputHeight) && (w_in >= 0) &&
             (w_in < inputWidth)) {
-          const int64_t offset =
-              offset0 + static_cast<int64_t>(h_in) * inputWidth + w_in;
+          const IndexT offset =
+              offset0 + static_cast<IndexT>(h_in) * inputWidth + w_in;
           value += (static_cast<AccT>(weight[weightOffset]) *
                     static_cast<AccT>(input[offset]));
         }
@@ -115,95 +119,97 @@ __global__ void DWConv2dFwdKernel(const T* __restrict__ input,
 }
 
 template <typename T, typename IndexT>
-__global__ void DWConv2dFwdKernelGeneric(const T* __restrict__ input,
-                                         T* __restrict__ output,
-                                         const T* __restrict__ weight,
-                                         const T* __restrict__ bias,
-                                         bool biasEnabled,
-                                         IndexT totalElements,
-                                         const int outputChannels,
-                                         const int depthwiseMultiplier,
-                                         const int inputWidth,
-                                         const int inputHeight,
-                                         const int outputWidth,
-                                         const int outputHeight,
-                                         const int kernelWidth,
-                                         const int kernelHeight,
-                                         const int strideWidth,
-                                         const int strideHeight,
-                                         const int padWidth,
-                                         const int padHeight,
-                                         const int dilationWidth,
-                                         const int dilationHeight) {
+__global__ __launch_bounds__(CUDA_NUM_THREADS) void DWConv2dFwdKernelGeneric(
+    const T* __restrict__ input,
+    T* __restrict__ output,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
+    bool biasEnabled,
+    IndexT totalElements,
+    const int outputChannels,
+    const int depthwiseMultiplier,
+    const int inputWidth,
+    const int inputHeight,
+    const int outputWidth,
+    const int outputHeight,
+    const int kernelWidth,
+    const int kernelHeight,
+    const int strideWidth,
+    const int strideHeight,
+    const int padWidth,
+    const int padHeight,
+    const int dilationWidth,
+    const int dilationHeight) {
   using AccT = typename MPTypeTrait<T>::Type;
 
-  for (int64_t linearIndex =
+  for (int64_t index =
            static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       linearIndex < totalElements;
-       linearIndex += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-    int64_t indtmp1 = static_cast<int64_t>(linearIndex) / outputWidth;
-    const int64_t w = static_cast<int64_t>(linearIndex) - indtmp1 * outputWidth;
-    int64_t indtmp2 = indtmp1 / outputHeight;
-    const int64_t h = indtmp1 - indtmp2 * outputHeight;
+       index < totalElements;
+       index += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const IndexT linearIndex = static_cast<IndexT>(index);
+    IndexT indtmp1 = linearIndex / outputWidth;
+    const IndexT w = linearIndex - indtmp1 * outputWidth;
+    IndexT indtmp2 = indtmp1 / outputHeight;
+    const IndexT h = indtmp1 - indtmp2 * outputHeight;
     indtmp1 = indtmp2;
     indtmp2 = indtmp1 / outputChannels;
-    const int64_t c = indtmp1 - indtmp2 * outputChannels;
-    const int64_t n = indtmp2;
+    const IndexT c = indtmp1 - indtmp2 * outputChannels;
+    const IndexT n = indtmp2;
 
-    int64_t inputChannel = c;
-    int64_t inputChannels = outputChannels;
+    IndexT inputChannel = c;
+    IndexT inputChannels = outputChannels;
     if (depthwiseMultiplier != 1) {
       inputChannel /= depthwiseMultiplier;
       inputChannels /= depthwiseMultiplier;
     }
 
-    int64_t weightOffset = static_cast<int64_t>(c) * kernelHeight * kernelWidth;
+    IndexT weightOffset = static_cast<IndexT>(c) * kernelHeight * kernelWidth;
     int kHmin = 0, kHmax = kernelHeight, kWmin = 0, kWmax = kernelWidth;
 
-    int64_t h_in_min = -static_cast<int64_t>(padHeight) +
-                       static_cast<int64_t>(h) * strideHeight;
+    IndexT h_in_min =
+        -static_cast<IndexT>(padHeight) + static_cast<IndexT>(h) * strideHeight;
     if (h_in_min < 0) {
       kHmin = -h_in_min / dilationHeight;
       if ((-h_in_min) % dilationHeight > 0) kHmin++;
     }
-    int64_t h_in_max = h_in_min +
-                       static_cast<int64_t>(kernelHeight - 1) * dilationHeight -
-                       inputHeight + 1;
+    IndexT h_in_max = h_in_min +
+                      static_cast<IndexT>(kernelHeight - 1) * dilationHeight -
+                      inputHeight + 1;
     if (h_in_max >= 0) {
       kHmax = kernelHeight - h_in_max / dilationHeight;
       if (h_in_max % dilationHeight > 0) kHmax--;
     }
-    int64_t w_in_min =
-        -static_cast<int64_t>(padWidth) + static_cast<int64_t>(w) * strideWidth;
+    IndexT w_in_min =
+        -static_cast<IndexT>(padWidth) + static_cast<IndexT>(w) * strideWidth;
     if (w_in_min < 0) {
       kWmin = -w_in_min / dilationWidth;
       if ((-w_in_min) % dilationWidth > 0) kWmin++;
     }
-    int64_t w_in_max = w_in_min +
-                       static_cast<int64_t>(kernelWidth - 1) * dilationWidth -
-                       inputWidth + 1;
+    IndexT w_in_max = w_in_min +
+                      static_cast<IndexT>(kernelWidth - 1) * dilationWidth -
+                      inputWidth + 1;
     if (w_in_max >= 0) {
       kWmax = kernelWidth - w_in_max / dilationWidth;
       if (w_in_max % dilationWidth > 0) kWmax--;
     }
 
     AccT value = biasEnabled ? static_cast<AccT>(bias[c]) : AccT(0);
-    const int64_t offset0 =
-        (static_cast<int64_t>(n) * inputChannels + inputChannel) * inputHeight *
+    const IndexT offset0 =
+        (static_cast<IndexT>(n) * inputChannels + inputChannel) * inputHeight *
         inputWidth;
 
     for (int kH = kHmin; kH < kHmax; ++kH) {
-      const int64_t h_in = -static_cast<int64_t>(padHeight) +
-                           static_cast<int64_t>(h) * strideHeight +
-                           static_cast<int64_t>(kH) * dilationHeight;
+      const IndexT h_in = -static_cast<IndexT>(padHeight) +
+                          static_cast<IndexT>(h) * strideHeight +
+                          static_cast<IndexT>(kH) * dilationHeight;
       for (int kW = kWmin; kW < kWmax; ++kW) {
-        const int64_t w_in = -static_cast<int64_t>(padWidth) +
-                             static_cast<int64_t>(w) * strideWidth +
-                             static_cast<int64_t>(kW) * dilationWidth;
-        const int64_t offset =
-            offset0 + static_cast<int64_t>(h_in) * inputWidth + w_in;
-        const int64_t kernel_offset =
-            weightOffset + static_cast<int64_t>(kH) * kernelWidth + kW;
+        const IndexT w_in = -static_cast<IndexT>(padWidth) +
+                            static_cast<IndexT>(w) * strideWidth +
+                            static_cast<IndexT>(kW) * dilationWidth;
+        const IndexT offset =
+            offset0 + static_cast<IndexT>(h_in) * inputWidth + w_in;
+        const IndexT kernel_offset =
+            weightOffset + static_cast<IndexT>(kH) * kernelWidth + kW;
         value += (static_cast<AccT>(weight[kernel_offset]) *
                   static_cast<AccT>(input[offset]));
       }
@@ -297,94 +303,108 @@ void LaunchDepthwiseConv2dCompatible(const Context& dev_ctx,
     has_bias = true;
   }
 
-  if (kW == 3 && kH == 3) {
-    DWConv2dFwdKernel<3, T, int64_t>
-        <<<grid, block, 0, stream>>>(input_ptr,
-                                     output_ptr,
-                                     weight_ptr,
-                                     bias_ptr,
-                                     has_bias,
-                                     totalElements,
-                                     outputChannels_int,
-                                     depthwiseMultiplier_int,
-                                     w_in_int,
-                                     h_in_int,
-                                     w_out_int,
-                                     h_out_int,
-                                     kW_int,
-                                     kH_int,
-                                     strideW,
-                                     strideH,
-                                     padW,
-                                     padH,
-                                     dW,
-                                     dH);
-  } else if (kW == 1 && kH == 1) {
-    DWConv2dFwdKernel<1, T, int64_t>
-        <<<grid, block, 0, stream>>>(input_ptr,
-                                     output_ptr,
-                                     weight_ptr,
-                                     bias_ptr,
-                                     has_bias,
-                                     totalElements,
-                                     outputChannels_int,
-                                     depthwiseMultiplier_int,
-                                     w_in_int,
-                                     h_in_int,
-                                     w_out_int,
-                                     h_out_int,
-                                     kW_int,
-                                     kH_int,
-                                     strideW,
-                                     strideH,
-                                     padW,
-                                     padH,
-                                     dW,
-                                     dH);
-  } else if (kW == 5 && kH == 5) {
-    DWConv2dFwdKernel<5, T, int64_t>
-        <<<grid, block, 0, stream>>>(input_ptr,
-                                     output_ptr,
-                                     weight_ptr,
-                                     bias_ptr,
-                                     has_bias,
-                                     totalElements,
-                                     outputChannels_int,
-                                     depthwiseMultiplier_int,
-                                     w_in_int,
-                                     h_in_int,
-                                     w_out_int,
-                                     h_out_int,
-                                     kW_int,
-                                     kH_int,
-                                     strideW,
-                                     strideH,
-                                     padW,
-                                     padH,
-                                     dW,
-                                     dH);
+  const bool use_int32_kernel =
+      input_nchw.numel() <= std::numeric_limits<int>::max() &&
+      out_nchw.numel() <= std::numeric_limits<int>::max() &&
+      filter_nchw.numel() <= std::numeric_limits<int>::max();
+
+  auto launch_kernel = [&](auto index_zero) {
+    using IndexT = decltype(index_zero);
+    const IndexT total = static_cast<IndexT>(totalElements);
+    if (kW == 3 && kH == 3) {
+      DWConv2dFwdKernel<3, T, IndexT>
+          <<<grid, block, 0, stream>>>(input_ptr,
+                                       output_ptr,
+                                       weight_ptr,
+                                       bias_ptr,
+                                       has_bias,
+                                       total,
+                                       outputChannels_int,
+                                       depthwiseMultiplier_int,
+                                       w_in_int,
+                                       h_in_int,
+                                       w_out_int,
+                                       h_out_int,
+                                       kW_int,
+                                       kH_int,
+                                       strideW,
+                                       strideH,
+                                       padW,
+                                       padH,
+                                       dW,
+                                       dH);
+    } else if (kW == 1 && kH == 1) {
+      DWConv2dFwdKernel<1, T, IndexT>
+          <<<grid, block, 0, stream>>>(input_ptr,
+                                       output_ptr,
+                                       weight_ptr,
+                                       bias_ptr,
+                                       has_bias,
+                                       total,
+                                       outputChannels_int,
+                                       depthwiseMultiplier_int,
+                                       w_in_int,
+                                       h_in_int,
+                                       w_out_int,
+                                       h_out_int,
+                                       kW_int,
+                                       kH_int,
+                                       strideW,
+                                       strideH,
+                                       padW,
+                                       padH,
+                                       dW,
+                                       dH);
+    } else if (kW == 5 && kH == 5) {
+      DWConv2dFwdKernel<5, T, IndexT>
+          <<<grid, block, 0, stream>>>(input_ptr,
+                                       output_ptr,
+                                       weight_ptr,
+                                       bias_ptr,
+                                       has_bias,
+                                       total,
+                                       outputChannels_int,
+                                       depthwiseMultiplier_int,
+                                       w_in_int,
+                                       h_in_int,
+                                       w_out_int,
+                                       h_out_int,
+                                       kW_int,
+                                       kH_int,
+                                       strideW,
+                                       strideH,
+                                       padW,
+                                       padH,
+                                       dW,
+                                       dH);
+    } else {
+      DWConv2dFwdKernelGeneric<T, IndexT>
+          <<<grid, block, 0, stream>>>(input_ptr,
+                                       output_ptr,
+                                       weight_ptr,
+                                       bias_ptr,
+                                       has_bias,
+                                       total,
+                                       outputChannels_int,
+                                       depthwiseMultiplier_int,
+                                       w_in_int,
+                                       h_in_int,
+                                       w_out_int,
+                                       h_out_int,
+                                       kW_int,
+                                       kH_int,
+                                       strideW,
+                                       strideH,
+                                       padW,
+                                       padH,
+                                       dW,
+                                       dH);
+    }
+  };
+  if (use_int32_kernel) {
+    launch_kernel(int{0});
   } else {
-    DWConv2dFwdKernelGeneric<T, int64_t>
-        <<<grid, block, 0, stream>>>(input_ptr,
-                                     output_ptr,
-                                     weight_ptr,
-                                     bias_ptr,
-                                     has_bias,
-                                     totalElements,
-                                     outputChannels_int,
-                                     depthwiseMultiplier_int,
-                                     w_in_int,
-                                     h_in_int,
-                                     w_out_int,
-                                     h_out_int,
-                                     kW_int,
-                                     kH_int,
-                                     strideW,
-                                     strideH,
-                                     padW,
-                                     padH,
-                                     dW,
-                                     dH);
+    launch_kernel(int64_t{0});
   }
 
   if (channel_last) {

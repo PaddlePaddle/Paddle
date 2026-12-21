@@ -112,25 +112,26 @@ __inline__ __device__ T BlockReduceSum(T val, T* shared) {
 }
 
 template <int kSize, int stride, typename T, typename IndexT>
-__global__ void DWConv2dBwdInputKernel(const T* __restrict__ grad_output,
-                                       T* __restrict__ grad_input,
-                                       const T* __restrict__ weight,
-                                       IndexT totalElements,
-                                       const int inputChannels,
-                                       const int depthwiseMultiplier,
-                                       const int outputChannels,
-                                       const int inputWidth,
-                                       const int inputHeight,
-                                       const int outputWidth,
-                                       const int outputHeight,
-                                       const int kernelWidth,
-                                       const int kernelHeight,
-                                       const int strideWidth,
-                                       const int strideHeight,
-                                       const int padWidth,
-                                       const int padHeight,
-                                       const int dilationWidth,
-                                       const int dilationHeight) {
+__global__ __launch_bounds__(CUDA_NUM_THREADS) void DWConv2dBwdInputKernel(
+    const T* __restrict__ grad_output,
+    T* __restrict__ grad_input,
+    const T* __restrict__ weight,
+    IndexT totalElements,
+    const int inputChannels,
+    const int depthwiseMultiplier,
+    const int outputChannels,
+    const int inputWidth,
+    const int inputHeight,
+    const int outputWidth,
+    const int outputHeight,
+    const int kernelWidth,
+    const int kernelHeight,
+    const int strideWidth,
+    const int strideHeight,
+    const int padWidth,
+    const int padHeight,
+    const int dilationWidth,
+    const int dilationHeight) {
   using AccT = typename MPTypeTrait<T>::Type;
   const int KW_LIMIT = (kSize != 0) ? kSize : kernelWidth;
   const int KH_LIMIT = (kSize != 0) ? kSize : kernelHeight;
@@ -159,11 +160,12 @@ __global__ void DWConv2dBwdInputKernel(const T* __restrict__ grad_output,
       IndexT weightOffset =
           static_cast<IndexT>(och) * kernelHeight * kernelWidth;
       for (int kh = 0; kh < KH_LIMIT; ++kh) {
+#pragma unroll
         for (int kw = 0; kw < KW_LIMIT; ++kw) {
-          int64_t h_out = static_cast<int64_t>(h) + padHeight -
-                          static_cast<int64_t>(kh) * dilationHeight;
-          int64_t w_out = static_cast<int64_t>(w) + padWidth -
-                          static_cast<int64_t>(kw) * dilationWidth;
+          IndexT h_out = static_cast<IndexT>(h) + padHeight -
+                         static_cast<IndexT>(kh) * dilationHeight;
+          IndexT w_out = static_cast<IndexT>(w) + padWidth -
+                         static_cast<IndexT>(kw) * dilationWidth;
 
           if ((h_out % strideH == 0) && (w_out % strideW == 0)) {
             h_out = h_out / strideH;
@@ -208,10 +210,9 @@ __global__ void DWConv2dBwdWeightKernel(const T* __restrict__ grad_output,
                                         const int dilationWidth,
                                         const int dilationHeight) {
   using AccT = typename MPTypeTrait<T>::Type;
-  const int64_t channelStride =
-      static_cast<int64_t>(kernelWidth) * kernelHeight;
+  const IndexT channelStride = static_cast<IndexT>(kernelWidth) * kernelHeight;
 
-  const int64_t bidx = blockIdx.x;
+  const IndexT bidx = blockIdx.x;
   int kW = static_cast<int>(bidx % kernelWidth);
   int kH = static_cast<int>((bidx / kernelWidth) % kernelHeight);
   int ch = static_cast<int>(bidx / channelStride);
@@ -223,31 +224,30 @@ __global__ void DWConv2dBwdWeightKernel(const T* __restrict__ grad_output,
   const int laneId = threadIdx.x % CUDA_WARP_SIZE;
   const int batch = threadIdx.x / CUDA_WARP_SIZE;
   const int nwarps = blockDim.x / CUDA_WARP_SIZE;
-  const int64_t imageElements =
-      static_cast<int64_t>(outputWidth) * outputHeight;
+  const IndexT imageElements = static_cast<IndexT>(outputWidth) * outputHeight;
 
   for (int batchIdx = batch; batchIdx < batchSize; batchIdx += nwarps) {
-    for (int64_t idx = laneId; idx < imageElements; idx += CUDA_WARP_SIZE) {
-      const int64_t go_w_offset = idx % outputWidth;
-      const int64_t go_h_offset = idx / outputWidth;
+    for (IndexT idx = laneId; idx < imageElements; idx += CUDA_WARP_SIZE) {
+      const IndexT go_w_offset = idx % outputWidth;
+      const IndexT go_h_offset = idx / outputWidth;
 
-      const int64_t i_w_offset = go_w_offset * strideWidth +
-                                 static_cast<int64_t>(kW) * dilationWidth -
-                                 padWidth;
-      const int64_t i_h_offset = go_h_offset * strideHeight +
-                                 static_cast<int64_t>(kH) * dilationHeight -
-                                 padHeight;
+      const IndexT i_w_offset = go_w_offset * strideWidth +
+                                static_cast<IndexT>(kW) * dilationWidth -
+                                padWidth;
+      const IndexT i_h_offset = go_h_offset * strideHeight +
+                                static_cast<IndexT>(kH) * dilationHeight -
+                                padHeight;
 
       if (i_w_offset >= 0 && i_h_offset >= 0 && i_w_offset < inputWidth &&
           i_h_offset < inputHeight) {
-        const int64_t inputOffset =
-            ((static_cast<int64_t>(batchIdx) * inputChannels + inputCh) *
+        const IndexT inputOffset =
+            ((static_cast<IndexT>(batchIdx) * inputChannels + inputCh) *
                  inputHeight +
              i_h_offset) *
                 inputWidth +
             i_w_offset;
-        const int64_t outputOffset =
-            ((static_cast<int64_t>(batchIdx) * kernelChannels + ch) *
+        const IndexT outputOffset =
+            ((static_cast<IndexT>(batchIdx) * kernelChannels + ch) *
              outputHeight) *
                 outputWidth +
             idx;
@@ -263,9 +263,9 @@ __global__ void DWConv2dBwdWeightKernel(const T* __restrict__ grad_output,
   AccT tval = BlockReduceSum(grad, buf);
 
   if (threadIdx.x == 0) {
-    const int64_t weightOffset =
-        kW + static_cast<int64_t>(kernelWidth) * kH +
-        static_cast<int64_t>(kernelWidth) * kernelHeight * ch;
+    const IndexT weightOffset =
+        kW + static_cast<IndexT>(kernelWidth) * kH +
+        static_cast<IndexT>(kernelWidth) * kernelHeight * ch;
     grad_weight[weightOffset] = static_cast<T>(tval);
   }
 }
@@ -377,26 +377,39 @@ void LaunchDepthwiseConv2dBackwardCompatible(const Context& dev_ctx,
     size_t smem =
         (block.x / CUDA_WARP_SIZE) * sizeof(typename MPTypeTrait<T>::Type);
 
-    DWConv2dBwdWeightKernel<T, int64_t>
-        <<<grid, block, smem, stream>>>(out_grad_nchw.data<T>(),
-                                        input_nchw.data<T>(),
-                                        filter_grad_nchw_ptr->data<T>(),
-                                        batchSize_int,
-                                        c_in_int,
-                                        outputChannels_int,
-                                        depthwiseMultiplier_int,
-                                        w_in_int,
-                                        h_in_int,
-                                        w_out_int,
-                                        h_out_int,
-                                        kW_int,
-                                        kH_int,
-                                        strideW,
-                                        strideH,
-                                        padW,
-                                        padH,
-                                        dW,
-                                        dH);
+    const bool use_int32_weight_kernel =
+        input_nchw.numel() <= std::numeric_limits<int>::max() &&
+        out_grad_nchw.numel() <= std::numeric_limits<int>::max() &&
+        filter_grad_nchw_ptr->numel() <= std::numeric_limits<int>::max();
+
+    auto launch_weight_kernel = [&](auto index_zero) {
+      using IndexT = decltype(index_zero);
+      DWConv2dBwdWeightKernel<T, IndexT>
+          <<<grid, block, smem, stream>>>(out_grad_nchw.data<T>(),
+                                          input_nchw.data<T>(),
+                                          filter_grad_nchw_ptr->data<T>(),
+                                          batchSize_int,
+                                          c_in_int,
+                                          outputChannels_int,
+                                          depthwiseMultiplier_int,
+                                          w_in_int,
+                                          h_in_int,
+                                          w_out_int,
+                                          h_out_int,
+                                          kW_int,
+                                          kH_int,
+                                          strideW,
+                                          strideH,
+                                          padW,
+                                          padH,
+                                          dW,
+                                          dH);
+    };
+    if (use_int32_weight_kernel) {
+      launch_weight_kernel(int{0});
+    } else {
+      launch_weight_kernel(int64_t{0});
+    }
   }
 
   // Launch Input Gradient Kernel (grad_input)
