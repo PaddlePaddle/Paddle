@@ -1132,7 +1132,7 @@ __device__ __forceinline__ void NoReturnAtomicAdd(T* tensor,
   // Check if 32 bit aligned
   __nv_bfloat16* target_addr = reinterpret_cast<__nv_bfloat16*>(tensor + index);
   bool low_byte =
-      (reinterpret_cast<std::uintptr_t>(target_addr) % sizeof(__nv_bfloat16) ==
+      (reinterpret_cast<std::uintptr_t>(target_addr) % sizeof(__nv_bfloat162) ==
        0);
 
   if (low_byte && index < (numel - 1)) {
