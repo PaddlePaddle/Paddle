@@ -515,11 +515,13 @@ void LaunchDepthwiseConv2dBackwardCompatible(const Context& dev_ctx,
   if (bias_grad) {
     dev_ctx.template Alloc<T>(bias_grad);
 
-    // Reduce over N(0), H(2), W(3) to get [C]
-    std::vector<int64_t> reduce_dims = {0, 2, 3};
+    // Reduce out_grad in its own layout
+    std::vector<int64_t> reduce_dims = channel_last
+                                           ? std::vector<int64_t>{0, 1, 2}
+                                           : std::vector<int64_t>{0, 2, 3};
 
     SumKernel<T, Context>(dev_ctx,
-                          out_grad_nchw,
+                          out_grad,
                           IntArray(reduce_dims),
                           CppTypeToDataType<T>::Type(),
                           false,
