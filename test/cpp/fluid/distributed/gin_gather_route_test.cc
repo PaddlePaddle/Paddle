@@ -417,6 +417,249 @@ TEST(GinGatherRouteTest, IntraArrivalOverflowDetection) {
   EXPECT_EQ(overflow.target, 1U);
 }
 
+TEST(GinGatherRouteTest, Mesh2DRouteExhaustive) {
+  struct MeshTopo {
+    int rows;
+    int cols;
+    int rpn;
+  };
+  const MeshTopo topologies[] = {{2, 4, 2}, {3, 4, 2}, {2, 4, 1}, {3, 2, 4}};
+
+  for (const MeshTopo& topo : topologies) {
+    const int R = topo.rows;
+    const int C = topo.cols;
+    const int L = topo.rpn;
+    const int world_size = R * C * L;
+    for (int owner = 0; owner < world_size; ++owner) {
+      const int owner_node = owner / L;
+      const int owner_l = owner % L;
+      const int owner_r = owner_node / C;
+      const int owner_c = owner_node % C;
+
+      int owner_cnt = 0;
+      int row_relay_cnt = 0;
+      int col_relay_cnt = 0;
+      int intra_sender_cnt = 0;
+
+      for (int rank = 0; rank < world_size; ++rank) {
+        const GinGatherRoute route =
+            BuildGinMesh2DGatherRoute(rank, R, C, L, owner);
+        const int node = rank / L;
+        const int loc = rank % L;
+        const int r = node / C;
+        const int c = node % C;
+
+        EXPECT_EQ(route.algo, GinGatherAlgo::kMesh2D);
+        if (rank == owner) {
+          ++owner_cnt;
+          EXPECT_EQ(route.role, GinGatherRole::kOwner);
+          EXPECT_TRUE(route.is_owner);
+          EXPECT_FALSE(route.is_relay);
+          EXPECT_EQ(route.send_target, -1);
+          EXPECT_EQ(route.num_row_senders, C - 1);
+          EXPECT_EQ(route.num_col_senders, R - 1);
+          EXPECT_EQ(static_cast<int>(route.intra_senders.size()), L - 1);
+        } else if (loc != owner_l) {
+          ++intra_sender_cnt;
+          EXPECT_EQ(route.role, GinGatherRole::kSender);
+          EXPECT_FALSE(route.is_owner);
+          EXPECT_FALSE(route.is_relay);
+          EXPECT_FALSE(route.use_col_group);
+          EXPECT_EQ(route.send_target, c * L + owner_l);
+          EXPECT_TRUE(route.intra_senders.empty());
+        } else if (c != owner_c) {
+          ++row_relay_cnt;
+          EXPECT_EQ(route.role, GinGatherRole::kMeshRowRelay);
+          EXPECT_FALSE(route.is_owner);
+          EXPECT_EQ(route.is_relay, L > 1);
+          EXPECT_FALSE(route.use_col_group);
+          EXPECT_EQ(route.send_target, owner_c * L + owner_l);
+          EXPECT_EQ(static_cast<int>(route.intra_senders.size()), L - 1);
+        } else {
+          ++col_relay_cnt;
+          EXPECT_NE(r, owner_r);
+          EXPECT_EQ(route.role, GinGatherRole::kMeshColRelay);
+          EXPECT_FALSE(route.is_owner);
+          EXPECT_TRUE(route.is_relay);
+          EXPECT_TRUE(route.use_col_group);
+          EXPECT_EQ(route.send_target, owner_r);
+          EXPECT_EQ(route.num_row_senders, C - 1);
+          EXPECT_EQ(static_cast<int>(route.intra_senders.size()), L - 1);
+        }
+      }
+      EXPECT_EQ(owner_cnt, 1);
+      EXPECT_EQ(col_relay_cnt, R - 1);
+      EXPECT_EQ(row_relay_cnt, R * (C - 1));
+      EXPECT_EQ(intra_sender_cnt, R * C * (L - 1));
+    }
+  }
+}
+
+TEST(GinGatherRouteTest, Mesh2DTransferTwoHopSimulation) {
+  struct MeshTopo {
+    int rows;
+    int cols;
+    int rpn;
+  };
+  const MeshTopo topologies[] = {{2, 4, 2}, {3, 4, 2}, {2, 4, 1}};
+  constexpr int64_t kSendBase = 64;
+  constexpr int64_t kShardBytes = 16;
+  constexpr int64_t kCounterBytes = 8;
+  constexpr int64_t kRowArriveOff = 16;
+  constexpr int64_t kColArriveOff = 8;
+  constexpr int64_t kIntraArriveOff = 32;
+
+  for (const MeshTopo& topo : topologies) {
+    const int R = topo.rows;
+    const int C = topo.cols;
+    const int L = topo.rpn;
+    const int world_size = R * C * L;
+    const int64_t send_win_bytes = kSendBase + world_size * kShardBytes;
+    const int64_t row_host_slots = (kIntraArriveOff / kCounterBytes) + L;
+    const int64_t col_host_slots = (kColArriveOff / kCounterBytes) + 1;
+
+    for (int owner = 0; owner < world_size; ++owner) {
+      std::vector<GinGatherRoute> routes(world_size);
+      for (int rank = 0; rank < world_size; ++rank) {
+        routes[rank] = BuildGinMesh2DGatherRoute(rank, R, C, L, owner);
+      }
+      std::vector<std::vector<uint64_t>> row_host(
+          world_size, std::vector<uint64_t>(row_host_slots, 0));
+      std::vector<std::vector<uint64_t>> col_host(
+          world_size, std::vector<uint64_t>(col_host_slots, 0));
+
+      for (uint64_t step = 1; step <= 2; ++step) {
+        std::vector<std::vector<uint8_t>> send_windows(
+            world_size, std::vector<uint8_t>(send_win_bytes, 0xFF));
+        for (int rank = 0; rank < world_size; ++rank) {
+          const uint8_t tag = static_cast<uint8_t>((step * 53 + rank) & 0x7F);
+          std::memset(send_windows[rank].data() + kSendBase +
+                          static_cast<int64_t>(rank) * kShardBytes,
+                      tag,
+                      kShardBytes);
+        }
+
+        // Phase 1: intra-node senders
+        for (int rank = 0; rank < world_size; ++rank) {
+          if (routes[rank].role != GinGatherRole::kSender) continue;
+          const GinGatherTransfer xfer =
+              BuildGinMesh2DGatherTransfer(routes[rank],
+                                           rank,
+                                           R,
+                                           C,
+                                           L,
+                                           kSendBase,
+                                           kShardBytes,
+                                           kRowArriveOff,
+                                           kColArriveOff,
+                                           kIntraArriveOff,
+                                           kCounterBytes);
+          EXPECT_TRUE(xfer.valid);
+          EXPECT_TRUE(xfer.is_intra);
+          EXPECT_FALSE(xfer.use_col_group);
+          const int row = (rank / L) / C;
+          const int peer_global = row * C * L + xfer.peer;
+          std::memcpy(send_windows[peer_global].data() + xfer.offset,
+                      send_windows[rank].data() + xfer.offset,
+                      xfer.bytes);
+          row_host[peer_global][xfer.counter_offset / kCounterBytes] += 1;
+        }
+
+        // Phase 2: Hop-1 row relays
+        for (int rank = 0; rank < world_size; ++rank) {
+          if (routes[rank].role != GinGatherRole::kMeshRowRelay) continue;
+          const GinIntraArriveCheck intra = CheckGinIntraArrivals(
+              routes[rank].intra_senders, step, [&](int local_rank) {
+                return row_host[rank]
+                               [(kIntraArriveOff / kCounterBytes) + local_rank];
+              });
+          EXPECT_EQ(intra.status, GinArriveStatus::kReady);
+          const GinGatherTransfer xfer =
+              BuildGinMesh2DGatherTransfer(routes[rank],
+                                           rank,
+                                           R,
+                                           C,
+                                           L,
+                                           kSendBase,
+                                           kShardBytes,
+                                           kRowArriveOff,
+                                           kColArriveOff,
+                                           kIntraArriveOff,
+                                           kCounterBytes);
+          EXPECT_TRUE(xfer.valid);
+          EXPECT_FALSE(xfer.is_intra);
+          EXPECT_FALSE(xfer.use_col_group);
+          EXPECT_EQ(xfer.bytes, static_cast<int64_t>(L) * kShardBytes);
+          const int row = (rank / L) / C;
+          const int peer_global = row * C * L + xfer.peer;
+          std::memcpy(send_windows[peer_global].data() + xfer.offset,
+                      send_windows[rank].data() + xfer.offset,
+                      xfer.bytes);
+          row_host[peer_global][xfer.counter_offset / kCounterBytes] += 1;
+        }
+
+        // Phase 3: Hop-2 col relays
+        for (int rank = 0; rank < world_size; ++rank) {
+          if (routes[rank].role != GinGatherRole::kMeshColRelay) continue;
+          const GinIntraArriveCheck intra = CheckGinIntraArrivals(
+              routes[rank].intra_senders, step, [&](int local_rank) {
+                return row_host[rank]
+                               [(kIntraArriveOff / kCounterBytes) + local_rank];
+              });
+          EXPECT_EQ(intra.status, GinArriveStatus::kReady);
+          EXPECT_EQ(row_host[rank][kRowArriveOff / kCounterBytes],
+                    step * static_cast<uint64_t>(routes[rank].num_row_senders));
+          const GinGatherTransfer xfer =
+              BuildGinMesh2DGatherTransfer(routes[rank],
+                                           rank,
+                                           R,
+                                           C,
+                                           L,
+                                           kSendBase,
+                                           kShardBytes,
+                                           kRowArriveOff,
+                                           kColArriveOff,
+                                           kIntraArriveOff,
+                                           kCounterBytes);
+          EXPECT_TRUE(xfer.valid);
+          EXPECT_FALSE(xfer.is_intra);
+          EXPECT_TRUE(xfer.use_col_group);
+          EXPECT_EQ(xfer.bytes, static_cast<int64_t>(C * L) * kShardBytes);
+          const int col = (rank / L) % C;
+          const int loc = rank % L;
+          const int peer_global = (xfer.peer * C + col) * L + loc;
+          EXPECT_EQ(peer_global, owner);
+          std::memcpy(send_windows[peer_global].data() + xfer.offset,
+                      send_windows[rank].data() + xfer.offset,
+                      xfer.bytes);
+          col_host[peer_global][xfer.counter_offset / kCounterBytes] += 1;
+        }
+
+        // Phase 4: Owner verification
+        const GinIntraArriveCheck owner_intra = CheckGinIntraArrivals(
+            routes[owner].intra_senders, step, [&](int local_rank) {
+              return row_host[owner]
+                             [(kIntraArriveOff / kCounterBytes) + local_rank];
+            });
+        EXPECT_EQ(owner_intra.status, GinArriveStatus::kReady);
+        EXPECT_EQ(row_host[owner][kRowArriveOff / kCounterBytes],
+                  step * static_cast<uint64_t>(routes[owner].num_row_senders));
+        EXPECT_EQ(col_host[owner][kColArriveOff / kCounterBytes],
+                  step * static_cast<uint64_t>(routes[owner].num_col_senders));
+        for (int rank = 0; rank < world_size; ++rank) {
+          const uint8_t expected =
+              static_cast<uint8_t>((step * 53 + rank) & 0x7F);
+          const int64_t off =
+              kSendBase + static_cast<int64_t>(rank) * kShardBytes;
+          for (int64_t b = 0; b < kShardBytes; ++b) {
+            EXPECT_EQ(send_windows[owner][off + b], expected);
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace distributed
 }  // namespace paddle

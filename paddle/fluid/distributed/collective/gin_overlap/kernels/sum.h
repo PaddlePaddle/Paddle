@@ -107,5 +107,59 @@ cudaError_t LaunchFinalSum(float* shard,
                            cudaStream_t stream,
                            int num_threads = 256);
 
+// Out-of-place intra-node sum for 2D-mesh reduce_scatter. Sums the
+// `ranks_per_node` local shards for each of the `mesh_rows * mesh_cols`
+// nodes in ring order starting at `(rank_in_node + 1) % ranks_per_node` and
+// writes the result into `row_send` in column-major [mesh_cols][mesh_rows]
+// order so every row-peer Put is a single contiguous block of
+// `mesh_rows * numel` floats.
+//   grad:       [mesh_rows * mesh_cols][ranks_per_node][numel] (read-only)
+//   intra_recv: [ranks_per_node - 1][mesh_rows * mesh_cols][numel]
+//               (unused when ranks_per_node == 1)
+//   row_send:   [mesh_cols][mesh_rows][numel] (output)
+cudaError_t LaunchMeshIntraSum(float* row_send,
+                               const float* grad,
+                               const float* intra_recv,
+                               size_t numel,
+                               int ranks_per_node,
+                               int mesh_rows,
+                               int mesh_cols,
+                               int rank_in_node,
+                               int num_blocks,
+                               cudaStream_t stream,
+                               int num_threads = 512);
+
+// Out-of-place unscaled ring-order sum for the row stage of 2D-mesh
+// reduce_scatter:
+//   dst[e] = sum over source in ring order (self_index + 1 .. self_index) of
+//            (source == self_index ? self_values[e]
+//                                  : recv[RecvRow(source) * numel + e])
+// `recv` has `num_sources - 1` rows, skipping `self_index`.
+cudaError_t LaunchMeshRowSum(float* dst,
+                             const float* self_values,
+                             const float* recv,
+                             size_t numel,
+                             int num_sources,
+                             int self_index,
+                             int num_blocks,
+                             cudaStream_t stream,
+                             int num_threads = 256);
+
+// Out-of-place scaled ring-order sum for the final (column) stage of 2D-mesh
+// reduce_scatter:
+//   dst[e] = sum over source in ring order (self_index + 1 .. self_index) of
+//            __fmul_rn(val, scale) accumulated with __fadd_rn.
+// `recv` has `num_sources - 1` rows, skipping `self_index`.
+cudaError_t LaunchMeshFinalSum(float* dst,
+                               const float* self_values,
+                               const float* recv,
+                               size_t numel,
+                               int num_sources,
+                               int self_index,
+                               float scale,
+                               int num_blocks,
+                               cudaStream_t stream,
+                               int num_threads = 256);
+
 }  // namespace distributed
 }  // namespace paddle

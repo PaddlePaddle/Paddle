@@ -140,43 +140,77 @@ struct GinBucketDesc {
   // bucket (once per step). Unused for experts.
   int64_t arrive_offset{0};
   // Slot of the bucket in the recv window: dense = [intra-node segment,
-  // inter-node segment], expert = [expert segment, unused].
+  // inter-node (or row-recv in mesh2d) segment], expert = [expert (or
+  // row-recv in mesh2d) segment, unused].
   int64_t recv_offset[2]{0, 0};
   // Predecessor distance of each slot: how much smaller the release sequence
   // number of the previous holder of the slot is (1..n, n = the bucket itself
   // one step earlier); -1 = no slot, no credit to wait for.
   int64_t depth[2]{-1, -1};
+  // Mesh2D-only fields (ignored when mesh2d is inactive for this bucket's
+  // kind):
+  //   row_send_offset: [C][R][shard_numel] slot in row_group recv window.
+  //   col_work_offset: [R][shard_numel] slot in col_group recv window.
+  //   col_recv_offset: [R - 1][shard_numel] slot in col_group recv window.
+  //   col_signal_offset: u64 signal counter in col_group host window.
+  int64_t row_send_offset{0};
+  int64_t row_send_depth{-1};
+  int64_t col_work_offset{0};
+  int64_t col_work_depth{-1};
+  int64_t col_recv_offset{0};
+  int64_t col_recv_depth{-1};
+  int64_t col_signal_offset{0};
 };
 
 // One Muon 2D bucket.
 struct GinGatherDesc {
   int bucket{0};
-  // Owner, a group rank of the bucket's group.
+  // Owner, a group rank of the bucket's full group (0..R*C*L-1 in mesh2d).
   int owner{0};
   // Owner's inter-node arrival counter in the host window (each gather put
-  // from another node adds 1).
+  // from another node adds 1; in mesh2d, each same-row Hop-1 put on row_group
+  // adds 1 on the target column relay or owner).
   int64_t arrive_offset{0};
   // Start of the owner's 16 same-node arrival counters of the bucket in the
   // host window (node-local sender l adds 1 to counter l per gather).
   int64_t intra_arrive_offset{0};
+  // Mesh2D-only: owner's Hop-2 column-relay arrival counter in col_group host
+  // window (each column relay in rows r != owner_r adds 1).
+  int64_t col_arrive_offset{0};
+};
+
+// Optional 2D-mesh inter-node decomposition (R rows x C cols of nodes) for one
+// bucket kind (dense or expert). When enabled, dense_group/expert_group holds
+// the row_group (size C * L) and col_group holds the same-rail column group
+// (size R, ranks_per_node == 1); no full-cluster device communicator is needed.
+struct GinMeshGroupConfig {
+  bool enabled{false};
+  int mesh_rows{1};
+  int mesh_cols{1};
+  ProcessGroupNCCL* col_group{nullptr};
+  GinGroupWindows col_windows;
+  int64_t credit_col_offset{0};
 };
 
 struct GinGradCommSchedulerConfig {
-  // Sharding group of the dense buckets and moe_sharding group of the expert
-  // buckets (nullptr without expert buckets). Their device communicators must
-  // exist.
+  // Sharding group (or row_group in mesh2d) of the dense buckets and
+  // moe_sharding group (or expert row_group in mesh2d) of the expert buckets
+  // (nullptr without expert buckets). Their device communicators must exist.
   ProcessGroupNCCL* dense_group{nullptr};
   ProcessGroupNCCL* expert_group{nullptr};
   GinGroupWindows dense_windows;
   GinGroupWindows expert_windows;
+  // Optional 2D-mesh decomposition configs (disabled by default -> direct).
+  GinMeshGroupConfig dense_mesh;
+  GinMeshGroupConfig expert_mesh;
   // Indexed by bucket id.
   std::vector<GinBucketDesc> buckets;
   // Fixed release orders: permutations of the dense / expert bucket ids.
   std::vector<int> dense_order;
   std::vector<int> expert_order;
   // Counter areas in the host windows: 16 intra-node credits (dense), one
-  // inter-node credit per node (dense), one expert credit per expert group
-  // rank (expert).
+  // inter-node (or row in mesh2d) credit per node/col (dense), one expert (or
+  // expert row in mesh2d) credit per expert/col rank (expert).
   int64_t credit_intra_offset{0};
   int64_t credit_inter_offset{0};
   int64_t credit_expert_offset{0};
@@ -267,25 +301,37 @@ class GinGradCommScheduler {
   void InitGroup(int kind,
                  ProcessGroupNCCL* pg,
                  const GinGroupWindows& windows);
+  void InitMeshGroup(int kind, const GinMeshGroupConfig& mesh_config);
   void CheckTables(const GinGradCommSchedulerConfig& config) const;
   void CreateStreamsAndEvents(int num_window_marks, int num_tail_marks);
   void DestroyStreamsAndEvents();
 
   const Group& GroupOf(int bucket) const;
+  int TotalSize(int kind) const;
+  int TotalNumNodes(int kind) const;
+  int GlobalRank(int kind) const;
   uint64_t HostCounter(const Group& group, int64_t byte_offset) const;
   uint64_t CreditTarget(int num_buckets, int position, int64_t depth) const;
 
   bool BlockedIntraCopy(int bucket, Blocker* blocker) const;
   bool BlockedIntraSum(int bucket, Blocker* blocker) const;
+  bool BlockedExpertPrep(int bucket, Blocker* blocker) const;
   bool BlockedDensePut(int bucket, Blocker* blocker) const;
   bool BlockedExpertPut(int bucket, Blocker* blocker) const;
+  bool BlockedRowSum(int kind, int bucket, Blocker* blocker) const;
+  bool BlockedColPut(int kind, int bucket, Blocker* blocker) const;
   bool BlockedDenseFinalSum(int bucket, Blocker* blocker) const;
   bool BlockedExpertFinalSum(int bucket, Blocker* blocker) const;
 
   void SubmitIntraCopy(int bucket);
   void SubmitIntraSum(int bucket);
+  void SubmitExpertPrep(int bucket);
   int SubmitDensePut(int bucket);
   int SubmitExpertPut(int bucket);
+  int SubmitMeshRowPut(int kind, int bucket);
+  void SubmitMeshRowSum(int kind, int bucket);
+  int SubmitMeshColPut(int kind, int bucket);
+  void SubmitMeshFinalSum(int kind, int bucket);
   void SubmitDenseFinalSum(int bucket);
   void SubmitExpertFinalSum(int bucket);
   void SubmitGatherPut(int entry, cudaEvent_t wait_event);
@@ -298,6 +344,8 @@ class GinGradCommScheduler {
   bool ReleaseIntraCopy();
   bool ReleaseIntraSum();
   bool ReleasePut();
+  bool ReleaseRowSum();
+  bool ReleaseColPut();
   bool ReleaseFinalSum(bool in_proxy);
   bool ReleaseGather(cudaEvent_t mark);
   bool BlockedRelayGather(int entry, Blocker* blocker) const;
@@ -315,10 +363,30 @@ class GinGradCommScheduler {
   void ResetStep();
   void Fail(int op, int bucket, const std::string& what);
   std::string ErrorText() const;
+  enum class OpQueue : int {
+    kIntraCopy = 0,
+    kIntraSum = 1,
+    kDensePut = 2,
+    kDenseFinalSum = 3,
+    kExpertPut = 4,
+    kExpertFinalSum = 5,
+    kDenseRowSum = 6,
+    kDenseColPut = 7,
+    kExpertPrep = 8,
+    kExpertRowSum = 9,
+    kExpertColPut = 10,
+  };
+
+  bool CheckOpQueueBlocker(OpQueue queue, int bucket, Blocker* blocker) const;
   std::string StuckReportLocked() const;
 
   int device_id_{0};
   Group groups_[2];
+  Group col_groups_[2];
+  bool mesh_enabled_[2]{false, false};
+  int mesh_rows_[2]{1, 1};
+  int mesh_cols_[2]{1, 1};
+  int64_t credit_col_offset_[2]{0, 0};
   int64_t credit_intra_offset_{0};
   int64_t credit_inter_offset_{0};
   int64_t credit_expert_offset_{0};
@@ -335,6 +403,8 @@ class GinGradCommScheduler {
   cudaStream_t stream_intra_copy_{nullptr};
   cudaStream_t stream_intra_sum_{nullptr};
   cudaStream_t stream_put_{nullptr};
+  cudaStream_t stream_row_sum_{nullptr};
+  cudaStream_t stream_col_put_{nullptr};
   cudaStream_t stream_final_sum_{nullptr};
   cudaStream_t stream_gather_put_{nullptr};
   cudaStream_t stream_gather_gate_{nullptr};
@@ -342,6 +412,8 @@ class GinGradCommScheduler {
   std::vector<cudaEvent_t> event_intra_copy_;
   std::vector<cudaEvent_t> event_intra_sum_;
   std::vector<cudaEvent_t> event_put_;
+  std::vector<cudaEvent_t> event_row_sum_;
+  std::vector<cudaEvent_t> event_col_put_;
   std::vector<cudaEvent_t> event_final_sum_;
   // Per gather entry.
   std::vector<cudaEvent_t> event_gather_source_;
@@ -355,8 +427,12 @@ class GinGradCommScheduler {
   int64_t step_{0};
   // Per bucket: INTRA_COPY releases so far, the INTRA_SUM target.
   std::vector<uint64_t> copy_seq_;
-  // Per bucket: puts this rank issued for it so far, the FINAL_SUM target.
+  // Per bucket: puts this rank issued for it so far (direct PUT or mesh2d
+  // ROW_PUT), the direct FINAL_SUM / mesh2d ROW_SUM target.
   std::vector<uint64_t> targets_;
+  // Per bucket: mesh2d COL_PUTs this rank issued for it so far, the mesh2d
+  // FINAL_SUM target.
+  std::vector<uint64_t> col_targets_;
   // Per gather entry, owner only: steps waited for, the arrival target unit.
   std::vector<int64_t> gather_owner_step_;
 
@@ -366,8 +442,13 @@ class GinGradCommScheduler {
   int pos_intra_copy_{0};
   int pos_intra_sum_{0};
   int pos_dense_put_{0};
+  int pos_dense_row_sum_{0};
+  int pos_dense_col_put_{0};
   int pos_dense_final_sum_{0};
+  int pos_expert_prep_{0};
   int pos_expert_put_{0};
+  int pos_expert_row_sum_{0};
+  int pos_expert_col_put_{0};
   int pos_expert_final_sum_{0};
   std::vector<unsigned char> ready_;
   std::vector<float> scale_;
