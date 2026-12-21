@@ -476,6 +476,14 @@ void ConvTransposeRawGPUDNNKernelV8(const Context& dev_ctx,
                                     const std::vector<int>& dilations,
                                     const std::string& data_format,
                                     DenseTensor* out) {
+  // 0-size, same as ConvTransposeRawGPUDNNKernel. ConvCudnnGradKernel below
+  // only checks the transposed output and filter, so it would send an empty x
+  // to cuDNN, or leave out uninitialized for an empty filter.
+  if (x.numel() == 0 || filter.numel() == 0) {
+    Full<T, Context>(dev_ctx, out->dims(), 0, out);
+    return;
+  }
+
   // Resolve "SAME" / "VALID" against the spatial dims of x, as
   // ConvTransposeInferMeta does. The conv kernels reused below would resolve
   // them against the transposed output instead, which gives different

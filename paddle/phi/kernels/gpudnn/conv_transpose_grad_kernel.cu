@@ -410,6 +410,23 @@ void ConvTransposeGradRawGPUDNNKernelV8(const Context& dev_ctx,
                                         const std::string& data_format,
                                         DenseTensor* dx,
                                         DenseTensor* dfilter) {
+  // 0-size, same as ConvTransposeGradRawGPUDNNKernel. The conv kernels reused
+  // below only check dout and filter, so an empty x would not zero dfilter.
+  if (x.numel() == 0) {
+    if (dx) dev_ctx.template Alloc<T>(dx);
+    if (dfilter) {
+      Full<T, Context>(dev_ctx, dfilter->dims(), 0, dfilter);
+    }
+    return;
+  }
+  if (filter.numel() == 0) {
+    if (dfilter) dev_ctx.template Alloc<T>(dfilter);
+    if (dx) {
+      Full<T, Context>(dev_ctx, dx->dims(), 0, dx);
+    }
+    return;
+  }
+
   // Resolve "SAME" / "VALID" against the spatial dims of x, as
   // ConvTransposeInferMeta does. The conv kernels reused below would resolve
   // them against the transposed output instead, which gives different
