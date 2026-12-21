@@ -441,14 +441,27 @@ jobs:
   collect:
     name: Coverage collect
     needs: [build, build-docker, coverage_approval, test]
+    # This job is the stable-named aggregate gate for branch protection: make
+    # "Coverage collect" the required check instead of the per-shard jobs
+    # ("Coverage test (shard N)"). It must always run (unless the whole
+    # pipeline is bypassed) and turn red itself when any shard failed, because
+    # GitHub treats a skipped required check as passing.
     if: >-
+      always() &&
       needs.build.outputs.can-skip != 'true' &&
-      needs.coverage_approval.outputs.can-skip != 'true' &&
-      needs.test.result == 'success'
+      needs.coverage_approval.outputs.can-skip != 'true'
     runs-on:
       group: GZ_BD-CPU
     timeout-minutes: 60
     steps:
+      - name: Check coverage test shards result
+        run: |
+          if [ "${{ needs.test.result }}" != "success" ]; then
+            echo "Coverage test shards did not all succeed (result: ${{ needs.test.result }}); no coverage to collect."
+            exit 1
+          fi
+          echo "All coverage test shards succeeded"
+
       # The collect job only needs the ci/tools scripts, not the whole build
       # tree, so check out the repository instead of unpacking the multi-GB
       # Paddle.tar.gz. The PR head sha keeps the scripts identical to what the
