@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
     import paddle
     import paddle.distributed as dist
+    from paddle.optimizer.mixed_inner_optimizer import MixedInnerOptimizer
 import paddle
 from paddle.distributed.auto_parallel.fully_shard import FullyShardAuto
 from paddle.distributed.fleet.meta_parallel.meta_parallel_base import (
@@ -119,6 +120,28 @@ def _mark_params_for_optimizer(module, optimizer):
         )
 
 
+def _build_fsdp_module_groups(degree):
+    """Build dense shard and replica groups without changing Stage1's groups."""
+    from paddle.distributed.fleet.base.topology import _split_fsdp_groups
+
+    hcg = paddle.distributed.fleet.get_hybrid_communicate_group()
+    group = hcg.get_sharding_parallel_group()
+    if degree is None:
+        return group, None
+    if type(degree) is not int or degree < 1 or group.nranks % degree:
+        raise ValueError(
+            "fsdp_degree must be a positive divisor of sharding size "
+            f"{group.nranks}, got {degree}."
+        )
+    if degree == group.nranks:
+        return group, None
+    # The topology helper takes the outer (replica) degree.
+    inner, outer, _ = _split_fsdp_groups(
+        [group], [hcg._fsdp_comm_lists()], group.nranks // degree
+    )[0]
+    return inner, outer
+
+
 def _fully_shard_manual_parallel(
     module,
     mesh,
@@ -136,8 +159,52 @@ def _fully_shard_manual_parallel(
     reshard_filter="all",
     keep_non_unit_gathered=False,
     hsdp_outer="no_shard",
+    stage1_optimizer=None,
+    fsdp_degree=None,
 ):
     layers = module._layers if isinstance(module, MetaParallelBase) else module
+    fsdp_module_groups = None
+    if stage1_optimizer is not None:
+        from paddle.optimizer.mixed_inner_optimizer import MixedInnerOptimizer
+
+        if not isinstance(stage1_optimizer, MixedInnerOptimizer):
+            raise TypeError(
+                "stage1_optimizer must be a MixedInnerOptimizer before Stage1 wrapping."
+            )
+        # A second call would overwrite the first selection's context.
+        if getattr(stage1_optimizer, "_fsdp_module_context", None) is not None:
+            raise ValueError(
+                "stage1_optimizer already has selected modules; pass them "
+                "all in one LayerList instead of calling fully_shard twice."
+            )
+        fsdp_params = layers.parameters()
+        fsdp_param_ids = {id(p) for p in fsdp_params}
+        if not fsdp_param_ids or not fsdp_param_ids < {
+            id(p) for p in stage1_optimizer._parameter_list
+        }:
+            raise ValueError(
+                "Selected parameters must be a nonempty proper subset of optimizer parameters."
+            )
+        # BF16 needs an FP32 master in both the shell and the owning sub.
+        if any(
+            p.dtype != paddle.float32
+            and not (
+                p.dtype == paddle.bfloat16
+                and stage1_optimizer._multi_precision
+                and stage1_optimizer._route[p.name]._multi_precision
+            )
+            for p in fsdp_params
+        ):
+            raise ValueError(
+                "Selected modules require FP32 parameters or BF16 parameters with FP32 master weights."
+            )
+        comm_dtypes = {mp_policy.grad_comm_dtype, mp_policy.reduce_dtype}
+        if comm_dtypes - {None, paddle.float32}:
+            raise ValueError(
+                "Selected stage1 requires FP32 FSDP gradient shards."
+            )
+        fsdp_module_groups = _build_fsdp_module_groups(fsdp_degree)
+        optimizer = stage1_optimizer
     if optimizer is not None:
         _mark_params_for_optimizer(layers, optimizer)
     # fp8 groups: fp32 main weight iff an fp32 master (default: yes).
@@ -147,6 +214,7 @@ def _fully_shard_manual_parallel(
     multi_precision = getattr(inner, "_multi_precision", True)
     layers._fsdp_context = FullyShardFusion(
         layers,
+        fsdp_module_groups=fsdp_module_groups,
         enable_tensor_fusion_and_overlap=enable_tensor_fusion_and_overlap,
         mp_policy=mp_policy,
         fp8_main_dtype=paddle.float32 if multi_precision else None,
@@ -158,7 +226,17 @@ def _fully_shard_manual_parallel(
         hsdp_outer=hsdp_outer,
     )
     layers._fsdp_context.set_grad_accum_steps(grad_accum_steps)
-    if optimizer is not None:
+    if stage1_optimizer is not None:
+        layers._fsdp_context._bind_mixed_routes(stage1_optimizer)
+        stage1_optimizer._fsdp_module_context = layers._fsdp_context
+        # Stage1 steps the fused buffers instead. Edit in place because
+        # ``_param_groups`` shares this list.
+        stage1_optimizer._parameter_list[:] = [
+            p
+            for p in stage1_optimizer._parameter_list
+            if id(p) not in fsdp_param_ids
+        ]
+    elif optimizer is not None:
         layers._fsdp_context.bind_optimizer(optimizer)
     module._fsdp_context = layers._fsdp_context
     return module
@@ -207,6 +285,8 @@ def fully_shard(
     reshard_filter: str | Callable[..., bool] = "all",
     keep_non_unit_gathered: bool = False,
     hsdp_outer: str = "no_shard",
+    stage1_optimizer: MixedInnerOptimizer | None = None,
+    fsdp_degree: int | None = None,
 ) -> paddle.nn.Layer:
     """
     Apply fully sharded data parallel (FSDP) to the given module.
@@ -217,6 +297,11 @@ def fully_shard(
 
     Args:
         module (Layer): The neural network module to be wrapped with fully sharded data parallelism.
+        fsdp_degree (int, optional): Dense shard group size for stage1_optimizer.
+            Defaults to the full sharding group.
+        stage1_optimizer (MixedInnerOptimizer, optional): Manual parallel only.
+            Register the selected modules (one LayerList) with this optimizer
+            before it is wrapped for Stage1.
         mesh (dist.ProcessMesh, optional): The process mesh defining the device arrangement for sharding.
             Defaults to None, which uses the default mesh.
         reshard_after_forward (bool | int | None, optional): Controls when to reshard the parameters after forward pass.
@@ -352,4 +437,6 @@ def fully_shard(
             reshard_filter=reshard_filter,
             keep_non_unit_gathered=keep_non_unit_gathered,
             hsdp_outer=hsdp_outer,
+            stage1_optimizer=stage1_optimizer,
+            fsdp_degree=fsdp_degree,
         )

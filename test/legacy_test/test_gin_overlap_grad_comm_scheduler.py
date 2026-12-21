@@ -1866,6 +1866,7 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
         """MuonShardingOptimizer and MixedShardingOptimizer read the same attributes: 2D buckets, 1D buckets, and
         nothing else on the gin_overlap path, so falling through it raises AttributeError on _use_fuse_gradients."""
         return SimpleNamespace(
+            _fsdp_module_context=None,
             _global_rank=0,
             comm_buffer_2d=[
                 logged_buffer(self.calls, "2d", dst=0),
@@ -2200,6 +2201,7 @@ class TestExtraGradScale(unittest.TestCase):
 
                 with mock.patch.object(gcs, "finish_step", lambda opt: None):
                     opt_owner = SimpleNamespace(
+                        _fsdp_module_context=None,
                         _global_rank=12,
                         _gin_scheduler=RecordingScheduler(),
                         comm_buffer_2d=[b_owner, b_mix_owner],
@@ -2209,6 +2211,7 @@ class TestExtraGradScale(unittest.TestCase):
                     opt_cls.reduce_gradients(opt_owner, [], None)
 
                     opt_other = SimpleNamespace(
+                        _fsdp_module_context=None,
                         _global_rank=11,
                         _gin_scheduler=RecordingScheduler(),
                         comm_buffer_2d=[b_other, b_mix_other],
