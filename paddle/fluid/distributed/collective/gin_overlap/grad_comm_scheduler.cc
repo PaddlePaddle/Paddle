@@ -205,7 +205,7 @@ GinGradCommScheduler::GinGradCommScheduler(
   };
   set_positions(dense_order_, kGinDenseBucket, num_dense, "dense");
   set_positions(expert_order_, kGinExpertBucket, num_expert, "expert");
-  CheckTables(config);
+  CheckTables(buckets_, expert_order_);
 
   gather_index_.assign(num_buckets, -1);
   int num_hier_gathers = 0;
@@ -366,7 +366,8 @@ void GinGradCommScheduler::InitGroup(int kind,
 }
 
 void GinGradCommScheduler::CheckTables(
-    const GinGradCommSchedulerConfig& config) const {
+    const std::vector<GinBucketDesc>& buckets,
+    const std::vector<int>& expert_order) const {
   const Group& dense = groups_[kGinDenseBucket];
   const Group& expert = groups_[kGinExpertBucket];
   const int64_t ranks_per_node = dense.ranks_per_node;
@@ -386,18 +387,17 @@ void GinGradCommScheduler::CheckTables(
     bad_range << "The intra-node / inter-node credit area (sharding group host "
                  "window of "
               << dense.host_bytes << " bytes)";
-  } else if (!config.expert_order.empty() && !InWindow(credit_expert_offset_,
-                                                       expert.size,
-                                                       kCounterBytes,
-                                                       kCounterBytes,
-                                                       expert.host_bytes)) {
+  } else if (!expert_order.empty() && !InWindow(credit_expert_offset_,
+                                                expert.size,
+                                                kCounterBytes,
+                                                kCounterBytes,
+                                                expert.host_bytes)) {
     bad_range << "The expert credit area (moe_sharding group host window of "
               << expert.host_bytes << " bytes)";
   }
-  for (size_t bucket = 0;
-       bad_range.tellp() == 0 && bucket < config.buckets.size();
+  for (size_t bucket = 0; bad_range.tellp() == 0 && bucket < buckets.size();
        ++bucket) {
-    const GinBucketDesc& bucket_desc = config.buckets[bucket];
+    const GinBucketDesc& bucket_desc = buckets[bucket];
     const bool is_dense = bucket_desc.kind == kGinDenseBucket;
     const Group& group = is_dense ? dense : expert;
     const int64_t numel = bucket_desc.shard_numel;
@@ -1658,6 +1658,81 @@ void GinGradCommScheduler::ResetStep() {
 int64_t GinGradCommScheduler::CompletedSteps() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return step_;
+}
+
+void GinGradCommScheduler::ReconfigureOrder(
+    const std::vector<GinBucketDesc>& buckets,
+    const std::vector<int>& dense_order,
+    const std::vector<int>& expert_order) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  PADDLE_ENFORCE_EQ(
+      state_ == kIdle && num_reported_ == 0,
+      true,
+      common::errors::PreconditionNotMet(
+          "ReconfigureOrder() can only be called between steps while idle "
+          "(state=%d, num_reported=%d).",
+          state_,
+          num_reported_));
+  const int num_buckets = static_cast<int>(buckets_.size());
+  PADDLE_ENFORCE_EQ(static_cast<int>(buckets.size()),
+                    num_buckets,
+                    common::errors::InvalidArgument(
+                        "ReconfigureOrder() got %d buckets, expected %d.",
+                        static_cast<int>(buckets.size()),
+                        num_buckets));
+  const int num_dense = static_cast<int>(dense_order_.size());
+  const int num_expert = static_cast<int>(expert_order_.size());
+  for (int b = 0; b < num_buckets; ++b) {
+    const GinBucketDesc& cur = buckets_[b];
+    const GinBucketDesc& nxt = buckets[b];
+    const int kind_count = cur.kind == kGinDenseBucket ? num_dense : num_expert;
+    const bool valid_depths =
+        ((cur.depth[0] < 0) == (nxt.depth[0] < 0)) &&
+        ((cur.depth[1] < 0) == (nxt.depth[1] < 0)) &&
+        (nxt.depth[0] < 0 ||
+         (nxt.depth[0] >= 1 && nxt.depth[0] <= kind_count)) &&
+        (nxt.depth[1] < 0 || (nxt.depth[1] >= 1 && nxt.depth[1] <= kind_count));
+    PADDLE_ENFORCE_EQ(
+        cur.kind == nxt.kind && cur.send_offset == nxt.send_offset &&
+            cur.signal_offset == nxt.signal_offset &&
+            cur.shard_numel == nxt.shard_numel &&
+            cur.arrive_offset == nxt.arrive_offset && valid_depths,
+        true,
+        common::errors::InvalidArgument(
+            "ReconfigureOrder() changed immutable descriptor fields or "
+            "provided out-of-range depths for bucket %d.",
+            b));
+  }
+
+  std::vector<int> new_position(num_buckets, -1);
+  auto set_positions = [&](const std::vector<int>& order,
+                           int kind,
+                           int count,
+                           const char* name) {
+    bool is_permutation = static_cast<int>(order.size()) == count;
+    for (int position = 0; is_permutation && position < count; ++position) {
+      const int bucket = order[position];
+      is_permutation = bucket >= 0 && bucket < num_buckets &&
+                       buckets[bucket].kind == kind && new_position[bucket] < 0;
+      if (is_permutation) new_position[bucket] = position;
+    }
+    PADDLE_ENFORCE_EQ(is_permutation,
+                      true,
+                      common::errors::InvalidArgument(
+                          "ReconfigureOrder(): the %s release order is not a "
+                          "permutation of the ids of the %d %s buckets.",
+                          name,
+                          count,
+                          name));
+  };
+  set_positions(dense_order, kGinDenseBucket, num_dense, "dense");
+  set_positions(expert_order, kGinExpertBucket, num_expert, "expert");
+  CheckTables(buckets, expert_order);
+
+  buckets_ = buckets;
+  dense_order_ = dense_order;
+  expert_order_ = expert_order;
+  position_ = std::move(new_position);
 }
 
 // Per op: "released/buckets", the next bucket of the fixed order when it has
