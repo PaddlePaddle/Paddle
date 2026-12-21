@@ -232,7 +232,7 @@ class GinGradCommScheduler {
 
   // Reconfigures the release orders and per-bucket recv-pool slots / depths
   // between steps (must be called while idle after FinishStep() and after a
-  // global device sync + barrier over the sharding group so no peer is still
+  // global device sync + barrier over each affected group so no peer is still
   // reading old recv slots). Only recv_offset and depth fields of `buckets`
   // may change; monotonic host-window counters and step_ are preserved.
   void ReconfigureOrder(const std::vector<GinBucketDesc>& buckets,

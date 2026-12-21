@@ -35,6 +35,7 @@ Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets 
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
 """
 
+import copy
 import os
 import statistics
 import zlib
@@ -586,6 +587,28 @@ class _Layout:
         self.dense_recv_bytes = segment_bytes[0] + segment_bytes[1]
         self.expert_recv_bytes = segment_bytes[2]
 
+    def with_order(self, dense_order, expert_order):
+        """Returns a copy of this layout with updated release orders and
+        recomputed recv-pool ring offsets/predecessor distances, reusing the
+        existing send/recv/host window sizes and offsets without collectives."""
+        new_dense_order = [int(i) for i in dense_order]
+        new_expert_order = [int(i) for i in expert_order]
+        intra_offsets, intra_distance = _recv_pool_ring(
+            new_dense_order, self.segment_slots[0], self.segment_bytes[0]
+        )
+        inter_offsets, inter_distance = _recv_pool_ring(
+            new_dense_order, self.segment_slots[1], self.segment_bytes[1]
+        )
+        expert_offsets, expert_distance = _recv_pool_ring(
+            new_expert_order, self.segment_slots[2], self.segment_bytes[2]
+        )
+        reordered = copy.copy(self)
+        reordered.dense_order = new_dense_order
+        reordered.expert_order = new_expert_order
+        reordered.offsets = (intra_offsets, inter_offsets, expert_offsets)
+        reordered.distance = (intra_distance, inter_distance, expert_distance)
+        return reordered
+
     def _host_windows(self):
         """Host window layout of both groups, each from 0, every area 256 B aligned (the counters need 8 B for the
         u64 atomics; the window size is padded to 4096 B, kNCCLWindowAlignment, which AllocHostWindow also pads to).
@@ -1102,6 +1125,7 @@ def build_grad_comm_scheduler(opt):
     opt._gin_dynamic_order_state = {
         "recorder": order_recorder,
         "world": world,
+        "moe_group": moe_group if expert else None,
         "num_dense": num_dense,
         "num_expert": len(expert),
     }
@@ -1169,28 +1193,37 @@ def _order_diff_stats(old_order, new_order):
     return moved, inversions
 
 
-def _reconfigure_release_order(opt):
+def _reconfigure_release_order(opt, state):
     """After Step 1 completes, broadcasts rank 0's observed bucket completion
-    order across the sharding group, recomputes recv-pool ring offsets/depths,
-    and updates the live GinGradCommScheduler in place without reallocating
-    NVSHMEM windows or resetting monotonic host counters."""
-    state = getattr(opt, "_gin_dynamic_order_state", None)
-    if state is None:
-        return
+    order over each bucket group (sharding for dense, moe_sharding for
+    expert), recomputes recv-pool ring offsets/depths, and updates the live
+    GinGradCommScheduler in place without reallocating windows or resetting
+    monotonic host counters."""
     opt._gin_dynamic_order_state = None
     for b in opt._gin_buckets:
         b._gin_order_recorder = None
 
     recorder = state["recorder"]
     world = state["world"]
+    moe_group = state["moe_group"]
     num_dense = state["num_dense"]
     num_expert = state["num_expert"]
 
     observed_dense = [idx for idx in recorder if idx < num_dense]
     observed_expert = [idx - num_dense for idx in recorder if idx >= num_dense]
-    payload = [observed_dense, observed_expert]
-    dist.broadcast_object_list(payload, src=world.ranks[0], group=world)
-    new_dense_order, new_expert_order = payload
+
+    dense_payload = [observed_dense]
+    dist.broadcast_object_list(dense_payload, src=world.ranks[0], group=world)
+    new_dense_order = dense_payload[0]
+
+    if num_expert > 0:
+        expert_payload = [observed_expert]
+        dist.broadcast_object_list(
+            expert_payload, src=moe_group.ranks[0], group=moe_group
+        )
+        new_expert_order = expert_payload[0]
+    else:
+        new_expert_order = []
 
     if (
         len(new_dense_order) != num_dense
@@ -1206,10 +1239,9 @@ def _reconfigure_release_order(opt):
         )
 
     old_layout, dense_windows, expert_windows = opt._gin_scheduler_state
-    if (
-        new_dense_order == old_layout.dense_order
-        and new_expert_order == old_layout.expert_order
-    ):
+    dense_changed = new_dense_order != old_layout.dense_order
+    expert_changed = new_expert_order != old_layout.expert_order
+    if not dense_changed and not expert_changed:
         if world.rank == 0:
             logger.info(
                 "[gin_overlap] Step-1 observed release order matches initial "
@@ -1217,45 +1249,16 @@ def _reconfigure_release_order(opt):
             )
         return
 
-    new_layout = _Layout(
-        old_layout.dense,
-        old_layout.expert,
-        old_layout.dense_numels,
-        old_layout.expert_numels,
-        (new_dense_order, new_expert_order),
-        _sharding_configs(),
-    )
-
-    # Send offsets, host layout, and window capacities must stay compatible
-    # with the already-aliased grad_storage and registered NVSHMEM windows.
-    incompatible = (
-        new_layout.dense_send != old_layout.dense_send
-        or new_layout.expert_send != old_layout.expert_send
-        or new_layout.dense_recv_bytes > dense_windows.recv._numel() * 4
-        or new_layout.dense_host_bytes > dense_windows.host_bytes
-        or new_layout.credit != old_layout.credit
-        or new_layout.intra_arrive != old_layout.intra_arrive
-        or new_layout.gather_dense != old_layout.gather_dense
-        or new_layout.gather_expert != old_layout.gather_expert
-        or (
-            expert_windows is not None
-            and (
-                new_layout.expert_recv_bytes > expert_windows.recv._numel() * 4
-                or new_layout.expert_host_bytes > expert_windows.host_bytes
-            )
-        )
-    )
-    if incompatible:
-        raise RuntimeError(
-            "gin_overlap: reconfigured release order layout is incompatible "
-            "with the existing send/recv/host windows"
-        )
+    new_layout = old_layout.with_order(new_dense_order, new_expert_order)
 
     # Wait until every rank's Step-1 GPU ops (all side streams + compute
     # stream + recv-pool reads) have globally finished before switching
     # recv-pool slot offsets and predecessor depths for Step 2.
     paddle.device.synchronize()
-    dist.barrier(group=world)
+    if dense_changed:
+        dist.barrier(group=world)
+    if expert_changed:
+        dist.barrier(group=moe_group)
     paddle.device.synchronize()
 
     opt._gin_scheduler.reconfigure_order(
@@ -1311,5 +1314,6 @@ def finish_step(opt):
     opt._gin_scheduler.finish_step(
         float(_sharding_configs().gin_overlap_timeout)
     )
-    if getattr(opt, "_gin_dynamic_order_state", None) is not None:
-        _reconfigure_release_order(opt)
+    state = getattr(opt, "_gin_dynamic_order_state", None)
+    if state is not None:
+        _reconfigure_release_order(opt, state)

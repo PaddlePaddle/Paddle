@@ -1600,6 +1600,12 @@ class TestDynamicReleaseOrder(BuildTestCase):
         for idx in order:
             gcs.bucket_ready(opt._gin_buckets[idx], gcs.dist.ReduceOp.AVG)
 
+    def test_order_diff_stats(self):
+        self.assertEqual(gcs._order_diff_stats([], []), (0, 0))
+        self.assertEqual(gcs._order_diff_stats([0, 1, 2], [0, 1, 2]), (0, 0))
+        self.assertEqual(gcs._order_diff_stats([2, 0, 1], [0, 1, 2]), (3, 2))
+        self.assertEqual(gcs._order_diff_stats([2, 1, 0], [0, 1, 2]), (2, 3))
+
     def test_step1_different_order_reconfigures_once_and_clears_recorder(self):
         opt = self.v2_opt()
         built = gcs.build_grad_comm_scheduler(opt)
@@ -1608,7 +1614,10 @@ class TestDynamicReleaseOrder(BuildTestCase):
         self.assertEqual(built.kwargs["expert_order"], [4, 3])
         # Step 1 completes in reversed order for both dense and expert
         self._report_order(opt, [0, 1, 2, 3, 4])
-        gcs.finish_step(opt)
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        # Non-zero world rank does not emit the rank-0 reconfiguration log
+        mock_logger.info.assert_not_called()
 
         self.assertEqual(len(built.reconfigured), 1)
         reconf = built.reconfigured[0]
@@ -1628,6 +1637,32 @@ class TestDynamicReleaseOrder(BuildTestCase):
         self._report_order(opt, [2, 1, 0, 4, 3])
         gcs.finish_step(opt)
         self.assertEqual(len(built.reconfigured), 1)
+
+    def test_rank0_logs_reconfigure_summary_and_matching_skip(self):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 1], rank=0, group_id=2, ranks_per_node=2)
+
+        opt = self.v2_opt()
+        gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        mock_logger.info.assert_called_once()
+        msg = mock_logger.info.call_args[0][0]
+        self.assertIn("release order reconfigured after Step 1", msg)
+        self.assertIn("dense moved=3/3 inversions_fixed=2", msg)
+        self.assertIn("expert moved=2/2 inversions_fixed=1", msg)
+
+        # Matching initial order logs skip on world.rank == 0
+        gcs.scheduler = None
+        opt2 = self.v2_opt()
+        built2 = gcs.build_grad_comm_scheduler(opt2)
+        self._report_order(opt2, [2, 0, 1, 4, 3])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt2)
+        self.assertEqual(built2.reconfigured, [])
+        mock_logger.info.assert_called_once()
+        self.assertIn("skipping reconfigure", mock_logger.info.call_args[0][0])
 
     def test_step1_matching_order_skips_reconfigure(self):
         opt = self.v2_opt()
@@ -1651,51 +1686,104 @@ class TestDynamicReleaseOrder(BuildTestCase):
         self.assertEqual(opt._gin_scheduler_state[0].expert_order, [1, 0])
 
     def test_step1_non_permutation_broadcast_raises(self):
+        for bad_kind in ("dense", "expert"):
+            with self.subTest(bad_kind=bad_kind):
+                gcs.scheduler = None
+                opt = self.v2_opt()
+                built = gcs.build_grad_comm_scheduler(opt)
+                self._report_order(opt, [0, 1, 2, 3, 4])
+
+                def dup(payload, src=0, group=None, kind=bad_kind):
+                    if kind == "dense" and group is self.world:
+                        payload[0] = [0, 0, 1]
+                    elif kind == "expert" and group is self.moe_group:
+                        payload[0] = [0, 0]
+
+                with (
+                    mock.patch.object(gcs.dist, "broadcast_object_list", dup),
+                    self.assertRaisesRegex(
+                        RuntimeError, "not a valid permutation"
+                    ),
+                ):
+                    gcs.finish_step(opt)
+                self.assertEqual(built.reconfigured, [])
+
+    def test_rank0_order_is_broadcast_per_group_and_barriers_match(self):
+        # Distinct world and moe_group rank-0s (e.g. moe_group spanning TP ranks)
+        self.world = FakeGroup(
+            [4, 5, 6, 7], rank=1, group_id=1, ranks_per_node=2
+        )
+        self.moe_group = FakeGroup([0, 4], rank=1, group_id=2, ranks_per_node=1)
         opt = self.v2_opt()
         built = gcs.build_grad_comm_scheduler(opt)
-        self._report_order(opt, [0, 1, 2, 3, 4])
-
-        def dup(payload, src=0, group=None):
-            payload[0] = [0, 0, 1]
-            payload[1] = [0, 1]
-
-        with (
-            mock.patch.object(gcs.dist, "broadcast_object_list", dup),
-            self.assertRaisesRegex(RuntimeError, "not a valid permutation"),
-        ):
-            gcs.finish_step(opt)
-        self.assertEqual(built.reconfigured, [])
-
-    def test_rank0_order_is_broadcast_to_peers(self):
-        opt = self.v2_opt()
-        built = gcs.build_grad_comm_scheduler(opt)
-        # Local rank observes [1, 2, 0] / [0, 1], but rank 0 broadcasts [0, 2, 1] / [0, 1]
         self._report_order(opt, [1, 2, 0, 3, 4])
         broadcast_calls = []
+        barrier_calls = []
 
         def fake_broadcast(payload, src=0, group=None):
             broadcast_calls.append((src, group))
-            payload[0] = [0, 2, 1]
-            payload[1] = [0, 1]
+            if group is self.world:
+                payload[0] = [0, 2, 1]
+            elif group is self.moe_group:
+                payload[0] = [0, 1]
 
-        with mock.patch.object(
-            gcs.dist, "broadcast_object_list", fake_broadcast
+        with (
+            mock.patch.object(
+                gcs.dist, "broadcast_object_list", fake_broadcast
+            ),
+            mock.patch.object(
+                gcs.dist,
+                "barrier",
+                lambda group=None: barrier_calls.append(group),
+            ),
         ):
             gcs.finish_step(opt)
-        self.assertEqual(broadcast_calls, [(self.world.ranks[0], self.world)])
+        self.assertEqual(
+            broadcast_calls,
+            [
+                (self.world.ranks[0], self.world),
+                (self.moe_group.ranks[0], self.moe_group),
+            ],
+        )
+        self.assertEqual(barrier_calls, [self.world, self.moe_group])
         self.assertEqual(len(built.reconfigured), 1)
         self.assertEqual(built.reconfigured[0]["dense_order"], [0, 2, 1])
         self.assertEqual(built.reconfigured[0]["expert_order"], [3, 4])
 
+    def test_barrier_runs_only_for_changed_group(self):
+        cases = (
+            ("dense only changed", [0, 1, 2, 4, 3], [self.world]),
+            ("expert only changed", [2, 0, 1, 3, 4], [self.moe_group]),
+        )
+        for case, observed, expected_barriers in cases:
+            with self.subTest(case):
+                gcs.scheduler = None
+                opt = self.v2_opt()
+                built = gcs.build_grad_comm_scheduler(opt)
+                self._report_order(opt, observed)
+                barriers = []
+                with mock.patch.object(
+                    gcs.dist,
+                    "barrier",
+                    lambda group=None: barriers.append(group),
+                ):
+                    gcs.finish_step(opt)
+                self.assertEqual(barriers, expected_barriers)
+                self.assertEqual(len(built.reconfigured), 1)
+
     def test_dense_only_reconfigure_without_expert_group(self):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
         opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
         built = gcs.build_grad_comm_scheduler(opt)
         self._report_order(opt, [0, 1, 2])
-        gcs.finish_step(opt)
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
         self.assertEqual(len(built.reconfigured), 1)
         self.assertEqual(built.reconfigured[0]["dense_order"], [0, 1, 2])
         self.assertEqual(built.reconfigured[0]["expert_order"], [])
         self.assertIsNone(opt._gin_scheduler_state[2])
+        mock_logger.info.assert_called_once()
+        self.assertIn("expert moved=0/0", mock_logger.info.call_args[0][0])
 
     def test_reconfigure_recomputes_recv_pool_ring_on_small_pool(self):
         # Small intra/inter pool where order changes ring offsets and depths
