@@ -440,15 +440,21 @@ jobs:
 
   collect:
     name: Coverage collect
-    needs: [build, build-docker, coverage_approval, test]
+    needs: [clone, check-bypass, build, build-docker, coverage_approval, test]
     # This job is the stable-named aggregate gate for branch protection: make
     # "Coverage collect" the required check instead of the per-shard jobs
-    # ("Coverage test (shard N)"). It must always run (unless the whole
-    # pipeline is bypassed) and turn red itself when any shard failed, because
-    # GitHub treats a skipped required check as passing.
+    # ("Coverage test (shard N)").
+    # - Skipped here == the bypass paths (skip-ci labels/comments via
+    #   check-bypass, docs-only skip via clone, lgtm-coverage approval), where
+    #   a skipped required check is exactly the intended "pass".
+    # - !cancelled() keeps cancel-in-progress semantics: a superseded run must
+    #   not start collect just to fail it (always() would do that).
+    # - Any other state (a shard failed/timed out, build broke) reaches the
+    #   check step below and turns the required check red.
     if: >-
-      always() &&
-      needs.build.outputs.can-skip != 'true' &&
+      !cancelled() &&
+      needs.clone.outputs.can-skip != 'true' &&
+      needs.check-bypass.outputs.can-skip != 'true' &&
       needs.coverage_approval.outputs.can-skip != 'true'
     runs-on:
       group: GZ_BD-CPU
