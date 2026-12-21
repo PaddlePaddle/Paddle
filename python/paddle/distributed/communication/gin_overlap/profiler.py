@@ -158,8 +158,6 @@ def _get_rank_world() -> tuple[int, int]:
     try:
         import paddle.distributed as dist
 
-        if dist.is_initialized():
-            return int(dist.get_rank()), int(dist.get_world_size())
         return int(dist.get_rank()), int(dist.get_world_size())
     except Exception:
         return 0, 1

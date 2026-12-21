@@ -48,6 +48,12 @@ from ...utils.tensor_fusion_helper import (
     fused_parameters,
     get_group_size,
 )
+from ..sharding_event_hook import (
+    SPAN_CLEAR_GRAD,
+    SPAN_OPTIMIZER_STEP,
+    get_sharding_event_hook,
+    sharding_span,
+)
 
 g_sharding_v2_check_zero_padding = int(
     os.getenv("FLAGS_sharding_v2_check_zero_padding", "0")
@@ -755,14 +761,11 @@ class DygraphShardingOptimizerV2:
 
             build_grad_comm_scheduler(self)
 
-        try:
-            from paddle.distributed.communication.gin_overlap import (
-                profiler as _gin_profiler,
-            )
+        from paddle.distributed.communication.gin_overlap import (
+            profiler as _gin_profiler,
+        )
 
-            _gin_profiler.maybe_enable(self)
-        except ImportError:
-            pass
+        _gin_profiler.maybe_enable(self)
 
     def rebuild(self):
         """rebuild DygraphShardingOptimizerV2."""
@@ -992,41 +995,39 @@ class DygraphShardingOptimizerV2:
                 for comm_buffer in self._color_to_comm_buffer_list[color]:
                     comm_buffer._reset_param_storage()
 
+    @sharding_span(SPAN_CLEAR_GRAD)
     def clear_grad(self, set_to_zero=True):
         """
         should clear grad for all parameters in model
         """
-        from ..sharding_event_hook import get_sharding_event_hook
+        if not self.sd_release_grads:
+            assert set_to_zero, "should not erase grad buffer"
 
-        with get_sharding_event_hook().clear_grad():
-            if not self.sd_release_grads:
-                assert set_to_zero, "should not erase grad buffer"
-
-            def clear_grad_func(p):
-                if hasattr(p, "main_grad") and p.main_grad is not None:
-                    assert p._grad_ivar() is None
+        def clear_grad_func(p):
+            if hasattr(p, "main_grad") and p.main_grad is not None:
+                assert p._grad_ivar() is None
+                if set_to_zero:
+                    p.main_grad.zero_()
+                else:
+                    p.main_grad._clear()
+                    p.main_grad = None
+            elif not hasattr(p, "main_grad"):
+                if self.tensor_fusion:
                     if set_to_zero:
-                        p.main_grad.zero_()
+                        p.grad.zero_()
                     else:
-                        p.main_grad._clear()
-                        p.main_grad = None
-                elif not hasattr(p, "main_grad"):
-                    if self.tensor_fusion:
-                        if set_to_zero:
-                            p.grad.zero_()
-                        else:
-                            p.grad._clear()
-                            p.grad = None
-                    else:
-                        p.clear_gradient(set_to_zero)
+                        p.grad._clear()
+                        p.grad = None
+                else:
+                    p.clear_gradient(set_to_zero)
 
-            for p in self._parameter_list:
-                clear_grad_func(p)
+        for p in self._parameter_list:
+            clear_grad_func(p)
 
-            if self.sd_release_grads and not self.pp_overlap:
-                for comm_buffer in self._comm_buffer_list:
-                    if comm_buffer.need_reduce_scale_sync():
-                        comm_buffer._clear_grad_storage()
+        if self.sd_release_grads and not self.pp_overlap:
+            for comm_buffer in self._comm_buffer_list:
+                if comm_buffer.need_reduce_scale_sync():
+                    comm_buffer._clear_grad_storage()
 
     def filter_parameters(self, parameter_list, hcg):
         parameter_list = [
@@ -1038,8 +1039,6 @@ class DygraphShardingOptimizerV2:
         return parameter_list
 
     def reduce_gradients(self, parameter_list, hcg):
-        from ..sharding_event_hook import get_sharding_event_hook
-
         hook = get_sharding_event_hook()
         # TODO merge grad / nrank with dp
         logger.debug("sharding start gradients sync")
@@ -1210,8 +1209,6 @@ class DygraphShardingOptimizerV2:
         """
         sync parameter across sharding group
         """
-        from ..sharding_event_hook import get_sharding_event_hook
-
         if self._enable_timer:
             self.timers("sync-parameters").start()
 
@@ -1313,74 +1310,68 @@ class DygraphShardingOptimizerV2:
 
         assert param_num == len(self._parameter_list)
 
+    @sharding_span(SPAN_OPTIMIZER_STEP)
     def step(self):
-        from ..sharding_event_hook import get_sharding_event_hook
+        # TODO Check whether the model trainable param changed and update state accordingly
+        # hack for pp comm overlap
+        self.reset_param_storage()
 
-        hook = get_sharding_event_hook()
-        with hook.optimizer_step():
-            # TODO Check whether the model trainable param changed and update state accordingly
-            # hack for pp comm overlap
-            self.reset_param_storage()
+        if self._all_gather_overlap_forward:
+            # Clear the pre forward hook in the optimizer step.
+            for hook_remove in self._forward_pre_hook_remove_helper:
+                hook_remove.remove()
+            self._forward_pre_hook_remove_helper = []
 
-            if self._all_gather_overlap_forward:
-                # Clear the pre forward hook in the optimizer step.
-                for hook_remove in self._forward_pre_hook_remove_helper:
-                    hook_remove.remove()
-                self._forward_pre_hook_remove_helper = []
+        self._collect_comm_buffers()
+        with get_sharding_event_hook().assign_grad():
+            self._assign_slice_grad()
 
-            self._collect_comm_buffers()
-            with hook.assign_grad():
-                self._assign_slice_grad()
-
-            if not isinstance(self._parameter_list[0], dict):
-                params_grads = []
-                for param in self._parameter_list:
-                    if (
-                        hasattr(param, "regularizer")
-                        and param.regularizer is not None
-                    ):
-                        raise ValueError(
-                            f"param {param.name} should not has the regularizer attribute"
-                        )
-                    if param.stop_gradient:
-                        continue
-                    # update on slice
-                    assert param.name in self._slice_params
-                    param = self._slice_params[param.name]
-                    grad_var = param._grad_ivar()
-                    if (
-                        hasattr(param, "main_grad")
-                        and param.main_grad is not None
-                    ):
-                        grad_var = param.main_grad
-                    if grad_var is not None:
-                        params_grads.append((param, grad_var))
-
-                if self._enable_timer:
-                    self.timers("apply-optimize").start()
-
-                with hook.apply_opt():
-                    self._apply_optimize(
-                        loss=None,
-                        startup_program=None,
-                        params_grads=params_grads,
+        if not isinstance(self._parameter_list[0], dict):
+            params_grads = []
+            for param in self._parameter_list:
+                if (
+                    hasattr(param, "regularizer")
+                    and param.regularizer is not None
+                ):
+                    raise ValueError(
+                        f"param {param.name} should not has the regularizer attribute"
                     )
-                if self._enable_timer:
-                    self.timers("apply-optimize").stop()
+                if param.stop_gradient:
+                    continue
+                # update on slice
+                assert param.name in self._slice_params
+                param = self._slice_params[param.name]
+                grad_var = param._grad_ivar()
+                if hasattr(param, "main_grad") and param.main_grad is not None:
+                    grad_var = param.main_grad
+                if grad_var is not None:
+                    params_grads.append((param, grad_var))
 
-            # sync parameters across sharding ranks
-            if not self._all_gather_overlap_forward:
-                self._sharding_sync_parameters()
-            else:
-                # Reset the status of the bucket. The parameter is SHARDED.
-                for comm_buffer in self._comm_buffer_list:
-                    comm_buffer.status = FusedCommBuffer.Status.SHARDED
-                    comm_buffer.sync_param_task = None
+            if self._enable_timer:
+                self.timers("apply-optimize").start()
 
-                self._try_start_bucket_param_sync()
-                if not self.has_register_forward_hook:
-                    self._register_pre_forward_hooks()
-                    self.has_register_forward_hook = True
+            with get_sharding_event_hook().apply_opt():
+                self._apply_optimize(
+                    loss=None,
+                    startup_program=None,
+                    params_grads=params_grads,
+                )
+            if self._enable_timer:
+                self.timers("apply-optimize").stop()
+
+        # sync parameters across sharding ranks
+        if not self._all_gather_overlap_forward:
+            self._sharding_sync_parameters()
+        else:
+            # Reset the status of the bucket. The parameter is SHARDED.
+            for comm_buffer in self._comm_buffer_list:
+                comm_buffer.status = FusedCommBuffer.Status.SHARDED
+                comm_buffer.sync_param_task = None
+
+            self._try_start_bucket_param_sync()
+            if not self.has_register_forward_hook:
+                self._register_pre_forward_hooks()
+                self.has_register_forward_hook = True
 
     @framework.dygraph_only
     def set_state_dict(self, state_dict):

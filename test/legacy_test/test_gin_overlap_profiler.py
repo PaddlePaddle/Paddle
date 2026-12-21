@@ -30,8 +30,11 @@ from paddle.distributed.communication.gin_overlap import (
 from paddle.distributed.fleet.meta_optimizers.sharding_event_hook import (
     BWD_PHASE,
     NULL_SPAN,
+    SPAN_CLEAR_GRAD,
+    SPAN_SYNC_2D_BCAST,
     ShardingEventHook,
     get_sharding_event_hook,
+    sharding_span,
 )
 from paddle.distributed.fleet.meta_parallel.pipeline_event_hook import (
     get_pipeline_event_hook,
@@ -290,6 +293,59 @@ class TestShardingEventHook(unittest.TestCase):
         hook.register(lambda ev, pl: seen.append(ev))
         hook.clear()
         self.assertFalse(hook.enabled)
+
+    def test_sharding_span_decorator(self):
+        hook = get_sharding_event_hook()
+        hook.clear()
+        payload_calls = []
+
+        @sharding_span(SPAN_CLEAR_GRAD)
+        def plain_fn(x):
+            """Plain docstring."""
+            return x + 1
+
+        @sharding_span(
+            SPAN_SYNC_2D_BCAST,
+            lambda x, scale=1: (
+                payload_calls.append((x, scale)) or {"nbytes": x * scale}
+            ),
+        )
+        def payload_fn(x, scale=1):
+            if x < 0:
+                raise ValueError("neg")
+            return x * scale
+
+        self.assertEqual(plain_fn.__name__, "plain_fn")
+        self.assertEqual(plain_fn.__doc__, "Plain docstring.")
+
+        # Disabled fast path: payload_fn is not called.
+        self.assertEqual(plain_fn(3), 4)
+        self.assertEqual(payload_fn(4, scale=2), 8)
+        self.assertEqual(payload_calls, [])
+
+        # Enabled path: emits begin/end with payload and cleans up on error.
+        seen = []
+        handle = hook.register(lambda ev, pl: seen.append((ev, pl)))
+        try:
+            self.assertEqual(plain_fn(5), 6)
+            self.assertEqual(payload_fn(4, scale=3), 12)
+            with self.assertRaises(ValueError):
+                payload_fn(-1, scale=2)
+        finally:
+            hook.unregister(handle)
+
+        self.assertEqual(payload_calls, [(4, 3), (-1, 2)])
+        self.assertEqual(
+            seen,
+            [
+                ("clear_grad_begin", {}),
+                ("clear_grad_end", {}),
+                ("sync_2d_bcast_begin", {"nbytes": 12}),
+                ("sync_2d_bcast_end", {"nbytes": 12}),
+                ("sync_2d_bcast_begin", {"nbytes": -2}),
+                ("sync_2d_bcast_end", {"nbytes": -2}),
+            ],
+        )
 
 
 class TestGinOverlapProfiler(unittest.TestCase):
@@ -587,6 +643,637 @@ class TestGinOverlapProfiler(unittest.TestCase):
                 ("opt_update_end", {"name": "_FakeSubB", "num_params": 1}),
             ],
         )
+
+    def test_helper_fallbacks_and_inactive_guards(self):
+        import sys
+
+        import paddle
+        from paddle.distributed.communication.gin_overlap import (
+            grad_comm_scheduler as gcs,
+        )
+
+        # _HostEvent synchronize and unrecorded elapsed_time error
+        ev_a = gin_profiler._HostEvent()
+        ev_b = gin_profiler._HostEvent()
+        self.assertIsNone(ev_a.synchronize())
+        with self.assertRaises(RuntimeError):
+            ev_a.elapsed_time(ev_b)
+
+        # _resolve_event_cls: CUDA available, unavailable, and exception
+        fake_event_cls = type("_FakeCudaEvent", (), {})
+        with (
+            mock.patch.object(
+                paddle, "is_compiled_with_cuda", return_value=True
+            ),
+            mock.patch.object(
+                paddle.device.cuda, "device_count", return_value=1
+            ),
+            mock.patch.object(paddle.device.cuda, "Event", fake_event_cls),
+        ):
+            self.assertIs(gin_profiler._resolve_event_cls(), fake_event_cls)
+
+        with mock.patch.object(
+            paddle, "is_compiled_with_cuda", return_value=False
+        ):
+            self.assertIs(
+                gin_profiler._resolve_event_cls(), gin_profiler._HostEvent
+            )
+
+        with mock.patch.object(
+            paddle,
+            "is_compiled_with_cuda",
+            side_effect=RuntimeError("cuda check failed"),
+        ):
+            self.assertIs(
+                gin_profiler._resolve_event_cls(), gin_profiler._HostEvent
+            )
+
+        # _tensor_nbytes: None, shape+dtype fallback, and error fallback
+        self.assertEqual(gin_profiler._tensor_nbytes(None), 0)
+        shape_only = SimpleNamespace(shape=[3, 4], dtype="fp32")
+        with mock.patch.object(
+            paddle.base.core, "size_of_dtype", return_value=4
+        ):
+            self.assertEqual(gin_profiler._tensor_nbytes(shape_only), 48)
+        self.assertEqual(gin_profiler._tensor_nbytes(object()), 0)
+
+        # _compute_2d_sync_bytes: empty, world_size <= 1, and c2info None
+        self.assertEqual(
+            gin_profiler._compute_2d_sync_bytes(SimpleNamespace()), 0
+        )
+        opt_ws1 = SimpleNamespace(
+            _rank2params_2d_by_color={"c0": {0: [_FakeTensor(8, 4)]}},
+            _color_to_group_info={"c0": {"world_size": 1}},
+        )
+        self.assertEqual(gin_profiler._compute_2d_sync_bytes(opt_ws1), 0)
+        opt_no_info = SimpleNamespace(
+            _rank2params_2d_by_color={"c0": {0: [_FakeTensor(8, 4)]}},
+            _color_to_group_info=None,
+        )
+        self.assertEqual(gin_profiler._compute_2d_sync_bytes(opt_no_info), 32)
+
+        # _elapsed exception branch
+        bad_ev = SimpleNamespace(
+            elapsed_time=lambda other: (_ for _ in ()).throw(
+                RuntimeError("bad event")
+            )
+        )
+        self.assertIsNone(gin_profiler._elapsed(bad_ev, ev_b))
+
+        # _get_rank_world: success and exception
+        with (
+            mock.patch.object(paddle.distributed, "get_rank", return_value=3),
+            mock.patch.object(
+                paddle.distributed, "get_world_size", return_value=8
+            ),
+        ):
+            self.assertEqual(gin_profiler._get_rank_world(), (3, 8))
+        with mock.patch.object(
+            paddle.distributed,
+            "get_rank",
+            side_effect=RuntimeError("no dist"),
+        ):
+            self.assertEqual(gin_profiler._get_rank_world(), (0, 1))
+
+        # _action_name exception branch
+        with mock.patch.dict(
+            sys.modules,
+            {"paddle.distributed.fleet.utils.tensor_fusion_helper": None},
+        ):
+            self.assertEqual(gin_profiler._action_name(99), "99")
+
+        # _resolve_op_masks with non-zero constants vs None fallback
+        with (
+            mock.patch.object(gcs, "INTRA_COPY", 1),
+            mock.patch.object(gcs, "PUT", 4),
+            mock.patch.object(gcs, "GATHER", 16),
+            mock.patch.object(gcs, "INTRA_SUM", 2),
+            mock.patch.object(gcs, "FINAL_SUM", 8),
+        ):
+            self.assertEqual(gin_profiler._resolve_op_masks(), (21, 10))
+        with (
+            mock.patch.object(gcs, "INTRA_COPY", None),
+            mock.patch.object(gcs, "PUT", None),
+            mock.patch.object(gcs, "GATHER", None),
+            mock.patch.object(gcs, "INTRA_SUM", None),
+            mock.patch.object(gcs, "FINAL_SUM", None),
+        ):
+            self.assertEqual(gin_profiler._resolve_op_masks(), (21, 10))
+
+        # _mark(None, ...) and inactive early-returns
+        gin_profiler._mark(None, "ignored")
+        gin_profiler._pipeline_listener("forward_begin", {})
+        gin_profiler._sharding_listener("clear_grad_end", {})
+        gin_profiler.record_bwd_phase("dispatch", "pre")
+        with mock.patch.dict(os.environ, {"GIN_PROFILE": "0"}, clear=False):
+            gin_profiler.on_scheduler_built(SimpleNamespace(), object())
+        gin_profiler.on_order_reconfigured(dense_order=[0])
+        gin_profiler.flush(force_sync=True)
+
+        # _flush_on_exit: pid mismatch, normal exit, and swallowed error
+        gin_profiler._owner_pid = os.getpid() + 999999
+        with mock.patch.object(gin_profiler, "flush") as mock_flush:
+            gin_profiler._flush_on_exit()
+            mock_flush.assert_not_called()
+
+        gin_profiler._owner_pid = os.getpid()
+        with mock.patch.object(gin_profiler, "flush") as mock_flush:
+            gin_profiler._flush_on_exit()
+            mock_flush.assert_called_once_with(force_sync=True)
+
+        with mock.patch.object(
+            gin_profiler, "flush", side_effect=RuntimeError("io err")
+        ):
+            gin_profiler._flush_on_exit()
+
+        # _reset_for_test closes an open file handle and tolerates unregister errors
+        closed = []
+        gin_profiler._fh = SimpleNamespace(
+            close=lambda: (
+                closed.append(True),
+                (_ for _ in ()).throw(RuntimeError("close err")),
+            )
+        )
+        gin_profiler._pp_handle = 123
+        gin_profiler._sharding_handle = 456
+        with (
+            mock.patch.object(
+                get_pipeline_event_hook(),
+                "unregister",
+                side_effect=RuntimeError("pp err"),
+            ),
+            mock.patch.object(
+                get_sharding_event_hook(),
+                "unregister",
+                side_effect=RuntimeError("sh err"),
+            ),
+        ):
+            gin_profiler._reset_for_test()
+        self.assertEqual(closed, [True])
+        self.assertIsNone(gin_profiler._fh)
+
+    def test_step1_deferred_drain_fallbacks_and_expert_reconfigure(self):
+        class _DelayedEvent:
+            """Event whose query() stays False until synchronize() is called."""
+
+            def __init__(self, enable_timing: bool = True):
+                self._t: float | None = None
+                self._ready = False
+
+            def record(self) -> None:
+                self._t = time.perf_counter()
+
+            def query(self) -> bool:
+                return self._ready
+
+            def synchronize(self) -> None:
+                self._ready = True
+
+            def elapsed_time(self, end_event) -> float:
+                return (end_event._t - self._t) * 1000.0
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sh_hook = get_sharding_event_hook()
+
+            grp = SimpleNamespace(id=1, nranks=2, ranks=[0, 1])
+            moe_grp = SimpleNamespace(id=2, nranks=2, ranks=[0, 1])
+
+            def _raise_grp():
+                raise RuntimeError("group unavailable")
+
+            hcg_partial = SimpleNamespace(
+                get_sharding_parallel_group=lambda: grp,
+                get_moe_sharding_parallel_group=_raise_grp,
+                get_expert_parallel_group=_raise_grp,
+            )
+            # Mix of GIN and non-GIN (fallback) 2D/1D buffers plus expert buffer
+            b_gin_1d = SimpleNamespace(
+                grad_storage=None,
+                _params=[_FakeTensor(128, 4, "w0")],
+                _comm_group=grp,
+                _gin_bucket_index=0,
+                _gin_scheduler=object(),
+                _act=2,
+                _dst=-1,
+            )
+            b_fb_1d = SimpleNamespace(
+                grad_storage=_FakeTensor(64, 4, "fb1"),
+                _params=[_FakeTensor(64, 4, "w_fb1")],
+                _comm_group=grp,
+                _gin_bucket_index=None,
+                _gin_scheduler=None,
+                _act=2,
+                _dst=-1,
+            )
+            b_gin_exp = SimpleNamespace(
+                grad_storage=_FakeTensor(256, 4, "g_exp"),
+                _params=[_FakeTensor(256, 4, "w_exp")],
+                _comm_group=moe_grp,
+                _gin_bucket_index=1,
+                _gin_scheduler=object(),
+                _act=1,
+                _dst=0,
+            )
+            b_fb_2d = SimpleNamespace(
+                grad_storage=_FakeTensor(32, 4, "fb2"),
+                _params=[_FakeTensor(32, 4, "w_fb2")],
+                _comm_group=grp,
+                _gin_bucket_index=None,
+                _gin_scheduler=None,
+                _act=1,
+                _dst=0,
+            )
+            layout = SimpleNamespace(dense_order=[0], expert_order=[0])
+            sched = _FakeScheduler(num_buckets=2)
+            # Include an empty comm-only window to hit n_empty_comm
+            orig_get_prof = sched.get_step_profile
+            call_num = [0]
+
+            def _custom_get_prof():
+                call_num[0] += 1
+                if call_num[0] == 1:
+                    prof = orig_get_prof()
+                    prof["windows"].append(
+                        {
+                            "w": 2,
+                            "gpu_ms": 8.0,
+                            "ops_mask": 1 | 4 | 16,
+                            "intra_blocks": 0,
+                            "final_blocks": 0,
+                            "released": [0] * 7,
+                            "blockers": [8] * 6,
+                        }
+                    )
+                    return prof
+                raise RuntimeError("cpp profile error")
+
+            sched.get_step_profile = _custom_get_prof
+
+            opt = SimpleNamespace(
+                _hcg=hcg_partial,
+                comm_buffer_2d=[b_gin_exp, b_fb_2d],
+                _comm_buffer_list=[b_gin_1d, b_fb_1d],
+                _sync_only_buffer_ids=set(),
+                _gin_scheduler=sched,
+                _gin_scheduler_state=(layout, None, None),
+                comm_overlap=False,
+                use_group_call_opt=False,
+                comm_buffer_size_MB=256,
+                _param_allgather_fuse_mb=0.0,
+                _owner_partition_mb=None,
+            )
+
+            env = {
+                "GIN_PROFILE": "1",
+                "GIN_PROFILE_STEPS": "",
+                "GIN_PROFILE_OUT": tmpdir,
+                "GIN_PROFILE_CPP": "1",
+            }
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    gin_profiler, "_get_rank_world", return_value=(0, 2)
+                ),
+                mock.patch.object(
+                    gin_profiler,
+                    "_resolve_event_cls",
+                    return_value=_DelayedEvent,
+                ),
+            ):
+                # maybe_enable while _scheduler starts with profiling=False
+                self.assertTrue(gin_profiler.maybe_enable(opt))
+                gin_profiler._scheduler = sched
+                sched.set_profiling(False)
+
+                # Re-enter maybe_enable when active and _meta_data was cleared
+                # with hcg=None to exercise _grp_info(hcg is None).
+                gin_profiler._meta_data = None
+                opt._hcg = None
+                self.assertTrue(gin_profiler.maybe_enable(opt))
+                opt._hcg = hcg_partial
+                gin_profiler._dump_meta(opt)
+
+                # Expert order reconfigure (global index >= n_dense, then local)
+                gin_profiler.on_order_reconfigured(
+                    dense_order=[0], expert_order=[1]
+                )
+                with open(os.path.join(tmpdir, "meta_rank_0.json")) as f:
+                    meta = json.load(f)
+                self.assertEqual(meta["gin_layout"]["expert_order"], [0])
+                gin_profiler.on_order_reconfigured(expert_order=[0])
+
+                # Step 1: no pipeline forward/backward spans (tests anchor is None
+                # and reduce_gradients_begin -> record_profile_bwd_end()),
+                # sh_hook.bwd_phase without post_fence / without done,
+                # loss_valid span, empty opt_updates, sync_2d_bytes=0.
+                sh_hook.bwd_phase("dispatch", "pre")
+                time.sleep(0.0002)
+                sh_hook.bwd_phase("dispatch", "post")
+                sh_hook.bwd_phase("combine", "pre_fence")
+                time.sleep(0.0002)
+                sh_hook.bwd_phase("combine", "pre")
+                time.sleep(0.0002)
+                sh_hook.bwd_phase("combine", "post")
+
+                with sh_hook.loss_valid():
+                    time.sleep(0.0001)
+                with sh_hook.reduce_gradients(gin_mode=True):
+                    pass
+                with (
+                    sh_hook.optimizer_step(),
+                    sh_hook.sync_params(sync_2d_bytes=0),
+                    sh_hook.sync_2d_bcast(nbytes=0),
+                ):
+                    time.sleep(0.0001)
+                with sh_hook.clear_grad():
+                    pass
+
+                # Deferred event query() is False so step 1 stays in _pending
+                self.assertEqual(len(gin_profiler._pending), 1)
+
+                # Inject an empty pending entry (done_ev is None) to hit skip
+                gin_profiler._pending.append({"ev": {}})
+
+                # Step 2: get_step_profile raises -> gin_cpp_profile=None;
+                # also exercise opt_update dt=None continue and sync_2d_ms
+                # elapsed fallback.
+                with sh_hook.reduce_gradients(gin_mode=True):
+                    pass
+                with sh_hook.optimizer_step():
+                    with (
+                        sh_hook.apply_opt(),
+                        sh_hook.opt_update("BadEvOpt", num_params=1),
+                    ):
+                        pass
+                    # Corrupt opt_update end event so _elapsed returns None
+                    s_name, ev_s, _ev_e, n_p = gin_profiler._cur[
+                        "opt_update_spans"
+                    ][-1]
+                    gin_profiler._cur["opt_update_spans"][-1] = (
+                        s_name,
+                        ev_s,
+                        None,
+                        n_p,
+                    )
+                    with sh_hook.sync_params(sync_2d_bytes=64):
+                        pass
+                    # Corrupt sync_params_end so _elapsed returns None fallback
+                    gin_profiler._cur["ev"]["sync_params_end"] = None
+                with sh_hook.clear_grad():
+                    pass
+
+                gin_profiler.flush(force_sync=True)
+
+            with open(os.path.join(tmpdir, "step_rank_0.jsonl")) as f:
+                recs = [json.loads(line) for line in f if line.strip()]
+            self.assertEqual([r["step"] for r in recs], [1, 2])
+            self.assertFalse(recs[0]["anchor_is_prev_sync"])
+            self.assertEqual(recs[0]["bytes"]["fallback_2d_cnt"], 1)
+            self.assertEqual(recs[0]["bytes"]["fallback_1d_cnt"], 1)
+            self.assertEqual(recs[0]["bytes"]["fallback_2d_bytes"], 32 * 4)
+            self.assertEqual(recs[0]["bytes"]["fallback_1d_bytes"], 64 * 4)
+            self.assertEqual(recs[0]["gin_summary"]["n_empty_comm_releases"], 1)
+            self.assertIsNotNone(recs[0]["phases_ms"]["loss_valid_d2h"])
+            self.assertIsNotNone(recs[0]["phases_ms"]["bwd_deepep_dispatch"])
+            self.assertIsNotNone(recs[0]["phases_ms"]["bwd_deepep_barrier"])
+            self.assertIsNone(recs[0]["phases_ms"]["adamw"])
+            self.assertIsNone(recs[0]["phases_ms"]["opt_misc"])
+            self.assertIsNone(recs[0]["wall_ms"]["grad_clip"])
+            self.assertIsNone(recs[1]["gin_cpp_profile"])
+            self.assertGreaterEqual(sched.bwd_end_calls, 1)
+
+    def test_instrumentation_enabled_hook_payloads(self):
+        import paddle
+        from paddle.distributed.fleet.meta_optimizers import (
+            mixed_sharding_optimizer,
+            muon_sharding_optimizer,
+        )
+        from paddle.distributed.fleet.utils import tensor_fusion_helper
+        from paddle.distributed.fleet.utils.tensor_fusion_helper import (
+            HOOK_ACTION,
+            FusedCommBuffer,
+        )
+        from paddle.optimizer.mixed_inner_optimizer import MixedInnerOptimizer
+
+        hook = get_sharding_event_hook()
+        events = []
+        handle = hook.register(lambda ev, pl: events.append((ev, pl)))
+        try:
+            # 1) fused_all_gather with hook enabled (skipped + valid buckets)
+            grp = SimpleNamespace(
+                id=1,
+                nranks=2,
+                rank=0,
+                ranks=[0, 1],
+                process_group=SimpleNamespace(
+                    all_gather=lambda s, f: SimpleNamespace(wait=lambda: None)
+                ),
+            )
+            grp1 = SimpleNamespace(id=2, nranks=1, rank=0, ranks=[0])
+            b_valid = SimpleNamespace(
+                need_reduce_scale_sync=lambda: True,
+                _act=HOOK_ACTION.REDUCE_SCATTER,
+                _comm_group=grp,
+                param_storage=paddle.zeros([8], dtype="float32"),
+            )
+            b_skip = SimpleNamespace(
+                need_reduce_scale_sync=lambda: True,
+                _act=HOOK_ACTION.REDUCE_SCATTER,
+                _comm_group=grp1,
+                param_storage=paddle.zeros([8], dtype="float32"),
+            )
+            with mock.patch.object(tensor_fusion_helper, "_all_gather_chunk"):
+                tensor_fusion_helper.fused_all_gather([b_skip, b_valid], 1.0)
+            self.assertEqual(
+                events[-2:],
+                [
+                    ("sync_1d_allgather_begin", {"nbytes": 32}),
+                    ("sync_1d_allgather_end", {"nbytes": 32}),
+                ],
+            )
+
+            # 2) FusedCommBuffer.sync_params for sync=True and sync=False
+            events.clear()
+            fake_buf = SimpleNamespace(
+                need_reduce_scale_sync=lambda: True,
+                _act=HOOK_ACTION.REDUCE_SCATTER,
+                param_storage=paddle.zeros([8], dtype="float32"),
+                _comm_group=grp,
+                params=[SimpleNamespace(name="p0")],
+                sync_param_task=None,
+            )
+            FusedCommBuffer.sync_params(fake_buf, sync=True)
+            param2task = {}
+            FusedCommBuffer.sync_params(
+                fake_buf, sync=False, param2task=param2task
+            )
+            self.assertIn("p0", param2task)
+            self.assertEqual(
+                events,
+                [
+                    ("sync_1d_allgather_begin", {"nbytes": 32}),
+                    ("sync_1d_allgather_end", {"nbytes": 32}),
+                    ("sync_1d_allgather_begin", {"nbytes": 32}),
+                    ("sync_1d_allgather_end", {"nbytes": 32}),
+                ],
+            )
+
+            # 3) MixedShardingOptimizer & MuonShardingOptimizer _broadcast_2d_params
+            p2d = paddle.create_parameter([2, 4], "float32", name="w2d")
+            r2p = {0: [p2d]}
+            for cls in (
+                mixed_sharding_optimizer.MixedShardingOptimizer,
+                muon_sharding_optimizer.MuonShardingOptimizer,
+            ):
+                events.clear()
+                fake_opt = cls.__new__(cls)
+                with mock.patch.object(
+                    paddle.distributed, "broadcast", return_value=object()
+                ):
+                    tasks = fake_opt._broadcast_2d_params(r2p, grp)
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(
+                    events,
+                    [
+                        ("sync_2d_bcast_begin", {"nbytes": 32}),
+                        ("sync_2d_bcast_end", {"nbytes": 32}),
+                    ],
+                )
+
+            # 4) MixedInnerOptimizer._apply_optimize with clip_params_grads
+            events.clear()
+            sub = SimpleNamespace(
+                _apply_optimize=lambda loss, startup_program, params_grads: None
+            )
+            p1 = paddle.create_parameter([4], "float32", name="p_fsdp")
+            g1 = paddle.ones([4], "float32")
+            fake_mixed = MixedInnerOptimizer.__new__(MixedInnerOptimizer)
+            fake_mixed._grad_clip = lambda pg: pg
+            fake_mixed._sub_opts = [sub]
+            fake_mixed._route = {"p_fsdp": sub}
+            fake_mixed._maybe_refuse = lambda: None
+            fake_mixed._fsdp_params_grads = lambda ctx: (
+                [(p1, g1)],
+                [(p1, g1)],
+            )
+            with mock.patch(
+                "paddle.distributed.fsdp._fsdp_context.get_fsdp_context",
+                return_value=SimpleNamespace(bind_optimizer=lambda opt: None),
+            ):
+                fake_mixed._apply_optimize(None, None, [(p1, g1)])
+            self.assertEqual(
+                events,
+                [
+                    ("grad_clip_begin", {}),
+                    ("grad_clip_end", {}),
+                    (
+                        "opt_update_begin",
+                        {"name": "SimpleNamespace", "num_params": 1},
+                    ),
+                    (
+                        "opt_update_end",
+                        {"name": "SimpleNamespace", "num_params": 1},
+                    ),
+                ],
+            )
+        finally:
+            hook.unregister(handle)
+
+    def test_finish_step_reconfigure_updates_profiler_meta(self):
+        from paddle.distributed.communication.gin_overlap import (
+            grad_comm_scheduler as gcs,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gin_profiler._reset_for_test()
+            opt = _make_fake_opt(with_gin=True)
+            b0 = opt._comm_buffer_list[0]
+            b1 = opt.comm_buffer_2d[0]
+            opt._gin_buckets = [b0, b1]
+
+            class _FakeLayout:
+                def __init__(self, dense_order, expert_order):
+                    self.dense_order = list(dense_order)
+                    self.expert_order = list(expert_order)
+                    self.distance = ({0: 2, 1: 2}, {0: 2, 1: 2}, {})
+
+                def with_order(self, dense_order, expert_order):
+                    return _FakeLayout(dense_order, expert_order)
+
+                def bucket_table(self):
+                    return [("row0",), ("row1",)]
+
+            reconf_calls = []
+            finish_timeouts = []
+            sched = _FakeScheduler()
+            sched.finish_step = lambda timeout: finish_timeouts.append(timeout)
+            sched.reconfigure_order = lambda **kw: reconf_calls.append(kw)
+            opt._gin_scheduler = sched
+            opt._gin_scheduler_state = (_FakeLayout([0, 1], []), None, None)
+            world = SimpleNamespace(rank=0, ranks=[0, 1])
+            opt._gin_dynamic_order_state = {
+                "recorder": [1, 0],
+                "world": world,
+                "moe_group": None,
+                "num_dense": 2,
+                "num_expert": 0,
+            }
+
+            hook = get_sharding_event_hook()
+            events = []
+            handle = hook.register(lambda ev, pl: events.append(ev))
+            env = {
+                "GIN_PROFILE": "1",
+                "GIN_PROFILE_STEPS": "1-2",
+                "GIN_PROFILE_OUT": tmpdir,
+                "GIN_PROFILE_CPP": "0",
+            }
+            try:
+                with (
+                    mock.patch.dict(os.environ, env, clear=False),
+                    mock.patch.object(
+                        gin_profiler, "_get_rank_world", return_value=(0, 2)
+                    ),
+                    mock.patch.object(
+                        gin_profiler,
+                        "_resolve_event_cls",
+                        return_value=gin_profiler._HostEvent,
+                    ),
+                    mock.patch.object(
+                        gcs,
+                        "_sharding_configs",
+                        return_value=SimpleNamespace(gin_overlap_timeout=30.0),
+                    ),
+                    mock.patch.object(
+                        gcs.dist,
+                        "broadcast_object_list",
+                        lambda payload, src=0, group=None: None,
+                    ),
+                    mock.patch.object(
+                        gcs.dist, "barrier", lambda group=None: None
+                    ),
+                    mock.patch.object(gcs.dist, "get_rank", lambda: 0),
+                    mock.patch.object(
+                        gcs.paddle.device, "synchronize", lambda: None
+                    ),
+                ):
+                    gin_profiler.on_scheduler_built(opt, sched)
+                    gcs.finish_step(opt)
+            finally:
+                hook.unregister(handle)
+
+            self.assertEqual(finish_timeouts, [30.0])
+            self.assertEqual(events, ["finish_step_begin", "finish_step_end"])
+            self.assertEqual(len(reconf_calls), 1)
+            self.assertEqual(reconf_calls[0]["dense_order"], [1, 0])
+            self.assertEqual(reconf_calls[0]["expert_order"], [])
+            with open(os.path.join(tmpdir, "meta_rank_0.json")) as f:
+                meta = json.load(f)
+            self.assertTrue(meta["gin_layout"]["dynamic_reconfigured"])
+            self.assertEqual(meta["gin_layout"]["initial_dense_order"], [0, 1])
+            self.assertEqual(meta["gin_layout"]["dense_order"], [1, 0])
+            pos_by_idx = {b["gin_idx"]: b["order_pos"] for b in meta["buffers"]}
+            self.assertEqual(pos_by_idx, {1: 0, 0: 1})
 
 
 if __name__ == "__main__":

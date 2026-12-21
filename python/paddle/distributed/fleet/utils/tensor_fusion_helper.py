@@ -1322,49 +1322,50 @@ def fused_all_gather(buckets, fuse_mb):
     )
 
     hook = get_sharding_event_hook()
-    total_nbytes = 0
-    if hook.enabled:
-        for b in buckets:
-            if (
-                not b.need_reduce_scale_sync()
-                or b._act != HOOK_ACTION.REDUCE_SCATTER
-                or b._comm_group.nranks <= 1
-            ):
-                continue
-            ps = getattr(b, "param_storage", None)
-            if ps is not None:
-                total_nbytes += ps._numel() * ps.element_size()
+    if not hook.enabled:
+        return _fused_all_gather_impl(buckets, fuse_mb)
+    total_nbytes = sum(
+        ps._numel() * ps.element_size()
+        for b in buckets
+        if b.need_reduce_scale_sync()
+        and b._act == HOOK_ACTION.REDUCE_SCATTER
+        and b._comm_group.nranks > 1
+        and (ps := getattr(b, "param_storage", None)) is not None
+    )
     with hook.sync_1d_allgather(nbytes=total_nbytes):
-        limit = fuse_mb * 2**20
-        groups = {}
-        for b in buckets:
-            if (
-                not b.need_reduce_scale_sync()
-                or b._act != HOOK_ACTION.REDUCE_SCATTER
-                or b._comm_group.nranks <= 1
-            ):
-                continue
-            groups.setdefault(
-                (b._comm_group.id, str(b.param_storage.dtype)), []
-            ).append(b)
-        for group_buckets in groups.values():
-            group = group_buckets[0]._comm_group
-            nranks, rank = group.nranks, max(group.rank, 0)
-            chunk, nbytes = [], 0
-            for b in [*group_buckets, None]:
-                if b is not None:
-                    bucket_bytes = (
-                        b.param_storage._numel()
-                        * b.param_storage.element_size()
-                    )
-                    if not chunk or nbytes + bucket_bytes <= limit:
-                        chunk.append(b)
-                        nbytes += bucket_bytes
-                        continue
-                _all_gather_chunk(chunk, group, nranks, rank)
-                if b is None:
-                    break
-                chunk, nbytes = [b], bucket_bytes
+        return _fused_all_gather_impl(buckets, fuse_mb)
+
+
+def _fused_all_gather_impl(buckets, fuse_mb):
+    limit = fuse_mb * 2**20
+    groups = {}
+    for b in buckets:
+        if (
+            not b.need_reduce_scale_sync()
+            or b._act != HOOK_ACTION.REDUCE_SCATTER
+            or b._comm_group.nranks <= 1
+        ):
+            continue
+        groups.setdefault(
+            (b._comm_group.id, str(b.param_storage.dtype)), []
+        ).append(b)
+    for group_buckets in groups.values():
+        group = group_buckets[0]._comm_group
+        nranks, rank = group.nranks, max(group.rank, 0)
+        chunk, nbytes = [], 0
+        for b in [*group_buckets, None]:
+            if b is not None:
+                bucket_bytes = (
+                    b.param_storage._numel() * b.param_storage.element_size()
+                )
+                if not chunk or nbytes + bucket_bytes <= limit:
+                    chunk.append(b)
+                    nbytes += bucket_bytes
+                    continue
+            _all_gather_chunk(chunk, group, nranks, rank)
+            if b is None:
+                break
+            chunk, nbytes = [b], bucket_bytes
 
 
 def _all_gather_chunk(chunk, group, nranks, rank):

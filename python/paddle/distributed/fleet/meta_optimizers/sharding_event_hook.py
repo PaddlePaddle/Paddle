@@ -34,6 +34,7 @@ returns a shared no-op context without allocating a span object.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -233,3 +234,30 @@ _HOOK = ShardingEventHook()
 def get_sharding_event_hook() -> ShardingEventHook:
     """Return the process-wide sharding event hook singleton."""
     return _HOOK
+
+
+def sharding_span(
+    kind: str,
+    payload_fn: Callable[..., dict] | None = None,
+):
+    """Decorator wrapping a callable in ``get_sharding_event_hook().span(...)``.
+
+    When no listener is registered, ``payload_fn`` is not called and no span
+    object is allocated.
+    """
+
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            hook = get_sharding_event_hook()
+            if not hook.enabled:
+                return fn(*args, **kwargs)
+            payload = (
+                payload_fn(*args, **kwargs) if payload_fn is not None else {}
+            )
+            with hook.span(kind, **payload):
+                return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
