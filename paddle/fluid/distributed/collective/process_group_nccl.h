@@ -223,7 +223,8 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // primitive except AllocHostWindow needs it. It raises when
   // the LSA team of the device communicator does not match node-major rank
   // order (lsa_rank != rank % lsa_size).
-  phi::distributed::NCCLDevCommInfo GetOrCreateDevComm(int gin_context_count);
+  phi::distributed::NCCLDevCommInfo GetOrCreateDevComm(int gin_context_count,
+                                                       bool rail_only = false);
 
   // Properties of the device communicator. Raises when GetOrCreateDevComm()
   // has not been called.

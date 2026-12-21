@@ -57,8 +57,9 @@ _BUILD_HINT = (
     "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h, and a CUDA arch >= 9.0"
 )
 
-# GIN contexts requested for each device communicator (a hint).
-GIN_CONTEXTS = 8
+# Default GIN contexts requested for each device communicator (a hint).
+# Overridden by GIN_CONTEXTS or PADDLE_GIN_CONTEXTS.
+GIN_CONTEXTS = 2
 # Size of the mark ring of release().
 NUM_WINDOW_MARKS = 1024
 # Tail marks per step = number of buckets + TAIL_EXTRA_MARKS: one for the hand-over, one per bucket reported after
@@ -690,13 +691,100 @@ class _Layout:
             )  # fmt: skip
 
 
+def _gin_contexts():
+    """GIN context count hint requested for each device communicator
+    (controlled by GIN_CONTEXTS, falling back to PADDLE_GIN_CONTEXTS,
+    default GIN_CONTEXTS=2). Must be an integer >= 1."""
+    raw = os.getenv("GIN_CONTEXTS")
+    env_name = "GIN_CONTEXTS"
+    if raw is None or raw.strip() == "":
+        raw = os.getenv("PADDLE_GIN_CONTEXTS")
+        env_name = "PADDLE_GIN_CONTEXTS"
+    if raw is None or raw.strip() == "":
+        return GIN_CONTEXTS
+    try:
+        value = int(raw.strip())
+    except ValueError as e:
+        raise ValueError(
+            f"gin_overlap: {env_name} must be an integer >= 1, got {raw!r}"
+        ) from e
+    if value < 1:
+        raise ValueError(f"gin_overlap: {env_name} must be >= 1, got {value}")
+    return value
+
+
+def _gin_connection_type():
+    """GIN connection topology for device communicators (controlled by
+    GIN_CONNECTION_TYPE, falling back to PADDLE_GIN_CONNECTION_TYPE,
+    default 'rail'). Allowed values: 'rail' (NCCL_GIN_CONNECTION_RAIL) or
+    'full' (NCCL_GIN_CONNECTION_FULL)."""
+    raw = os.getenv("GIN_CONNECTION_TYPE")
+    env_name = "GIN_CONNECTION_TYPE"
+    if raw is None or raw.strip() == "":
+        raw = os.getenv("PADDLE_GIN_CONNECTION_TYPE")
+        env_name = "PADDLE_GIN_CONNECTION_TYPE"
+    if raw is None or raw.strip() == "":
+        return "rail"
+    value = raw.strip().lower()
+    if value not in ("rail", "full"):
+        raise ValueError(
+            f"gin_overlap: {env_name} must be 'rail' or 'full', got {raw!r}"
+        )
+    return value
+
+
+def _validate_gin_connection_topology(expert_layout, rail_only):
+    """Rejects moe_sharding topologies that require cross-rail GIN puts under
+    rail-only mode (either ranks_per_node > 1 or members on different local
+    GPU indices across nodes, e.g. EP not a multiple of GPUs per node)."""
+    if expert_layout is None or not rail_only:
+        return
+    if expert_layout.ranks_per_node > 1:
+        raise RuntimeError(
+            f"gin_overlap: moe_sharding group has ranks_per_node={expert_layout.ranks_per_node} "
+            f"(> 1, GPUs per node={expert_layout.local_size}, i.e. ep < local_size), which is "
+            "unsupported under NCCL_GIN_CONNECTION_RAIL (rail_only=True) because expert puts "
+            "and credits target all ranks in moe_sharding including non-rail peers. "
+            "Use ep >= local_size (ranks_per_node == 1) or set "
+            "GIN_CONNECTION_TYPE=full (or PADDLE_GIN_CONNECTION_TYPE=full)."
+        )
+    rails = sorted(
+        {r % expert_layout.local_size for r in expert_layout.group.ranks}
+    )
+    if len(rails) > 1:
+        raise RuntimeError(
+            "gin_overlap: moe_sharding group members span multiple local GPU rails "
+            f"{rails} (GPUs per node={expert_layout.local_size}, "
+            f"ranks={list(expert_layout.group.ranks)[:16]}), which is unsupported "
+            "under NCCL_GIN_CONNECTION_RAIL (rail_only=True) because cross-rail "
+            "inter-node puts have no GIN connection. Use an expert parallel degree "
+            "that is a multiple of GPUs per node or set GIN_CONNECTION_TYPE=full "
+            "(or PADDLE_GIN_CONNECTION_TYPE=full)."
+        )
+
+
 class _GroupWindows:
     """Windows of one group (collective over the group): send and recv windows from ncclMemAlloc, registered with
     register_comm_buffer and zeroed; the host window from alloc_host_window; then the device communicator, whose LSA
     team must match the node layout."""
 
-    def __init__(self, layout, send_bytes, recv_bytes, host_bytes):
+    def __init__(
+        self,
+        layout,
+        send_bytes,
+        recv_bytes,
+        host_bytes,
+        gin_contexts=None,
+        rail_only=None,
+    ):
         from paddle.distributed.collective import _nccl_symmetric_empty
+
+        if gin_contexts is None:
+            gin_contexts = _gin_contexts()
+        if rail_only is None:
+            rail_only = _gin_connection_type() == "rail"
+        if layout.what == "moe_sharding":
+            _validate_gin_connection_topology(layout, rail_only)
 
         pg = layout.group.process_group
         self.layout = layout
@@ -717,11 +805,13 @@ class _GroupWindows:
                 f"gin_overlap: window registration of the {layout.what} group returned no window (the loaded NCCL "
                 "has no window API)"
             )
-        dev_comm = pg.get_or_create_dev_comm(GIN_CONTEXTS)
+        dev_comm = pg.get_or_create_dev_comm(gin_contexts, rail_only=rail_only)
+        actual_rail_only = bool(dev_comm.get("gin_rail_only", rail_only))
         dev_comm_usable = int(
             dev_comm["gin_context_count"] >= 1
             and dev_comm["lsa_size"] == layout.ranks_per_node
             and dev_comm["lsa_rank"] == layout.rank_in_node
+            and actual_rail_only == rail_only
         )
         # MIN of [usable, -ranks_per_node, ranks_per_node]: all usable, and the max and min of ranks_per_node agree
         usable_and_ranks_per_node = paddle.to_tensor(
@@ -738,11 +828,17 @@ class _GroupWindows:
         ) != int(usable_and_ranks_per_node[2]):
             raise RuntimeError(
                 f"gin_overlap: the device communicator of the {layout.what} group is unusable, or its LSA team "
-                f"differs from the node layout (GIN contexts {dev_comm['gin_context_count']}, lsa_rank "
-                f"{dev_comm['lsa_rank']}, lsa_size {dev_comm['lsa_size']}; from the rank list rank_in_node "
-                f"{layout.rank_in_node}, ranks_per_node {layout.ranks_per_node}; GPUs per node {layout.local_size})"
+                f"differs from the node layout (GIN contexts {dev_comm['gin_context_count']}, gin_rail_only "
+                f"{actual_rail_only}, lsa_rank {dev_comm['lsa_rank']}, lsa_size {dev_comm['lsa_size']}; from the "
+                f"rank list rank_in_node {layout.rank_in_node}, ranks_per_node {layout.ranks_per_node}; GPUs per "
+                f"node {layout.local_size})"
             )
         self.gin_contexts = dev_comm["gin_context_count"]
+        self.gin_rail_only = actual_rail_only
+        self.connected_peers = (
+            layout.num_nodes if self.gin_rail_only else layout.size
+        )
+        self.est_gdaki_qps = 2 * self.connected_peers * self.gin_contexts
 
     def handles(self):
         return (self.send_window, self.recv_window, self.host_window)
@@ -979,6 +1075,8 @@ def build_grad_comm_scheduler(opt):
         raise ValueError(
             f"sharding_configs.gin_overlap_timeout must be positive, got {cfg.gin_overlap_timeout}"
         )
+    gin_contexts = _gin_contexts()
+    rail_only = _gin_connection_type() == "rail"
     hcg = opt._hcg
     pp_degree = hcg.get_pipe_parallel_world_size()
     if pp_degree > 1:
@@ -1009,6 +1107,7 @@ def build_grad_comm_scheduler(opt):
         )
     dense_layout = _GroupLayout(world, "sharding")
     expert_layout = _GroupLayout(moe_group, "moe_sharding") if expert else None
+    _validate_gin_connection_topology(expert_layout, rail_only)
     order = (_release_order(opt, dense), _release_order(opt, expert))
     layout = _Layout(
         dense_layout,
@@ -1033,6 +1132,8 @@ def build_grad_comm_scheduler(opt):
         layout.dense_send_bytes,
         layout.dense_recv_bytes,
         layout.dense_host_bytes,
+        gin_contexts=gin_contexts,
+        rail_only=rail_only,
     )
     expert_windows = None
     if expert:
@@ -1041,6 +1142,8 @@ def build_grad_comm_scheduler(opt):
             layout.expert_send_bytes,
             layout.expert_recv_bytes,
             layout.expert_host_bytes,
+            gin_contexts=gin_contexts,
+            rail_only=rail_only,
         )
     dense_index = {id(b): i for i, b in enumerate(dense)}
     expert_index = {id(b): i for i, b in enumerate(expert)}
@@ -1095,12 +1198,22 @@ def build_grad_comm_scheduler(opt):
     opt._gin_scheduler_state = scheduler_state
     opt._gin_buckets = dense + expert
     dist.barrier(group=world)
-    windows = "; ".join(
-        f"{group_windows.layout.what} group send {group_windows.send._numel() * 4 / 2**30:.3f} + recv "
-        f"{group_windows.recv._numel() * 4 / 2**30:.3f} GiB, host {group_windows.host_bytes} B, GIN contexts "
-        f"{group_windows.gin_contexts}"
+    active_windows = [
+        group_windows
         for group_windows in (dense_windows, expert_windows)
         if group_windows is not None
+    ]
+    total_est_qps = sum(gw.est_gdaki_qps for gw in active_windows)
+    windows = (
+        "; ".join(
+            f"{gw.layout.what} group send {gw.send._numel() * 4 / 2**30:.3f} + recv "
+            f"{gw.recv._numel() * 4 / 2**30:.3f} GiB, host {gw.host_bytes} B, "
+            f"connection={'RAIL' if gw.gin_rail_only else 'FULL'}, GIN contexts "
+            f"{gw.gin_contexts}, peers={gw.connected_peers}, "
+            f"est_gdaki_qps={gw.est_gdaki_qps}"
+            for gw in active_windows
+        )
+        + f"; total est_gdaki_qps_per_gpu={total_est_qps}"
     )
     layout.log(windows)
     if gather and dist.get_rank() == 0:

@@ -1566,12 +1566,12 @@ int ProcessGroupNCCL::PeerToLsaIndex(
 }
 
 phi::distributed::NCCLDevCommInfo ProcessGroupNCCL::GetOrCreateDevComm(
-    int gin_context_count) {
+    int gin_context_count, bool rail_only) {
   CheckGinSupported();
   auto* comm_context = GetOrCreateCommContext(
       phi::GPUPlace(phi::backends::gpu::GetCurrentDeviceId()));
   const auto dev_comm_info =
-      comm_context->GetOrCreateDevComm(gin_context_count);
+      comm_context->GetOrCreateDevComm(gin_context_count, rail_only);
   PADDLE_ENFORCE_EQ(
       dev_comm_info.rank == rank_ && dev_comm_info.nranks == size_,
       true,
@@ -1647,6 +1647,21 @@ void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
                       rank_,
                       common::errors::InvalidArgument(
                           "Put() cannot target this rank (%d).", rank_));
+    if (dev_comm_info.gin_rail_only) {
+      PADDLE_ENFORCE_EQ(
+          put.peer % dev_comm_info.lsa_size,
+          dev_comm_info.lsa_rank,
+          common::errors::InvalidArgument(
+              "Put() with rail-only GIN (NCCL_GIN_CONNECTION_RAIL) can only "
+              "target rail-aligned peers (peer %% lsa_size == lsa_rank), but "
+              "rank %d (lsa_rank=%d, lsa_size=%d) targeted peer %d "
+              "(peer %% lsa_size=%d).",
+              rank_,
+              dev_comm_info.lsa_rank,
+              dev_comm_info.lsa_size,
+              put.peer,
+              put.peer % dev_comm_info.lsa_size));
+    }
     PADDLE_ENFORCE_GT(
         put.bytes,
         static_cast<size_t>(0),
@@ -1703,13 +1718,30 @@ void ProcessGroupNCCL::IncrementPeerCounter(
   std::vector<int> lsa_indices;
   lsa_indices.reserve(increments.size());
   for (const auto& increment : increments) {
-    lsa_indices.push_back(PeerToLsaIndex(dev_comm_info, increment.peer));
+    const int lsa_index = PeerToLsaIndex(dev_comm_info, increment.peer);
+    lsa_indices.push_back(lsa_index);
     PADDLE_ENFORCE_NE(increment.peer,
                       rank_,
                       common::errors::InvalidArgument(
                           "IncrementPeerCounter() cannot target this rank "
                           "(%d).",
                           rank_));
+    if (lsa_index < 0 && dev_comm_info.gin_rail_only) {
+      PADDLE_ENFORCE_EQ(
+          increment.peer % dev_comm_info.lsa_size,
+          dev_comm_info.lsa_rank,
+          common::errors::InvalidArgument(
+              "IncrementPeerCounter() with rail-only GIN "
+              "(NCCL_GIN_CONNECTION_RAIL) can only target rail-aligned "
+              "inter-node peers (peer %% lsa_size == lsa_rank), but rank %d "
+              "(lsa_rank=%d, lsa_size=%d) targeted peer %d "
+              "(peer %% lsa_size=%d).",
+              rank_,
+              dev_comm_info.lsa_rank,
+              dev_comm_info.lsa_size,
+              increment.peer,
+              increment.peer % dev_comm_info.lsa_size));
+    }
     CheckWindowRange(comm_context,
                      increment.counter_window,
                      increment.counter_offset,

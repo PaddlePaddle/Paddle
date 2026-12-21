@@ -53,6 +53,7 @@ struct NCCLCommContext::DeviceApiState {
   std::unordered_map<void*, std::vector<void*>> lsa_window_bases;
   bool has_dev_comm{false};
   int requested_gin_context_count{0};
+  bool requested_gin_rail_only{false};
   NCCLDevCommInfo dev_comm_info;
 #ifdef PADDLE_WITH_GIN_OVERLAP
   ncclDevComm dev_comm{};
@@ -127,6 +128,7 @@ void NCCLCommContext::CreateNCCLComm(
     FreeAllHostWindowMemory();
     device_api_->has_dev_comm = false;
     device_api_->requested_gin_context_count = 0;
+    device_api_->requested_gin_rail_only = false;
     device_api_->dev_comm_info = NCCLDevCommInfo{};
   }
   if (param > 0 && phi::dynload::ncclCommInitRank2.IsValid()) {
@@ -303,7 +305,8 @@ bool NCCLCommContext::IsDevCommSupported() {
 #endif
 }
 
-NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
+NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
+                                                    bool rail_only) {
 #ifdef PADDLE_WITH_GIN_OVERLAP
   DeviceApiState& device_api = *device_api_;
   if (device_api.has_dev_comm) {
@@ -315,6 +318,14 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
             "hint of %d, but got %d.",
             device_api.requested_gin_context_count,
             gin_context_count));
+    PADDLE_ENFORCE_EQ(
+        rail_only,
+        device_api.requested_gin_rail_only,
+        common::errors::InvalidArgument(
+            "The device communicator was created with rail_only=%s, "
+            "but got rail_only=%s.",
+            device_api.requested_gin_rail_only ? "true" : "false",
+            rail_only ? "true" : "false"));
     return device_api.dev_comm_info;
   }
   PADDLE_ENFORCE_EQ(
@@ -337,7 +348,8 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
                         gin_context_count));
   ncclDevCommRequirements_t requirements =
       NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
-  requirements.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+  requirements.ginConnectionType =
+      rail_only ? NCCL_GIN_CONNECTION_RAIL : NCCL_GIN_CONNECTION_FULL;
   requirements.ginContextCount = gin_context_count;
   requirements.ginSignalCount = 1;
   requirements.ginCounterCount = 0;
@@ -345,6 +357,7 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
       nccl_comm_, &requirements, &device_api.dev_comm));
   device_api.has_dev_comm = true;
   device_api.requested_gin_context_count = gin_context_count;
+  device_api.requested_gin_rail_only = rail_only;
   device_api.dev_comm_info.dev_comm = &device_api.dev_comm;
   device_api.dev_comm_info.rank = device_api.dev_comm.rank;
   device_api.dev_comm_info.nranks = device_api.dev_comm.nRanks;
@@ -352,12 +365,14 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
   device_api.dev_comm_info.lsa_size = device_api.dev_comm.lsaSize;
   device_api.dev_comm_info.gin_context_count =
       static_cast<int>(device_api.dev_comm.ginContextCount);
+  device_api.dev_comm_info.gin_rail_only = rail_only;
   VLOG(3) << "Created NCCL device communicator: rank "
           << device_api.dev_comm_info.rank << "/"
           << device_api.dev_comm_info.nranks << ", lsa rank "
           << device_api.dev_comm_info.lsa_rank << "/"
           << device_api.dev_comm_info.lsa_size << ", "
-          << device_api.dev_comm_info.gin_context_count << " GIN contexts";
+          << device_api.dev_comm_info.gin_context_count << " GIN contexts"
+          << ", connection=" << (rail_only ? "RAIL" : "FULL");
   return device_api.dev_comm_info;
 #else
   PADDLE_THROW(common::errors::Unavailable(
@@ -387,6 +402,7 @@ void NCCLCommContext::DestroyDevComm() {
 #endif
   device_api_->has_dev_comm = false;
   device_api_->requested_gin_context_count = 0;
+  device_api_->requested_gin_rail_only = false;
   device_api_->dev_comm_info = NCCLDevCommInfo{};
 }
 
