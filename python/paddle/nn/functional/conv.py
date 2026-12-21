@@ -674,20 +674,22 @@ def conv1d(
                 conv2d_data_format,
             )
         else:
-            out = _C_ops.depthwise_conv2d(
+            out = _conv_nd(
                 x,
                 weight,
+                bias,
                 stride,
                 padding,
                 padding_algorithm,
-                groups,
                 dilation,
+                groups,
                 conv2d_data_format,
-                False,
-                -1,
-                False,
-                False,
+                channel_dim,
+                l_type,
+                use_cudnn,
             )
+            # bias has already been added inside _conv_nd, clear it to avoid adding it again below.
+            bias = None
         if bias is not None and compute_channel_last == channel_last:
             out = _add_with_axis(out, bias, axis=channel_dim)
     else:
