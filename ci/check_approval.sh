@@ -48,10 +48,9 @@ function add_failed(){
 }
 
 function run_tools_test() {
-    CUR_PWD=$(pwd)
-    cd ${PADDLE_ROOT}/tools
-    python $1
-    cd ${CUR_PWD}
+    # Run in a subshell so that the python exit code is the function's return
+    # value and the caller's working directory is left untouched.
+    (cd "${PADDLE_ROOT}/tools" && python "$1")
 }
 
 changed_env_var_count=`git diff -U0 upstream/$BRANCH ${PADDLE_ROOT}/paddle | grep 'DEFINE_EXPORTED' | grep -v '@@' | wc -l`

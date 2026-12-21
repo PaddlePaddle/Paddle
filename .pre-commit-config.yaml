@@ -1,3 +1,10 @@
+# Keep file checks and author/committer verification out of commit-msg, so
+# that installing the commit-msg hook does not run every other hook twice.
+# NOTE: CI pins pre-commit 2.17.0, which only knows the legacy stage names
+# (`commit`/`merge-commit`/`push`); `pre-commit`/`pre-merge-commit`/`pre-push`
+# were introduced in pre-commit 3.2. Newer pre-commit still accepts the legacy
+# names and maps them to the modern ones.
+default_stages: [commit, merge-commit, push, manual]
 # Exclude all third-party libraries and auto-generated files globally
 exclude: |
   (?x)^(
