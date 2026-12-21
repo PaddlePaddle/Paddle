@@ -342,9 +342,7 @@ void ConvCudnnKernel(const Context& dev_ctx,
 #if CUDNN_VERSION_MIN(8, 1, 0)
   // Match Torch's contiguous compute format for FP64 in NHWC data format.
   const bool compute_in_nhwc =
-      dtype != CUDNN_DATA_DOUBLE
-          ? true
-          : (FLAGS_use_accuracy_compatible_kernel ? false : true);
+      dtype != CUDNN_DATA_DOUBLE && IsVoltaOrLater(dev_ctx);
 #else
   // Tensor Core introduced from Volta GPUs supports more faster conv op
   // with FP16 in NHWC data format. (BF16 require cudnn >= 8.1.0)

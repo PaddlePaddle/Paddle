@@ -467,11 +467,11 @@ void ConvCudnnGradKernel(const Context& dev_ctx,
   auto compute_format = DataLayout::NCHW;
 #else
 #if CUDNN_VERSION_MIN(8, 1, 0)
-  // Match Torch's contiguous compute format for FP64 in NHWC data format.
+  // Match torch's cudnn_conv_suggest_memory_format(): compute channel-last
+  // inputs in NHWC directly on Volta or later, except FP64 which falls back
+  // to NCHW.
   const bool compute_in_nhwc =
-      dtype != CUDNN_DATA_DOUBLE
-          ? true
-          : (FLAGS_use_accuracy_compatible_kernel ? false : true);
+      dtype != CUDNN_DATA_DOUBLE && IsVoltaOrLater(dev_ctx);
 #else
   const bool compute_in_nhwc =
       dtype == CUDNN_DATA_HALF && IsVoltaOrLater(dev_ctx);
