@@ -73,6 +73,10 @@ def same_on_every_rank_all_reduce(tensor, op=None, group=None):
     """all_reduce when every rank holds this rank's values: MAX and MIN leave the tensor as it is."""
 
 
+def same_on_every_rank_broadcast_object_list(object_list, src=0, group=None):
+    """broadcast_object_list when every rank holds this rank's values: leaves object_list unchanged."""
+
+
 class FakeProcessGroup:
     """process_group of a fake group: the window API of _GroupWindows, and an all_gather whose row r is the sent
     tensor + 1000 * r (so the test can tell which rank a gathered value came from)."""
@@ -203,6 +207,7 @@ class SingleProcessTestCase(unittest.TestCase):
         for patcher in (
             mock.patch.object(gcs, "_LIB", FAKE_LIB),
             mock.patch.object(gcs.dist, "all_reduce", same_on_every_rank_all_reduce),
+            mock.patch.object(gcs.dist, "broadcast_object_list", same_on_every_rank_broadcast_object_list),
             mock.patch.object(gcs.dist, "barrier", lambda group=None: None),
             mock.patch.object(gcs.dist, "get_rank", lambda: 0),
             mock.patch.object(gcs.dist, "in_auto_parallel_align_mode", lambda: False),
@@ -1251,12 +1256,16 @@ class RecordingScheduler:
         self.kwargs = kwargs
         self.ready = []
         self.finish_timeouts = []
+        self.reconfigured = []
 
     def bucket_ready(self, bucket_index, scale):
         self.ready.append((bucket_index, scale))
 
     def finish_step(self, timeout):
         self.finish_timeouts.append(timeout)
+
+    def reconfigure_order(self, **kwargs):
+        self.reconfigured.append(kwargs)
 
 
 def sharding_config(**overrides):
@@ -1647,15 +1656,15 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                     self.assertRaisesRegex(ValueError, env_key),
                 ):
                     gcs._gin_contexts()
-        # GIN_CONTEXTS takes precedence over PADDLE_GIN_CONTEXTS; blank falls back
+        # PADDLE_GIN_CONTEXTS takes precedence over GIN_CONTEXTS; blank falls back
         with mock.patch.dict(
-            os.environ, {"GIN_CONTEXTS": "4", "PADDLE_GIN_CONTEXTS": "8"}
-        ):
-            self.assertEqual(gcs._gin_contexts(), 4)
-        with mock.patch.dict(
-            os.environ, {"GIN_CONTEXTS": " ", "PADDLE_GIN_CONTEXTS": "8"}
+            os.environ, {"PADDLE_GIN_CONTEXTS": "8", "GIN_CONTEXTS": "4"}
         ):
             self.assertEqual(gcs._gin_contexts(), 8)
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONTEXTS": " ", "GIN_CONTEXTS": "4"}
+        ):
+            self.assertEqual(gcs._gin_contexts(), 4)
 
     def test_gin_connection_type_default_and_env_overrides(self):
         self.assertEqual(gcs._gin_connection_type(), "rail")
@@ -1678,19 +1687,21 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                     self.assertRaisesRegex(ValueError, env_key),
                 ):
                     gcs._gin_connection_type()
+        # PADDLE_GIN_CONNECTION_TYPE takes precedence over GIN_CONNECTION_TYPE;
+        # blank falls back to GIN_CONNECTION_TYPE.
         with mock.patch.dict(
             os.environ,
             {
-                "GIN_CONNECTION_TYPE": "full",
                 "PADDLE_GIN_CONNECTION_TYPE": "rail",
+                "GIN_CONNECTION_TYPE": "full",
             },
         ):
-            self.assertEqual(gcs._gin_connection_type(), "full")
+            self.assertEqual(gcs._gin_connection_type(), "rail")
         with mock.patch.dict(
             os.environ,
             {
-                "GIN_CONNECTION_TYPE": " ",
-                "PADDLE_GIN_CONNECTION_TYPE": "full",
+                "PADDLE_GIN_CONNECTION_TYPE": " ",
+                "GIN_CONNECTION_TYPE": "full",
             },
         ):
             self.assertEqual(gcs._gin_connection_type(), "full")
@@ -1751,8 +1762,9 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         opt = self.v2_opt()
         with self.assertRaisesRegex(
             RuntimeError,
-            "moe_sharding group has ranks_per_node=2.*ep < local_size.*"
-            "NCCL_GIN_CONNECTION_RAIL",
+            r"moe_sharding group has ranks_per_node=2.*"
+            r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
+            r"PADDLE_GIN_CONNECTION_TYPE=full",
         ):
             gcs.build_grad_comm_scheduler(opt)
         self.assertEqual(self.world.process_group.dev_comm_calls, [])
@@ -1810,13 +1822,115 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         self.assertEqual(self.moe_group.process_group.dev_comm_calls, [])
 
         # Allowed when explicitly switched to full connection
-        with mock.patch.dict(os.environ, {"GIN_CONNECTION_TYPE": "full"}):
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "full"}
+        ):
             built = gcs.build_grad_comm_scheduler(self.v2_opt())
         self.assertIsInstance(built, RecordingScheduler)
         self.assertEqual(self.world.process_group.dev_comm_calls, [(2, False)])
         self.assertEqual(
             self.moe_group.process_group.dev_comm_calls, [(2, False)]
         )
+
+    def test_dense_sharding_cross_rail_ranks_per_node_1_raises_under_rail(self):
+        # 9 nodes x 8 GPUs, sharding group [0, 9, 18, 27, 36, 45, 54, 63]:
+        # ranks_per_node=1 on each node, but local GPU rails differ (0..7).
+        with mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "8"}):
+            self.world = FakeGroup(
+                [0, 9, 18, 27, 36, 45, 54, 63],
+                rank=0,
+                group_id=1,
+                ranks_per_node=1,
+            )
+            opt = self.v2_opt(
+                dense_numels=[256], expert_numels=[], hcg=FakeHcg(self.world)
+            )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"sharding group members span multiple local GPU rails "
+                r"\[0, 1, 2, 3, 4, 5, 6, 7\].*NCCL_GIN_CONNECTION_RAIL",
+            ):
+                gcs.build_grad_comm_scheduler(opt)
+            self.assertEqual(self.world.process_group.dev_comm_calls, [])
+            self.assertIsNone(gcs.scheduler)
+
+            # Direct _GroupWindows also rejects cross-rail dense layout
+            bad_dense_layout = gcs._GroupLayout(self.world, "sharding")
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"sharding group members span multiple local GPU rails",
+            ):
+                gcs._GroupWindows(bad_dense_layout, 4096, 4096, 4096)
+            self.assertEqual(self.world.process_group.dev_comm_calls, [])
+
+            # Allowed when explicitly switched to full connection
+            with mock.patch.dict(
+                os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "full"}
+            ):
+                built = gcs.build_grad_comm_scheduler(opt)
+            self.assertIsInstance(built, RecordingScheduler)
+            self.assertEqual(
+                self.world.process_group.dev_comm_calls, [(2, False)]
+            )
+
+    def test_dense_sharding_mismatched_multi_rank_node_rails_raises_under_rail(
+        self,
+    ):
+        # 2 nodes x 8 GPUs, ranks=[0, 3, 6, 9, 12, 15]: ranks_per_node=3,
+        # node 0 uses local rails (0, 3, 6) while node 1 uses (1, 4, 7).
+        with mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "8"}):
+            self.world = FakeGroup(
+                [0, 3, 6, 9, 12, 15], rank=0, group_id=1, ranks_per_node=3
+            )
+            opt = self.v2_opt(
+                dense_numels=[240], expert_numels=[], hcg=FakeHcg(self.world)
+            )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"sharding group nodes have mismatched local GPU rail layouts.*"
+                r"NCCL_GIN_CONNECTION_RAIL",
+            ):
+                gcs.build_grad_comm_scheduler(opt)
+            self.assertEqual(self.world.process_group.dev_comm_calls, [])
+            self.assertIsNone(gcs.scheduler)
+
+            with mock.patch.dict(
+                os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "full"}
+            ):
+                built = gcs.build_grad_comm_scheduler(opt)
+            self.assertIsInstance(built, RecordingScheduler)
+            self.assertEqual(
+                self.world.process_group.dev_comm_calls, [(2, False)]
+            )
+
+    def test_dense_sharding_aligned_non_contiguous_rails_allowed_under_rail(
+        self,
+    ):
+        # Valid rail-aligned dense layouts where global_rank % local_size != rank_in_node:
+        # 1) ranks_per_node=1, all on rail 2: [2, 10, 18, 26]
+        # 2) ranks_per_node=4, both nodes on rails (0, 2, 4, 6)
+        for case, ranks, rpn, numel in (
+            ("rpn=1 rail=2", [2, 10, 18, 26], 1, 256),
+            ("rpn=4 rails=(0,2,4,6)", [0, 2, 4, 6, 8, 10, 12, 14], 4, 256),
+        ):
+            with (
+                self.subTest(case),
+                mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "8"}),
+            ):
+                gcs.scheduler = None
+                self.world = FakeGroup(
+                    ranks, rank=0, group_id=1, ranks_per_node=rpn
+                )
+                opt = self.v2_opt(
+                    dense_numels=[numel],
+                    expert_numels=[],
+                    hcg=FakeHcg(self.world),
+                )
+                built = gcs.build_grad_comm_scheduler(opt)
+                self.assertIsInstance(built, RecordingScheduler)
+                self.assertEqual(
+                    self.world.process_group.dev_comm_calls, [(2, True)]
+                )
 
     def test_invalid_env_raises_before_dev_comm(self):
         for env in ({"GIN_CONTEXTS": "0"}, {"GIN_CONNECTION_TYPE": "bad"}):
@@ -1914,6 +2028,219 @@ class TestStepCalls(unittest.TestCase):
             gcs.finish_step(opt)
         self.assertEqual(opt._gin_scheduler.finish_timeouts, [12.0])
         self.assertIsInstance(opt._gin_scheduler.finish_timeouts[0], float)
+
+
+class TestDynamicReleaseOrder(BuildTestCase):
+    def _report_order(self, opt, order):
+        for idx in order:
+            gcs.bucket_ready(opt._gin_buckets[idx], gcs.dist.ReduceOp.AVG)
+
+    def test_order_diff_stats(self):
+        self.assertEqual(gcs._order_diff_stats([], []), (0, 0))
+        self.assertEqual(gcs._order_diff_stats([0, 1, 2], [0, 1, 2]), (0, 0))
+        self.assertEqual(gcs._order_diff_stats([2, 0, 1], [0, 1, 2]), (3, 2))
+        self.assertEqual(gcs._order_diff_stats([2, 1, 0], [0, 1, 2]), (2, 3))
+
+    def test_step1_different_order_reconfigures_once_and_clears_recorder(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        # Initial orders: dense [2, 0, 1], expert [4, 3] (kind indices [1, 0])
+        self.assertEqual(built.kwargs["dense_order"], [2, 0, 1])
+        self.assertEqual(built.kwargs["expert_order"], [4, 3])
+        # Step 1 completes in reversed order for both dense and expert
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        # Non-zero world rank does not emit the rank-0 reconfiguration log
+        mock_logger.info.assert_not_called()
+
+        self.assertEqual(len(built.reconfigured), 1)
+        reconf = built.reconfigured[0]
+        self.assertEqual(reconf["dense_order"], [0, 1, 2])
+        self.assertEqual(reconf["expert_order"], [3, 4])
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_layout.dense_order, [0, 1, 2])
+        self.assertEqual(new_layout.expert_order, [0, 1])
+        self.assertEqual(reconf["buckets"], new_layout.bucket_table())
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        for b in opt._gin_buckets:
+            self.assertIsNone(b._gin_order_recorder)
+
+        # Step 2 does not reconfigure again
+        for b in opt._gin_buckets:
+            b._gin_reported = False
+        self._report_order(opt, [2, 1, 0, 4, 3])
+        gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+
+    def test_rank0_logs_reconfigure_summary_and_matching_skip(self):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1)
+
+        opt = self.v2_opt()
+        gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        mock_logger.info.assert_called_once()
+        msg = mock_logger.info.call_args[0][0]
+        self.assertIn("release order reconfigured after Step 1", msg)
+        self.assertIn("dense moved=3/3 inversions_fixed=2", msg)
+        self.assertIn("expert moved=2/2 inversions_fixed=1", msg)
+
+        # Matching initial order logs skip on world.rank == 0
+        gcs.scheduler = None
+        opt2 = self.v2_opt()
+        built2 = gcs.build_grad_comm_scheduler(opt2)
+        self._report_order(opt2, [2, 0, 1, 4, 3])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt2)
+        self.assertEqual(built2.reconfigured, [])
+        mock_logger.info.assert_called_once()
+        self.assertIn("skipping reconfigure", mock_logger.info.call_args[0][0])
+
+    def test_step1_matching_order_skips_reconfigure(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [2, 0, 1, 4, 3])
+        gcs.finish_step(opt)
+        self.assertEqual(built.reconfigured, [])
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        for b in opt._gin_buckets:
+            self.assertIsNone(b._gin_order_recorder)
+
+    def test_step1_incomplete_order_raises(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 3])
+        with self.assertRaisesRegex(RuntimeError, "not a valid permutation"):
+            gcs.finish_step(opt)
+        self.assertEqual(built.reconfigured, [])
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        self.assertEqual(opt._gin_scheduler_state[0].dense_order, [2, 0, 1])
+        self.assertEqual(opt._gin_scheduler_state[0].expert_order, [1, 0])
+
+    def test_step1_non_permutation_broadcast_raises(self):
+        for bad_kind in ("dense", "expert"):
+            with self.subTest(bad_kind=bad_kind):
+                gcs.scheduler = None
+                opt = self.v2_opt()
+                built = gcs.build_grad_comm_scheduler(opt)
+                self._report_order(opt, [0, 1, 2, 3, 4])
+
+                def dup(payload, src=0, group=None, kind=bad_kind):
+                    if kind == "dense" and group is self.world:
+                        payload[0] = [0, 0, 1]
+                    elif kind == "expert" and group is self.moe_group:
+                        payload[0] = [0, 0]
+
+                with (
+                    mock.patch.object(gcs.dist, "broadcast_object_list", dup),
+                    self.assertRaisesRegex(
+                        RuntimeError, "not a valid permutation"
+                    ),
+                ):
+                    gcs.finish_step(opt)
+                self.assertEqual(built.reconfigured, [])
+
+    def test_rank0_order_is_broadcast_per_group_and_barriers_match(self):
+        # Distinct world and moe_group rank-0s (e.g. moe_group spanning TP ranks)
+        self.world = FakeGroup(
+            [4, 5, 6, 7], rank=1, group_id=1, ranks_per_node=2
+        )
+        self.moe_group = FakeGroup([0, 4], rank=1, group_id=2, ranks_per_node=1)
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [1, 2, 0, 3, 4])
+        broadcast_calls = []
+        barrier_calls = []
+
+        def fake_broadcast(payload, src=0, group=None):
+            broadcast_calls.append((src, group))
+            if group is self.world:
+                payload[0] = [0, 2, 1]
+            elif group is self.moe_group:
+                payload[0] = [0, 1]
+
+        with (
+            mock.patch.object(
+                gcs.dist, "broadcast_object_list", fake_broadcast
+            ),
+            mock.patch.object(
+                gcs.dist,
+                "barrier",
+                lambda group=None: barrier_calls.append(group),
+            ),
+        ):
+            gcs.finish_step(opt)
+        self.assertEqual(
+            broadcast_calls,
+            [
+                (self.world.ranks[0], self.world),
+                (self.moe_group.ranks[0], self.moe_group),
+            ],
+        )
+        self.assertEqual(barrier_calls, [self.world, self.moe_group])
+        self.assertEqual(len(built.reconfigured), 1)
+        self.assertEqual(built.reconfigured[0]["dense_order"], [0, 2, 1])
+        self.assertEqual(built.reconfigured[0]["expert_order"], [3, 4])
+
+    def test_barrier_runs_only_for_changed_group(self):
+        cases = (
+            ("dense only changed", [0, 1, 2, 4, 3], [self.world]),
+            ("expert only changed", [2, 0, 1, 3, 4], [self.moe_group]),
+        )
+        for case, observed, expected_barriers in cases:
+            with self.subTest(case):
+                gcs.scheduler = None
+                opt = self.v2_opt()
+                built = gcs.build_grad_comm_scheduler(opt)
+                self._report_order(opt, observed)
+                barriers = []
+                with mock.patch.object(
+                    gcs.dist,
+                    "barrier",
+                    lambda group=None: barriers.append(group),
+                ):
+                    gcs.finish_step(opt)
+                self.assertEqual(barriers, expected_barriers)
+                self.assertEqual(len(built.reconfigured), 1)
+
+    def test_dense_only_reconfigure_without_expert_group(self):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
+        opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 2])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+        self.assertEqual(built.reconfigured[0]["dense_order"], [0, 1, 2])
+        self.assertEqual(built.reconfigured[0]["expert_order"], [])
+        self.assertIsNone(opt._gin_scheduler_state[2])
+        mock_logger.info.assert_called_once()
+        self.assertIn("expert moved=0/0", mock_logger.info.call_args[0][0])
+
+    def test_reconfigure_recomputes_recv_pool_ring_on_small_pool(self):
+        # Small intra/inter pool where order changes ring offsets and depths
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=gib(4096 + 4096),
+            gin_overlap_expert_recv_pool_gb=gib(4096),
+        )
+        opt = self.v2_opt(
+            dense_numels=[256, 1024, 512], expert_numels=[128, 256]
+        )
+        built = gcs.build_grad_comm_scheduler(opt)
+        old_table = built.kwargs["buckets"]
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+        new_table = built.reconfigured[0]["buckets"]
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_table, new_layout.bucket_table())
+        self.assertNotEqual(new_table, old_table)
+        # Immutable fields (kind, send_offset, signal_offset, shard_numel, arrive_offset) stay identical
+        for old_row, new_row in zip(old_table, new_table):
+            self.assertEqual(old_row[:5], new_row[:5])
 
 
 def param_storage_bucket(
@@ -4030,6 +4357,7 @@ class TestMesh2DBuilder(BuildTestCase):
                     "PADDLE_GIN_MESH_SHAPE": "2x4",
                 },
             ),
+            mock.patch.object(gcs.dist, "get_world_size", lambda: 16),
             mock.patch.object(gcs.dist, "new_group", fake_new_group),
         ):
             built = gcs.build_grad_comm_scheduler(opt)
@@ -4216,6 +4544,161 @@ class TestMesh2DBuilder(BuildTestCase):
                 for group in seen_groups:
                     self.assertNotIn(group, created_subgroups)
                     self.assertIn(group, {world, moe})
+
+    def test_mesh2d_step1_reconfigure_recomputes_all_mesh_rings(self):
+        # Step-1 dynamic release order reconfiguration in mesh2d mode must
+        # recompute all 4 mesh rings (row_send, row_recv, col_work, col_recv)
+        # strictly within their segment bounds for both dense and expert groups
+        # and barrier only on the parent groups (never on GIN-only subgroups).
+        local_size = 2
+        world = FakeGroup(range(16), rank=0, group_id=1, ranks_per_node=2)
+        moe_ranks = list(range(0, 16, 2))
+        moe = FakeGroup(moe_ranks, rank=0, group_id=2, ranks_per_node=1)
+        self.world = world
+        self.moe_group = moe
+        created, fake_new_group = self._make_fake_new_group(0, local_size)
+        hcg = FakeHcg(world, moe)
+        hcg._fsdp_comm_lists = lambda is_expert=False: (
+            [moe_ranks, list(range(1, 16, 2))]
+            if is_expert
+            else [list(range(16))]
+        )
+        opt = self.v2_opt(
+            dense_numels=[256, 1024, 512],
+            expert_numels=[128, 512, 256],
+            hcg=hcg,
+        )
+        # Include expert2 in _parameter_list (v2_opt defaults to expert0..1)
+        opt._parameter_list.append(opt._comm_buffer_list[-1]._params[0])
+        # Tight pools so ring slots wrap and change offsets/depths on reorder
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=gib(4096 * 4),
+            gin_overlap_expert_recv_pool_gb=gib(4096 * 3),
+        )
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": str(local_size),
+                    "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                    "PADDLE_GIN_MESH_SHAPE": "2x4",
+                    "PADDLE_GIN_MESH_THRESHOLD": "4",
+                },
+            ),
+            mock.patch.object(gcs.dist, "get_world_size", lambda: 16),
+            mock.patch.object(gcs.dist, "new_group", fake_new_group),
+        ):
+            built = gcs.build_grad_comm_scheduler(opt)
+
+        old_layout = opt._gin_scheduler_state[0]
+        old_table = built.kwargs["buckets"]
+        self.assertEqual(len(old_table), 6)
+        self.assertTrue(all(len(row) == 16 for row in old_table))
+
+        # Report Step-1 buckets in a different order than initial
+        for idx in (0, 2, 1, 3, 5, 4):
+            gcs.bucket_ready(opt._gin_buckets[idx], gcs.dist.ReduceOp.AVG)
+        barriers = []
+        with mock.patch.object(
+            gcs.dist, "barrier", lambda group=None: barriers.append(group)
+        ):
+            gcs.finish_step(opt)
+
+        self.assertEqual(barriers, [world, moe])
+        self.assertGreater(len(created), 0)
+        self.assertEqual(len(built.reconfigured), 1)
+        reconf = built.reconfigured[0]
+        self.assertEqual(reconf["dense_order"], [0, 2, 1])
+        self.assertEqual(reconf["expert_order"], [3, 5, 4])
+        new_layout = opt._gin_scheduler_state[0]
+        new_table = reconf["buckets"]
+        self.assertEqual(new_table, new_layout.bucket_table())
+        self.assertNotEqual(new_table, old_table)
+
+        # Immutable fields stay identical; all mesh2d ring offsets stay in bounds
+        for idx, (old_row, new_row) in enumerate(zip(old_table, new_table)):
+            self.assertEqual(old_row[:5], new_row[:5])
+            self.assertEqual(old_row[15], new_row[15])  # col_signal_offset
+            is_dense = new_row[0] == DENSE
+            kind_count = 3
+            shard_bytes = new_row[3] * 4
+            mr = (
+                new_layout.dense_mesh_rings
+                if is_dense
+                else new_layout.expert_mesh_rings
+            )
+            r_dim, c_dim = (
+                new_layout.dense_mesh if is_dense else new_layout.expert_mesh
+            )
+            row_recv_off = new_row[6] if is_dense else new_row[5]
+            row_recv_depth = new_row[8] if is_dense else new_row[7]
+            row_send_off, row_send_depth = new_row[9], new_row[10]
+            col_work_off, col_work_depth = new_row[11], new_row[12]
+            col_recv_off, col_recv_depth = new_row[13], new_row[14]
+            for d in (
+                row_recv_depth,
+                row_send_depth,
+                col_work_depth,
+                col_recv_depth,
+            ):
+                self.assertGreaterEqual(d, 1)
+                self.assertLessEqual(d, kind_count)
+            self.assertGreaterEqual(row_send_off, mr["row_send_base"])
+            self.assertLessEqual(
+                row_send_off + c_dim * r_dim * shard_bytes,
+                mr["row_send_base"] + mr["row_send_seg"],
+            )
+            self.assertGreaterEqual(row_recv_off, mr["row_recv_base"])
+            self.assertLessEqual(
+                row_recv_off + (c_dim - 1) * r_dim * shard_bytes,
+                mr["row_recv_base"] + mr["row_recv_seg"],
+            )
+            self.assertGreaterEqual(col_work_off, mr["col_work_base"])
+            self.assertLessEqual(
+                col_work_off + r_dim * shard_bytes,
+                mr["col_work_base"] + mr["col_work_seg"],
+            )
+            self.assertGreaterEqual(col_recv_off, mr["col_recv_base"])
+            self.assertLessEqual(
+                col_recv_off + (r_dim - 1) * shard_bytes,
+                mr["col_recv_base"] + mr["col_recv_seg"],
+            )
+
+    def test_mesh2d_rejects_cross_rail_dense_group_under_default_rail(self):
+        # Cross-rail dense group must fail under default rail mode before
+        # creating any mesh2d subgroups.
+        world = FakeGroup(
+            [0, 1, 10, 11, 16, 17, 26, 27],
+            rank=0,
+            group_id=1,
+            ranks_per_node=2,
+        )
+        self.world = world
+        hcg = FakeHcg(world)
+        opt = self.v2_opt(expert_numels=[], hcg=hcg)
+        new_group_calls = []
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": "8",
+                    "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                    "PADDLE_GIN_MESH_SHAPE": "2x2",
+                },
+            ),
+            mock.patch.object(
+                gcs.dist,
+                "new_group",
+                lambda ranks: new_group_calls.append(list(ranks)),
+            ),
+            self.assertRaisesRegex(
+                RuntimeError,
+                r"sharding group nodes have mismatched local GPU rail layouts.*"
+                r"NCCL_GIN_CONNECTION_RAIL",
+            ),
+        ):
+            gcs.build_grad_comm_scheduler(opt)
+        self.assertEqual(new_group_calls, [])
 
 
 class TestMesh2DEndToEndSimulation(SingleProcessTestCase):

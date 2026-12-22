@@ -21,8 +21,11 @@ Layout
     grad_storage of its buckets, 256 B aligned each), a recv window (the recv pool) and a host window (the u64
     counters).
   - Recv pool: dense = [intra-node segment][inter-node segment], expert = [expert segment]. Each segment is a ring:
-    buckets take one slot each in the fixed release order and wrap to the start when the rest does not fit. The
+    buckets take one slot each in the release order and wrap to the start when the rest does not fit. The
     predecessor distance d of a slot (1..n, n = the bucket itself one step earlier) gives the credit target.
+    Step 1 starts with an estimated release order from parameter positions and records the actual bucket completion
+    order; after Step 1 finishes, the scheduler reconfigures the release order and recv-pool ring layout in place
+    without reallocating windows.
   - Host window, dense group: one signal counter per dense bucket; 16 intra-node credits; one inter-node credit per
     node; 16 intra-node arrival counters per dense bucket; the dense 2D-gather arrival counters. Expert group: one
     signal counter per expert bucket; one expert credit per group rank; the expert 2D-gather arrival counters.
@@ -30,8 +33,26 @@ Layout
     init checks it with a crc.
 Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets nd..nd+ne-1
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
+
+Environment Variables
+  - ``PADDLE_GIN_CONNECTION_TYPE`` (compatibility alias ``GIN_CONNECTION_TYPE`` with lower precedence): GIN connection
+    topology for device communicators. Allowed values are ``'rail'`` (default, ``NCCL_GIN_CONNECTION_RAIL``) and
+    ``'full'`` (``NCCL_GIN_CONNECTION_FULL``). Default ``'rail'`` requires runtime NCCL >= 2.31.0 and rail-aligned
+    group topologies (``sharding`` nodes must share the same local GPU rail layout; ``moe_sharding`` must have
+    ``ranks_per_node == 1`` with all members on the same local GPU rail). Incompatible topologies or older NCCL
+    versions fail explicitly with guidance to set ``PADDLE_GIN_CONNECTION_TYPE=full`` rather than silently falling
+    back.
+  - ``PADDLE_GIN_CONTEXTS`` (compatibility alias ``GIN_CONTEXTS`` with lower precedence): positive integer hint (>= 1)
+    for GIN contexts requested per device communicator; default ``2`` (reduced from ``8`` to lower per-GPU GDAKI QP
+    usage).
+  - ``PADDLE_GIN_INTER_ALGO`` (compatibility alias ``GIN_INTER_ALGO`` with lower precedence): inter-node strategy,
+    ``'auto'`` (default), ``'direct'``, or ``'mesh2d'``. Under ``'auto'``, groups with more than
+    ``PADDLE_GIN_MESH_THRESHOLD`` (alias ``GIN_MESH_THRESHOLD``, default ``64``) nodes switch to two-hop 2D mesh
+    (``R x C``). ``PADDLE_GIN_MESH_SHAPE`` (alias ``GIN_MESH_SHAPE``, format ``'RxC'``) optionally overrides the
+    ``sharding`` (dense) group mesh shape when ``inter_algo != 'direct'``.
 """
 
+import copy
 import math
 import os
 import statistics
@@ -55,11 +76,12 @@ GinGradCommScheduler = _LIB.GinGradCommScheduler if _LIB is not None else None
 
 _BUILD_HINT = (
     "this Paddle was built without gin_overlap (WITH_GIN_OVERLAP): it needs WITH_DISTRIBUTE, WITH_GPU and WITH_NCCL, "
-    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h, and a CUDA arch >= 9.0"
+    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h (runtime NCCL >= 2.31.0 for default rail mode), "
+    "and a CUDA arch >= 9.0"
 )
 
-# Default GIN contexts requested for each device communicator (a hint).
-# Overridden by GIN_CONTEXTS or PADDLE_GIN_CONTEXTS.
+# Default GIN contexts requested for each device communicator (a hint; reduced from 8 to 2).
+# Overridden by PADDLE_GIN_CONTEXTS (compatibility alias GIN_CONTEXTS).
 GIN_CONTEXTS = 2
 # Default node-count threshold above which inter_algo="auto" switches from
 # direct inter-node puts to two-hop 2D mesh (RxC). Overridden by
@@ -796,18 +818,22 @@ class _Layout:
             self.dense_mesh_rings = {
                 "row_send_base": intra_seg,
                 "row_send_seg": row_send_seg,
+                "row_send_slots": row_send_slots,
                 "row_send_off": row_send_off,
                 "row_send_dist": row_send_dist,
                 "row_recv_base": dense_row_recv_base,
                 "row_recv_seg": row_recv_seg,
+                "row_recv_slots": row_recv_slots,
                 "row_recv_off": row_recv_off,
                 "row_recv_dist": row_recv_dist,
                 "col_work_base": 0,
                 "col_work_seg": col_work_seg,
+                "col_work_slots": col_work_slots,
                 "col_work_off": col_work_off,
                 "col_work_dist": col_work_dist,
                 "col_recv_base": col_work_seg,
                 "col_recv_seg": col_recv_seg,
+                "col_recv_slots": col_recv_slots,
                 "col_recv_off": col_recv_off,
                 "col_recv_dist": col_recv_dist,
             }
@@ -935,18 +961,22 @@ class _Layout:
             self.expert_mesh_rings = {
                 "row_send_base": 0,
                 "row_send_seg": e_row_send_seg,
+                "row_send_slots": e_row_send_slots,
                 "row_send_off": e_rs_off,
                 "row_send_dist": e_rs_dist,
                 "row_recv_base": expert_recv_base,
                 "row_recv_seg": e_row_recv_seg,
+                "row_recv_slots": e_row_recv_slots,
                 "row_recv_off": e_rr_off,
                 "row_recv_dist": e_rr_dist,
                 "col_work_base": 0,
                 "col_work_seg": e_col_work_seg,
+                "col_work_slots": e_col_work_slots,
                 "col_work_off": e_cw_off,
                 "col_work_dist": e_cw_dist,
                 "col_recv_base": e_col_work_seg,
                 "col_recv_seg": e_col_recv_seg,
+                "col_recv_slots": e_col_recv_slots,
                 "col_recv_off": e_cr_off,
                 "col_recv_dist": e_cr_dist,
             }
@@ -1005,6 +1035,69 @@ class _Layout:
         self.base = [0, dense_row_recv_base, expert_recv_base]
         self.offsets = (intra_off, dense_inter_off, expert_off)
         self.distance = (intra_dist, dense_inter_dist, expert_dist)
+
+    def with_order(self, dense_order, expert_order):
+        """Returns a copy of this layout with updated release orders and
+        recomputed recv-pool ring offsets/predecessor distances, reusing the
+        existing send/recv/host window sizes and offsets without collectives."""
+        new_dense_order = [int(i) for i in dense_order]
+        new_expert_order = [int(i) for i in expert_order]
+        intra_offsets, intra_distance = _recv_pool_ring(
+            new_dense_order, self.segment_slots[0], self.segment_bytes[0]
+        )
+
+        def _recompute_mesh_rings(order, mr):
+            rs_off, rs_dist = _recv_pool_ring(
+                order, mr["row_send_slots"], mr["row_send_seg"]
+            )
+            rr_off, rr_dist = _recv_pool_ring(
+                order, mr["row_recv_slots"], mr["row_recv_seg"]
+            )
+            cw_off, cw_dist = _recv_pool_ring(
+                order, mr["col_work_slots"], mr["col_work_seg"]
+            )
+            cr_off, cr_dist = _recv_pool_ring(
+                order, mr["col_recv_slots"], mr["col_recv_seg"]
+            )
+            updated = dict(mr)
+            updated["row_send_off"] = rs_off
+            updated["row_send_dist"] = rs_dist
+            updated["row_recv_off"] = rr_off
+            updated["row_recv_dist"] = rr_dist
+            updated["col_work_off"] = cw_off
+            updated["col_work_dist"] = cw_dist
+            updated["col_recv_off"] = cr_off
+            updated["col_recv_dist"] = cr_dist
+            return updated, rr_off, rr_dist
+
+        if self.dense_mesh_rings is not None:
+            new_dense_mesh_rings, inter_offsets, inter_distance = (
+                _recompute_mesh_rings(new_dense_order, self.dense_mesh_rings)
+            )
+        else:
+            new_dense_mesh_rings = None
+            inter_offsets, inter_distance = _recv_pool_ring(
+                new_dense_order, self.segment_slots[1], self.segment_bytes[1]
+            )
+
+        if self.expert_mesh_rings is not None:
+            new_expert_mesh_rings, expert_offsets, expert_distance = (
+                _recompute_mesh_rings(new_expert_order, self.expert_mesh_rings)
+            )
+        else:
+            new_expert_mesh_rings = None
+            expert_offsets, expert_distance = _recv_pool_ring(
+                new_expert_order, self.segment_slots[2], self.segment_bytes[2]
+            )
+
+        reordered = copy.copy(self)
+        reordered.dense_order = new_dense_order
+        reordered.expert_order = new_expert_order
+        reordered.offsets = (intra_offsets, inter_offsets, expert_offsets)
+        reordered.distance = (intra_distance, inter_distance, expert_distance)
+        reordered.dense_mesh_rings = new_dense_mesh_rings
+        reordered.expert_mesh_rings = new_expert_mesh_rings
+        return reordered
 
     def _host_windows(self):
         """Host window layout of both groups, each from 0, every area 256 B aligned (the counters need 8 B for the
@@ -1213,13 +1306,13 @@ class _Layout:
 
 def _gin_contexts():
     """GIN context count hint requested for each device communicator
-    (controlled by GIN_CONTEXTS, falling back to PADDLE_GIN_CONTEXTS,
-    default GIN_CONTEXTS=2). Must be an integer >= 1."""
-    raw = os.getenv("GIN_CONTEXTS")
-    env_name = "GIN_CONTEXTS"
+    (controlled by PADDLE_GIN_CONTEXTS, falling back to compatibility alias
+    GIN_CONTEXTS, default GIN_CONTEXTS=2). Must be an integer >= 1."""
+    raw = os.getenv("PADDLE_GIN_CONTEXTS")
+    env_name = "PADDLE_GIN_CONTEXTS"
     if raw is None or raw.strip() == "":
-        raw = os.getenv("PADDLE_GIN_CONTEXTS")
-        env_name = "PADDLE_GIN_CONTEXTS"
+        raw = os.getenv("GIN_CONTEXTS")
+        env_name = "GIN_CONTEXTS"
     if raw is None or raw.strip() == "":
         return GIN_CONTEXTS
     try:
@@ -1235,14 +1328,15 @@ def _gin_contexts():
 
 def _gin_connection_type():
     """GIN connection topology for device communicators (controlled by
-    GIN_CONNECTION_TYPE, falling back to PADDLE_GIN_CONNECTION_TYPE,
-    default 'rail'). Allowed values: 'rail' (NCCL_GIN_CONNECTION_RAIL) or
-    'full' (NCCL_GIN_CONNECTION_FULL)."""
-    raw = os.getenv("GIN_CONNECTION_TYPE")
-    env_name = "GIN_CONNECTION_TYPE"
+    PADDLE_GIN_CONNECTION_TYPE, falling back to compatibility alias
+    GIN_CONNECTION_TYPE, default 'rail'). Allowed values: 'rail'
+    (NCCL_GIN_CONNECTION_RAIL; requires runtime NCCL >= 2.31.0) or 'full'
+    (NCCL_GIN_CONNECTION_FULL)."""
+    raw = os.getenv("PADDLE_GIN_CONNECTION_TYPE")
+    env_name = "PADDLE_GIN_CONNECTION_TYPE"
     if raw is None or raw.strip() == "":
-        raw = os.getenv("PADDLE_GIN_CONNECTION_TYPE")
-        env_name = "PADDLE_GIN_CONNECTION_TYPE"
+        raw = os.getenv("GIN_CONNECTION_TYPE")
+        env_name = "GIN_CONNECTION_TYPE"
     if raw is None or raw.strip() == "":
         return "rail"
     value = raw.strip().lower()
@@ -1658,33 +1752,54 @@ def _build_mesh2d_subgroups(
     return row_layout, col_layout
 
 
-def _validate_gin_connection_topology(expert_layout, rail_only):
-    """Rejects moe_sharding topologies that require cross-rail GIN puts under
-    rail-only mode (either ranks_per_node > 1 or members on different local
-    GPU indices across nodes, e.g. EP not a multiple of GPUs per node)."""
-    if expert_layout is None or not rail_only:
+def _validate_gin_connection_topology(layout, rail_only):
+    """Rejects communication group topologies that require cross-rail GIN puts
+    under rail-only mode:
+    - moe_sharding / moe_sharding_row: requires ranks_per_node == 1 (expert
+      puts and credits target all ranks in the group, including same-node
+      peers) and all members on the same local GPU rail
+      (global_rank % local_size).
+    - sharding (dense) and mesh2d row/col subgroups: intra-node communication
+      uses LSA while inter-node puts target the same rank_in_node on peer
+      nodes, so every node must share the same sequence of local GPU rails
+      (global_rank % local_size).
+    """
+    if layout is None or not rail_only:
         return
-    if expert_layout.ranks_per_node > 1:
+    if (
+        layout.what in ("moe_sharding", "moe_sharding_row")
+        and layout.ranks_per_node > 1
+    ):
         raise RuntimeError(
-            f"gin_overlap: moe_sharding group has ranks_per_node={expert_layout.ranks_per_node} "
-            f"(> 1, GPUs per node={expert_layout.local_size}, i.e. ep < local_size), which is "
-            "unsupported under NCCL_GIN_CONNECTION_RAIL (rail_only=True) because expert puts "
-            "and credits target all ranks in moe_sharding including non-rail peers. "
-            "Use ep >= local_size (ranks_per_node == 1) or set "
-            "GIN_CONNECTION_TYPE=full (or PADDLE_GIN_CONNECTION_TYPE=full)."
+            f"gin_overlap: moe_sharding group has ranks_per_node={layout.ranks_per_node} "
+            f"(> 1, GPUs per node={layout.local_size}), which is unsupported under "
+            "NCCL_GIN_CONNECTION_RAIL (rail_only=True) because expert puts and credits "
+            "target all ranks in moe_sharding including non-rail peers. Ensure the "
+            "moe_sharding group has at most 1 member per node (ranks_per_node == 1) "
+            "or set PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full)."
         )
-    rails = sorted(
-        {r % expert_layout.local_size for r in expert_layout.group.ranks}
-    )
-    if len(rails) > 1:
+    ranks = list(layout.group.ranks)
+    rpn = layout.ranks_per_node
+    local_size = layout.local_size
+    node_rails = [
+        tuple(r % local_size for r in ranks[i : i + rpn])
+        for i in range(0, len(ranks), rpn)
+    ]
+    distinct_rails = sorted(set(node_rails))
+    if len(distinct_rails) > 1:
+        if rpn == 1:
+            rail_desc = str([t[0] for t in distinct_rails])
+            msg_detail = f"members span multiple local GPU rails {rail_desc}"
+        else:
+            msg_detail = f"nodes have mismatched local GPU rail layouts {distinct_rails[:8]}"
         raise RuntimeError(
-            "gin_overlap: moe_sharding group members span multiple local GPU rails "
-            f"{rails} (GPUs per node={expert_layout.local_size}, "
-            f"ranks={list(expert_layout.group.ranks)[:16]}), which is unsupported "
-            "under NCCL_GIN_CONNECTION_RAIL (rail_only=True) because cross-rail "
-            "inter-node puts have no GIN connection. Use an expert parallel degree "
-            "that is a multiple of GPUs per node or set GIN_CONNECTION_TYPE=full "
-            "(or PADDLE_GIN_CONNECTION_TYPE=full)."
+            f"gin_overlap: {layout.what} group {msg_detail} "
+            f"(GPUs per node={local_size}, ranks_per_node={rpn}, "
+            f"ranks={ranks[:16]}), which is unsupported under "
+            "NCCL_GIN_CONNECTION_RAIL (rail_only=True) because cross-rail "
+            "inter-node puts have no GIN connection. Ensure inter-node peers "
+            "share the same local GPU rail (global_rank % local_size) or set "
+            "PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full)."
         )
 
 
@@ -1713,8 +1828,7 @@ class _GroupWindows:
             gin_contexts = _gin_contexts()
         if rail_only is None:
             rail_only = _gin_connection_type() == "rail"
-        if layout.what in ("moe_sharding", "moe_sharding_row"):
-            _validate_gin_connection_topology(layout, rail_only)
+        _validate_gin_connection_topology(layout, rail_only)
 
         pg = layout.group.process_group
         self.layout = layout
@@ -2089,6 +2203,7 @@ def build_grad_comm_scheduler(opt):
         )
     dense_layout = _GroupLayout(world, "sharding")
     expert_layout = _GroupLayout(moe_group, "moe_sharding") if expert else None
+    _validate_gin_connection_topology(dense_layout, rail_only)
     _validate_gin_connection_topology(expert_layout, rail_only)
     dense_algo, dense_mesh = _resolve_inter_strategy(
         dense_layout.num_nodes,
@@ -2432,12 +2547,14 @@ def build_grad_comm_scheduler(opt):
     # keep the windows and sub-groups alive as long as the scheduler
     scheduler_state = (layout, dense_windows, expert_windows)
     mesh_state = (dense_col_windows, expert_col_windows)
+    order_recorder = []
 
     hook_kw = {"use_comm": True} if is_v2 else {}
     for b in dense + expert:
         b._gin_scheduler = new_scheduler
         b._gin_reported = False
         b._gin_extra_grad_scale = None
+        b._gin_order_recorder = order_recorder
         for param in b._params:
             param._register_backward_hook(
                 opt._create_backward_hook(b, param, **hook_kw)
@@ -2446,6 +2563,13 @@ def build_grad_comm_scheduler(opt):
     opt._gin_scheduler_state = scheduler_state
     opt._gin_mesh_state = mesh_state
     opt._gin_buckets = dense + expert
+    opt._gin_dynamic_order_state = {
+        "recorder": order_recorder,
+        "world": world,
+        "moe_group": moe_group if expert else None,
+        "num_dense": num_dense,
+        "num_expert": len(expert),
+    }
     dist.barrier(group=world)
     active_windows = [
         group_windows
@@ -2519,6 +2643,9 @@ def build_grad_comm_scheduler(opt):
             f"expert {len(expert_2d)})"
         )
     scheduler = new_scheduler
+    from . import profiler
+
+    profiler.on_scheduler_built(opt, new_scheduler)
     return new_scheduler
 
 
@@ -2546,10 +2673,160 @@ def bucket_ready(bucket, reduce_op):
     )
     bucket._gin_scheduler.bucket_ready(bucket._gin_bucket_index, scale)
     bucket._gin_reported = True
+    recorder = getattr(bucket, "_gin_order_recorder", None)
+    if recorder is not None:
+        recorder.append(bucket._gin_bucket_index)
+
+
+def _order_diff_stats(old_order, new_order):
+    """Returns (moved_positions, inversions) between two permutations of the
+    same bucket ids."""
+    if not old_order:
+        return 0, 0
+    moved = sum(1 for a, b in zip(old_order, new_order) if a != b)
+    new_pos = {b: i for i, b in enumerate(new_order)}
+    ranks = [new_pos[b] for b in old_order]
+    inversions = 0
+    for i in range(len(ranks)):
+        ri = ranks[i]
+        for j in range(i + 1, len(ranks)):
+            if ri > ranks[j]:
+                inversions += 1
+    return moved, inversions
+
+
+def _reconfigure_release_order(opt, state):
+    """After Step 1 completes, broadcasts rank 0's observed bucket completion
+    order over each bucket group (sharding for dense, moe_sharding for
+    expert), recomputes recv-pool ring offsets/depths, and updates the live
+    GinGradCommScheduler in place without reallocating windows or resetting
+    monotonic host counters."""
+    opt._gin_dynamic_order_state = None
+    for b in opt._gin_buckets:
+        b._gin_order_recorder = None
+
+    recorder = state["recorder"]
+    world = state["world"]
+    moe_group = state["moe_group"]
+    num_dense = state["num_dense"]
+    num_expert = state["num_expert"]
+
+    observed_dense = [idx for idx in recorder if idx < num_dense]
+    observed_expert = [idx - num_dense for idx in recorder if idx >= num_dense]
+
+    dense_payload = [observed_dense]
+    dist.broadcast_object_list(dense_payload, src=world.ranks[0], group=world)
+    new_dense_order = dense_payload[0]
+
+    if num_expert > 0:
+        expert_payload = [observed_expert]
+        dist.broadcast_object_list(
+            expert_payload, src=moe_group.ranks[0], group=moe_group
+        )
+        new_expert_order = expert_payload[0]
+    else:
+        new_expert_order = []
+
+    if (
+        len(new_dense_order) != num_dense
+        or len(new_expert_order) != num_expert
+        or sorted(new_dense_order) != list(range(num_dense))
+        or sorted(new_expert_order) != list(range(num_expert))
+    ):
+        raise RuntimeError(
+            "gin_overlap: Step-1 observed bucket order is not a valid "
+            f"permutation (dense {len(new_dense_order)}/{num_dense}: "
+            f"{new_dense_order}; expert {len(new_expert_order)}/{num_expert}: "
+            f"{new_expert_order})"
+        )
+
+    old_layout, dense_windows, expert_windows = opt._gin_scheduler_state
+    dense_changed = new_dense_order != old_layout.dense_order
+    expert_changed = new_expert_order != old_layout.expert_order
+    if not dense_changed and not expert_changed:
+        if world.rank == 0:
+            logger.info(
+                "[gin_overlap] Step-1 observed release order matches initial "
+                "order; skipping reconfigure."
+            )
+        return
+
+    new_layout = old_layout.with_order(new_dense_order, new_expert_order)
+
+    # Wait until every rank's Step-1 GPU ops (all side streams + compute
+    # stream + recv-pool reads) have globally finished before switching
+    # recv-pool slot offsets and predecessor depths for Step 2.
+    paddle.device.synchronize()
+    if dense_changed:
+        dist.barrier(group=world)
+    if expert_changed:
+        dist.barrier(group=moe_group)
+    paddle.device.synchronize()
+
+    opt._gin_scheduler.reconfigure_order(
+        buckets=new_layout.bucket_table(),
+        dense_order=new_layout.dense_order,
+        expert_order=[num_dense + i for i in new_layout.expert_order],
+    )
+    opt._gin_scheduler_state = (new_layout, dense_windows, expert_windows)
+    from . import profiler
+
+    profiler.on_order_reconfigured(
+        dense_order=new_layout.dense_order,
+        expert_order=[num_dense + i for i in new_layout.expert_order],
+    )
+
+    if world.rank == 0:
+        d_moved, d_inv = _order_diff_stats(
+            old_layout.dense_order, new_layout.dense_order
+        )
+        e_moved, e_inv = _order_diff_stats(
+            old_layout.expert_order, new_layout.expert_order
+        )
+        old_same_step = [
+            sum(
+                1
+                for d in old_layout.distance[i].values()
+                if d < (num_dense if i < 2 else num_expert)
+            )
+            for i in range(3)
+        ]
+        new_same_step = [
+            sum(
+                1
+                for d in new_layout.distance[i].values()
+                if d < (num_dense if i < 2 else num_expert)
+            )
+            for i in range(3)
+        ]
+        new_min_depth = [
+            min(new_layout.distance[i].values(), default=-1) for i in range(3)
+        ]
+        logger.info(
+            f"[gin_overlap] release order reconfigured after Step 1 "
+            f"(global rank {dist.get_rank()}): "
+            f"dense moved={d_moved}/{num_dense} inversions_fixed={d_inv} "
+            f"old={old_layout.dense_order} -> new={new_layout.dense_order}; "
+            f"expert moved={e_moved}/{num_expert} inversions_fixed={e_inv} "
+            f"old={old_layout.expert_order} -> new={new_layout.expert_order}; "
+            f"same-step predecessors (intra/inter/expert): "
+            f"{old_same_step[0]}/{old_same_step[1]}/{old_same_step[2]} -> "
+            f"{new_same_step[0]}/{new_same_step[1]}/{new_same_step[2]}; "
+            f"new min ring depths (intra/inter/expert): "
+            f"{new_min_depth[0]}/{new_min_depth[1]}/{new_min_depth[2]}"
+        )
 
 
 def finish_step(opt):
     """End of reduce_gradients: every bucket went through _comm_grads. Waits for the step (FinishStep)."""
-    opt._gin_scheduler.finish_step(
-        float(_sharding_configs().gin_overlap_timeout)
+    from paddle.distributed.fleet.meta_optimizers.sharding_event_hook import (
+        get_sharding_event_hook,
     )
+
+    with get_sharding_event_hook().finish_step():
+        opt._gin_scheduler.finish_step(
+            float(_sharding_configs().gin_overlap_timeout)
+        )
+    state = getattr(opt, "_gin_dynamic_order_state", None)
+    if state is not None:
+        _reconfigure_release_order(opt, state)

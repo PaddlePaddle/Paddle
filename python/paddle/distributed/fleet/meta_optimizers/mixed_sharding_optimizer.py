@@ -71,6 +71,25 @@ from paddle.distributed.fleet.utils.tensor_fusion_helper import (
 )
 from paddle.optimizer.mixed_inner_optimizer import MixedInnerOptimizer
 
+from .sharding_event_hook import (
+    SPAN_CLEAR_GRAD,
+    SPAN_OPTIMIZER_STEP,
+    SPAN_SYNC_2D_BCAST,
+    get_sharding_event_hook,
+    sharding_span,
+)
+
+
+def _sync_2d_bcast_payload(self, rank2params, comm_group):
+    return {
+        "nbytes": sum(
+            int(np.prod(p.shape)) * core.size_of_dtype(p.dtype)
+            for params in rank2params.values()
+            for p in params
+        )
+    }
+
+
 g_shard_bypass_dygraph_optimizer = int(
     os.environ.get("FLAGS_shard_bypass_dygraph_optimizer", 0)
 )
@@ -685,6 +704,12 @@ class MixedShardingOptimizer:
             )
 
             build_grad_comm_scheduler(self)
+
+        from paddle.distributed.communication.gin_overlap import (
+            profiler as _gin_profiler,
+        )
+
+        _gin_profiler.maybe_enable(self)
 
     # ------------------------------------------------------------------
     # 2D partition (V1-style greedy)
@@ -1361,13 +1386,19 @@ class MixedShardingOptimizer:
         """Reduce gradients: reduce for 2D params, reduce-scatter for 1D params."""
         if self._fsdp_module_context is not None:
             self._fsdp_module_context.start_grad_sync()
+        hook = get_sharding_event_hook()
         if (
             paddle.is_compiled_with_xpu()
             and os.getenv("XPU_CDNN_CLUSTER_PARALLEL") is not None
         ):
             paddle.device.synchronize()
 
-        with framework.no_grad():
+        with (
+            hook.reduce_gradients(
+                gin_mode=getattr(self, "_gin_scheduler", None) is not None
+            ),
+            framework.no_grad(),
+        ):
             if self._gin_scheduler is not None:
                 # Report the buckets not reported in the backward pass (2D
                 # and 1D), wait for the step, then reset the buckets. A bucket
@@ -1382,15 +1413,17 @@ class MixedShardingOptimizer:
                 for comm_buffer in self._comm_buffer_list:
                     comm_buffer._comm_grads()
                 finish_step(self)
-                for comm_buffer in self.comm_buffer_2d:
-                    comm_buffer.scale_grads()
-                for comm_buffer in self._comm_buffer_list:
-                    comm_buffer.scale_grads()
-                for comm_buffer in self.comm_buffer_2d:
-                    if comm_buffer._dst == self._global_rank:
+                with hook.scale_grads():
+                    for comm_buffer in self.comm_buffer_2d:
+                        comm_buffer.scale_grads()
+                    for comm_buffer in self._comm_buffer_list:
+                        comm_buffer.scale_grads()
+                with hook.extra_grad_scale():
+                    for comm_buffer in self.comm_buffer_2d:
+                        if comm_buffer._dst == self._global_rank:
+                            comm_buffer.apply_extra_grad_scale()
+                    for comm_buffer in self._comm_buffer_list:
                         comm_buffer.apply_extra_grad_scale()
-                for comm_buffer in self._comm_buffer_list:
-                    comm_buffer.apply_extra_grad_scale()
                 return
 
             # --- 2D params: reduce to owner rank via each color's group ---
@@ -1547,13 +1580,14 @@ class MixedShardingOptimizer:
                     comm_buffer._comm_grads()
 
             # wait for all comm_buffer tasks to finish
-            if self._use_fuse_gradients:
-                if not self.use_group_call_opt or self.comm_overlap:
-                    for comm_buffer in self.comm_buffer_2d:
-                        comm_buffer.scale_grads()
+            with hook.scale_grads():
+                if self._use_fuse_gradients:
+                    if not self.use_group_call_opt or self.comm_overlap:
+                        for comm_buffer in self.comm_buffer_2d:
+                            comm_buffer.scale_grads()
 
-            for comm_buffer in self._comm_buffer_list:
-                comm_buffer.scale_grads()
+                for comm_buffer in self._comm_buffer_list:
+                    comm_buffer.scale_grads()
 
     def filter_parameters(self, parameter_list, hcg):
         """Filter parameters: return local 2D params + initialized 1D slices."""
@@ -1568,6 +1602,7 @@ class MixedShardingOptimizer:
     # ------------------------------------------------------------------
     # Parameter sync after optimizer step
     # ------------------------------------------------------------------
+    @sharding_span(SPAN_SYNC_2D_BCAST, _sync_2d_bcast_payload)
     def _broadcast_2d_params(self, rank2params, comm_group):
         """Broadcast 2D params from owner ranks within comm_group."""
         broadcast_tasks = []
@@ -1696,7 +1731,7 @@ class MixedShardingOptimizer:
         """Sync parameters: broadcast 2D, all-gather 1D."""
         comm_group = self._hcg.get_sharding_parallel_group()
 
-        with framework.no_grad():
+        with get_sharding_event_hook().sync_params(), framework.no_grad():
             all_tasks = []
 
             # --- 2D params: broadcast from owner via each color's group ---
@@ -1826,6 +1861,7 @@ class MixedShardingOptimizer:
     # Clear gradients
     # ------------------------------------------------------------------
 
+    @sharding_span(SPAN_CLEAR_GRAD)
     def clear_grad(self, set_to_zero=True):
         """Clear gradients for all parameters."""
 
@@ -1958,12 +1994,14 @@ class MixedShardingOptimizer:
         grad_clip.group_idx_to_param_num = group_idx_to_param_num
         grad_clip.sharding_stage1_v2 = True
 
+    @sharding_span(SPAN_OPTIMIZER_STEP)
     def step(self):
         """Optimizer step: update local 2D params and 1D slices, then sync."""
         self.reset_param_storage()
 
         self._collect_comm_buffers()
-        self._assign_slice_grad()
+        with get_sharding_event_hook().assign_grad():
+            self._assign_slice_grad()
 
         self.set_grad_clip_info()
 
@@ -2019,11 +2057,12 @@ class MixedShardingOptimizer:
                 if grad_var is not None:
                     params_grads.append((slice_p, grad_var))
 
-            self._apply_optimize(
-                loss=None,
-                startup_program=None,
-                params_grads=params_grads,
-            )
+            with get_sharding_event_hook().apply_opt():
+                self._apply_optimize(
+                    loss=None,
+                    startup_program=None,
+                    params_grads=params_grads,
+                )
 
         # Sync parameters across sharding ranks
         self._sharding_sync_parameters()

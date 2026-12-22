@@ -36,6 +36,7 @@
 
 #ifdef PADDLE_WITH_GIN_OVERLAP
 #include "paddle/fluid/distributed/collective/gin_overlap/kernels/comm.h"
+#include "paddle/fluid/distributed/collective/gin_overlap/rail_validation.h"
 #endif
 
 COMMON_DECLARE_bool(benchmark);
@@ -78,7 +79,8 @@ void CheckGinSupported() {
           "available. They need Paddle built with PADDLE_WITH_GIN_OVERLAP "
           "(WITH_DISTRIBUTE, WITH_GPU and WITH_NCCL for an arch of sm_90 or "
           "newer, CUDA 13.0 or newer and NCCL 2.30.7 or newer with "
-          "nccl_device.h), a GPU of compute capability 9.0 or newer, and a "
+          "nccl_device.h, or runtime NCCL 2.31.0 or newer for rail_only=true), "
+          "a GPU of compute capability 9.0 or newer, and a "
           "loaded NCCL library that provides the device API."));
 }
 
@@ -1647,20 +1649,14 @@ void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
                       rank_,
                       common::errors::InvalidArgument(
                           "Put() cannot target this rank (%d).", rank_));
-    if (dev_comm_info.gin_rail_only) {
-      PADDLE_ENFORCE_EQ(
-          put.peer % dev_comm_info.lsa_size,
-          dev_comm_info.lsa_rank,
-          common::errors::InvalidArgument(
-              "Put() with rail-only GIN (NCCL_GIN_CONNECTION_RAIL) can only "
-              "target rail-aligned peers (peer %% lsa_size == lsa_rank), but "
-              "rank %d (lsa_rank=%d, lsa_size=%d) targeted peer %d "
-              "(peer %% lsa_size=%d).",
-              rank_,
-              dev_comm_info.lsa_rank,
-              dev_comm_info.lsa_size,
-              put.peer,
-              put.peer % dev_comm_info.lsa_size));
+    if (const std::string rail_err =
+            ValidateGinPutRailTarget(dev_comm_info.gin_rail_only,
+                                     rank_,
+                                     put.peer,
+                                     dev_comm_info.lsa_rank,
+                                     dev_comm_info.lsa_size);
+        !rail_err.empty()) {
+      PADDLE_THROW(common::errors::InvalidArgument("%s", rail_err));
     }
     PADDLE_ENFORCE_GT(
         put.bytes,
@@ -1726,21 +1722,15 @@ void ProcessGroupNCCL::IncrementPeerCounter(
                           "IncrementPeerCounter() cannot target this rank "
                           "(%d).",
                           rank_));
-    if (lsa_index < 0 && dev_comm_info.gin_rail_only) {
-      PADDLE_ENFORCE_EQ(
-          increment.peer % dev_comm_info.lsa_size,
-          dev_comm_info.lsa_rank,
-          common::errors::InvalidArgument(
-              "IncrementPeerCounter() with rail-only GIN "
-              "(NCCL_GIN_CONNECTION_RAIL) can only target rail-aligned "
-              "inter-node peers (peer %% lsa_size == lsa_rank), but rank %d "
-              "(lsa_rank=%d, lsa_size=%d) targeted peer %d "
-              "(peer %% lsa_size=%d).",
-              rank_,
-              dev_comm_info.lsa_rank,
-              dev_comm_info.lsa_size,
-              increment.peer,
-              increment.peer % dev_comm_info.lsa_size));
+    if (const std::string rail_err = ValidateGinIncrementPeerCounterRailTarget(
+            dev_comm_info.gin_rail_only,
+            lsa_index,
+            rank_,
+            increment.peer,
+            dev_comm_info.lsa_rank,
+            dev_comm_info.lsa_size);
+        !rail_err.empty()) {
+      PADDLE_THROW(common::errors::InvalidArgument("%s", rail_err));
     }
     CheckWindowRange(comm_context,
                      increment.counter_window,
