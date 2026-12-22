@@ -2955,6 +2955,236 @@ class TestMesh2DBuilder(BuildTestCase):
         self.assertEqual(row_layout.size, 8)
         self.assertEqual(col_layout.size, 2)
 
+    def test_build_mesh2d_subgroups_pg_split_preferred_no_hcg(self):
+        # When parent process_group supports split(color, key), mesh2d builds
+        # row_group and col_group in 2 in-place splits with ZERO dist.new_group
+        # calls and NO dependency on hcg._fsdp_comm_lists (even when hcg=None
+        # and group_size < world_size).
+        class SplittableFakeProcessGroup(FakeProcessGroup):
+            def __init__(
+                self,
+                nranks,
+                lsa_size,
+                lsa_rank,
+                *,
+                rank_in_group=0,
+                gid_val=-2,
+                expose_gid=True,
+                mesh_rows=2,
+                mesh_cols=4,
+            ):
+                super().__init__(nranks, lsa_size, lsa_rank)
+                self._rank = rank_in_group
+                self._gid = gid_val
+                self._expose_gid = expose_gid
+                self._mesh_rows = mesh_rows
+                self._mesh_cols = mesh_cols
+                self.split_calls = []
+
+            def rank(self):
+                return self._rank
+
+            def size(self):
+                return self.nranks
+
+            def split(self, color, key=0):
+                self.split_calls.append((color, key))
+                # First call is row split (size = cols * lsa_size), second is
+                # col split (size = rows, lsa_size = 1).
+                if len(self.split_calls) == 1:
+                    child = SplittableFakeProcessGroup(
+                        self._mesh_cols * self.dev_comm["lsa_size"],
+                        self.dev_comm["lsa_size"],
+                        key % self.dev_comm["lsa_size"],
+                        rank_in_group=key,
+                        gid_val=self._gid - 10,
+                        expose_gid=self._expose_gid,
+                    )
+                else:
+                    child = SplittableFakeProcessGroup(
+                        self._mesh_rows,
+                        1,
+                        0,
+                        rank_in_group=key,
+                        gid_val=self._gid - 20,
+                        expose_gid=self._expose_gid,
+                    )
+                if not self._expose_gid:
+                    child.gid = None
+                return child
+
+            def gid(self):
+                return self._gid
+
+        class NoGidSplittablePG(FakeProcessGroup):
+            def __init__(self, nranks, lsa_size, lsa_rank, rank_in_group):
+                super().__init__(nranks, lsa_size, lsa_rank)
+                self._rank = rank_in_group
+                self.split_calls = []
+
+            def rank(self):
+                return self._rank
+
+            def size(self):
+                return self.nranks
+
+            def split(self, color, key=0):
+                self.split_calls.append((color, key))
+                if len(self.split_calls) == 1:
+                    return NoGidSplittablePG(
+                        4 * self.dev_comm["lsa_size"],
+                        self.dev_comm["lsa_size"],
+                        key % self.dev_comm["lsa_size"],
+                        rank_in_group=key,
+                    )
+                return NoGidSplittablePG(2, 1, 0, rank_in_group=key)
+
+        def forbid_new_group(*args, **kwargs):
+            raise AssertionError(
+                "dist.new_group() must not be called when pg.split is available"
+            )
+
+        # Case 1: Dense 2x4 mesh x 2 GPUs/node = 16 ranks inside 32-rank world,
+        # hcg=None, rank 11 -> node=5 (row=1, col=1, local=1), row_key=3.
+        dense_group = FakeGroup(
+            range(16), rank=11, group_id=1, ranks_per_node=2
+        )
+        dense_pg = SplittableFakeProcessGroup(
+            16, 2, 1, rank_in_group=11, gid_val=1, mesh_rows=2, mesh_cols=4
+        )
+        dense_group.process_group = dense_pg
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+            mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
+            mock.patch.object(gcs.dist, "new_group", forbid_new_group),
+        ):
+            dense_layout = gcs._GroupLayout(dense_group, "sharding")
+            row_layout, col_layout = gcs._build_mesh2d_subgroups(
+                dense_layout, (2, 4), hcg=None, is_expert=False
+            )
+
+        self.assertEqual(dense_pg.split_calls, [(1, 3), (3, 1)])
+        self.assertEqual(row_layout.group.ranks, [8, 9, 10, 11, 12, 13, 14, 15])
+        self.assertEqual(row_layout.rank, 3)
+        self.assertEqual(row_layout.node_index, 1)
+        self.assertEqual(row_layout.rank_in_node, 1)
+        self.assertEqual(
+            row_layout.group.id, row_layout.group.process_group.gid()
+        )
+        self.assertEqual(col_layout.group.ranks, [3, 11])
+        self.assertEqual(col_layout.rank, 1)
+        self.assertEqual(col_layout.node_index, 1)
+        self.assertEqual(col_layout.rank_in_node, 0)
+        self.assertEqual(
+            col_layout.group.id, col_layout.group.process_group.gid()
+        )
+
+        # Case 2: Expert 2x4 mesh x 1 GPU/node = 8 ranks (rail 1) with PG
+        # lacking gid() -> falls back to negative local id counter, hcg=None.
+        moe_ranks = list(range(1, 16, 2))
+        moe_group = FakeGroup(moe_ranks, rank=5, group_id=2, ranks_per_node=1)
+        moe_pg = NoGidSplittablePG(8, 1, 0, rank_in_group=5)
+        moe_group.process_group = moe_pg
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+            mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
+            mock.patch.object(gcs.dist, "new_group", forbid_new_group),
+        ):
+            moe_layout = gcs._GroupLayout(moe_group, "moe_sharding")
+            e_row, e_col = gcs._build_mesh2d_subgroups(
+                moe_layout, (2, 4), hcg=None, is_expert=True
+            )
+        self.assertEqual(moe_pg.split_calls, [(1, 1), (1, 1)])
+        self.assertEqual(e_row.group.ranks, [9, 11, 13, 15])
+        self.assertEqual(e_col.group.ranks, [3, 11])
+        self.assertLessEqual(e_row.group.id, -2)
+        self.assertLessEqual(e_col.group.id, -2)
+        self.assertNotEqual(e_row.group.id, e_col.group.id)
+
+        # Case 3: End-to-end build_grad_comm_scheduler with splittable PGs and
+        # hcg without _fsdp_comm_lists (world_size=32 > group_size=16).
+        world2 = FakeGroup(range(16), rank=11, group_id=1, ranks_per_node=2)
+        world2.process_group = SplittableFakeProcessGroup(
+            16, 2, 1, rank_in_group=11, gid_val=1, mesh_rows=2, mesh_cols=4
+        )
+        moe2 = FakeGroup(moe_ranks, rank=5, group_id=2, ranks_per_node=1)
+        moe2.process_group = SplittableFakeProcessGroup(
+            8, 1, 0, rank_in_group=5, gid_val=2, mesh_rows=2, mesh_cols=4
+        )
+        self.world = world2
+        self.moe_group = moe2
+        hcg_no_lists = FakeHcg(world2, moe2)
+        opt = self.v2_opt(
+            dense_numels=[256, 128], expert_numels=[64], hcg=hcg_no_lists
+        )
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": "2",
+                    "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                    "PADDLE_GIN_MESH_SHAPE": "2x4",
+                    "PADDLE_GIN_MESH_THRESHOLD": "4",
+                },
+            ),
+            mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
+            mock.patch.object(gcs.dist, "new_group", forbid_new_group),
+            mock.patch.object(gcs.dist, "get_rank", lambda: 0),
+        ):
+            built = gcs.build_grad_comm_scheduler(opt)
+        self.assertEqual(world2.process_group.dev_comm_calls, [])
+        self.assertEqual(moe2.process_group.dev_comm_calls, [])
+        self.assertEqual(world2.process_group.split_calls, [(1, 3), (3, 1)])
+        self.assertEqual(moe2.process_group.split_calls, [(1, 1), (1, 1)])
+        self.assertEqual(
+            built.kwargs["dense_group"].dev_comm_calls, [(2, True)]
+        )
+        self.assertEqual(
+            built.kwargs["dense_col_group"].dev_comm_calls, [(2, True)]
+        )
+
+        # Case 4: Invalid split result (None or wrong size) raises RuntimeError.
+        bad_group = FakeGroup(range(16), rank=0, group_id=1, ranks_per_node=2)
+        bad_group.process_group = SimpleNamespace(split=lambda c, k=0: None)
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+            self.assertRaisesRegex(
+                RuntimeError, r"pg\.split\(\) produced invalid mesh2d subgroups"
+            ),
+        ):
+            gcs._build_mesh2d_subgroups(
+                gcs._GroupLayout(bad_group, "sharding"), (2, 4), hcg=None
+            )
+
+        # Case 5: Split child returning mismatched rank triggers topology guard.
+        wrong_rank_group = FakeGroup(
+            range(16), rank=0, group_id=1, ranks_per_node=2
+        )
+        wrong_rank_calls = []
+
+        def bad_rank_split(color, key=0):
+            wrong_rank_calls.append((color, key))
+            if len(wrong_rank_calls) == 1:
+                return NoGidSplittablePG(8, 2, 0, rank_in_group=7)
+            return NoGidSplittablePG(2, 1, 0, rank_in_group=0)
+
+        wrong_rank_group.process_group = SimpleNamespace(split=bad_rank_split)
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+            self.assertRaisesRegex(
+                RuntimeError, "mesh2d subgroup topology mismatch"
+            ),
+        ):
+            gcs._build_mesh2d_subgroups(
+                gcs._GroupLayout(wrong_rank_group, "sharding"),
+                (2, 4),
+                hcg=None,
+            )
+
     def test_build_mesh2d_forced_dense_with_small_expert_fallback(self):
         # Forcing PADDLE_GIN_INTER_ALGO=mesh2d on 8-node dense + 2-node expert:
         # dense uses mesh2d (2x4), small expert (< 4 nodes) logs warning and

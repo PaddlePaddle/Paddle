@@ -32,6 +32,7 @@ Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets 
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
 """
 
+import itertools
 import math
 import os
 import statistics
@@ -1385,62 +1386,22 @@ def _resolve_inter_strategy(
     return "mesh2d", shape
 
 
+_SPLIT_GROUP_ID_COUNTER = itertools.count(-2, -1)
+
+
 def _build_mesh2d_subgroups(group_layout, mesh_shape, hcg, is_expert=False):
     """Partitions group_layout into (row_layout, col_layout) for an R x C
     2D node mesh without creating a device communicator on the full group.
-    Calls dist.new_group() in identical global order across all sibling groups
-    so TCPStore group IDs never collide under TP / EP."""
+
+    When the parent process group supports in-place splitting (``pg.split`` /
+    ``ncclCommSplit``), creates the row and column communicators in two
+    ``pg.split(color, key)`` calls with zero ``dist.new_group()`` / TCPStore
+    round-trips and no dependency on ``hcg._fsdp_comm_lists``. Otherwise falls
+    back to calling ``dist.new_group()`` in identical global order across all
+    sibling groups so TCPStore group IDs never collide under TP / EP."""
     rows, cols = mesh_shape
     ranks_per_node = group_layout.ranks_per_node
     my_ranks = tuple(group_layout.group.ranks)
-    all_rank_lists = None
-    if hcg is not None and hasattr(hcg, "_fsdp_comm_lists"):
-        all_rank_lists = hcg._fsdp_comm_lists(is_expert=is_expert)
-    if not all_rank_lists or my_ranks not in {tuple(r) for r in all_rank_lists}:
-        world_size = dist.get_world_size()
-        if len(my_ranks) < world_size:
-            raise RuntimeError(
-                f"gin_overlap: cannot build mesh2d subgroups for "
-                f"{group_layout.what} because hcg did not provide sibling rank "
-                f"lists containing this group (group size={len(my_ranks)} < "
-                f"world_size={world_size}); creating subgroups from only local "
-                "ranks would misalign dist.new_group() global group IDs across "
-                "sibling groups"
-            )
-        all_rank_lists = [list(my_ranks)]
-
-    expected_len = rows * cols * ranks_per_node
-    sub_rank_tuples = set()
-    for ranks in sorted({tuple(r) for r in all_rank_lists}):
-        if len(ranks) != expected_len:
-            raise RuntimeError(
-                f"gin_overlap: sibling {group_layout.what} group has "
-                f"{len(ranks)} ranks, expected {expected_len} for "
-                f"mesh {rows}x{cols} x {ranks_per_node}"
-            )
-        for r in range(rows):
-            sub_rank_tuples.add(
-                tuple(
-                    ranks[
-                        r * cols * ranks_per_node : (r + 1)
-                        * cols
-                        * ranks_per_node
-                    ]
-                )
-            )
-        for c in range(cols):
-            for l_idx in range(ranks_per_node):
-                sub_rank_tuples.add(
-                    tuple(
-                        ranks[(r * cols + c) * ranks_per_node + l_idx]
-                        for r in range(rows)
-                    )
-                )
-
-    built = {
-        sub_ranks: dist.new_group(list(sub_ranks))
-        for sub_ranks in sorted(sub_rank_tuples)
-    }
     my_row = group_layout.node_index // cols
     my_col = group_layout.node_index % cols
     my_local = group_layout.rank_in_node
@@ -1455,8 +1416,103 @@ def _build_mesh2d_subgroups(group_layout, mesh_shape, hcg, is_expert=False):
         my_ranks[(r * cols + my_col) * ranks_per_node + my_local]
         for r in range(rows)
     )
-    row_group = built[my_row_ranks]
-    col_group = built[my_col_ranks]
+
+    parent_pg = getattr(group_layout.group, "process_group", None)
+    if parent_pg is not None and hasattr(parent_pg, "split"):
+        from paddle.distributed.communication.group import Group
+
+        row_key = my_col * ranks_per_node + my_local
+        row_pg = parent_pg.split(my_row, row_key)
+        col_pg = parent_pg.split(row_key, my_row)
+        if (
+            row_pg is None
+            or col_pg is None
+            or row_pg.size() != len(my_row_ranks)
+            or col_pg.size() != len(my_col_ranks)
+        ):
+            raise RuntimeError(
+                f"gin_overlap: pg.split() produced invalid mesh2d subgroups "
+                f"for {group_layout.what} ({rows}x{cols}): "
+                f"row_pg={row_pg}, col_pg={col_pg}"
+            )
+        row_gid = (
+            row_pg.gid()
+            if hasattr(row_pg, "gid")
+            else next(_SPLIT_GROUP_ID_COUNTER)
+        )
+        col_gid = (
+            col_pg.gid()
+            if hasattr(col_pg, "gid")
+            else next(_SPLIT_GROUP_ID_COUNTER)
+        )
+        row_group = Group(
+            row_pg.rank(),
+            row_gid,
+            list(my_row_ranks),
+            pg=row_pg,
+            name=f"{group_layout.what}_row_{my_row}",
+        )
+        col_group = Group(
+            col_pg.rank(),
+            col_gid,
+            list(my_col_ranks),
+            pg=col_pg,
+            name=f"{group_layout.what}_col_{my_col}_{my_local}",
+        )
+    else:
+        all_rank_lists = None
+        if hcg is not None and hasattr(hcg, "_fsdp_comm_lists"):
+            all_rank_lists = hcg._fsdp_comm_lists(is_expert=is_expert)
+        if not all_rank_lists or my_ranks not in {
+            tuple(r) for r in all_rank_lists
+        }:
+            world_size = dist.get_world_size()
+            if len(my_ranks) < world_size:
+                raise RuntimeError(
+                    f"gin_overlap: cannot build mesh2d subgroups for "
+                    f"{group_layout.what} because hcg did not provide sibling "
+                    f"rank lists containing this group (group size="
+                    f"{len(my_ranks)} < world_size={world_size}); creating "
+                    "subgroups from only local ranks would misalign "
+                    "dist.new_group() global group IDs across sibling groups"
+                )
+            all_rank_lists = [list(my_ranks)]
+
+        expected_len = rows * cols * ranks_per_node
+        sub_rank_tuples = set()
+        for ranks in sorted({tuple(r) for r in all_rank_lists}):
+            if len(ranks) != expected_len:
+                raise RuntimeError(
+                    f"gin_overlap: sibling {group_layout.what} group has "
+                    f"{len(ranks)} ranks, expected {expected_len} for "
+                    f"mesh {rows}x{cols} x {ranks_per_node}"
+                )
+            for r in range(rows):
+                sub_rank_tuples.add(
+                    tuple(
+                        ranks[
+                            r * cols * ranks_per_node : (r + 1)
+                            * cols
+                            * ranks_per_node
+                        ]
+                    )
+                )
+            for c in range(cols):
+                for l_idx in range(ranks_per_node):
+                    sub_rank_tuples.add(
+                        tuple(
+                            ranks[(r * cols + c) * ranks_per_node + l_idx]
+                            for r in range(rows)
+                        )
+                    )
+
+        built = {
+            sub_ranks: dist.new_group(list(sub_ranks))
+            for sub_ranks in sorted(sub_rank_tuples)
+        }
+        row_group = built[my_row_ranks]
+        col_group = built[my_col_ranks]
+
     row_layout = _GroupLayout(row_group, f"{group_layout.what}_row")
     col_layout = _GroupLayout(col_group, f"{group_layout.what}_col")
     if (
