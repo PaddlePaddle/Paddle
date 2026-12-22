@@ -1144,6 +1144,9 @@ def build_grad_comm_scheduler(opt):
             f"expert {len(expert_2d)})"
         )
     scheduler = new_scheduler
+    from . import profiler
+
+    profiler.on_scheduler_built(opt, new_scheduler)
     return new_scheduler
 
 
@@ -1267,6 +1270,12 @@ def _reconfigure_release_order(opt, state):
         expert_order=[num_dense + i for i in new_layout.expert_order],
     )
     opt._gin_scheduler_state = (new_layout, dense_windows, expert_windows)
+    from . import profiler
+
+    profiler.on_order_reconfigured(
+        dense_order=new_layout.dense_order,
+        expert_order=[num_dense + i for i in new_layout.expert_order],
+    )
 
     if world.rank == 0:
         d_moved, d_inv = _order_diff_stats(
@@ -1311,9 +1320,14 @@ def _reconfigure_release_order(opt, state):
 
 def finish_step(opt):
     """End of reduce_gradients: every bucket went through _comm_grads. Waits for the step (FinishStep)."""
-    opt._gin_scheduler.finish_step(
-        float(_sharding_configs().gin_overlap_timeout)
+    from paddle.distributed.fleet.meta_optimizers.sharding_event_hook import (
+        get_sharding_event_hook,
     )
+
+    with get_sharding_event_hook().finish_step():
+        opt._gin_scheduler.finish_step(
+            float(_sharding_configs().gin_overlap_timeout)
+        )
     state = getattr(opt, "_gin_dynamic_order_state", None)
     if state is not None:
         _reconfigure_release_order(opt, state)

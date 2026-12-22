@@ -48,6 +48,12 @@ from ...utils.tensor_fusion_helper import (
     fused_parameters,
     get_group_size,
 )
+from ..sharding_event_hook import (
+    SPAN_CLEAR_GRAD,
+    SPAN_OPTIMIZER_STEP,
+    get_sharding_event_hook,
+    sharding_span,
+)
 
 g_sharding_v2_check_zero_padding = int(
     os.getenv("FLAGS_sharding_v2_check_zero_padding", "0")
@@ -755,6 +761,12 @@ class DygraphShardingOptimizerV2:
 
             build_grad_comm_scheduler(self)
 
+        from paddle.distributed.communication.gin_overlap import (
+            profiler as _gin_profiler,
+        )
+
+        _gin_profiler.maybe_enable(self)
+
     def rebuild(self):
         """rebuild DygraphShardingOptimizerV2."""
         if getattr(self, "_gin_scheduler", None) is not None:
@@ -983,6 +995,7 @@ class DygraphShardingOptimizerV2:
                 for comm_buffer in self._color_to_comm_buffer_list[color]:
                     comm_buffer._reset_param_storage()
 
+    @sharding_span(SPAN_CLEAR_GRAD)
     def clear_grad(self, set_to_zero=True):
         """
         should clear grad for all parameters in model
@@ -1026,6 +1039,7 @@ class DygraphShardingOptimizerV2:
         return parameter_list
 
     def reduce_gradients(self, parameter_list, hcg):
+        hook = get_sharding_event_hook()
         # TODO merge grad / nrank with dp
         logger.debug("sharding start gradients sync")
         # sync here to guarantee cdnn_cluster parallel correct.
@@ -1035,7 +1049,12 @@ class DygraphShardingOptimizerV2:
         ):
             paddle.device.synchronize()
 
-        with framework.no_grad():
+        with (
+            hook.reduce_gradients(
+                gin_mode=getattr(self, "_gin_scheduler", None) is not None
+            ),
+            framework.no_grad(),
+        ):
             for comm_buffer in self._comm_buffer_list:
                 if self.sd_release_grads and comm_buffer.grad_storage is None:
                     if comm_buffer.need_reduce_scale_sync():
@@ -1057,10 +1076,12 @@ class DygraphShardingOptimizerV2:
                 for comm_buffer in self._comm_buffer_list:
                     comm_buffer._comm_grads()
                 finish_step(self)
-                for comm_buffer in self._comm_buffer_list:
-                    comm_buffer.scale_grads()
-                for comm_buffer in self._comm_buffer_list:
-                    comm_buffer.apply_extra_grad_scale()
+                with hook.scale_grads():
+                    for comm_buffer in self._comm_buffer_list:
+                        comm_buffer.scale_grads()
+                with hook.extra_grad_scale():
+                    for comm_buffer in self._comm_buffer_list:
+                        comm_buffer.apply_extra_grad_scale()
             else:
                 for comm_buffer in self._comm_buffer_list:
                     if not self.comm_overlap:
@@ -1192,7 +1213,10 @@ class DygraphShardingOptimizerV2:
             self.timers("sync-parameters").start()
 
         logger.debug("sharding start sync parameters")
-        with framework.no_grad():
+        with (
+            get_sharding_event_hook().sync_params(sync_2d_bytes=0),
+            framework.no_grad(),
+        ):
             if self._all_gather_overlap_forward:
                 param2task = {}
                 for comm_buffer in self._comm_buffer_list:
@@ -1286,6 +1310,7 @@ class DygraphShardingOptimizerV2:
 
         assert param_num == len(self._parameter_list)
 
+    @sharding_span(SPAN_OPTIMIZER_STEP)
     def step(self):
         # TODO Check whether the model trainable param changed and update state accordingly
         # hack for pp comm overlap
@@ -1298,7 +1323,8 @@ class DygraphShardingOptimizerV2:
             self._forward_pre_hook_remove_helper = []
 
         self._collect_comm_buffers()
-        self._assign_slice_grad()
+        with get_sharding_event_hook().assign_grad():
+            self._assign_slice_grad()
 
         if not isinstance(self._parameter_list[0], dict):
             params_grads = []
@@ -1324,11 +1350,12 @@ class DygraphShardingOptimizerV2:
             if self._enable_timer:
                 self.timers("apply-optimize").start()
 
-            self._apply_optimize(
-                loss=None,
-                startup_program=None,
-                params_grads=params_grads,
-            )
+            with get_sharding_event_hook().apply_opt():
+                self._apply_optimize(
+                    loss=None,
+                    startup_program=None,
+                    params_grads=params_grads,
+                )
             if self._enable_timer:
                 self.timers("apply-optimize").stop()
 
