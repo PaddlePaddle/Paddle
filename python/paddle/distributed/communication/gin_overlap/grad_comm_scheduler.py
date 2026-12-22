@@ -32,7 +32,6 @@ Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets 
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
 """
 
-import itertools
 import math
 import os
 import statistics
@@ -443,8 +442,15 @@ def _recv_pool_sizes(
 def _split_mesh_pool_segments(
     bounds, bound_texts, pool_gb, largest_bucket_bytes, pool_name
 ):
-    """Splits a recv pool proportionally across len(bounds) segments (each
-    rounded down to 4 KB), ensuring every segment meets its lower bound.
+    """Splits a row_group recv pool proportionally across len(bounds) segments
+    (each rounded down to 4 KB), ensuring every segment meets its lower bound.
+
+    Note on mesh2d memory budget: ``pool_gb`` (``gin_overlap_dense_recv_pool_gb``
+    or ``gin_overlap_expert_recv_pool_gb``) budgets only the ``row_group`` recv
+    window (``intra + row_send + row_recv`` for dense; ``row_send + row_recv``
+    for expert). The ``col_group`` recv window (``col_work + col_recv``, sized
+    via :func:`_proportional_col_segment`) is allocated separately on
+    ``col_group`` in addition to this pool budget (not deducted from it).
 
     When ``pool_gb <= 0`` (auto mode), sizes the pool with
     ``_auto_pool_bytes(max(largest_bucket_bytes, total_bound))`` so that
@@ -481,7 +487,11 @@ def _split_mesh_pool_segments(
 def _proportional_col_segment(row_seg, row_bound, col_bound):
     """Sizes a mesh2d col_group recv segment (col_work or col_recv) so it
     holds at least as many ring slots as the corresponding row_group segment
-    while staying >= col_bound and 4 KB aligned."""
+    while staying >= col_bound and 4 KB aligned.
+
+    Allocated in ``col_group``'s separate recv window in addition to
+    ``gin_overlap_dense_recv_pool_gb`` / ``gin_overlap_expert_recv_pool_gb``
+    (not deducted from the row_group pool budget)."""
     if col_bound <= 0:
         return 0
     if row_bound <= 0:
@@ -1172,11 +1182,30 @@ class _Layout:
             sum(1 for d in self.distance[i].values() if d < num_buckets[i])
             for i in range(3)
         ]
+        col_pool_texts = []
+        if self.dense_col_recv_bytes > 0:
+            col_pool_texts.append(
+                f"dense col_group recv {self.dense_col_recv_bytes / 2**30:.3f} GiB "
+                "(separate col_group window, additional to gin_overlap_dense_recv_pool_gb; "
+                f"total dense recv {(self.dense_recv_bytes + self.dense_col_recv_bytes) / 2**30:.3f} GiB)"
+            )
+        if self.expert_col_recv_bytes > 0:
+            col_pool_texts.append(
+                f"expert col_group recv {self.expert_col_recv_bytes / 2**30:.3f} GiB "
+                "(separate col_group window, additional to gin_overlap_expert_recv_pool_gb; "
+                f"total expert recv {(self.expert_recv_bytes + self.expert_col_recv_bytes) / 2**30:.3f} GiB)"
+            )
+        col_pool_suffix = (
+            "; extra col_group recv pools: " + "; ".join(col_pool_texts)
+            if col_pool_texts
+            else ""
+        )
         if dist.get_rank() == 0:
             logger.info(
                 f"[gin_overlap] init: {len(self.dense_numels)} dense buckets (sharding group {self.dense.num_nodes} "
                 f"nodes x {self.dense.ranks_per_node}), {len(self.expert_numels)} expert buckets; recv pool: "
                 + "; ".join(segment_texts)
+                + col_pool_suffix
                 + f"; predecessors in the same step: intra-node {same_step_predecessors[0]} / inter-node "
                 f"{same_step_predecessors[1]} / expert {same_step_predecessors[2]}; windows {windows}"
             )  # fmt: skip
@@ -1267,8 +1296,10 @@ def _gin_mesh_threshold():
 
 
 def _gin_mesh_shape():
-    """Optional explicit RxC 2D-mesh shape override. Controlled by
-    PADDLE_GIN_MESH_SHAPE (fallback GIN_MESH_SHAPE, default None)."""
+    """Optional explicit RxC 2D-mesh shape override for the sharding (dense)
+    group. Controlled by PADDLE_GIN_MESH_SHAPE (fallback GIN_MESH_SHAPE,
+    default None). Ignored when inter_algo='direct'; moe_sharding always uses
+    automatic 2D mesh factorization."""
     raw = os.getenv("PADDLE_GIN_MESH_SHAPE")
     env_name = "PADDLE_GIN_MESH_SHAPE"
     if raw is None or raw.strip() == "":
@@ -1337,6 +1368,11 @@ def _resolve_inter_strategy(
 ):
     """Resolves ('direct', None) or ('mesh2d', (R, C)) for one group."""
     if inter_algo == "direct":
+        if mesh_shape is not None and not is_expert and dist.get_rank() == 0:
+            logger.warning(
+                f"[gin_overlap] PADDLE_GIN_MESH_SHAPE={mesh_shape[0]}x{mesh_shape[1]} "
+                "is ignored when inter_algo='direct'"
+            )
         return "direct", None
     if is_expert:
         if inter_algo == "auto" and num_nodes <= threshold:
@@ -1397,21 +1433,159 @@ def _resolve_inter_strategy(
     return "mesh2d", shape
 
 
-_SPLIT_GROUP_ID_COUNTER = itertools.count(-2, -1)
+def _mesh2d_subgroup_rank_tuples(rank_lists, mesh_shape, ranks_per_node, what):
+    """Returns ``(sorted_row_tuples, sorted_col_tuples)`` across all unique
+    sibling groups in ``rank_lists`` for an ``R x C`` mesh with
+    ``ranks_per_node`` members per node."""
+    rows, cols = mesh_shape
+    expected_len = rows * cols * ranks_per_node
+    unique_rank_lists = sorted({tuple(r) for r in rank_lists})
+    row_rank_tuples = set()
+    col_rank_tuples = set()
+    for ranks in unique_rank_lists:
+        if len(ranks) != expected_len:
+            raise RuntimeError(
+                f"gin_overlap: sibling {what} group has "
+                f"{len(ranks)} ranks, expected {expected_len} for "
+                f"mesh {rows}x{cols} x {ranks_per_node}"
+            )
+        for r in range(rows):
+            row_rank_tuples.add(
+                tuple(
+                    ranks[
+                        r * cols * ranks_per_node : (r + 1)
+                        * cols
+                        * ranks_per_node
+                    ]
+                )
+            )
+        for c in range(cols):
+            for l_idx in range(ranks_per_node):
+                col_rank_tuples.add(
+                    tuple(
+                        ranks[(r * cols + c) * ranks_per_node + l_idx]
+                        for r in range(rows)
+                    )
+                )
+    return sorted(row_rank_tuples), sorted(col_rank_tuples)
 
 
-def _build_mesh2d_subgroups(group_layout, mesh_shape, hcg, is_expert=False):
-    """Partitions group_layout into (row_layout, col_layout) for an R x C
-    2D node mesh without creating a device communicator on the full group.
+def _create_mesh2d_new_groups(rank_lists, mesh_shape, ranks_per_node, what):
+    """Creates all unique row subgroups in wave 1 and all unique column
+    subgroups in wave 2 via ``dist.new_group()`` in deterministic global order.
 
-    When the parent process group supports in-place splitting (``pg.split`` /
-    ``ncclCommSplit``), creates the row and column communicators in two
-    ``pg.split(color, key)`` calls with zero ``dist.new_group()`` / TCPStore
-    round-trips and no dependency on ``hcg._fsdp_comm_lists``. Otherwise falls
-    back to calling ``dist.new_group()`` in identical global order across all
-    sibling groups (all row subgroups first, then all column subgroups) so
-    TCPStore group IDs never collide under TP / EP; if ``hcg._fsdp_comm_lists``
-    is unavailable, discovers sibling groups via ``dist.all_gather_object()``."""
+    Wave 1 creates all ``R`` row groups in parallel and wave 2 creates all
+    ``C * L`` column groups in parallel under
+    ``FLAGS_eager_communication_connection=1``, avoiding extra serialization
+    waves from lexicographically interleaving column groups ahead of row groups
+    and skipping any column tuple already created in wave 1."""
+    row_tuples, col_tuples = _mesh2d_subgroup_rank_tuples(
+        rank_lists, mesh_shape, ranks_per_node, what
+    )
+    built = {}
+    for sub_ranks in row_tuples:
+        built[sub_ranks] = dist.new_group(list(sub_ranks))
+    for sub_ranks in col_tuples:
+        if sub_ranks not in built:
+            built[sub_ranks] = dist.new_group(list(sub_ranks))
+    return built
+
+
+def _gather_mesh2d_world_siblings(
+    dense_layout, dense_mesh, expert_layout, expert_mesh, world_size
+):
+    """Symmetrically collects ``(dense_ranks, dense_mesh, expert_ranks,
+    expert_mesh)`` from every rank in the default world group via a single
+    ``dist.all_gather_object()`` call.
+
+    Must be invoked by ALL ranks in the world. Returns
+    ``(dense_by_mesh, expert_by_mesh)``, each mapping a ``(rows, cols)`` mesh
+    shape to its sorted unique list of sibling rank lists."""
+    local_info = (
+        list(dense_layout.group.ranks),
+        dense_mesh,
+        list(expert_layout.group.ranks) if expert_mesh is not None else None,
+        expert_mesh,
+    )
+    gathered = []
+    try:
+        dist.all_gather_object(gathered, local_info)
+    except Exception as exc:
+        raise RuntimeError(
+            "gin_overlap: failed to gather mesh2d sibling groups via "
+            f"dist.all_gather_object() ({exc})"
+        ) from exc
+    if not gathered or not all(
+        isinstance(item, (list, tuple)) and len(item) == 4 for item in gathered
+    ):
+        raise RuntimeError(
+            "gin_overlap: dist.all_gather_object() did not return valid "
+            "4-tuple mesh2d sibling metadata across the world"
+        )
+
+    dense_by_mesh = {}
+    expert_by_mesh = {}
+    covered_dense_ranks = set()
+    for d_ranks, d_mesh, e_ranks, e_mesh in gathered:
+        if not isinstance(d_ranks, (list, tuple)) or not d_ranks:
+            raise RuntimeError(
+                "gin_overlap: dist.all_gather_object() returned invalid "
+                f"dense rank list {d_ranks!r}"
+            )
+        d_tuple = tuple(d_ranks)
+        covered_dense_ranks.update(d_tuple)
+        if d_mesh is not None:
+            dense_by_mesh.setdefault(tuple(d_mesh), set()).add(d_tuple)
+        if e_mesh is not None:
+            if not isinstance(e_ranks, (list, tuple)) or not e_ranks:
+                raise RuntimeError(
+                    "gin_overlap: dist.all_gather_object() returned invalid "
+                    f"expert rank list {e_ranks!r} for mesh {e_mesh!r}"
+                )
+            expert_by_mesh.setdefault(tuple(e_mesh), set()).add(tuple(e_ranks))
+
+    if len(covered_dense_ranks) < world_size:
+        raise RuntimeError(
+            "gin_overlap: dist.all_gather_object() returned incomplete "
+            f"sibling rank lists covering {len(covered_dense_ranks)}/"
+            f"{world_size} ranks; creating mesh2d subgroups from incomplete "
+            "sibling groups would misalign dist.new_group() global group IDs"
+        )
+
+    return (
+        {
+            mesh: [list(r) for r in sorted(rank_sets)]
+            for mesh, rank_sets in sorted(dense_by_mesh.items())
+        },
+        {
+            mesh: [list(r) for r in sorted(rank_sets)]
+            for mesh, rank_sets in sorted(expert_by_mesh.items())
+        },
+    )
+
+
+def _build_mesh2d_subgroups(
+    group_layout,
+    mesh_shape,
+    hcg,
+    is_expert=False,
+    sibling_rank_lists=None,
+):
+    """Partitions ``group_layout`` into ``(row_layout, col_layout)`` for an
+    ``R x C`` 2D node mesh without creating a device communicator on the full
+    group.
+
+    Uses pure 2-wave ``dist.new_group()`` creation across all sibling groups in
+    identical global order so TCPStore group IDs never collide under TP / EP /
+    PP: Wave 1 creates all unique row subgroups in parallel and Wave 2 creates
+    all unique column subgroups in parallel.
+
+    This helper never initiates an implicit world-level collective such as
+    ``dist.all_gather_object()``. Callers must either pass
+    ``sibling_rank_lists`` (collected symmetrically across the world) or supply
+    an ``hcg`` implementing ``_fsdp_comm_lists(is_expert=...)``; otherwise
+    single-global-group layouts use ``[list(my_ranks)]`` and partial groups
+    (``len(my_ranks) < world_size``) fail fast with ``RuntimeError``."""
     rows, cols = mesh_shape
     ranks_per_node = group_layout.ranks_per_node
     my_ranks = tuple(group_layout.group.ranks)
@@ -1430,170 +1604,36 @@ def _build_mesh2d_subgroups(group_layout, mesh_shape, hcg, is_expert=False):
         for r in range(rows)
     )
 
-    parent_pg = getattr(group_layout.group, "process_group", None)
-    if parent_pg is not None and hasattr(parent_pg, "split"):
-        if os.environ.get("NCCL_COMM_SPLIT_SHARE_RESOURCES", "").strip() == "1":
-            raise RuntimeError(
-                "gin_overlap: mesh2d subgroup creation via pg.split() is not "
-                "supported when NCCL_COMM_SPLIT_SHARE_RESOURCES=1 because "
-                "split child communicators would share the parent's GIN state; "
-                "unset NCCL_COMM_SPLIT_SHARE_RESOURCES or set it to 0."
-            )
-        from paddle.distributed.communication.group import Group
-
-        row_key = my_col * ranks_per_node + my_local
-        row_pg = parent_pg.split(my_row, row_key)
-        col_pg = parent_pg.split(row_key, my_row)
-        if (
-            row_pg is None
-            or col_pg is None
-            or row_pg.size() != len(my_row_ranks)
-            or col_pg.size() != len(my_col_ranks)
-        ):
-            raise RuntimeError(
-                f"gin_overlap: pg.split() produced invalid mesh2d subgroups "
-                f"for {group_layout.what} ({rows}x{cols}): "
-                f"row_pg={row_pg}, col_pg={col_pg}"
-            )
-        row_gid = (
-            row_pg.gid()
-            if hasattr(row_pg, "gid")
-            else next(_SPLIT_GROUP_ID_COUNTER)
-        )
-        col_gid = (
-            col_pg.gid()
-            if hasattr(col_pg, "gid")
-            else next(_SPLIT_GROUP_ID_COUNTER)
-        )
-        row_group = Group(
-            row_pg.rank(),
-            row_gid,
-            list(my_row_ranks),
-            pg=row_pg,
-            name=f"{group_layout.what}_row_{my_row}",
-        )
-        col_group = Group(
-            col_pg.rank(),
-            col_gid,
-            list(my_col_ranks),
-            pg=col_pg,
-            name=f"{group_layout.what}_col_{my_col}_{my_local}",
-        )
+    if sibling_rank_lists is not None:
+        all_rank_lists = sibling_rank_lists
+    elif hcg is not None and hasattr(hcg, "_fsdp_comm_lists"):
+        all_rank_lists = hcg._fsdp_comm_lists(is_expert=is_expert)
     else:
         all_rank_lists = None
-        if hcg is not None and hasattr(hcg, "_fsdp_comm_lists"):
-            all_rank_lists = hcg._fsdp_comm_lists(is_expert=is_expert)
-        gathered_siblings = False
-        world_size = None
-        if not all_rank_lists or my_ranks not in {
-            tuple(r) for r in all_rank_lists
-        }:
-            world_size = dist.get_world_size()
-            if len(my_ranks) < world_size:
-                gather_err = None
-                all_rank_lists = None
-                has_all_gather_obj = hasattr(dist, "all_gather_object")
-                if has_all_gather_obj:
-                    gathered = []
-                    try:
-                        dist.all_gather_object(gathered, list(my_ranks))
-                    except Exception as exc:
-                        gather_err = exc
-                    else:
-                        if gathered and all(
-                            isinstance(r, (list, tuple)) for r in gathered
-                        ):
-                            all_rank_lists = [
-                                list(r)
-                                for r in sorted({tuple(r) for r in gathered})
-                            ]
-                            gathered_siblings = True
-                if not all_rank_lists or my_ranks not in {
-                    tuple(r) for r in all_rank_lists
-                }:
-                    if gather_err is not None:
-                        detail = (
-                            f" and dist.all_gather_object() failed "
-                            f"({gather_err})"
-                        )
-                    elif has_all_gather_obj:
-                        detail = (
-                            " and dist.all_gather_object() did not return "
-                            "valid sibling rank lists"
-                        )
-                    else:
-                        detail = ""
-                    raise RuntimeError(
-                        f"gin_overlap: cannot build mesh2d subgroups for "
-                        f"{group_layout.what} because hcg did not provide "
-                        f"sibling rank lists containing this group (group "
-                        f"size={len(my_ranks)} < world_size={world_size})"
-                        f"{detail}; creating subgroups from only local ranks "
-                        "would misalign dist.new_group() global group IDs "
-                        "across sibling groups"
-                    ) from gather_err
-            else:
-                all_rank_lists = [list(my_ranks)]
 
-        expected_len = rows * cols * ranks_per_node
-        unique_rank_lists = sorted({tuple(r) for r in all_rank_lists})
-        row_rank_tuples = set()
-        col_rank_tuples = set()
-        for ranks in unique_rank_lists:
-            if len(ranks) != expected_len:
-                raise RuntimeError(
-                    f"gin_overlap: sibling {group_layout.what} group has "
-                    f"{len(ranks)} ranks, expected {expected_len} for "
-                    f"mesh {rows}x{cols} x {ranks_per_node}"
-                )
-            for r in range(rows):
-                row_rank_tuples.add(
-                    tuple(
-                        ranks[
-                            r * cols * ranks_per_node : (r + 1)
-                            * cols
-                            * ranks_per_node
-                        ]
-                    )
-                )
-            for c in range(cols):
-                for l_idx in range(ranks_per_node):
-                    col_rank_tuples.add(
-                        tuple(
-                            ranks[(r * cols + c) * ranks_per_node + l_idx]
-                            for r in range(rows)
-                        )
-                    )
+    if not all_rank_lists or my_ranks not in {tuple(r) for r in all_rank_lists}:
+        world_size = dist.get_world_size()
+        if len(my_ranks) < world_size:
+            source = (
+                "sibling_rank_lists"
+                if sibling_rank_lists is not None
+                else "hcg._fsdp_comm_lists"
+            )
+            raise RuntimeError(
+                f"gin_overlap: cannot build mesh2d subgroups for "
+                f"{group_layout.what} because {source} did not provide "
+                f"sibling rank lists containing this group (group "
+                f"size={len(my_ranks)} < world_size={world_size}); creating "
+                "subgroups from only local ranks would misalign "
+                "dist.new_group() global group IDs across sibling groups"
+            )
+        all_rank_lists = [list(my_ranks)]
 
-        if gathered_siblings:
-            covered_ranks = {
-                rank for ranks in unique_rank_lists for rank in ranks
-            }
-            if len(covered_ranks) < world_size:
-                raise RuntimeError(
-                    f"gin_overlap: cannot build mesh2d subgroups for "
-                    f"{group_layout.what} because dist.all_gather_object() "
-                    f"returned incomplete sibling rank lists covering "
-                    f"{len(covered_ranks)}/{world_size} ranks (group "
-                    f"size={len(my_ranks)} < world_size={world_size}); "
-                    "creating subgroups from incomplete sibling groups would "
-                    "misalign dist.new_group() global group IDs across "
-                    "sibling groups"
-                )
-
-        # Create all row subgroups in wave 1 and all column subgroups in wave 2
-        # so all R row groups initialize in parallel and all C * L column groups
-        # initialize in parallel under FLAGS_eager_communication_connection=1,
-        # avoiding extra serialization waves from lexicographically interleaving
-        # column groups ahead of row groups.
-        built = {}
-        for sub_ranks in sorted(row_rank_tuples):
-            built[sub_ranks] = dist.new_group(list(sub_ranks))
-        for sub_ranks in sorted(col_rank_tuples):
-            if sub_ranks not in built:
-                built[sub_ranks] = dist.new_group(list(sub_ranks))
-        row_group = built[my_row_ranks]
-        col_group = built[my_col_ranks]
+    built = _create_mesh2d_new_groups(
+        all_rank_lists, mesh_shape, ranks_per_node, group_layout.what
+    )
+    row_group = built[my_row_ranks]
+    col_group = built[my_col_ranks]
 
     row_layout = _GroupLayout(row_group, f"{group_layout.what}_row")
     col_layout = _GroupLayout(col_group, f"{group_layout.what}_col")
@@ -2072,6 +2112,20 @@ def build_grad_comm_scheduler(opt):
         if expert
         else ("direct", None)
     )
+    if (
+        mesh_shape is not None
+        and inter_algo != "direct"
+        and (
+            expert
+            or (moe_group is not None and getattr(moe_group, "nranks", 1) > 1)
+        )
+        and dist.get_rank() == 0
+    ):
+        logger.info(
+            f"[gin_overlap] PADDLE_GIN_MESH_SHAPE={mesh_shape[0]}x{mesh_shape[1]} "
+            "applies only to the sharding (dense) group; moe_sharding uses "
+            "automatic 2D mesh factorization"
+        )
     order = (_release_order(opt, dense), _release_order(opt, expert))
     layout = _Layout(
         dense_layout,
@@ -2093,11 +2147,120 @@ def build_grad_comm_scheduler(opt):
         dense_mesh=dense_mesh,
         expert_mesh=expert_mesh,
     )
-    dense_col_windows = None
-    if dense_mesh is not None:
+
+    # Symmetric sibling discovery across the world before any mesh2d
+    # dist.new_group() calls:
+    # - Standard hcg with _fsdp_comm_lists requires no world all_gather_object.
+    #   For heterogeneous PP stages where only some stages carry expert buckets,
+    #   a 4-byte PP-group MAX all_reduce lets non-expert stages align global
+    #   dist.new_group() IDs without creating devComms or windows.
+    # - Custom/simplified hcg without _fsdp_comm_lists runs ONE world-symmetric
+    #   dist.all_gather_object() when mesh2d is possible on partial groups,
+    #   collecting both dense and expert sibling lists for every rank.
+    has_hcg_comm_lists = hcg is not None and hasattr(hcg, "_fsdp_comm_lists")
+    dense_by_mesh = None
+    expert_by_mesh = None
+    sync_expert_mesh_for_pp = None
+    if inter_algo != "direct":
+        if not has_hcg_comm_lists:
+            if hasattr(dist, "all_gather_object"):
+                world_size = dist.get_world_size()
+                world_nodes = (
+                    world_size // dense_layout.local_size
+                    if world_size % dense_layout.local_size == 0
+                    else world_size
+                )
+                mesh2d_possible = world_nodes >= 4 and (
+                    inter_algo == "mesh2d"
+                    or mesh_shape is not None
+                    or world_nodes > mesh_threshold
+                )
+                has_partial_group = dense_layout.size < world_size or (
+                    moe_group is not None
+                    and 4 <= getattr(moe_group, "nranks", 0) < world_size
+                )
+                if mesh2d_possible and has_partial_group:
+                    dense_by_mesh, expert_by_mesh = (
+                        _gather_mesh2d_world_siblings(
+                            dense_layout,
+                            dense_mesh,
+                            expert_layout,
+                            expert_mesh,
+                            world_size,
+                        )
+                    )
+        elif (
+            pp_degree > 1
+            and moe_group is not None
+            and getattr(moe_group, "nranks", 1) >= 4
+        ):
+            probe_expert_layout = (
+                expert_layout
+                if expert_layout is not None
+                else _GroupLayout(moe_group, "moe_sharding")
+            )
+            probe_expert_mesh = (
+                expert_mesh
+                if expert_mesh is not None
+                else (
+                    _factor_mesh2d(probe_expert_layout.num_nodes)
+                    if probe_expert_layout.ranks_per_node == 1
+                    and (
+                        inter_algo == "mesh2d"
+                        or probe_expert_layout.num_nodes > mesh_threshold
+                    )
+                    else None
+                )
+            )
+            if probe_expert_mesh is not None:
+                any_expert_mesh = paddle.to_tensor(
+                    [int(expert_mesh is not None)], dtype="int32"
+                )
+                pp_group = (
+                    hcg.get_pipe_parallel_group()
+                    if hasattr(hcg, "get_pipe_parallel_group")
+                    else None
+                )
+                dist.all_reduce(
+                    any_expert_mesh, op=dist.ReduceOp.MAX, group=pp_group
+                )
+                if int(any_expert_mesh[0]) == 1 and expert_mesh is None:
+                    sync_expert_mesh_for_pp = probe_expert_mesh
+
+    dense_row_layout = None
+    dense_col_layout = None
+    if dense_by_mesh is not None:
+        for mesh_key, rank_lists in dense_by_mesh.items():
+            if dense_mesh is not None and mesh_key == dense_mesh:
+                dense_row_layout, dense_col_layout = _build_mesh2d_subgroups(
+                    dense_layout,
+                    dense_mesh,
+                    hcg,
+                    is_expert=False,
+                    sibling_rank_lists=rank_lists,
+                )
+            else:
+                _create_mesh2d_new_groups(
+                    rank_lists,
+                    mesh_key,
+                    dense_layout.ranks_per_node,
+                    "sharding",
+                )
+        if dense_mesh is not None and dense_row_layout is None:
+            dense_row_layout, dense_col_layout = _build_mesh2d_subgroups(
+                dense_layout,
+                dense_mesh,
+                hcg,
+                is_expert=False,
+                sibling_rank_lists=[],
+            )
+    elif dense_mesh is not None:
         dense_row_layout, dense_col_layout = _build_mesh2d_subgroups(
             dense_layout, dense_mesh, hcg, is_expert=False
         )
+
+    dense_col_windows = None
+    if dense_mesh is not None:
         dense_windows = _GroupWindows(
             dense_row_layout,
             layout.dense_send_bytes,
@@ -2129,14 +2292,54 @@ def build_grad_comm_scheduler(opt):
         )
         dense_sched_pg = world.process_group
 
+    expert_row_layout = None
+    expert_col_layout = None
+    if expert_by_mesh is not None:
+        for mesh_key, rank_lists in expert_by_mesh.items():
+            if expert_mesh is not None and mesh_key == expert_mesh:
+                expert_row_layout, expert_col_layout = _build_mesh2d_subgroups(
+                    expert_layout,
+                    expert_mesh,
+                    hcg,
+                    is_expert=True,
+                    sibling_rank_lists=rank_lists,
+                )
+            else:
+                # Non-expert PP stage: symmetrically invoke the same 2-wave
+                # dist.new_group() sequence solely to keep global group IDs
+                # aligned (no devComm or windows are allocated on this stage).
+                _create_mesh2d_new_groups(
+                    rank_lists, mesh_key, 1, "moe_sharding"
+                )
+        if expert_mesh is not None and expert_row_layout is None:
+            expert_row_layout, expert_col_layout = _build_mesh2d_subgroups(
+                expert_layout,
+                expert_mesh,
+                hcg,
+                is_expert=True,
+                sibling_rank_lists=[],
+            )
+    elif expert_mesh is not None:
+        expert_row_layout, expert_col_layout = _build_mesh2d_subgroups(
+            expert_layout, expert_mesh, hcg, is_expert=True
+        )
+    elif sync_expert_mesh_for_pp is not None:
+        expert_comm_lists = hcg._fsdp_comm_lists(is_expert=True)
+        if not expert_comm_lists:
+            raise RuntimeError(
+                "gin_overlap: cannot align moe_sharding mesh2d subgroups on "
+                "non-expert PP stage because hcg._fsdp_comm_lists(is_expert=True) "
+                "returned no sibling rank lists"
+            )
+        _create_mesh2d_new_groups(
+            expert_comm_lists, sync_expert_mesh_for_pp, 1, "moe_sharding"
+        )
+
     expert_windows = None
     expert_col_windows = None
     expert_sched_pg = None
     if expert:
         if expert_mesh is not None:
-            expert_row_layout, expert_col_layout = _build_mesh2d_subgroups(
-                expert_layout, expert_mesh, hcg, is_expert=True
-            )
             expert_windows = _GroupWindows(
                 expert_row_layout,
                 layout.expert_send_bytes,
@@ -2280,7 +2483,10 @@ def build_grad_comm_scheduler(opt):
                 f"row_group size={dense_windows.layout.size}, "
                 f"col_group size={dense_col_windows.layout.size}, "
                 f"gin_contexts={dense_windows.gin_contexts}, "
-                f"est_gdaki_qps={dense_qps}"
+                f"est_gdaki_qps={dense_qps}, "
+                f"row_recv={layout.dense_recv_bytes / 2**30:.3f} GiB, "
+                f"col_recv={layout.dense_col_recv_bytes / 2**30:.3f} GiB "
+                "(extra on col_group, not deducted from gin_overlap_dense_recv_pool_gb)"
             )
         else:
             parts.append(f"dense inter_algo={dense_algo}")
@@ -2295,7 +2501,10 @@ def build_grad_comm_scheduler(opt):
                     f"row_group size={expert_windows.layout.size}, "
                     f"col_group size={expert_col_windows.layout.size}, "
                     f"gin_contexts={expert_windows.gin_contexts}, "
-                    f"est_gdaki_qps={exp_qps}"
+                    f"est_gdaki_qps={exp_qps}, "
+                    f"row_recv={layout.expert_recv_bytes / 2**30:.3f} GiB, "
+                    f"col_recv={layout.expert_col_recv_bytes / 2**30:.3f} GiB "
+                    "(extra on col_group, not deducted from gin_overlap_expert_recv_pool_gb)"
                 )
             else:
                 parts.append(f"expert inter_algo={expert_algo}")
