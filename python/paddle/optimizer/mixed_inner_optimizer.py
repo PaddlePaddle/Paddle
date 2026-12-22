@@ -396,6 +396,12 @@ class MixedInnerOptimizer(InnerOptimizer):
                 fsdp_context
             )
 
+        from paddle.distributed.fleet.meta_optimizers.sharding_event_hook import (
+            get_sharding_event_hook,
+        )
+
+        hook = get_sharding_event_hook()
+
         # Global gradient clip, exactly once, over the full mixed batch -- keeps
         # the clipped-norm bit-identical to the single-optimizer path. Each
         # sub-optimizer is constructed with grad_clip=None (set in __init__), so
@@ -404,14 +410,17 @@ class MixedInnerOptimizer(InnerOptimizer):
             # Per-param views of the fused grads: the clip scales them in
             # place, the subs step on the fused buffers.
             in_grads = {id(g) for _, g in clip_params_grads}
-            for _, g in self._grad_clip(clip_params_grads):
+            with hook.grad_clip():
+                clipped = self._grad_clip(clip_params_grads)
+            for _, g in clipped:
                 if g is not None and id(g) not in in_grads:
                     raise RuntimeError(
                         "A grad_clip with fsdp_clip_by_param=True must scale "
                         "the given grads in place, not return new tensors."
                     )
         elif self._grad_clip is not None:
-            params_grads = self._grad_clip(params_grads)
+            with hook.grad_clip():
+                params_grads = self._grad_clip(params_grads)
 
         # Split by owning sub-optimizer, preserving input order within a bucket.
         buckets: dict = {id(sub): (sub, []) for sub in self._sub_opts}
@@ -429,11 +438,15 @@ class MixedInnerOptimizer(InnerOptimizer):
 
         for sub, sub_params_grads in buckets.values():
             if sub_params_grads:
-                sub._apply_optimize(
-                    loss=None,
-                    startup_program=None,
-                    params_grads=sub_params_grads,
-                )
+                with hook.opt_update(
+                    name=type(sub).__name__,
+                    num_params=len(sub_params_grads),
+                ):
+                    sub._apply_optimize(
+                        loss=None,
+                        startup_program=None,
+                        params_grads=sub_params_grads,
+                    )
 
         # After the sub-optimizers have created/updated their accumulators,
         # (re)build the single union fused buffer if fused storage is enabled

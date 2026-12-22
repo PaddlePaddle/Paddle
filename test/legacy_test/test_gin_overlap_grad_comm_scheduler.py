@@ -73,6 +73,10 @@ def same_on_every_rank_all_reduce(tensor, op=None, group=None):
     """all_reduce when every rank holds this rank's values: MAX and MIN leave the tensor as it is."""
 
 
+def same_on_every_rank_broadcast_object_list(object_list, src=0, group=None):
+    """broadcast_object_list when every rank holds this rank's values: leaves object_list unchanged."""
+
+
 class FakeProcessGroup:
     """process_group of a fake group: the window API of _GroupWindows, and an all_gather whose row r is the sent
     tensor + 1000 * r (so the test can tell which rank a gathered value came from)."""
@@ -203,6 +207,7 @@ class SingleProcessTestCase(unittest.TestCase):
         for patcher in (
             mock.patch.object(gcs, "_LIB", FAKE_LIB),
             mock.patch.object(gcs.dist, "all_reduce", same_on_every_rank_all_reduce),
+            mock.patch.object(gcs.dist, "broadcast_object_list", same_on_every_rank_broadcast_object_list),
             mock.patch.object(gcs.dist, "barrier", lambda group=None: None),
             mock.patch.object(gcs.dist, "get_rank", lambda: 0),
             mock.patch.object(gcs.dist, "in_auto_parallel_align_mode", lambda: False),
@@ -1161,12 +1166,16 @@ class RecordingScheduler:
         self.kwargs = kwargs
         self.ready = []
         self.finish_timeouts = []
+        self.reconfigured = []
 
     def bucket_ready(self, bucket_index, scale):
         self.ready.append((bucket_index, scale))
 
     def finish_step(self, timeout):
         self.finish_timeouts.append(timeout)
+
+    def reconfigure_order(self, **kwargs):
+        self.reconfigured.append(kwargs)
 
 
 def sharding_config(**overrides):
@@ -1824,6 +1833,219 @@ class TestStepCalls(unittest.TestCase):
             gcs.finish_step(opt)
         self.assertEqual(opt._gin_scheduler.finish_timeouts, [12.0])
         self.assertIsInstance(opt._gin_scheduler.finish_timeouts[0], float)
+
+
+class TestDynamicReleaseOrder(BuildTestCase):
+    def _report_order(self, opt, order):
+        for idx in order:
+            gcs.bucket_ready(opt._gin_buckets[idx], gcs.dist.ReduceOp.AVG)
+
+    def test_order_diff_stats(self):
+        self.assertEqual(gcs._order_diff_stats([], []), (0, 0))
+        self.assertEqual(gcs._order_diff_stats([0, 1, 2], [0, 1, 2]), (0, 0))
+        self.assertEqual(gcs._order_diff_stats([2, 0, 1], [0, 1, 2]), (3, 2))
+        self.assertEqual(gcs._order_diff_stats([2, 1, 0], [0, 1, 2]), (2, 3))
+
+    def test_step1_different_order_reconfigures_once_and_clears_recorder(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        # Initial orders: dense [2, 0, 1], expert [4, 3] (kind indices [1, 0])
+        self.assertEqual(built.kwargs["dense_order"], [2, 0, 1])
+        self.assertEqual(built.kwargs["expert_order"], [4, 3])
+        # Step 1 completes in reversed order for both dense and expert
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        # Non-zero world rank does not emit the rank-0 reconfiguration log
+        mock_logger.info.assert_not_called()
+
+        self.assertEqual(len(built.reconfigured), 1)
+        reconf = built.reconfigured[0]
+        self.assertEqual(reconf["dense_order"], [0, 1, 2])
+        self.assertEqual(reconf["expert_order"], [3, 4])
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_layout.dense_order, [0, 1, 2])
+        self.assertEqual(new_layout.expert_order, [0, 1])
+        self.assertEqual(reconf["buckets"], new_layout.bucket_table())
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        for b in opt._gin_buckets:
+            self.assertIsNone(b._gin_order_recorder)
+
+        # Step 2 does not reconfigure again
+        for b in opt._gin_buckets:
+            b._gin_reported = False
+        self._report_order(opt, [2, 1, 0, 4, 3])
+        gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+
+    def test_rank0_logs_reconfigure_summary_and_matching_skip(self):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 1], rank=0, group_id=2, ranks_per_node=2)
+
+        opt = self.v2_opt()
+        gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        mock_logger.info.assert_called_once()
+        msg = mock_logger.info.call_args[0][0]
+        self.assertIn("release order reconfigured after Step 1", msg)
+        self.assertIn("dense moved=3/3 inversions_fixed=2", msg)
+        self.assertIn("expert moved=2/2 inversions_fixed=1", msg)
+
+        # Matching initial order logs skip on world.rank == 0
+        gcs.scheduler = None
+        opt2 = self.v2_opt()
+        built2 = gcs.build_grad_comm_scheduler(opt2)
+        self._report_order(opt2, [2, 0, 1, 4, 3])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt2)
+        self.assertEqual(built2.reconfigured, [])
+        mock_logger.info.assert_called_once()
+        self.assertIn("skipping reconfigure", mock_logger.info.call_args[0][0])
+
+    def test_step1_matching_order_skips_reconfigure(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [2, 0, 1, 4, 3])
+        gcs.finish_step(opt)
+        self.assertEqual(built.reconfigured, [])
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        for b in opt._gin_buckets:
+            self.assertIsNone(b._gin_order_recorder)
+
+    def test_step1_incomplete_order_raises(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 3])
+        with self.assertRaisesRegex(RuntimeError, "not a valid permutation"):
+            gcs.finish_step(opt)
+        self.assertEqual(built.reconfigured, [])
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        self.assertEqual(opt._gin_scheduler_state[0].dense_order, [2, 0, 1])
+        self.assertEqual(opt._gin_scheduler_state[0].expert_order, [1, 0])
+
+    def test_step1_non_permutation_broadcast_raises(self):
+        for bad_kind in ("dense", "expert"):
+            with self.subTest(bad_kind=bad_kind):
+                gcs.scheduler = None
+                opt = self.v2_opt()
+                built = gcs.build_grad_comm_scheduler(opt)
+                self._report_order(opt, [0, 1, 2, 3, 4])
+
+                def dup(payload, src=0, group=None, kind=bad_kind):
+                    if kind == "dense" and group is self.world:
+                        payload[0] = [0, 0, 1]
+                    elif kind == "expert" and group is self.moe_group:
+                        payload[0] = [0, 0]
+
+                with (
+                    mock.patch.object(gcs.dist, "broadcast_object_list", dup),
+                    self.assertRaisesRegex(
+                        RuntimeError, "not a valid permutation"
+                    ),
+                ):
+                    gcs.finish_step(opt)
+                self.assertEqual(built.reconfigured, [])
+
+    def test_rank0_order_is_broadcast_per_group_and_barriers_match(self):
+        # Distinct world and moe_group rank-0s (e.g. moe_group spanning TP ranks)
+        self.world = FakeGroup(
+            [4, 5, 6, 7], rank=1, group_id=1, ranks_per_node=2
+        )
+        self.moe_group = FakeGroup([0, 4], rank=1, group_id=2, ranks_per_node=1)
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [1, 2, 0, 3, 4])
+        broadcast_calls = []
+        barrier_calls = []
+
+        def fake_broadcast(payload, src=0, group=None):
+            broadcast_calls.append((src, group))
+            if group is self.world:
+                payload[0] = [0, 2, 1]
+            elif group is self.moe_group:
+                payload[0] = [0, 1]
+
+        with (
+            mock.patch.object(
+                gcs.dist, "broadcast_object_list", fake_broadcast
+            ),
+            mock.patch.object(
+                gcs.dist,
+                "barrier",
+                lambda group=None: barrier_calls.append(group),
+            ),
+        ):
+            gcs.finish_step(opt)
+        self.assertEqual(
+            broadcast_calls,
+            [
+                (self.world.ranks[0], self.world),
+                (self.moe_group.ranks[0], self.moe_group),
+            ],
+        )
+        self.assertEqual(barrier_calls, [self.world, self.moe_group])
+        self.assertEqual(len(built.reconfigured), 1)
+        self.assertEqual(built.reconfigured[0]["dense_order"], [0, 2, 1])
+        self.assertEqual(built.reconfigured[0]["expert_order"], [3, 4])
+
+    def test_barrier_runs_only_for_changed_group(self):
+        cases = (
+            ("dense only changed", [0, 1, 2, 4, 3], [self.world]),
+            ("expert only changed", [2, 0, 1, 3, 4], [self.moe_group]),
+        )
+        for case, observed, expected_barriers in cases:
+            with self.subTest(case):
+                gcs.scheduler = None
+                opt = self.v2_opt()
+                built = gcs.build_grad_comm_scheduler(opt)
+                self._report_order(opt, observed)
+                barriers = []
+                with mock.patch.object(
+                    gcs.dist,
+                    "barrier",
+                    lambda group=None: barriers.append(group),
+                ):
+                    gcs.finish_step(opt)
+                self.assertEqual(barriers, expected_barriers)
+                self.assertEqual(len(built.reconfigured), 1)
+
+    def test_dense_only_reconfigure_without_expert_group(self):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
+        opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 2])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+        self.assertEqual(built.reconfigured[0]["dense_order"], [0, 1, 2])
+        self.assertEqual(built.reconfigured[0]["expert_order"], [])
+        self.assertIsNone(opt._gin_scheduler_state[2])
+        mock_logger.info.assert_called_once()
+        self.assertIn("expert moved=0/0", mock_logger.info.call_args[0][0])
+
+    def test_reconfigure_recomputes_recv_pool_ring_on_small_pool(self):
+        # Small intra/inter pool where order changes ring offsets and depths
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=gib(4096 + 4096),
+            gin_overlap_expert_recv_pool_gb=gib(4096),
+        )
+        opt = self.v2_opt(
+            dense_numels=[256, 1024, 512], expert_numels=[128, 256]
+        )
+        built = gcs.build_grad_comm_scheduler(opt)
+        old_table = built.kwargs["buckets"]
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+        new_table = built.reconfigured[0]["buckets"]
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_table, new_layout.bucket_table())
+        self.assertNotEqual(new_table, old_table)
+        # Immutable fields (kind, send_offset, signal_offset, shard_numel, arrive_offset) stay identical
+        for old_row, new_row in zip(old_table, new_table):
+            self.assertEqual(old_row[:5], new_row[:5])
 
 
 def param_storage_bucket(

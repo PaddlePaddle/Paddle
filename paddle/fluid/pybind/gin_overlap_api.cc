@@ -31,11 +31,90 @@ namespace pybind {
 namespace {
 
 using distributed::GinBucketDesc;
+using distributed::GinBucketProfile;
 using distributed::GinGatherDesc;
 using distributed::GinGradCommScheduler;
 using distributed::GinGradCommSchedulerConfig;
 using distributed::GinGroupWindows;
+using distributed::GinOpProfile;
+using distributed::GinStepProfile;
+using distributed::GinWindowProfile;
+using distributed::kGinProfFinalSum;
+using distributed::kGinProfIntraSum;
+using distributed::kGinProfNumOps;
 using distributed::ProcessGroupNCCL;
+
+py::object StepProfileToPy(const GinStepProfile& prof) {
+  if (!prof.valid) return py::none();
+  static const char* kOpNames[kGinProfNumOps] = {
+      "intra_copy", "intra_sum", "put", "final_sum", "gather"};
+  py::dict d;
+  d["step"] = prof.step;
+  d["num_buckets"] = prof.num_buckets;
+  d["num_dense"] = prof.num_dense;
+  d["num_expert"] = prof.num_expert;
+  d["dense_ranks_per_node"] = prof.dense_ranks_per_node;
+  d["dense_num_nodes"] = prof.dense_num_nodes;
+  d["expert_size"] = prof.expert_size;
+  d["bwd_end_ms"] = prof.has_bwd_end ? py::cast(prof.bwd_end_ms) : py::none();
+  d["finish_end_ms"] = prof.finish_end_ms;
+
+  py::dict finish_cpu;
+  finish_cpu["proxy_wait_ms"] = prof.proxy_wait_cpu_ms;
+  finish_cpu["wait_owned_gathers_ms"] = prof.wait_owned_gathers_cpu_ms;
+  finish_cpu["join_flush_ms"] = prof.join_flush_cpu_ms;
+  finish_cpu["total_ms"] = prof.finish_total_cpu_ms;
+  d["finish_cpu_ms"] = finish_cpu;
+
+  py::list buckets_list;
+  for (const GinBucketProfile& bp : prof.buckets) {
+    py::dict bd;
+    bd["b"] = bp.bucket;
+    bd["kind"] = bp.kind;
+    bd["shard_bytes"] = bp.shard_bytes;
+    bd["total_bytes"] = bp.total_bytes;
+    bd["is_2d"] = bp.is_2d;
+    bd["is_owner"] = bp.is_owner;
+    bd["ready_ms"] = bp.has_ready ? py::cast(bp.ready_ms) : py::none();
+    py::dict ops_d;
+    for (int op = 0; op < kGinProfNumOps; ++op) {
+      const GinOpProfile& opp = bp.ops[op];
+      if (!opp.recorded) continue;
+      if (op == kGinProfIntraSum || op == kGinProfFinalSum) {
+        ops_d[kOpNames[op]] = py::make_tuple(opp.start_ms,
+                                             opp.end_ms,
+                                             opp.in_proxy ? 1 : 0,
+                                             opp.window_id,
+                                             opp.blocks);
+      } else {
+        ops_d[kOpNames[op]] = py::make_tuple(
+            opp.start_ms, opp.end_ms, opp.in_proxy ? 1 : 0, opp.window_id);
+      }
+    }
+    bd["ops"] = ops_d;
+    buckets_list.append(bd);
+  }
+  d["buckets"] = buckets_list;
+
+  py::list windows_list;
+  for (const GinWindowProfile& wp : prof.windows) {
+    py::dict wd;
+    wd["w"] = wp.window_id;
+    wd["gpu_ms"] = wp.has_gpu_ms ? py::cast(wp.gpu_ms) : py::none();
+    wd["ops_mask"] = wp.ops_mask;
+    wd["intra_blocks"] = wp.intra_blocks;
+    wd["final_blocks"] = wp.final_blocks;
+    py::list rel;
+    for (int v : wp.released) rel.append(v);
+    wd["released"] = rel;
+    py::list blk;
+    for (int v : wp.blockers) blk.append(v);
+    wd["blockers"] = blk;
+    windows_list.append(wd);
+  }
+  d["windows"] = windows_list;
+  return d;
+}
 
 // (send_window, recv_window, host_window) handles as ints.
 using WindowsTuple = std::tuple<uint64_t, uint64_t, uint64_t>;
@@ -61,6 +140,16 @@ GinGroupWindows ToWindows(const WindowsTuple& windows) {
   return result;
 }
 
+std::vector<GinBucketDesc> ParseBuckets(
+    const std::vector<BucketTuple>& buckets) {
+  std::vector<GinBucketDesc> parsed;
+  parsed.reserve(buckets.size());
+  for (const auto& [kind, send, sig, numel, arr, r0, r1, d0, d1] : buckets) {
+    parsed.push_back({kind, send, sig, numel, arr, {r0, r1}, {d0, d1}});
+  }
+  return parsed;
+}
+
 std::unique_ptr<GinGradCommScheduler> CreateScheduler(
     ProcessGroupNCCL* dense_group,
     ProcessGroupNCCL* expert_group,
@@ -80,20 +169,7 @@ std::unique_ptr<GinGradCommScheduler> CreateScheduler(
   config.expert_group = expert_group;
   config.dense_windows = ToWindows(dense_windows);
   config.expert_windows = ToWindows(expert_windows);
-  config.buckets.reserve(buckets.size());
-  for (const BucketTuple& bucket_tuple : buckets) {
-    GinBucketDesc bucket_desc;
-    bucket_desc.kind = std::get<0>(bucket_tuple);
-    bucket_desc.send_offset = std::get<1>(bucket_tuple);
-    bucket_desc.signal_offset = std::get<2>(bucket_tuple);
-    bucket_desc.shard_numel = std::get<3>(bucket_tuple);
-    bucket_desc.arrive_offset = std::get<4>(bucket_tuple);
-    bucket_desc.recv_offset[0] = std::get<5>(bucket_tuple);
-    bucket_desc.recv_offset[1] = std::get<6>(bucket_tuple);
-    bucket_desc.depth[0] = std::get<7>(bucket_tuple);
-    bucket_desc.depth[1] = std::get<8>(bucket_tuple);
-    config.buckets.push_back(bucket_desc);
-  }
+  config.buckets = ParseBuckets(buckets);
   config.dense_order = dense_order;
   config.expert_order = expert_order;
   config.credit_intra_offset = credit_intra_offset;
@@ -128,6 +204,14 @@ void BindGinOverlapApi(py::module* m) {
   gin.attr("GATHER") = static_cast<int>(distributed::kGinOpGather);
   gin.attr("DENSE_BUCKET") = static_cast<int>(distributed::kGinDenseBucket);
   gin.attr("EXPERT_BUCKET") = static_cast<int>(distributed::kGinExpertBucket);
+  gin.attr("PROF_BLOCKER_DONE") =
+      static_cast<int>(distributed::kGinProfBlockerDone);
+  gin.attr("PROF_BLOCKER_NOT_READY") =
+      static_cast<int>(distributed::kGinProfBlockerNotReady);
+  gin.attr("PROF_BLOCKER_PREV_OP_PENDING") =
+      static_cast<int>(distributed::kGinProfBlockerPrevOpPending);
+  gin.attr("PROF_BLOCKER_OP_NOT_SELECTED") =
+      static_cast<int>(distributed::kGinProfBlockerOpNotSelected);
 
   py::class_<GinGradCommScheduler>(gin, "GinGradCommScheduler", R"DOC(
       Releases the stages of the gradient buckets of a sharding-stage1
@@ -178,7 +262,34 @@ void BindGinOverlapApi(py::module* m) {
            &GinGradCommScheduler::FinishStep,
            py::arg("timeout_s"),
            py::call_guard<py::gil_scoped_release>())
-      .def("completed_steps", &GinGradCommScheduler::CompletedSteps);
+      .def("completed_steps", &GinGradCommScheduler::CompletedSteps)
+      .def(
+          "reconfigure_order",
+          [](GinGradCommScheduler& self,
+             const std::vector<BucketTuple>& buckets,
+             const std::vector<int>& dense_order,
+             const std::vector<int>& expert_order) {
+            std::vector<GinBucketDesc> parsed = ParseBuckets(buckets);
+            py::gil_scoped_release release;
+            self.ReconfigureOrder(parsed, dense_order, expert_order);
+          },
+          py::arg("buckets"),
+          py::arg("dense_order"),
+          py::arg("expert_order"))
+      .def("set_profiling",
+           &GinGradCommScheduler::SetProfiling,
+           py::arg("enabled"))
+      .def("is_profiling", &GinGradCommScheduler::IsProfiling)
+      .def("record_profile_anchor", &GinGradCommScheduler::RecordProfileAnchor)
+      .def("record_profile_bwd_end", &GinGradCommScheduler::RecordProfileBwdEnd)
+      .def("get_step_profile", [](GinGradCommScheduler& self) {
+        GinStepProfile prof;
+        {
+          py::gil_scoped_release release;
+          prof = self.GetStepProfile();
+        }
+        return StepProfileToPy(prof);
+      });
 }
 
 }  // namespace pybind
