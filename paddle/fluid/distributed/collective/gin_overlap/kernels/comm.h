@@ -36,24 +36,9 @@ namespace paddle {
 namespace distributed {
 namespace gin_overlap {
 
-constexpr int kMaxOpsPerLaunch = 32;
-
-// The operations of one launch: puts[0, count) / increments[0, count).
-struct PutBatch {
-  PutArgs puts[kMaxOpsPerLaunch];
-  int count;
-  int context_offset;
-};
-
-struct IncrementPeerCounterBatch {
-  IncrementPeerCounterArgs increments[kMaxOpsPerLaunch];
-  int count;
-};
-
-// GIN puts, <<<num_blocks, 256>>>. Block b uses GIN context
-// (batch.context_offset + b) % num_gin_contexts and sends puts
-// b, b + num_blocks, ... in turn.
-// Every thread of the block takes part in each put (ncclCoopCta).
+// GIN puts, <<<grid_blocks, kMaxOpsPerLaunch>>> (grid_blocks = num_blocks > 0
+// ? num_blocks : 1), one thread per put (ncclCoopThread). Put i uses GIN
+// context (batch.context_offset + i) % num_gin_contexts.
 cudaError_t LaunchPut(const void* dev_comm,
                       const PutBatch& batch,
                       int num_gin_contexts,

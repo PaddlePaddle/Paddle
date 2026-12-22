@@ -97,6 +97,7 @@
 
 #include "paddle/common/macros.h"
 #include "paddle/fluid/distributed/collective/gin_overlap/gather_route.h"
+#include "paddle/fluid/distributed/collective/gin_overlap/kernels/comm_args.h"
 
 namespace paddle {
 namespace distributed {
@@ -361,6 +362,10 @@ class GinGradCommScheduler {
   struct GatherEntry {
     GinGatherDesc gather_desc;
     GinGatherRoute route;
+    bool is_intra{false};
+    CopyToPeersArgs intra_copy;
+    std::vector<gin_overlap::IncrementPeerCounterBatch> intra_arrive_batches;
+    std::vector<gin_overlap::PutBatch> put_batches;
   };
 
   void InitGroup(int kind,
@@ -368,6 +373,9 @@ class GinGradCommScheduler {
                  const GinGroupWindows& windows);
   void CheckTables(const std::vector<GinBucketDesc>& buckets,
                    const std::vector<int>& expert_order) const;
+  std::vector<std::vector<gin_overlap::PutBatch>> BuildBucketPutBatches(
+      const std::vector<GinBucketDesc>& buckets) const;
+  void PrepareStaticBatches();
   void CreateStreamsAndEvents(int num_window_marks, int num_tail_marks);
   void DestroyStreamsAndEvents();
 
@@ -454,6 +462,16 @@ class GinGradCommScheduler {
   // Gather entry of each bucket, -1 for a bucket that is not 2D.
   std::vector<int> gather_index_;
   std::vector<GatherEntry> gather_;
+  // Pre-validated and pre-packed batches built once at construction (and
+  // refreshed on ReconfigureOrder() for recv_offset-dependent bucket puts).
+  std::vector<std::vector<gin_overlap::PutBatch>> bucket_put_batches_;
+  std::vector<std::vector<gin_overlap::IncrementPeerCounterBatch>>
+      bucket_intra_arrive_batches_;
+  std::vector<gin_overlap::IncrementPeerCounterBatch>
+      dense_intra_credit_batches_;
+  std::vector<gin_overlap::IncrementPeerCounterBatch>
+      dense_inter_credit_batches_;
+  std::vector<gin_overlap::IncrementPeerCounterBatch> expert_credit_batches_;
 
   cudaStream_t stream_intra_copy_{nullptr};
   cudaStream_t stream_intra_sum_{nullptr};

@@ -1083,6 +1083,8 @@ void ProcessGroupNCCL::CreateNCCLEnvCache(
 }
 
 void ProcessGroupNCCL::Shutdown() {
+  cached_gin_device_id_ = -1;
+  cached_gin_comm_context_ = nullptr;
   for (size_t i = 0; i < s_group_call_counter; ++i) {
     NCCL_CHECK(phi::dynload::ncclGroupEnd());
   }
@@ -1097,6 +1099,8 @@ void ProcessGroupNCCL::Shutdown() {
 }
 
 void ProcessGroupNCCL::Restart() {
+  cached_gin_device_id_ = -1;
+  cached_gin_comm_context_ = nullptr;
   for (auto key_iter = place_to_group_key_.begin();
        key_iter != place_to_group_key_.end();
        ++key_iter) {
@@ -1537,17 +1541,39 @@ bool ProcessGroupNCCL::IsGinSupported() {
 #endif
 }
 
-phi::distributed::NCCLCommContext* ProcessGroupNCCL::GetGinCommContext() {
-  const auto place = phi::GPUPlace(phi::backends::gpu::GetCurrentDeviceId());
+phi::distributed::NCCLCommContext* ProcessGroupNCCL::GetGinCommContext() const {
+  const int device_id = phi::backends::gpu::GetCurrentDeviceId();
+  if (cached_gin_comm_context_ != nullptr &&
+      cached_gin_device_id_ == device_id) {
+    return cached_gin_comm_context_;
+  }
+  const auto place = phi::GPUPlace(device_id);
+  const auto place_key = GetKeyFromPlace(place);
   PADDLE_ENFORCE_NE(
-      place_to_comm_ctx_.find(GetKeyFromPlace(place)),
+      place_to_comm_ctx_.find(place_key),
       place_to_comm_ctx_.end(),
       common::errors::PreconditionNotMet(
           "Process group %d has no NCCL communicator on device %d; call "
           "get_or_create_dev_comm() on every rank first.",
           gid_,
           place.GetDeviceId()));
-  return GetOrCreateCommContext(place);
+  const auto group_iter = place_to_group_key_.find(place_key);
+  PADDLE_ENFORCE_NE(
+      group_iter,
+      place_to_group_key_.end(),
+      common::errors::PreconditionNotMet(
+          "Process group %d has no NCCL communicator on device %d; call "
+          "get_or_create_dev_comm() on every rank first.",
+          gid_,
+          place.GetDeviceId()));
+  const auto& comm_context_manager =
+      phi::distributed::CommContextManager::GetInstance();
+  auto* comm_context = static_cast<phi::distributed::NCCLCommContext*>(
+      comm_context_manager.Get(group_iter->second));
+  PADDLE_ENFORCE_NE(comm_context,
+                    nullptr,
+                    common::errors::Unavailable("NCCLCommContext is nullptr"));
+  return comm_context;
 }
 
 int ProcessGroupNCCL::PeerToLsaIndex(
@@ -1568,8 +1594,8 @@ int ProcessGroupNCCL::PeerToLsaIndex(
 phi::distributed::NCCLDevCommInfo ProcessGroupNCCL::GetOrCreateDevComm(
     int gin_context_count) {
   CheckGinSupported();
-  auto* comm_context = GetOrCreateCommContext(
-      phi::GPUPlace(phi::backends::gpu::GetCurrentDeviceId()));
+  const int device_id = phi::backends::gpu::GetCurrentDeviceId();
+  auto* comm_context = GetOrCreateCommContext(phi::GPUPlace(device_id));
   const auto dev_comm_info =
       comm_context->GetOrCreateDevComm(gin_context_count);
   PADDLE_ENFORCE_EQ(
@@ -1604,6 +1630,8 @@ phi::distributed::NCCLDevCommInfo ProcessGroupNCCL::GetOrCreateDevComm(
       0,
       common::errors::Unavailable(
           "The NCCL device communicator was created without GIN contexts."));
+  cached_gin_device_id_ = device_id;
+  cached_gin_comm_context_ = comm_context;
   return dev_comm_info;
 }
 
@@ -1620,24 +1648,12 @@ phi::distributed::NCCLHostWindow ProcessGroupNCCL::AllocHostWindow(
       ->AllocHostWindow(bytes);
 }
 
-void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
-                           gpuStream_t stream,
-                           int num_blocks,
-                           int context_offset) {
+std::vector<gin_overlap::PutBatch> ProcessGroupNCCL::PreparePutBatches(
+    const std::vector<PutArgs>& puts) const {
   CheckGinSupported();
 #ifdef PADDLE_WITH_GIN_OVERLAP
-  PADDLE_ENFORCE_GE(
-      num_blocks,
-      0,
-      common::errors::InvalidArgument(
-          "num_blocks must not be negative, but got %d.", num_blocks));
-  PADDLE_ENFORCE_GE(
-      context_offset,
-      0,
-      common::errors::InvalidArgument(
-          "context_offset must not be negative, but got %d.", context_offset));
   if (puts.empty()) {
-    return;
+    return {};
   }
   auto* comm_context = GetGinCommContext();
   const auto& dev_comm_info = comm_context->GetDevCommInfo();
@@ -1666,37 +1682,104 @@ void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
                      kCounterBytes,
                      "counter");
   }
-  gin_overlap::PutBatch batch{};
-  batch.context_offset = context_offset;
-  auto launch_batch = [&]() {
-    const int grid_blocks = num_blocks > 0 ? num_blocks : batch.count;
-    PADDLE_ENFORCE_GPU_SUCCESS(
-        gin_overlap::LaunchPut(dev_comm_info.dev_comm,
-                               batch,
-                               dev_comm_info.gin_context_count,
-                               grid_blocks,
-                               stream));
-    batch.count = 0;
-  };
-  for (const auto& put : puts) {
-    batch.puts[batch.count++] = put;
-    if (batch.count == gin_overlap::kMaxOpsPerLaunch) {
-      launch_batch();
-    }
-  }
-  if (batch.count > 0) {
-    launch_batch();
-  }
+  return gin_overlap::PackPutBatches(puts);
+#else
+  (void)puts;
+  return {};
 #endif
 }
 
-void ProcessGroupNCCL::IncrementPeerCounter(
-    const std::vector<IncrementPeerCounterArgs>& increments,
-    gpuStream_t stream) {
+void ProcessGroupNCCL::LaunchPreparedPutBatches(
+    const std::vector<gin_overlap::PutBatch>& batches,
+    gpuStream_t stream,
+    int num_blocks,
+    int context_offset) const {
+  CheckGinSupported();
+#ifdef PADDLE_WITH_GIN_OVERLAP
+  PADDLE_ENFORCE_GE(
+      num_blocks,
+      0,
+      common::errors::InvalidArgument(
+          "num_blocks must not be negative, but got %d.", num_blocks));
+  PADDLE_ENFORCE_GE(
+      context_offset,
+      0,
+      common::errors::InvalidArgument(
+          "context_offset must not be negative, but got %d.", context_offset));
+  if (batches.empty()) {
+    return;
+  }
+  const auto& dev_comm_info = GetGinCommContext()->GetDevCommInfo();
+  const int num_gin_contexts = dev_comm_info.gin_context_count;
+  const int grid_blocks = gin_overlap::ResolvePutGridBlocks(num_blocks);
+  for (const auto& prepared : batches) {
+    if (prepared.count <= 0) {
+      continue;
+    }
+    PADDLE_ENFORCE_LE(
+        prepared.count,
+        gin_overlap::kMaxOpsPerLaunch,
+        common::errors::InvalidArgument(
+            "Prepared PutBatch count %d exceeds kMaxOpsPerLaunch (%d).",
+            prepared.count,
+            gin_overlap::kMaxOpsPerLaunch));
+    PADDLE_ENFORCE_GE(
+        prepared.context_offset,
+        0,
+        common::errors::InvalidArgument(
+            "Prepared PutBatch context_offset must not be negative, "
+            "but got %d.",
+            prepared.context_offset));
+    gin_overlap::PutBatch batch = prepared;
+    batch.context_offset = gin_overlap::ComputePutBatchContextOffset(
+        context_offset, prepared.context_offset, num_gin_contexts);
+    PADDLE_ENFORCE_GPU_SUCCESS(gin_overlap::LaunchPut(
+        dev_comm_info.dev_comm, batch, num_gin_contexts, grid_blocks, stream));
+  }
+#else
+  (void)batches;
+  (void)stream;
+  (void)num_blocks;
+  (void)context_offset;
+#endif
+}
+
+void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
+                           gpuStream_t stream,
+                           int num_blocks,
+                           int context_offset) {
+  CheckGinSupported();
+#ifdef PADDLE_WITH_GIN_OVERLAP
+  PADDLE_ENFORCE_GE(
+      num_blocks,
+      0,
+      common::errors::InvalidArgument(
+          "num_blocks must not be negative, but got %d.", num_blocks));
+  PADDLE_ENFORCE_GE(
+      context_offset,
+      0,
+      common::errors::InvalidArgument(
+          "context_offset must not be negative, but got %d.", context_offset));
+  if (puts.empty()) {
+    return;
+  }
+  LaunchPreparedPutBatches(
+      PreparePutBatches(puts), stream, num_blocks, context_offset);
+#else
+  (void)puts;
+  (void)stream;
+  (void)num_blocks;
+  (void)context_offset;
+#endif
+}
+
+std::vector<gin_overlap::IncrementPeerCounterBatch>
+ProcessGroupNCCL::PrepareIncrementPeerCounterBatches(
+    const std::vector<IncrementPeerCounterArgs>& increments) const {
   CheckGinSupported();
 #ifdef PADDLE_WITH_GIN_OVERLAP
   if (increments.empty()) {
-    return;
+    return {};
   }
   auto* comm_context = GetGinCommContext();
   const auto& dev_comm_info = comm_context->GetDevCommInfo();
@@ -1717,32 +1800,67 @@ void ProcessGroupNCCL::IncrementPeerCounter(
                      kCounterBytes,
                      "counter");
   }
-  gin_overlap::IncrementPeerCounterBatch batch{};
-  auto launch_batch = [&]() {
+  return gin_overlap::PackIncrementPeerCounterBatches(
+      increments,
+      [&](size_t i, const IncrementPeerCounterArgs& increment) -> uint64_t* {
+        return lsa_indices[i] < 0
+                   ? nullptr
+                   : static_cast<uint64_t*>(
+                         comm_context->LsaPointer(increment.counter_window,
+                                                  lsa_indices[i],
+                                                  increment.counter_offset));
+      });
+#else
+  (void)increments;
+  return {};
+#endif
+}
+
+void ProcessGroupNCCL::LaunchPreparedIncrementPeerCounterBatches(
+    const std::vector<gin_overlap::IncrementPeerCounterBatch>& batches,
+    gpuStream_t stream) const {
+  CheckGinSupported();
+#ifdef PADDLE_WITH_GIN_OVERLAP
+  if (batches.empty()) {
+    return;
+  }
+  const auto& dev_comm_info = GetGinCommContext()->GetDevCommInfo();
+  for (const auto& batch : batches) {
+    if (batch.count <= 0) {
+      continue;
+    }
+    PADDLE_ENFORCE_LE(batch.count,
+                      gin_overlap::kMaxOpsPerLaunch,
+                      common::errors::InvalidArgument(
+                          "Prepared IncrementPeerCounterBatch count %d exceeds "
+                          "kMaxOpsPerLaunch (%d).",
+                          batch.count,
+                          gin_overlap::kMaxOpsPerLaunch));
     PADDLE_ENFORCE_GPU_SUCCESS(
         gin_overlap::LaunchIncrementPeerCounter(dev_comm_info.dev_comm,
                                                 batch,
                                                 dev_comm_info.gin_context_count,
                                                 stream));
-    batch.count = 0;
-  };
-  for (size_t i = 0; i < increments.size(); ++i) {
-    const auto& increment = increments[i];
-    IncrementPeerCounterArgs& batched = batch.increments[batch.count++];
-    batched = increment;
-    batched.lsa_counter = lsa_indices[i] < 0
-                              ? nullptr
-                              : static_cast<uint64_t*>(comm_context->LsaPointer(
-                                    increment.counter_window,
-                                    lsa_indices[i],
-                                    increment.counter_offset));
-    if (batch.count == gin_overlap::kMaxOpsPerLaunch) {
-      launch_batch();
-    }
   }
-  if (batch.count > 0) {
-    launch_batch();
+#else
+  (void)batches;
+  (void)stream;
+#endif
+}
+
+void ProcessGroupNCCL::IncrementPeerCounter(
+    const std::vector<IncrementPeerCounterArgs>& increments,
+    gpuStream_t stream) {
+  CheckGinSupported();
+#ifdef PADDLE_WITH_GIN_OVERLAP
+  if (increments.empty()) {
+    return;
   }
+  LaunchPreparedIncrementPeerCounterBatches(
+      PrepareIncrementPeerCounterBatches(increments), stream);
+#else
+  (void)increments;
+  (void)stream;
 #endif
 }
 

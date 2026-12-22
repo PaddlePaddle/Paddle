@@ -44,14 +44,15 @@ __global__ void PutKernel(ncclDevComm dev_comm,
                           PutBatch batch,
                           int num_gin_contexts) {
 #if GIN_OVERLAP_COMM_DEVICE_CODE
-  ncclGin gin(dev_comm,
-              static_cast<int>(
-                  (static_cast<unsigned>(batch.context_offset) + blockIdx.x) %
-                  static_cast<unsigned>(num_gin_contexts)));
+  const int put_index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int stride = static_cast<int>(gridDim.x * blockDim.x);
   const ncclTeam team = ncclTeamWorld(dev_comm);
-  for (int put_index = blockIdx.x; put_index < batch.count;
-       put_index += gridDim.x) {
-    const PutArgs& put = batch.puts[put_index];
+  for (int i = put_index; i < batch.count; i += stride) {
+    ncclGin gin(dev_comm,
+                static_cast<int>((static_cast<unsigned>(batch.context_offset) +
+                                  static_cast<unsigned>(i)) %
+                                 static_cast<unsigned>(num_gin_contexts)));
+    const PutArgs& put = batch.puts[i];
     gin.put(team,
             put.peer,
             static_cast<ncclWindow_t>(put.dst_window),
@@ -62,7 +63,7 @@ __global__ void PutKernel(ncclDevComm dev_comm,
             ncclGin_VASignalInc{static_cast<ncclWindow_t>(put.counter_window),
                                 put.counter_offset},
             ncclGin_None{},
-            ncclCoopCta());
+            ncclCoopThread());
   }
 #else
   __trap();
@@ -110,7 +111,8 @@ cudaError_t LaunchPut(const void* dev_comm,
                       int num_gin_contexts,
                       int num_blocks,
                       cudaStream_t stream) {
-  PutKernel<<<num_blocks, 256, 0, stream>>>(
+  const int grid_blocks = ResolvePutGridBlocks(num_blocks);
+  PutKernel<<<grid_blocks, kMaxOpsPerLaunch, 0, stream>>>(
       *static_cast<const ncclDevComm*>(dev_comm), batch, num_gin_contexts);
   return cudaGetLastError();
 }

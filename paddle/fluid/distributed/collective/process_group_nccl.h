@@ -237,15 +237,28 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // data has been written, so a peer that sees its counter reach a value knows
   // the data of that many puts has arrived. The source must not be changed
   // before Flush() on a later point of the stream. num_blocks is the number of
-  // thread blocks per launch; 0 means one block per put. A launch takes at
-  // most 32 puts; longer lists are split into launches on the same stream.
-  // context_offset shifts the starting GIN context index modulo the
-  // communicator's context count so consecutive small puts can spread across
-  // contexts.
+  // thread blocks per launch; 0 uses a single warp block (<<<1, 32>>>) with
+  // one thread per put. A launch takes at most 32 puts; longer lists are split
+  // into launches on the same stream. context_offset shifts the starting GIN
+  // context index modulo the communicator's context count so consecutive small
+  // puts can spread across contexts.
   void Put(const std::vector<PutArgs>& puts,
            gpuStream_t stream,
            int num_blocks = 0,
            int context_offset = 0);
+
+  // Validates `puts` once and packs them into PutBatch launches for reuse via
+  // LaunchPreparedPutBatches().
+  std::vector<gin_overlap::PutBatch> PreparePutBatches(
+      const std::vector<PutArgs>& puts) const;
+
+  // Launches pre-validated PutBatch chunks prepared by PreparePutBatches()
+  // without per-launch window lookups or heap allocations.
+  void LaunchPreparedPutBatches(
+      const std::vector<gin_overlap::PutBatch>& batches,
+      gpuStream_t stream,
+      int num_blocks = 0,
+      int context_offset = 0) const;
 
   // Increments peer counters on `stream`: through an LSA atomic add
   // (__threadfence_system() then atomicAdd_system) for peers in this rank's
@@ -255,6 +268,20 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   void IncrementPeerCounter(
       const std::vector<IncrementPeerCounterArgs>& increments,
       gpuStream_t stream);
+
+  // Validates `increments`, resolves LSA counter addresses once, and packs
+  // them into IncrementPeerCounterBatch launches for reuse via
+  // LaunchPreparedIncrementPeerCounterBatches().
+  std::vector<gin_overlap::IncrementPeerCounterBatch>
+  PrepareIncrementPeerCounterBatches(
+      const std::vector<IncrementPeerCounterArgs>& increments) const;
+
+  // Launches pre-validated IncrementPeerCounterBatch chunks prepared by
+  // PrepareIncrementPeerCounterBatches() without per-launch window/LSA lookups
+  // or heap allocations.
+  void LaunchPreparedIncrementPeerCounterBatches(
+      const std::vector<gin_overlap::IncrementPeerCounterBatch>& batches,
+      gpuStream_t stream) const;
 
   // Copies to windows of peers in this rank's LSA team on `stream`, with one
   // cudaMemcpyBatchAsync for the whole list.
@@ -327,7 +354,7 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
 
   // The NCCLCommContext of the current device. Raises when it has not been
   // created, instead of creating it (creation is collective).
-  phi::distributed::NCCLCommContext* GetGinCommContext();
+  phi::distributed::NCCLCommContext* GetGinCommContext() const;
 
   // Converts a group rank to its index in this rank's LSA team, or -1 when it
   // is in another LSA team. Raises when `peer` is not a rank of this group.
@@ -369,6 +396,12 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   std::shared_ptr<phi::distributed::NCCLConfig> nccl_config_ptr_;
 
   bool outer_wait_{false};
+
+  // Cached GIN communicator context and device id populated by
+  // GetOrCreateDevComm() and cleared on Shutdown()/Restart() so hot-path
+  // launches avoid repeated map lookups.
+  int cached_gin_device_id_{-1};
+  phi::distributed::NCCLCommContext* cached_gin_comm_context_{nullptr};
 };
 
 }  //  namespace distributed
