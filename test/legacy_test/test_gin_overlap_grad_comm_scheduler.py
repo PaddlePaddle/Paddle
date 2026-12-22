@@ -87,7 +87,10 @@ class FakeProcessGroup:
             "gin_context_count": 8,
             "lsa_size": lsa_size,
             "lsa_rank": lsa_rank,
+            "lsa_multimem": False,
         }
+        self.dev_comm_calls = []
+        self.dev_comm_error = None
         self.window_handle = window_handle
         self.registered = []
         self.gathered_numels = []
@@ -99,8 +102,16 @@ class FakeProcessGroup:
     def alloc_host_window(self, nbytes):
         return self.window_handle, 0, gcs._align(nbytes, 4096)
 
-    def get_or_create_dev_comm(self, gin_contexts):
-        return self.dev_comm
+    def get_or_create_dev_comm(self, gin_contexts, lsa_multimem=False):
+        self.dev_comm_calls.append((gin_contexts, lsa_multimem))
+        if self.dev_comm_error is not None:
+            raise self.dev_comm_error
+        info = dict(self.dev_comm)
+        if lsa_multimem and "lsa_multimem_override" not in info:
+            info["lsa_multimem"] = True
+        elif "lsa_multimem_override" in info:
+            info["lsa_multimem"] = info.pop("lsa_multimem_override")
+        return info
 
     def all_gather(self, send, recv):
         # sync_params gathers in place (send is a slice of recv): read it before any row is written
@@ -206,7 +217,14 @@ class SingleProcessTestCase(unittest.TestCase):
             mock.patch.object(gcs.paddle.device, "synchronize", lambda: None),
             mock.patch("paddle.distributed.collective._nccl_symmetric_empty", paddle.zeros, create=True),
             mock.patch.object(gcs, "scheduler", None),
-            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2", "FLAGS_pp_check_naninf": "0"}),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": "2",
+                    "FLAGS_pp_check_naninf": "0",
+                    "PADDLE_GIN_INTRA_NVLS": "0",
+                },
+            ),
         ):  # fmt: skip
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -2534,6 +2552,165 @@ class TestExtraGradScale(unittest.TestCase):
                 self.assertEqual(
                     opt_cls.set_extra_grad_scale(opt_off, scales), set()
                 )
+
+
+class TestIntraNvls(BuildTestCase):
+    """PADDLE_GIN_INTRA_NVLS opt-in switch, intra_recv memory elimination,
+    single-node / multi-node boundaries, lsa_multimem device-comm wiring, and
+    error propagation when multimem is unavailable."""
+
+    def test_env_parsing(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PADDLE_GIN_INTRA_NVLS", None)
+            self.assertFalse(gcs._intra_nvls_enabled())
+        for val, expected in (
+            ("", False),
+            ("  ", False),
+            ("0", False),
+            ("false", False),
+            ("1", True),
+            ("true", True),
+            ("yes", True),
+        ):
+            with (
+                self.subTest(val=val),
+                mock.patch.dict(os.environ, {"PADDLE_GIN_INTRA_NVLS": val}),
+            ):
+                self.assertEqual(gcs._intra_nvls_enabled(), expected)
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_GIN_INTRA_NVLS": "invalid"}),
+            self.assertRaises(ValueError),
+        ):
+            gcs._intra_nvls_enabled()
+
+    def test_default_off_keeps_intra_recv_and_does_not_request_multimem(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self.assertFalse(built.kwargs["use_intra_nvls"])
+        self.assertEqual(
+            self.world.process_group.dev_comm_calls, [(gcs.GIN_CONTEXTS, False)]
+        )
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls,
+            [(gcs.GIN_CONTEXTS, False)],
+        )
+        layout = opt._gin_scheduler_state[0]
+        self.assertFalse(layout.use_intra_nvls)
+        self.assertGreater(layout.segment_bytes[0], 0)
+        dense_rows = [r for r in built.kwargs["buckets"] if r[0] == DENSE]
+        self.assertTrue(all(r[7] >= 1 for r in dense_rows))
+
+    def test_nvls_on_multi_node_skips_intra_recv_and_scales_auto_pool(self):
+        # 2 nodes x 2 ranks_per_node, auto pool: without NVLS dense_recv is
+        # 1 GiB (0.5 GiB intra + 0.5 GiB inter); with NVLS intra is 0 and
+        # inter stays 0.5 GiB (50% dense recv memory saved).
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        with mock.patch.dict(os.environ, {"PADDLE_GIN_INTRA_NVLS": "1"}):
+            opt = self.v2_opt()
+            built = gcs.build_grad_comm_scheduler(opt)
+        self.assertTrue(built.kwargs["use_intra_nvls"])
+        # Dense group requests lsa_multimem=True; expert group does not.
+        self.assertEqual(
+            self.world.process_group.dev_comm_calls, [(gcs.GIN_CONTEXTS, True)]
+        )
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls,
+            [(gcs.GIN_CONTEXTS, False)],
+        )
+        layout, dense_windows, _ = opt._gin_scheduler_state
+        self.assertTrue(layout.use_intra_nvls)
+        self.assertEqual(layout.lower_bounds[0], 0)
+        self.assertEqual(layout.segment_bytes[0], 0)
+        self.assertEqual(layout.segment_bytes[1], 2**29)
+        self.assertEqual(layout.dense_recv_bytes, 2**29)
+        self.assertEqual(dense_windows.recv._numel(), 2**29 // 4)
+        dense_rows = [r for r in built.kwargs["buckets"] if r[0] == DENSE]
+        self.assertTrue(all(r[7] == -1 and r[8] >= 1 for r in dense_rows))
+        info = " ".join(call[0][0] for call in gcs.logger.info.call_args_list)
+        self.assertIn("intra_nvls=on", info)
+
+    def test_nvls_on_single_node_eliminates_dense_recv_pool(self):
+        # 1 node x 4 ranks_per_node: neither intra_recv nor inter_recv is
+        # needed, so dense_recv_bytes == 0 and _GroupWindows allocates only the
+        # 4 KiB minimum dummy window (no 0-byte window registration).
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=4)
+        self.dense_layout = gcs._GroupLayout(self.world, "sharding")
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"PADDLE_LOCAL_SIZE": "4", "PADDLE_GIN_INTRA_NVLS": "1"},
+        ):
+            opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
+            built = gcs.build_grad_comm_scheduler(opt)
+        self.assertTrue(built.kwargs["use_intra_nvls"])
+        self.assertEqual(
+            self.world.process_group.dev_comm_calls, [(gcs.GIN_CONTEXTS, True)]
+        )
+        layout, dense_windows, _ = opt._gin_scheduler_state
+        self.assertEqual(layout.segment_bytes, [0, 0, 0])
+        self.assertEqual(layout.dense_recv_bytes, 0)
+        self.assertEqual(dense_windows.recv._numel(), 4096 // 4)
+        dense_rows = [r for r in built.kwargs["buckets"] if r[0] == DENSE]
+        self.assertTrue(all(r[7] == -1 and r[8] == -1 for r in dense_rows))
+
+    def test_nvls_on_one_rank_per_node_is_noop(self):
+        # ranks_per_node == 1 has no intra-node team, so NVLS stays disabled
+        # and lsa_multimem is not requested.
+        self.world = FakeGroup([0, 2], rank=0, group_id=1, ranks_per_node=1)
+        self.dense_layout = gcs._GroupLayout(self.world, "sharding")
+        with mock.patch.dict(os.environ, {"PADDLE_GIN_INTRA_NVLS": "1"}):
+            opt = self.v2_opt(
+                dense_numels=[512],
+                expert_numels=[],
+                hcg=FakeHcg(self.world),
+            )
+            built = gcs.build_grad_comm_scheduler(opt)
+        self.assertFalse(built.kwargs["use_intra_nvls"])
+        self.assertEqual(
+            self.world.process_group.dev_comm_calls, [(gcs.GIN_CONTEXTS, False)]
+        )
+
+    def test_nvls_preserves_depth_minus_one_across_reconfigure_order(self):
+        with mock.patch.dict(os.environ, {"PADDLE_GIN_INTRA_NVLS": "1"}):
+            opt = self.v2_opt()
+            built = gcs.build_grad_comm_scheduler(opt)
+            for idx in (0, 1, 2, 3, 4):
+                gcs.bucket_ready(opt._gin_buckets[idx], gcs.dist.ReduceOp.AVG)
+            gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+        new_table = built.reconfigured[0]["buckets"]
+        dense_rows = [r for r in new_table if r[0] == DENSE]
+        self.assertTrue(all(r[7] == -1 and r[8] >= 1 for r in dense_rows))
+
+    def test_nvls_multimem_unavailable_raises_clearly(self):
+        # Case 1: C++ GetOrCreateDevComm raises when NCCL_NVLS_ENABLE=0.
+        self.world.process_group.dev_comm_error = RuntimeError(
+            "LSA multimem (NVLS) was requested, but ncclCommQueryProperties "
+            "reported multimemSupport=false"
+        )
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_GIN_INTRA_NVLS": "1"}),
+            self.assertRaisesRegex(RuntimeError, "multimemSupport=false"),
+        ):
+            gcs.build_grad_comm_scheduler(self.v2_opt())
+
+        # Case 2: dev_comm dict reports lsa_multimem=False unexpectedly.
+        gcs.scheduler = None
+        self.world.process_group.dev_comm_error = None
+        self.world.process_group.dev_comm["lsa_multimem_override"] = False
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "device communicator of the sharding group is unusable",
+        ):
+            gcs._GroupWindows(
+                self.dense_layout, 4096, 4096, 4096, lsa_multimem=True
+            )
 
 
 if __name__ == "__main__":

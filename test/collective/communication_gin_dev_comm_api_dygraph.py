@@ -84,6 +84,7 @@ class GinDevCommTestCase:
         assert dev_comm_info["lsa_size"] == self._world, dev_comm_info
         assert dev_comm_info["lsa_rank"] == self._rank, dev_comm_info
         assert dev_comm_info["gin_context_count"] >= 1, dev_comm_info
+        assert dev_comm_info["lsa_multimem"] is False, dev_comm_info
 
     def _check_host_window(self, pg, requested_bytes):
         window, cpu_ptr, window_bytes = pg.alloc_host_window(requested_bytes)
@@ -111,6 +112,13 @@ class GinDevCommTestCase:
             "hint of 4, but got 2",
             self._pg.get_or_create_dev_comm,
             2,
+        )
+        _raises(
+            ValueError,
+            "lsa_multimem=0, but got 1",
+            self._pg.get_or_create_dev_comm,
+            _GIN_CONTEXT_COUNT,
+            True,
         )
 
     def test_alloc_host_window(self):

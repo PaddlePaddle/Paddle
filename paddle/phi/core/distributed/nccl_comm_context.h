@@ -57,6 +57,8 @@ struct NCCLDevCommInfo {
   int lsa_size{0};
   // Number of GIN contexts the device communicator was created with.
   int gin_context_count{0};
+  // Whether LSA multimem (NVLS) was enabled on this device communicator.
+  bool lsa_multimem{false};
 };
 
 // A window over pinned host memory, returned by
@@ -179,16 +181,25 @@ class NCCLCommContext final : public CommContext {
   // points of that API.
   static bool IsDevCommSupported();
 
+  // True when this communicator supports NVLS / LSA multimem (queried via
+  // ncclCommQueryProperties) and the loaded NCCL provides the required
+  // multimem host entry points.
+  bool IsLsaMultimemSupported();
+
   // Returns the device communicator (ncclDevComm) of this communicator and
   // creates it on the first call. Creation is collective: every rank must make
   // the first call, in the same order relative to other collective calls. The
   // device communicator has full GIN connectivity, one GIN signal and no GIN
   // counter; gin_context_count is a hint for the number of GIN contexts, the
-  // number created is NCCLDevCommInfo::gin_context_count. Later calls return
-  // the cached device communicator and must pass the same hint. Windows can be
-  // registered before or after the device communicator is created. It is
-  // destroyed by DestroyNCCLComm() before the communicator.
-  NCCLDevCommInfo GetOrCreateDevComm(int gin_context_count);
+  // number created is NCCLDevCommInfo::gin_context_count. When lsa_multimem is
+  // true, verifies multimem support via ncclCommQueryProperties before
+  // requesting requirements.lsaMultimem = true; when false, multimem is not
+  // requested. Later calls return the cached device communicator and must pass
+  // the same hint and lsa_multimem flag. Windows can be registered before or
+  // after the device communicator is created. It is destroyed by
+  // DestroyNCCLComm() before the communicator.
+  NCCLDevCommInfo GetOrCreateDevComm(int gin_context_count,
+                                     bool lsa_multimem = false);
 
   // The device communicator created by GetOrCreateDevComm(). Raises when it
   // has not been created.
@@ -200,6 +211,12 @@ class NCCLCommContext final : public CommContext {
   // AllocHostWindow(); `offset` may equal the window size. Requires the device
   // communicator (GetOrCreateDevComm()).
   void* LsaPointer(void* window, int lsa_index, size_t offset);
+
+  // LSA multimem (multicast) device address of byte `offset` of `window` for
+  // NVLS in-network reduction (e.g. multimem.ld_reduce). Requires the device
+  // communicator to have been created with lsa_multimem=true, and enforces a
+  // non-null multicast pointer from ncclGetLsaMultimemDevicePointer().
+  void* LsaMultimemPointer(void* window, size_t offset);
 
   // Allocates pinned host memory on the host NUMA node of this communicator's
   // GPU, mapped for the GPU and the CPU at the same address, zeroes it, and

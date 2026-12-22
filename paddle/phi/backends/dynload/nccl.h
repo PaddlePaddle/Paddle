@@ -66,13 +66,17 @@ struct ncclDevComm;
 typedef struct ncclDevComm ncclDevComm_t;
 #endif
 
-// ncclDevCommRequirements and the three host functions are declared in
-// host.h in 2.32+ and in core.h in 2.30/2.31.
+// ncclDevCommRequirements, ncclCommProperties and the host functions are
+// declared in host.h in 2.32+ and in core.h in 2.30/2.31.
 #if NCCL_VERSION_CODE >= 23200
 #if !defined(_NCCL_DEVICE_HOST_H_)
 struct ncclDevCommRequirements;
 typedef struct ncclDevCommRequirements ncclDevCommRequirements_t;
+struct ncclCommProperties;
+typedef struct ncclCommProperties ncclCommProperties_t;
 
+ncclResult_t ncclCommQueryProperties(ncclComm_t comm,
+                                     ncclCommProperties_t* props);
 ncclResult_t ncclDevCommCreate(ncclComm_t comm,
                                ncclDevCommRequirements_t const* reqs,
                                ncclDevComm_t* outDevComm);
@@ -81,12 +85,19 @@ ncclResult_t ncclGetLsaDevicePointer(ncclWindow_t window,
                                      size_t offset,
                                      int lsaRank,
                                      void** outPtr);
+ncclResult_t ncclGetLsaMultimemDevicePointer(ncclWindow_t window,
+                                             size_t offset,
+                                             void** outPtr);
 #endif
 #else
 #if !defined(_NCCL_DEVICE_CORE_H_)
 struct ncclDevCommRequirements;
 typedef struct ncclDevCommRequirements ncclDevCommRequirements_t;
+struct ncclCommProperties;
+typedef struct ncclCommProperties ncclCommProperties_t;
 
+ncclResult_t ncclCommQueryProperties(ncclComm_t comm,
+                                     ncclCommProperties_t* props);
 ncclResult_t ncclDevCommCreate(ncclComm_t comm,
                                ncclDevCommRequirements_t const* reqs,
                                ncclDevComm_t* outDevComm);
@@ -95,6 +106,9 @@ ncclResult_t ncclGetLsaDevicePointer(ncclWindow_t window,
                                      size_t offset,
                                      int lsaRank,
                                      void** outPtr);
+ncclResult_t ncclGetLsaMultimemDevicePointer(ncclWindow_t window,
+                                             size_t offset,
+                                             void** outPtr);
 #endif
 #endif
 
@@ -197,9 +211,11 @@ NCCL_RAND_ROUTINE_EACH_AFTER_21100(DECLARE_DYNAMIC_LOAD_NCCL_WRAP)
   __macro(ncclCommWindowRegister);                  \
   __macro(ncclCommWindowDeregister);                \
   __macro(ncclAlltoAll);                            \
+  __macro(ncclCommQueryProperties);                 \
   __macro(ncclDevCommCreate);                       \
   __macro(ncclDevCommDestroy);                      \
-  __macro(ncclGetLsaDevicePointer);
+  __macro(ncclGetLsaDevicePointer);                 \
+  __macro(ncclGetLsaMultimemDevicePointer);
 NCCL_RAND_ROUTINE_EACH_AFTER_23007(DECLARE_DYNAMIC_LOAD_NCCL_WRAP)
 #endif
 

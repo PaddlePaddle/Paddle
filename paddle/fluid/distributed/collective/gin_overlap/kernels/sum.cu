@@ -175,6 +175,88 @@ __global__ void SumKernel(float* self_values,
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && \
+    (__CUDACC_VER_MAJOR__ > 12 ||                     \
+     (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
+#define GIN_OVERLAP_MULTIMEM_PTX_SUPPORTED 1
+#else
+#define GIN_OVERLAP_MULTIMEM_PTX_SUPPORTED 0
+#endif
+
+#if GIN_OVERLAP_MULTIMEM_PTX_SUPPORTED
+__device__ __forceinline__ float4 MultimemLdReduceV4F32(const float4* addr) {
+  float4 v;
+  asm volatile("multimem.ld_reduce.global.add.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(__cvta_generic_to_global(addr)));
+  return v;
+}
+#endif
+
+// Warp-tiled NVLS multimem intra-node reduction. Each warp covers 32 * kUnroll
+// float4 elements per tile, keeping kUnroll in-flight 128-bit hardware
+// multicast load-reduces per thread to hide NVSwitch latency at small CTA
+// counts. Each rank reduces and writes only its own column (node, rank_in_node)
+// so intra-node columns are mutually disjoint.
+template <int kUnroll>
+__global__ void IntraNodeMultimemSumKernel(float* grad,
+                                           const float* mm_grad,
+                                           size_t numel,
+                                           int ranks_per_node,
+                                           int num_nodes,
+                                           int rank_in_node) {
+#if GIN_OVERLAP_MULTIMEM_PTX_SUPPORTED
+  const int warp_in_cta = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int warps_per_cta = static_cast<int>(blockDim.x >> 5);
+  const size_t global_warp =
+      static_cast<size_t>(blockIdx.x) * warps_per_cta + warp_in_cta;
+  const size_t total_warps = static_cast<size_t>(gridDim.x) * warps_per_cta;
+
+  const size_t numel4 = numel >> 2;
+  constexpr size_t kTileVecs = static_cast<size_t>(32) * kUnroll;
+  const size_t tiles_per_shard = (numel4 + kTileVecs - 1) / kTileVecs;
+  const size_t total_tiles = static_cast<size_t>(num_nodes) * tiles_per_shard;
+
+  float4* grad4 = reinterpret_cast<float4*>(grad);
+  const float4* mm_grad4 = reinterpret_cast<const float4*>(mm_grad);
+
+  for (size_t t = global_warp; t < total_tiles; t += total_warps) {
+    const size_t node = t / tiles_per_shard;
+    const size_t tile_idx = t - node * tiles_per_shard;
+    const size_t shard_offset4 = (node * static_cast<size_t>(ranks_per_node) +
+                                  static_cast<size_t>(rank_in_node)) *
+                                 numel4;
+    const float4* src_shard = mm_grad4 + shard_offset4;
+    float4* dst_shard = grad4 + shard_offset4;
+    const size_t base = tile_idx * kTileVecs;
+
+    if (base + kTileVecs <= numel4) {
+      float4 v[kUnroll];
+#pragma unroll
+      for (int u = 0; u < kUnroll; ++u) {
+        v[u] = MultimemLdReduceV4F32(src_shard + base +
+                                     static_cast<size_t>(u) * 32 + lane);
+      }
+#pragma unroll
+      for (int u = 0; u < kUnroll; ++u) {
+        dst_shard[base + static_cast<size_t>(u) * 32 + lane] = v[u];
+      }
+    } else {
+#pragma unroll
+      for (int u = 0; u < kUnroll; ++u) {
+        const size_t e = base + static_cast<size_t>(u) * 32 + lane;
+        if (e < numel4) {
+          dst_shard[e] = MultimemLdReduceV4F32(src_shard + e);
+        }
+      }
+    }
+  }
+#else
+  __trap();
+#endif
+}
+
 }  // namespace
 
 template <bool kScale, bool kSkipSelf, bool kMultiShard>
@@ -221,6 +303,37 @@ cudaError_t LaunchIntraNodeSum(float* grad,
   float* self_values = grad + static_cast<size_t>(rank_in_node) * numel;
   return LaunchSum<false, true, true>(
       self_values, intra_recv, layout, 1.f, num_blocks, stream, num_threads);
+}
+
+cudaError_t LaunchIntraNodeMultimemSum(float* grad,
+                                       const float* mm_grad,
+                                       size_t numel,
+                                       int ranks_per_node,
+                                       int num_nodes,
+                                       int rank_in_node,
+                                       int num_blocks,
+                                       cudaStream_t stream,
+                                       int num_threads) {
+  if (grad == nullptr || mm_grad == nullptr || ranks_per_node < 1 ||
+      num_nodes < 1 || rank_in_node < 0 || rank_in_node >= ranks_per_node ||
+      num_blocks < 1 || num_threads < 32 || num_threads > 1024 ||
+      (num_threads & 31) != 0 || (numel & 3) != 0 ||
+      (reinterpret_cast<uintptr_t>(grad) & 15) != 0 ||
+      (reinterpret_cast<uintptr_t>(mm_grad) & 15) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (numel == 0) {
+    return cudaSuccess;
+  }
+#if !defined(__CUDACC_VER_MAJOR__) || __CUDACC_VER_MAJOR__ < 12 || \
+    (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ < 1)
+  return cudaErrorNotSupported;
+#else
+  constexpr int kUnroll = 4;
+  IntraNodeMultimemSumKernel<kUnroll><<<num_blocks, num_threads, 0, stream>>>(
+      grad, mm_grad, numel, ranks_per_node, num_nodes, rank_in_node);
+  return cudaGetLastError();
+#endif
 }
 
 cudaError_t LaunchFinalSum(float* shard,

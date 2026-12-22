@@ -187,6 +187,12 @@ struct GinGradCommSchedulerConfig {
   // the proxy thread.
   int num_window_marks{1024};
   int num_tail_marks{1024};
+  // When true (and dense ranks_per_node > 1), replace intra-node CopyToPeers +
+  // LaunchIntraNodeSum over intra_recv with NVLS hardware multicast
+  // load-reduce (LaunchIntraNodeMultimemSum) directly over the dense send
+  // window. Requires dense_group's device communicator to be created with
+  // lsa_multimem=true.
+  bool use_intra_nvls{false};
 };
 
 // Op index ordering across profiling arrays returned by GetStepProfile().
@@ -336,6 +342,7 @@ class GinGradCommScheduler {
     ProcessGroupNCCL* pg{nullptr};
     GinGroupWindows windows;
     char* send{nullptr};
+    char* send_multimem{nullptr};
     size_t send_bytes{0};
     char* recv{nullptr};
     size_t recv_bytes{0};
@@ -411,6 +418,7 @@ class GinGradCommScheduler {
   int RunStep();
   void ProxyMain();
   void WaitOwnedGathers(double timeout_s);
+  void WaitIntraNvlsCredits(double timeout_s) const;
   bool OwnedGatherPending(int entry, std::string* why) const;
   void ResetStep();
   void Fail(int op, int bucket, const std::string& what);
@@ -441,6 +449,7 @@ class GinGradCommScheduler {
                              double finish_total_cpu_ms);
 
   int device_id_{0};
+  bool use_intra_nvls_{false};
   Group groups_[2];
   int64_t credit_intra_offset_{0};
   int64_t credit_inter_offset_{0};

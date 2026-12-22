@@ -70,6 +70,18 @@ NUM_WINDOW_MARKS = 1024
 TAIL_EXTRA_MARKS = 1024
 # Intra-node arrival counters per dense bucket (ranks per node <= 16).
 _MAX_RANKS_PER_NODE = 16
+# Opt-in environment variable to replace intra-node CopyToPeers + INTRA_SUM
+# over intra_recv with NVLS multicast load-reduce over send_window (default 0).
+_INTRA_NVLS_ENV = "PADDLE_GIN_INTRA_NVLS"
+
+
+def _intra_nvls_enabled():
+    """Whether PADDLE_GIN_INTRA_NVLS is enabled (default 0, opt-in)."""
+    raw = os.getenv(_INTRA_NVLS_ENV, "0").strip()
+    if not raw:
+        return False
+    return bool(strtobool(raw))
+
 
 # The GinGradCommScheduler of this process, None when gin_overlap is off. Set once by build_grad_comm_scheduler (one
 # sharding optimizer per process). Read it on this module each time (grad_comm_scheduler.scheduler): a
@@ -391,22 +403,33 @@ def _auto_pool_bytes(largest_bucket_bytes):
 
 
 def _recv_pool_sizes(
-    lower_bounds, bound_texts, dense_gb, expert_gb, largest_bucket_bytes
+    lower_bounds,
+    bound_texts,
+    dense_gb,
+    expert_gb,
+    largest_bucket_bytes,
+    dense_auto_divisor=1,
 ):
     """Sizes (bytes, multiples of 4 KB) of the three segments. dense_gb / expert_gb <= 0 = auto (_auto_pool_bytes of
     largest_bucket_bytes = (largest dense bucket, largest expert bucket) in bytes). The dense pool is split between
-    the intra-node and inter-node segments in proportion to their lower bounds."""
+    the intra-node and inter-node segments in proportion to their lower bounds. When dense_auto_divisor > 1 (NVLS
+    enabled on multi-node, where intra_recv is omitted), the auto dense pool is scaled down by dense_auto_divisor
+    while remaining at least dense_bound."""
     sizes = list(lower_bounds)
     dense_bound = lower_bounds[0] + lower_bounds[1]
     dense_text = f"gin_overlap_dense_recv_pool_gb={dense_gb:g}" + (
         " (auto)" if dense_gb <= 0 else ""
     )
     if dense_bound > 0:
-        dense_pool = (
-            int(dense_gb * 2**30)
-            if dense_gb > 0
-            else _auto_pool_bytes(largest_bucket_bytes[0])
-        )
+        if dense_gb > 0:
+            dense_pool = int(dense_gb * 2**30)
+        else:
+            dense_pool = _auto_pool_bytes(largest_bucket_bytes[0])
+            if dense_auto_divisor > 1:
+                dense_pool = max(
+                    dense_bound,
+                    (dense_pool // dense_auto_divisor) // 4096 * 4096,
+                )
         if dense_pool < dense_bound:
             raise RuntimeError(
                 f"{dense_text}: the pool of {dense_pool / 2**30:.3f} GiB is too small: the lower bounds of the "
@@ -441,8 +464,18 @@ class _Layout:
     """Window, recv pool and host window layout of both groups (see the module docstring). Collective: computes
     lower bounds with all_reduce and checks with a crc that every rank has the same layout."""
 
-    def __init__(self, dense, expert, dense_numels, expert_numels, order, cfg):
+    def __init__(
+        self,
+        dense,
+        expert,
+        dense_numels,
+        expert_numels,
+        order,
+        cfg,
+        use_intra_nvls=False,
+    ):
         self.dense, self.expert = dense, expert
+        self.use_intra_nvls = bool(use_intra_nvls and dense.ranks_per_node > 1)
         self.dense_numels, self.expert_numels = (
             list(dense_numels),
             list(expert_numels),
@@ -484,9 +517,10 @@ class _Layout:
         expert_shard_numels = [n // expert_size for n in self.expert_numels]
         slot_bytes = [
             # intra-node segment: the rows pushed by the other ranks_per_node - 1 ranks
+            # (omitted when intra-node NVLS reduces send_window in place)
             [
                 _align((ranks_per_node - 1) * num_nodes * shard_numel * 4)
-                if ranks_per_node > 1
+                if (ranks_per_node > 1 and not self.use_intra_nvls)
                 else 0
                 for shard_numel in dense_shard_numels
             ],
@@ -543,6 +577,7 @@ class _Layout:
             cfg.gin_overlap_dense_recv_pool_gb,
             cfg.gin_overlap_expert_recv_pool_gb,
             (int(dense_bounds[2]), int(expert_bounds[1])),
+            dense_auto_divisor=ranks_per_node if self.use_intra_nvls else 1,
         )
         # whether each segment was auto-sized (pool size <= 0), for the init log
         dense_auto = cfg.gin_overlap_dense_recv_pool_gb <= 0
@@ -562,8 +597,8 @@ class _Layout:
         )
         # Senders compute the write offsets on their peers from their own table, so it must match on all ranks.
         dense_table = (
-            segment_bytes[0], segment_bytes[1], ranks_per_node, num_nodes, self.dense_order, slot_bytes[0],
-            slot_bytes[1], intra_offsets, intra_distance, inter_offsets, inter_distance,
+            self.use_intra_nvls, segment_bytes[0], segment_bytes[1], ranks_per_node, num_nodes, self.dense_order,
+            slot_bytes[0], slot_bytes[1], intra_offsets, intra_distance, inter_offsets, inter_distance,
         )  # fmt: skip
         checks = [(dense_table, dense.group)]
         if self.expert_numels:
@@ -707,12 +742,13 @@ class _Layout:
             for i in range(3)
         ]
         if dist.get_rank() == 0:
+            nvls_text = "; intra_nvls=on" if self.use_intra_nvls else ""
             logger.info(
                 f"[gin_overlap] init: {len(self.dense_numels)} dense buckets (sharding group {self.dense.num_nodes} "
                 f"nodes x {self.dense.ranks_per_node}), {len(self.expert_numels)} expert buckets; recv pool: "
                 + "; ".join(segment_texts)
                 + f"; predecessors in the same step: intra-node {same_step_predecessors[0]} / inter-node "
-                f"{same_step_predecessors[1]} / expert {same_step_predecessors[2]}; windows {windows}"
+                f"{same_step_predecessors[1]} / expert {same_step_predecessors[2]}; windows {windows}{nvls_text}"
             )  # fmt: skip
 
 
@@ -721,7 +757,9 @@ class _GroupWindows:
     register_comm_buffer and zeroed; the host window from alloc_host_window; then the device communicator, whose LSA
     team must match the node layout."""
 
-    def __init__(self, layout, send_bytes, recv_bytes, host_bytes):
+    def __init__(
+        self, layout, send_bytes, recv_bytes, host_bytes, lsa_multimem=False
+    ):
         from paddle.distributed.collective import _nccl_symmetric_empty
 
         pg = layout.group.process_group
@@ -743,11 +781,17 @@ class _GroupWindows:
                 f"gin_overlap: window registration of the {layout.what} group returned no window (the loaded NCCL "
                 "has no window API)"
             )
-        dev_comm = pg.get_or_create_dev_comm(GIN_CONTEXTS)
+        if lsa_multimem:
+            dev_comm = pg.get_or_create_dev_comm(
+                GIN_CONTEXTS, lsa_multimem=True
+            )
+        else:
+            dev_comm = pg.get_or_create_dev_comm(GIN_CONTEXTS)
         dev_comm_usable = int(
             dev_comm["gin_context_count"] >= 1
             and dev_comm["lsa_size"] == layout.ranks_per_node
             and dev_comm["lsa_rank"] == layout.rank_in_node
+            and (not lsa_multimem or bool(dev_comm.get("lsa_multimem", False)))
         )
         # MIN of [usable, -ranks_per_node, ranks_per_node]: all usable, and the max and min of ranks_per_node agree
         usable_and_ranks_per_node = paddle.to_tensor(
@@ -1036,6 +1080,7 @@ def build_grad_comm_scheduler(opt):
     dense_layout = _GroupLayout(world, "sharding")
     expert_layout = _GroupLayout(moe_group, "moe_sharding") if expert else None
     order = (_release_order(opt, dense), _release_order(opt, expert))
+    use_intra_nvls = _intra_nvls_enabled() and dense_layout.ranks_per_node > 1
     layout = _Layout(
         dense_layout,
         expert_layout,
@@ -1053,12 +1098,14 @@ def build_grad_comm_scheduler(opt):
         ],
         order,
         cfg,
+        use_intra_nvls=use_intra_nvls,
     )
     dense_windows = _GroupWindows(
         dense_layout,
         layout.dense_send_bytes,
         layout.dense_recv_bytes,
         layout.dense_host_bytes,
+        lsa_multimem=layout.use_intra_nvls,
     )
     expert_windows = None
     if expert:
@@ -1104,6 +1151,7 @@ def build_grad_comm_scheduler(opt):
         gather=gather,
         num_window_marks=NUM_WINDOW_MARKS,
         num_tail_marks=num_dense + len(expert) + TAIL_EXTRA_MARKS,
+        use_intra_nvls=layout.use_intra_nvls,
     )
     # keep the windows alive as long as the scheduler
     scheduler_state = (layout, dense_windows, expert_windows)

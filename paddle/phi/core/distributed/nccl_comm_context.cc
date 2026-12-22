@@ -51,8 +51,12 @@ struct NCCLCommContext::DeviceApiState {
   // Window handle -> device address of offset 0 of the window on each LSA
   // index, filled on first use (nullptr = not looked up yet).
   std::unordered_map<void*, std::vector<void*>> lsa_window_bases;
+  // Window handle -> LSA multimem (multicast) device address of offset 0 of
+  // the window, filled on first use.
+  std::unordered_map<void*, void*> lsa_multimem_window_bases;
   bool has_dev_comm{false};
   int requested_gin_context_count{0};
+  bool requested_lsa_multimem{false};
   NCCLDevCommInfo dev_comm_info;
 #ifdef PADDLE_WITH_GIN_OVERLAP
   ncclDevComm dev_comm{};
@@ -84,6 +88,16 @@ void ReleaseHostMemory(CUmemGenericAllocationHandle handle,
   if (address != 0) {
     PADDLE_ENFORCE_GPU_SUCCESS(phi::dynload::cuMemAddressFree(address, bytes));
   }
+}
+
+// Equivalent to NCCL_COMM_PROPERTIES_INITIALIZER without triggering
+// -Wmissing-field-initializers on fields zero-initialized by the macro.
+ncclCommProperties_t MakeNcclCommProperties() {
+  ncclCommProperties_t props{};
+  props.size = sizeof(ncclCommProperties_t);
+  props.magic = NCCL_API_MAGIC;
+  props.version = NCCL_VERSION_CODE;
+  return props;
 }
 
 }  // namespace
@@ -124,9 +138,11 @@ void NCCLCommContext::CreateNCCLComm(
     windows_.clear();
     device_api_->window_buffers.clear();
     device_api_->lsa_window_bases.clear();
+    device_api_->lsa_multimem_window_bases.clear();
     FreeAllHostWindowMemory();
     device_api_->has_dev_comm = false;
     device_api_->requested_gin_context_count = 0;
+    device_api_->requested_lsa_multimem = false;
     device_api_->dev_comm_info = NCCLDevCommInfo{};
   }
   if (param > 0 && phi::dynload::ncclCommInitRank2.IsValid()) {
@@ -242,6 +258,7 @@ void NCCLCommContext::DeregisterWindow(void* ptr) {
   }
   device_api_->window_buffers.erase(iter->second.handle);
   device_api_->lsa_window_bases.erase(iter->second.handle);
+  device_api_->lsa_multimem_window_bases.erase(iter->second.handle);
   windows_.erase(iter);
 #endif
 }
@@ -257,6 +274,7 @@ void NCCLCommContext::DeregisterAllWindows() {
   windows_.clear();
   device_api_->window_buffers.clear();
   device_api_->lsa_window_bases.clear();
+  device_api_->lsa_multimem_window_bases.clear();
 #endif
 }
 
@@ -303,7 +321,26 @@ bool NCCLCommContext::IsDevCommSupported() {
 #endif
 }
 
-NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
+bool NCCLCommContext::IsLsaMultimemSupported() {
+#ifdef PADDLE_WITH_GIN_OVERLAP
+  if (!IsDevCommSupported() || nccl_comm_ == nullptr ||
+      !phi::dynload::ncclCommQueryProperties.IsValid() ||
+      !phi::dynload::ncclGetLsaMultimemDevicePointer.IsValid()) {
+    return false;
+  }
+  ncclCommProperties_t comm_props = MakeNcclCommProperties();
+  if (phi::dynload::ncclCommQueryProperties(nccl_comm_, &comm_props) !=
+      ncclSuccess) {
+    return false;
+  }
+  return comm_props.multimemSupport;
+#else
+  return false;
+#endif
+}
+
+NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
+                                                    bool lsa_multimem) {
 #ifdef PADDLE_WITH_GIN_OVERLAP
   DeviceApiState& device_api = *device_api_;
   if (device_api.has_dev_comm) {
@@ -315,6 +352,14 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
             "hint of %d, but got %d.",
             device_api.requested_gin_context_count,
             gin_context_count));
+    PADDLE_ENFORCE_EQ(
+        lsa_multimem,
+        device_api.requested_lsa_multimem,
+        common::errors::InvalidArgument(
+            "The device communicator was created with lsa_multimem=%d, "
+            "but got %d.",
+            static_cast<int>(device_api.requested_lsa_multimem),
+            static_cast<int>(lsa_multimem)));
     return device_api.dev_comm_info;
   }
   PADDLE_ENFORCE_EQ(
@@ -337,6 +382,29 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
                         gin_context_count));
   ncclDevCommRequirements_t requirements =
       NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  if (lsa_multimem) {
+    PADDLE_ENFORCE_EQ(
+        phi::dynload::ncclCommQueryProperties.IsValid() &&
+            phi::dynload::ncclGetLsaMultimemDevicePointer.IsValid(),
+        true,
+        common::errors::Unavailable(
+            "LSA multimem (NVLS) was requested, but the loaded NCCL library "
+            "does not provide ncclCommQueryProperties or "
+            "ncclGetLsaMultimemDevicePointer."));
+    ncclCommProperties_t comm_props = MakeNcclCommProperties();
+    NCCL_CHECK(phi::dynload::ncclCommQueryProperties(nccl_comm_, &comm_props));
+    PADDLE_ENFORCE_EQ(
+        comm_props.multimemSupport,
+        true,
+        common::errors::Unavailable(
+            "LSA multimem (NVLS) was requested, but ncclCommQueryProperties "
+            "reported multimemSupport=false on this communicator. Ensure "
+            "NCCL_NVLS_ENABLE=1 is explicitly set in the environment (and not "
+            "overridden to 0 by NCCL configuration) and that the system "
+            "supports NVLS multicast (NVSwitch and compute capability 9.0 or "
+            "newer)."));
+    requirements.lsaMultimem = true;
+  }
   requirements.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
   requirements.ginContextCount = gin_context_count;
   requirements.ginSignalCount = 1;
@@ -345,6 +413,7 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
       nccl_comm_, &requirements, &device_api.dev_comm));
   device_api.has_dev_comm = true;
   device_api.requested_gin_context_count = gin_context_count;
+  device_api.requested_lsa_multimem = lsa_multimem;
   device_api.dev_comm_info.dev_comm = &device_api.dev_comm;
   device_api.dev_comm_info.rank = device_api.dev_comm.rank;
   device_api.dev_comm_info.nranks = device_api.dev_comm.nRanks;
@@ -352,12 +421,15 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
   device_api.dev_comm_info.lsa_size = device_api.dev_comm.lsaSize;
   device_api.dev_comm_info.gin_context_count =
       static_cast<int>(device_api.dev_comm.ginContextCount);
+  device_api.dev_comm_info.lsa_multimem = lsa_multimem;
   VLOG(3) << "Created NCCL device communicator: rank "
           << device_api.dev_comm_info.rank << "/"
           << device_api.dev_comm_info.nranks << ", lsa rank "
           << device_api.dev_comm_info.lsa_rank << "/"
           << device_api.dev_comm_info.lsa_size << ", "
-          << device_api.dev_comm_info.gin_context_count << " GIN contexts";
+          << device_api.dev_comm_info.gin_context_count
+          << " GIN contexts, lsa_multimem="
+          << device_api.dev_comm_info.lsa_multimem;
   return device_api.dev_comm_info;
 #else
   PADDLE_THROW(common::errors::Unavailable(
@@ -387,6 +459,8 @@ void NCCLCommContext::DestroyDevComm() {
 #endif
   device_api_->has_dev_comm = false;
   device_api_->requested_gin_context_count = 0;
+  device_api_->requested_lsa_multimem = false;
+  device_api_->lsa_multimem_window_bases.clear();
   device_api_->dev_comm_info = NCCLDevCommInfo{};
 }
 
@@ -424,6 +498,56 @@ void* NCCLCommContext::LsaPointer(void* window, int lsa_index, size_t offset) {
         &peer_bases[lsa_index]));
   }
   return static_cast<char*>(peer_bases[lsa_index]) + offset;
+#else
+  PADDLE_THROW(common::errors::Unavailable(
+      "Paddle was not built with PADDLE_WITH_GIN_OVERLAP (the NCCL device "
+      "API: NCCL 2.30.7 or newer with nccl_device.h, CUDA 13.0 or newer, "
+      "sm_90 or newer)."));
+#endif
+}
+
+void* NCCLCommContext::LsaMultimemPointer(void* window, size_t offset) {
+#ifdef PADDLE_WITH_GIN_OVERLAP
+  void* window_base = nullptr;
+  size_t window_bytes = 0;
+  PADDLE_ENFORCE_EQ(
+      GetWindowRange(window, &window_base, &window_bytes),
+      true,
+      common::errors::InvalidArgument(
+          "Window %p is not registered on this communicator.", window));
+  PADDLE_ENFORCE_LE(offset,
+                    window_bytes,
+                    common::errors::InvalidArgument(
+                        "Offset %d is past the end of window %p (%d bytes).",
+                        offset,
+                        window,
+                        window_bytes));
+  PADDLE_ENFORCE_EQ(
+      GetDevCommInfo().lsa_multimem,
+      true,
+      common::errors::PreconditionNotMet(
+          "LsaMultimemPointer() requires the NCCL device communicator to be "
+          "created with lsa_multimem=true."));
+  PADDLE_ENFORCE_EQ(
+      phi::dynload::ncclGetLsaMultimemDevicePointer.IsValid(),
+      true,
+      common::errors::Unavailable(
+          "ncclGetLsaMultimemDevicePointer is not provided by the loaded NCCL "
+          "library."));
+  void*& multimem_base = device_api_->lsa_multimem_window_bases[window];
+  if (multimem_base == nullptr) {
+    NCCL_CHECK(phi::dynload::ncclGetLsaMultimemDevicePointer(
+        reinterpret_cast<ncclWindow_t>(window), 0, &multimem_base));
+    PADDLE_ENFORCE_NOT_NULL(
+        multimem_base,
+        common::errors::Unavailable(
+            "ncclGetLsaMultimemDevicePointer returned a null pointer for "
+            "window %p. Ensure the buffer was allocated with ncclMemAlloc, "
+            "registered with NCCL_WIN_COLL_SYMMETRIC, and that NVLS multicast "
+            "is enabled (NCCL_NVLS_ENABLE=1).",
+            window));
+  }
+  return static_cast<char*>(multimem_base) + offset;
 #else
   PADDLE_THROW(common::errors::Unavailable(
       "Paddle was not built with PADDLE_WITH_GIN_OVERLAP (the NCCL device "
