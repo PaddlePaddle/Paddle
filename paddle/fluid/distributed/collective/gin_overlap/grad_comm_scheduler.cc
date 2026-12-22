@@ -354,7 +354,6 @@ void GinGradCommScheduler::DestroyStreamsAndEvents() {
   for (cudaStream_t stream : {stream_intra_copy_,
                               stream_intra_sum_,
                               stream_put_,
-                              stream_row_sum_,
                               stream_col_put_,
                               stream_final_sum_,
                               stream_gather_put_,
@@ -716,7 +715,6 @@ void GinGradCommScheduler::CreateStreamsAndEvents(int num_window_marks,
   stream_intra_copy_ = CreateStream();
   stream_intra_sum_ = CreateStream();
   stream_put_ = CreateStream();
-  stream_row_sum_ = CreateStream();
   stream_col_put_ = CreateStream();
   stream_final_sum_ = CreateStream();
   stream_gather_put_ = CreateStream();
@@ -1250,9 +1248,14 @@ int GinGradCommScheduler::SubmitMeshRowPut(int kind, int bucket) {
   return C - 1;
 }
 
-// Mesh2D ROW_SUM (stream_row_sum_): sums local row_send[col] + (C - 1)
+// Mesh2D ROW_SUM (stream_final_sum_): sums local row_send[col] + (C - 1)
 // received row blocks into col_work [R][shard_numel], then returns row_credit
-// to all (C - 1) row peers.
+// to all (C - 1) row peers. Shares stream_final_sum_ with FINAL_SUM so the
+// two sum kernels never contend for SMs concurrently during backward; all
+// remote waits happen on the CPU before submission, and event_row_sum_[prev]
+// is recorded earlier on stream_final_sum_ than any col_work wrap wait on
+// event_col_put_[prev] / event_final_sum_[prev], keeping the stream DAG
+// strictly acyclic.
 void GinGradCommScheduler::SubmitMeshRowSum(int kind, int bucket) {
   const Group& row_group = groups_[kind];
   const Group& col_group = col_groups_[kind];
@@ -1272,16 +1275,16 @@ void GinGradCommScheduler::SubmitMeshRowSum(int kind, int bucket) {
       kind == kGinDenseBucket ? credit_inter_offset_ : credit_expert_offset_;
   const auto& order = kind == kGinDenseBucket ? dense_order_ : expert_order_;
   PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaStreamWaitEvent(stream_row_sum_, event_intra_sum_[bucket], 0));
+      cudaStreamWaitEvent(stream_final_sum_, event_intra_sum_[bucket], 0));
   PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaStreamWaitEvent(stream_row_sum_, current_mark_, 0));
+      cudaStreamWaitEvent(stream_final_sum_, current_mark_, 0));
   if (bucket_desc.col_work_depth > 0 &&
       position_[bucket] >= bucket_desc.col_work_depth) {
     const int prev = order[position_[bucket] - bucket_desc.col_work_depth];
     PADDLE_ENFORCE_GPU_SUCCESS(
-        cudaStreamWaitEvent(stream_row_sum_, event_col_put_[prev], 0));
+        cudaStreamWaitEvent(stream_final_sum_, event_col_put_[prev], 0));
     PADDLE_ENFORCE_GPU_SUCCESS(
-        cudaStreamWaitEvent(stream_row_sum_, event_final_sum_[prev], 0));
+        cudaStreamWaitEvent(stream_final_sum_, event_final_sum_[prev], 0));
   }
   PADDLE_ENFORCE_GPU_SUCCESS(LaunchMeshRowSum(
       reinterpret_cast<float*>(col_group.recv + bucket_desc.col_work_offset),
@@ -1292,7 +1295,7 @@ void GinGradCommScheduler::SubmitMeshRowSum(int kind, int bucket) {
       C,
       col,
       final_sum_blocks_,
-      stream_row_sum_));
+      stream_final_sum_));
   std::vector<IncrementPeerCounterArgs> credits;
   credits.reserve(static_cast<size_t>(C - 1));
   for (int peer_col = 0; peer_col < C; ++peer_col) {
@@ -1304,9 +1307,9 @@ void GinGradCommScheduler::SubmitMeshRowSum(int kind, int bucket) {
         static_cast<size_t>(credit_row_base + kCounterBytes * col);
     credits.push_back(credit);
   }
-  row_group.pg->IncrementPeerCounter(credits, stream_row_sum_);
+  row_group.pg->IncrementPeerCounter(credits, stream_final_sum_);
   PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaEventRecord(event_row_sum_[bucket], stream_row_sum_));
+      cudaEventRecord(event_row_sum_[bucket], stream_final_sum_));
 }
 
 // Mesh2D COL_PUT (stream_col_put_): sends one contiguous shard_numel slice per

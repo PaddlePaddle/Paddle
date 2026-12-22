@@ -879,7 +879,7 @@ class TestGroupWindows(LayoutTestCase):
                 windows.connected_peers,
                 windows.est_gdaki_qps,
             ),
-            ((7, 7, 7), 4096, 2, True, 2, 8),
+            ((7, 7, 7), 4096, 2, True, 2, 6),
         )
 
     def test_unusable_windows_raise(self):
@@ -1360,15 +1360,15 @@ class TestBuildGradCommScheduler(BuildTestCase):
         info = " ".join(call[0][0] for call in gcs.logger.info.call_args_list)
         self.assertIn(
             "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
-            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=8",
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
             info,
         )
         self.assertIn(
             "moe_sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
-            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=8",
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
             info,
         )
-        self.assertIn("total est_gdaki_qps_per_gpu=16", info)
+        self.assertIn("total est_gdaki_qps_per_gpu=12", info)
 
     def test_v2_dense_only_without_expert_parallelism(self):
         opt = self.v2_opt(
@@ -1613,8 +1613,8 @@ class TestGinContextsAndConnectionType(BuildTestCase):
 
     def test_build_env_overrides_passed_to_both_groups(self):
         for case, env, expected_call, expected_conn, expected_total_qps in (
-            ("default rail ctx=2", {}, (2, True), "RAIL", 16),
-            ("GIN_CONTEXTS=4", {"GIN_CONTEXTS": "4"}, (4, True), "RAIL", 32),
+            ("default rail ctx=2", {}, (2, True), "RAIL", 12),
+            ("GIN_CONTEXTS=4", {"GIN_CONTEXTS": "4"}, (4, True), "RAIL", 24),
             (
                 "PADDLE_GIN_CONTEXTS=1 full",
                 {
@@ -1623,14 +1623,14 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 },
                 (1, False),
                 "FULL",
-                12,
+                8,
             ),
             (
                 "GIN_CONTEXTS=8 GIN_CONNECTION_TYPE=full",
                 {"GIN_CONTEXTS": "8", "GIN_CONNECTION_TYPE": "full"},
                 (8, False),
                 "FULL",
-                96,
+                64,
             ),
         ):
             with self.subTest(case):
@@ -2578,12 +2578,16 @@ class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
             (16, (4, 4)),
             (32, (4, 8)),
             (64, (8, 8)),
+            (96, (8, 12)),
             (128, (8, 16)),
             (256, (16, 16)),
+            (288, (18, 16)),
+            (384, (24, 16)),
             (512, (16, 32)),
             (768, (24, 32)),
             (1024, (32, 32)),
-            (1152, (32, 36)),
+            (1152, (36, 32)),
+            (1280, (40, 32)),
             (2048, (32, 64)),
         )
         for num_nodes, shape in expected:
@@ -2593,7 +2597,7 @@ class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
                 if got is not None:
                     r, c = got
                     self.assertGreaterEqual(r, 2)
-                    self.assertGreaterEqual(c, r)
+                    self.assertGreaterEqual(c, 2)
                     self.assertEqual(r * c, num_nodes)
 
     def test_env_parsing_and_precedence(self):
@@ -2671,11 +2675,17 @@ class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
                 gcs._resolve_inter_strategy(256, 8, "sharding", "auto", 64),
                 ("mesh2d", (16, 16)),
             )
-            # Prime node count under auto falls back cleanly to direct
+            # Prime node count under auto warns clearly and falls back to direct
+            gcs.logger.warning.reset_mock()
             self.assertEqual(
                 gcs._resolve_inter_strategy(67, 8, "sharding", "auto", 64),
                 ("direct", None),
             )
+            self.assertTrue(gcs.logger.warning.called)
+            dense_warn = gcs.logger.warning.call_args[0][0]
+            self.assertIn("2D mesh", dense_warn)
+            self.assertIn("O(N)", dense_warn)
+            self.assertIn("composite", dense_warn)
             # Explicit direct keeps direct even above threshold or with mesh_shape
             self.assertEqual(
                 gcs._resolve_inter_strategy(
@@ -2734,6 +2744,10 @@ class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
                 ("direct", None),
             )
             self.assertTrue(gcs.logger.warning.called)
+            expert_warn = gcs.logger.warning.call_args[0][0]
+            self.assertIn("2D mesh", expert_warn)
+            self.assertIn("O(N)", expert_warn)
+            self.assertIn("composite", expert_warn)
             # Expert under explicit forced mesh2d: symmetric with dense (skips
             # threshold) when rpn == 1 and factorable; warns and falls back to
             # direct when rpn > 1 or non-factorable (< 4 or prime)
@@ -2912,7 +2926,9 @@ class TestMesh2DBuilder(BuildTestCase):
         self.assertIn("row_group size=8, col_group size=2", info)
         self.assertIn("expert inter_algo=mesh2d (2x4)", info)
         self.assertIn("gin_contexts=2", info)
-        self.assertIn("est_gdaki_qps=", info)
+        # row_group (4 nodes) -> (4 + 1) * 2 = 10, col_group (2 nodes) -> (2 + 1) * 2 = 6
+        self.assertIn("est_gdaki_qps=16", info)
+        self.assertIn("total est_gdaki_qps_per_gpu=32", info)
 
     def test_build_mesh2d_subgroups_fallback_guard_multiple_siblings(self):
         # world_size=32 > len(my_ranks)=16 (2 sibling groups): if hcg does not

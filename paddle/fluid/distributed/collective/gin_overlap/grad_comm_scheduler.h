@@ -403,8 +403,9 @@ class GinGradCommScheduler {
   cudaStream_t stream_intra_copy_{nullptr};
   cudaStream_t stream_intra_sum_{nullptr};
   cudaStream_t stream_put_{nullptr};
-  cudaStream_t stream_row_sum_{nullptr};
   cudaStream_t stream_col_put_{nullptr};
+  // Runs both FINAL_SUM and mesh2d ROW_SUM so they never contend for SMs
+  // concurrently during backward.
   cudaStream_t stream_final_sum_{nullptr};
   cudaStream_t stream_gather_put_{nullptr};
   cudaStream_t stream_gather_gate_{nullptr};

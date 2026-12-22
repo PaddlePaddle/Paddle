@@ -1298,16 +1298,21 @@ def _gin_mesh_shape():
 
 
 def _factor_mesh2d(num_nodes):
-    """Factors num_nodes into (R, C) with R * C == num_nodes and 2 <= R <= C,
-    picking a pair close to sqrt(num_nodes) while preferring C divisible by 32
-    or 16 when within 5% of the minimum R + C (so contiguous 16/32-node blocks
-    land in the same row). Returns None if num_nodes < 4 or prime."""
+    """Factors num_nodes into (R, C) with R * C == num_nodes and R >= 2,
+    C >= 2, picking a pair close to sqrt(num_nodes) while preferring C
+    divisible by 32 or 16 when within 5% of the minimum R + C (so contiguous
+    16/32-node blocks land in the same row; allows R > C when needed to align
+    C, breaking ties in favor of R <= C). Returns None if num_nodes < 4 or
+    prime."""
     if num_nodes < 4:
         return None
     pairs = []
     for r in range(2, math.isqrt(num_nodes) + 1):
         if num_nodes % r == 0:
-            pairs.append((r, num_nodes // r))
+            c = num_nodes // r
+            pairs.append((r, c))
+            if r != c:
+                pairs.append((c, r))
     if not pairs:
         return None
     best_sum = min(r + c for r, c in pairs)
@@ -1316,7 +1321,7 @@ def _factor_mesh2d(num_nodes):
     def _score(pair):
         r, c = pair
         align_tier = 0 if c % 32 == 0 else (1 if c % 16 == 0 else 2)
-        return (align_tier, r + c, c - r)
+        return (align_tier, r + c, abs(c - r), 0 if r <= c else 1)
 
     return min(candidates, key=_score)
 
@@ -1349,8 +1354,11 @@ def _resolve_inter_strategy(
             if dist.get_rank() == 0:
                 logger.warning(
                     f"[gin_overlap] {what} num_nodes={num_nodes} cannot be "
-                    "factored into R x C (R >= 2, C >= 2); falling back to "
-                    "inter_algo=direct"
+                    "factored into a 2D mesh R x C (R >= 2, C >= 2); falling "
+                    "back to inter_algo=direct, which incurs O(N) QPs and "
+                    "connection memory growth at large node counts. Consider "
+                    "adjusting the node count to a composite number to enable "
+                    "mesh2d."
                 )
             return "direct", None
         return "mesh2d", shape
@@ -1379,8 +1387,11 @@ def _resolve_inter_strategy(
         if dist.get_rank() == 0:
             logger.warning(
                 f"[gin_overlap] {what} num_nodes={num_nodes} (> threshold "
-                f"{threshold}) cannot be factored into R x C (R >= 2, C >= 2); "
-                "falling back to inter_algo=direct"
+                f"{threshold}) cannot be factored into a 2D mesh R x C "
+                "(R >= 2, C >= 2); falling back to inter_algo=direct, which "
+                "incurs O(N) QPs and connection memory growth at large node "
+                "counts. Consider adjusting the node count to a composite "
+                "number to enable mesh2d."
             )
         return "direct", None
     return "mesh2d", shape
@@ -1646,7 +1657,9 @@ class _GroupWindows:
         self.connected_peers = (
             layout.num_nodes if self.gin_rail_only else layout.size
         )
-        self.est_gdaki_qps = 2 * self.connected_peers * self.gin_contexts
+        # Each GIN context allocates one QP per connected peer plus one
+        # loopback QP for self.
+        self.est_gdaki_qps = (self.connected_peers + 1) * self.gin_contexts
 
     def handles(self):
         return (self.send_window, self.recv_window, self.host_window)
