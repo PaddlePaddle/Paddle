@@ -838,7 +838,9 @@ class _GroupWindows:
         self.connected_peers = (
             layout.num_nodes if self.gin_rail_only else layout.size
         )
-        self.est_gdaki_qps = 2 * self.connected_peers * self.gin_contexts
+        # Each GIN context allocates one QP per connected peer plus one
+        # loopback QP for self.
+        self.est_gdaki_qps = (self.connected_peers + 1) * self.gin_contexts
 
     def handles(self):
         return (self.send_window, self.recv_window, self.host_window)

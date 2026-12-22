@@ -873,7 +873,7 @@ class TestGroupWindows(LayoutTestCase):
                 windows.connected_peers,
                 windows.est_gdaki_qps,
             ),
-            ((7, 7, 7), 4096, 2, True, 2, 8),
+            ((7, 7, 7), 4096, 2, True, 2, 6),
         )
 
     def test_unusable_windows_raise(self):
@@ -1354,15 +1354,15 @@ class TestBuildGradCommScheduler(BuildTestCase):
         info = " ".join(call[0][0] for call in gcs.logger.info.call_args_list)
         self.assertIn(
             "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
-            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=8",
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
             info,
         )
         self.assertIn(
             "moe_sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
-            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=8",
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
             info,
         )
-        self.assertIn("total est_gdaki_qps_per_gpu=16", info)
+        self.assertIn("total est_gdaki_qps_per_gpu=12", info)
 
     def test_v2_dense_only_without_expert_parallelism(self):
         opt = self.v2_opt(
@@ -1607,8 +1607,8 @@ class TestGinContextsAndConnectionType(BuildTestCase):
 
     def test_build_env_overrides_passed_to_both_groups(self):
         for case, env, expected_call, expected_conn, expected_total_qps in (
-            ("default rail ctx=2", {}, (2, True), "RAIL", 16),
-            ("GIN_CONTEXTS=4", {"GIN_CONTEXTS": "4"}, (4, True), "RAIL", 32),
+            ("default rail ctx=2", {}, (2, True), "RAIL", 12),
+            ("GIN_CONTEXTS=4", {"GIN_CONTEXTS": "4"}, (4, True), "RAIL", 24),
             (
                 "PADDLE_GIN_CONTEXTS=1 full",
                 {
@@ -1617,14 +1617,14 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 },
                 (1, False),
                 "FULL",
-                12,
+                8,
             ),
             (
                 "GIN_CONTEXTS=8 GIN_CONNECTION_TYPE=full",
                 {"GIN_CONTEXTS": "8", "GIN_CONNECTION_TYPE": "full"},
                 (8, False),
                 "FULL",
-                96,
+                64,
             ),
         ):
             with self.subTest(case):
