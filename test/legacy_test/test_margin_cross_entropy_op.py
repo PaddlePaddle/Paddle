@@ -90,6 +90,48 @@ def python_api(
     )
 
 
+@unittest.skipUnless(core.is_compiled_with_cuda(), "requires CUDA")
+class TestMarginCrossEntropyBoundary(unittest.TestCase):
+    def test_cosine_boundaries(self):
+        with paddle.base.dygraph.guard(paddle.CUDAPlace(0)):
+            for dtype in (np.float32, np.float64):
+                with self.subTest(dtype=dtype):
+                    outside = np.nextafter(dtype(1), dtype(2))
+                    inside = np.nextafter(dtype(1), dtype(0))
+                    # Include both exact endpoints and one ULP on either side.
+                    x = np.array(
+                        [outside, 1, inside, 0.25, -inside, -1, -outside],
+                        dtype=dtype,
+                    )
+                    values = np.stack([x, np.zeros_like(x)], axis=1)
+                    logits = paddle.to_tensor(values, stop_gradient=False)
+                    labels = paddle.to_tensor(np.zeros(x.size, dtype='int64'))
+                    loss, softmax = python_api(
+                        logits, labels, return_softmax=True, scale=1.0
+                    )
+                    loss.sum().backward()
+
+                    # With the other logit zero, loss = log(1 + exp(-target)).
+                    target = np.cos(np.arccos(np.clip(x, -1, 1)) + 0.5)
+                    expected_loss = np.logaddexp(0, -target)
+                    p = np.exp(-expected_loss)
+                    z = np.clip(x, -inside, inside)
+                    derivative = np.sin(np.arccos(z) + 0.5) / np.sqrt(1 - z * z)
+                    expected_grad = np.stack(
+                        [(p - 1) * derivative, 1 - p], axis=1
+                    )
+                    rtol = 1e-5 if dtype == np.float32 else 1e-12
+                    np.testing.assert_allclose(
+                        loss.numpy().ravel(), expected_loss, rtol=rtol
+                    )
+                    np.testing.assert_allclose(
+                        softmax.numpy()[:, 0], p, rtol=rtol
+                    )
+                    np.testing.assert_allclose(
+                        logits.grad.numpy(), expected_grad, rtol=rtol
+                    )
+
+
 @unittest.skipIf(
     not (core.is_compiled_with_cuda() or is_custom_device()),
     "core is not compiled with CUDA",
