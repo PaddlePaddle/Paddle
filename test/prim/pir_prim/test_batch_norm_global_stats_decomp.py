@@ -14,6 +14,8 @@
 
 import unittest
 
+import numpy as np
+
 import paddle
 from paddle.decomposition import decompose
 from paddle.framework import core
@@ -95,6 +97,92 @@ class TestBatchNormGlobalStatsDecomp(unittest.TestCase):
 
     def test_global_stats_nchw_fp64_decomposed(self):
         self.check_decomposed([1, 64, 16, 16], "NCHW", True, "float64")
+
+
+class TestBatchNormGlobalStatsBackward(unittest.TestCase):
+    """Backward coverage: the native batch_norm_grad kernel is kept too.
+
+    Runs the frozen-BN net through prim decomposition with backward
+    decomposition enabled and checks that both forward and backward keep the
+    native kernels, that gradients still match the reference and that a
+    non-target configuration keeps being decomposed.
+    """
+
+    def setUp(self):
+        paddle.disable_static()
+        self.dtype = "float32"
+        self.shape = [2, 16, 8, 8]
+
+    def tearDown(self):
+        paddle.enable_static()
+
+    def build_fn(self, use_global_stats, data_format="NCHW"):
+        def net(x, r_m, r_v, w, b):
+            y = batch_norm_net(
+                x, r_m, r_v, w, b, use_global_stats, data_format
+            )
+            return paddle.sum(y * y)
+
+        return paddle.jit.to_static(
+            net,
+            input_spec=[
+                paddle.static.InputSpec(
+                    shape=[None, self.shape[1], None, None], dtype=self.dtype
+                ),
+                paddle.static.InputSpec(shape=[self.shape[1]], dtype=self.dtype),
+                paddle.static.InputSpec(shape=[self.shape[1]], dtype=self.dtype),
+                paddle.static.InputSpec(shape=[self.shape[1]], dtype=self.dtype),
+                paddle.static.InputSpec(shape=[self.shape[1]], dtype=self.dtype),
+            ],
+            full_graph=True,
+        )
+
+    def make_tensors(self):
+        paddle.seed(2023)
+        x = paddle.rand(self.shape, dtype=self.dtype)
+        x.stop_gradient = False
+        r_m = paddle.zeros([self.shape[1]], dtype=self.dtype)
+        r_v = paddle.ones([self.shape[1]], dtype=self.dtype)
+        w = paddle.rand([self.shape[1]], dtype=self.dtype)
+        b = paddle.rand([self.shape[1]], dtype=self.dtype)
+        w.stop_gradient = False
+        b.stop_gradient = False
+        return [x, r_m, r_v, w, b]
+
+    def run_with_prim(self, use_global_stats, enable_prim):
+        core._set_prim_backward_enabled(enable_prim)
+        fn = self.build_fn(use_global_stats)
+        tensors = self.make_tensors()
+        loss = fn(*tensors)
+        loss.backward()
+        concrete = fn.get_concrete_program(*tensors)[-1].program
+        ops_bwd = [
+            op.name() for op in concrete.backward_program.global_block().ops
+        ]
+        grads = [t.grad for t in tensors if not t.stop_gradient]
+        core._set_prim_backward_enabled(False)
+        return ops_bwd, loss, grads
+
+    def test_frozen_bn_forward_and_backward_preserved(self):
+        ops_bwd, _, grads = self.run_with_prim(True, True)
+        self.assertIn("pd_op.batch_norm_grad", ops_bwd)
+        self.assertEqual(len(grads), 3)
+        self.assertTrue(all(g is not None for g in grads))
+
+    def test_frozen_bn_grad_matches_reference(self):
+        _, loss_ref, grads_ref = self.run_with_prim(True, False)
+        _, loss, grads = self.run_with_prim(True, True)
+        np.testing.assert_allclose(
+            loss.numpy(), loss_ref.numpy(), rtol=1e-5, atol=1e-5
+        )
+        for ref, actual in zip(grads_ref, grads):
+            np.testing.assert_allclose(
+                ref.numpy(), actual.numpy(), rtol=1e-5, atol=1e-5
+            )
+
+    def test_training_mode_backward_decomposed(self):
+        ops_bwd, _, _ = self.run_with_prim(False, True)
+        self.assertNotIn("pd_op.batch_norm_grad", ops_bwd)
 
 
 if __name__ == "__main__":

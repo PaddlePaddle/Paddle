@@ -32,7 +32,9 @@ def add_net(x, y):
 def batch_norm_net1(x, y, z):
     mean = paddle.zeros([40], dtype="float32")
     var = paddle.ones([40], dtype='float32')
-    return paddle.nn.functional.batch_norm(x, mean, var, y, z)
+    return paddle.nn.functional.batch_norm(
+        x, mean, var, y, z, use_global_stats=False
+    )
 
 
 def reduce_as_net(x, y):
