@@ -1196,6 +1196,25 @@ def _order_diff_stats(old_order, new_order):
     return moved, inversions
 
 
+def _same_step_ring_stats(order, distance):
+    """Returns ``(same_step_count, same_step_min_depth)`` for one recv-pool
+    segment.
+
+    A bucket at ``pos`` in ``order`` has a same-step predecessor iff its
+    predecessor distance ``d`` satisfies ``d <= pos`` (so the predecessor sits
+    at ``pos - d >= 0`` within the same step). Larger distances, such as
+    ``pos = 0`` wrapping onto the tail of the previous step with ``d = 1``,
+    are cross-step dependencies and are excluded. Returns ``-1`` for
+    ``same_step_min_depth`` when there are no same-step predecessors.
+    """
+    same_step_depths = []
+    for pos, bucket in enumerate(order):
+        d = distance.get(bucket)
+        if d is not None and d <= pos:
+            same_step_depths.append(d)
+    return len(same_step_depths), min(same_step_depths, default=-1)
+
+
 def _reconfigure_release_order(opt, state):
     """After Step 1 completes, broadcasts rank 0's observed bucket completion
     order over each bucket group (sharding for dense, moe_sharding for
@@ -1284,25 +1303,32 @@ def _reconfigure_release_order(opt, state):
         e_moved, e_inv = _order_diff_stats(
             old_layout.expert_order, new_layout.expert_order
         )
-        old_same_step = [
-            sum(
-                1
-                for d in old_layout.distance[i].values()
-                if d < (num_dense if i < 2 else num_expert)
+        old_stats = [
+            _same_step_ring_stats(order, distance)
+            for order, distance in zip(
+                (
+                    old_layout.dense_order,
+                    old_layout.dense_order,
+                    old_layout.expert_order,
+                ),
+                old_layout.distance,
             )
-            for i in range(3)
         ]
-        new_same_step = [
-            sum(
-                1
-                for d in new_layout.distance[i].values()
-                if d < (num_dense if i < 2 else num_expert)
+        new_stats = [
+            _same_step_ring_stats(order, distance)
+            for order, distance in zip(
+                (
+                    new_layout.dense_order,
+                    new_layout.dense_order,
+                    new_layout.expert_order,
+                ),
+                new_layout.distance,
             )
-            for i in range(3)
         ]
-        new_min_depth = [
-            min(new_layout.distance[i].values(), default=-1) for i in range(3)
-        ]
+        old_same_step = [count for count, _ in old_stats]
+        new_same_step = [count for count, _ in new_stats]
+        old_min_depth = [depth for _, depth in old_stats]
+        new_min_depth = [depth for _, depth in new_stats]
         logger.info(
             f"[gin_overlap] release order reconfigured after Step 1 "
             f"(global rank {dist.get_rank()}): "
@@ -1313,7 +1339,8 @@ def _reconfigure_release_order(opt, state):
             f"same-step predecessors (intra/inter/expert): "
             f"{old_same_step[0]}/{old_same_step[1]}/{old_same_step[2]} -> "
             f"{new_same_step[0]}/{new_same_step[1]}/{new_same_step[2]}; "
-            f"new min ring depths (intra/inter/expert): "
+            f"same-step min ring depths (intra/inter/expert): "
+            f"{old_min_depth[0]}/{old_min_depth[1]}/{old_min_depth[2]} -> "
             f"{new_min_depth[0]}/{new_min_depth[1]}/{new_min_depth[2]}"
         )
 

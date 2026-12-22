@@ -1606,6 +1606,39 @@ class TestDynamicReleaseOrder(BuildTestCase):
         self.assertEqual(gcs._order_diff_stats([2, 0, 1], [0, 1, 2]), (3, 2))
         self.assertEqual(gcs._order_diff_stats([2, 1, 0], [0, 1, 2]), (2, 3))
 
+    def test_same_step_ring_stats(self):
+        # Empty segment (e.g. num_expert == 0) and disabled segment (empty distance)
+        self.assertEqual(gcs._same_step_ring_stats([], {}), (0, -1))
+        self.assertEqual(gcs._same_step_ring_stats([0, 1, 2], {}), (0, -1))
+        # No same-step wrap: every bucket only depends on itself from the previous step
+        self.assertEqual(
+            gcs._same_step_ring_stats([0, 1, 2], {0: 3, 1: 3, 2: 3}), (0, -1)
+        )
+        # Single bucket wrapping onto itself across steps (pos=0, d=1 > pos)
+        self.assertEqual(gcs._same_step_ring_stats([0], {0: 1}), (0, -1))
+
+        # Big bucket at pos=0 wrapped by tail bucket pos=3 (cross-step d=1),
+        # while the only same-step predecessor is pos=3 -> pos=0 (d=3).
+        order = [0, 1, 2, 3]
+        _, distance = gcs._recv_pool_ring(order, [2048, 1024, 1024, 2048], 4096)
+        self.assertEqual(distance, {0: 1, 1: 4, 2: 4, 3: 3})
+        self.assertEqual(gcs._same_step_ring_stats(order, distance), (1, 3))
+
+        # Cross-step tail wrap covering both pos=0 (d=1) and pos=1 (d=2);
+        # only pos=3 -> pos=1 (d=2) is a same-step predecessor.
+        _, distance_two = gcs._recv_pool_ring(
+            order, [1024, 1024, 1024, 2048], 4096
+        )
+        self.assertEqual(distance_two, {0: 1, 1: 2, 2: 4, 3: 2})
+        self.assertEqual(gcs._same_step_ring_stats(order, distance_two), (1, 2))
+
+        # Zero-byte slot omitted from distance is safely ignored.
+        _, distance_skip = gcs._recv_pool_ring([0, 1, 2], [2048, 0, 2048], 3072)
+        self.assertEqual(distance_skip, {0: 1, 2: 2})
+        self.assertEqual(
+            gcs._same_step_ring_stats([0, 1, 2], distance_skip), (1, 2)
+        )
+
     def test_step1_different_order_reconfigures_once_and_clears_recorder(self):
         opt = self.v2_opt()
         built = gcs.build_grad_comm_scheduler(opt)
@@ -1652,6 +1685,13 @@ class TestDynamicReleaseOrder(BuildTestCase):
         self.assertIn("release order reconfigured after Step 1", msg)
         self.assertIn("dense moved=3/3 inversions_fixed=2", msg)
         self.assertIn("expert moved=2/2 inversions_fixed=1", msg)
+        self.assertIn(
+            "same-step predecessors (intra/inter/expert): 2/2/0 -> 1/1/0", msg
+        )
+        self.assertIn(
+            "same-step min ring depths (intra/inter/expert): 1/1/-1 -> 1/1/-1",
+            msg,
+        )
 
         # Matching initial order logs skip on world.rank == 0
         gcs.scheduler = None
@@ -1783,7 +1823,103 @@ class TestDynamicReleaseOrder(BuildTestCase):
         self.assertEqual(built.reconfigured[0]["expert_order"], [])
         self.assertIsNone(opt._gin_scheduler_state[2])
         mock_logger.info.assert_called_once()
-        self.assertIn("expert moved=0/0", mock_logger.info.call_args[0][0])
+        msg = mock_logger.info.call_args[0][0]
+        self.assertIn("expert moved=0/0", msg)
+        self.assertIn(
+            "same-step predecessors (intra/inter/expert): 2/2/0 -> 1/1/0", msg
+        )
+        self.assertIn(
+            "same-step min ring depths (intra/inter/expert): 1/1/-1 -> 1/1/-1",
+            msg,
+        )
+
+    def test_reconfigure_log_excludes_cross_step_wrap_from_same_step_stats(
+        self,
+    ):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 1], rank=0, group_id=2, ranks_per_node=2)
+
+        # 4 dense buckets with slots [2048, 1024, 1024, 2048] B in 4096 B intra/inter segments.
+        # Initial order [0, 3, 1, 2] -> same-step count=2, min_depth=2.
+        # Step-1 order [0, 1, 2, 3]: bucket 0 (pos=0) has cross-step d=1 from tail bucket 3,
+        # while the only same-step predecessor is bucket 3 (pos=3) -> bucket 0 (d=3).
+        dense_buckets = [
+            bucket(
+                [param(f"dense{i}")],
+                self.world,
+                grad_storage=numbered_grad_storage(n),
+            )
+            for i, n in enumerate([1024, 512, 512, 1024])
+        ]
+        expert_buckets = [
+            bucket(
+                [expert_param(f"expert{i}")],
+                self.moe_group,
+                grad_storage=numbered_grad_storage(n),
+            )
+            for i, n in enumerate(EXPERT_NUMELS)
+        ]
+        opt = DygraphShardingOptimizerV2.__new__(DygraphShardingOptimizerV2)
+        opt._inner_opt = SimpleNamespace()
+        opt._hcg = FakeHcg(self.world, self.moe_group)
+        opt._comm_buffer_list = dense_buckets + expert_buckets
+        opt._parameter_list = [
+            dense_buckets[2]._params[0],
+            dense_buckets[1]._params[0],
+            dense_buckets[3]._params[0],
+            dense_buckets[0]._params[0],
+            expert_buckets[0]._params[0],
+            expert_buckets[1]._params[0],
+        ]
+        opt._create_backward_hook = lambda b, p, use_comm: (
+            "hook",
+            b,
+            p.name,
+            use_comm,
+        )
+
+        gcs.build_grad_comm_scheduler(opt)
+        self.assertEqual(opt._gin_scheduler_state[0].dense_order, [0, 3, 1, 2])
+        self._report_order(opt, [0, 1, 2, 3, 4, 5])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_layout.dense_order, [0, 1, 2, 3])
+        # Verify cross-step d=1 at pos=0 is present in ring distances, yet excluded from same-step stats
+        self.assertEqual(new_layout.distance[0], {0: 1, 1: 4, 2: 4, 3: 3})
+        self.assertEqual(new_layout.distance[1], {0: 1, 1: 4, 2: 4, 3: 3})
+        mock_logger.info.assert_called_once()
+        msg = mock_logger.info.call_args[0][0]
+        self.assertIn(
+            "same-step predecessors (intra/inter/expert): 2/2/0 -> 1/1/0", msg
+        )
+        self.assertIn(
+            "same-step min ring depths (intra/inter/expert): 2/2/-1 -> 3/3/-1",
+            msg,
+        )
+
+        # Boundary: no same-step predecessors in any segment and empty expert segment (num_expert=0)
+        gcs.scheduler = None
+        opt_no_wrap = self.v2_opt(
+            dense_numels=[512, 512, 512],
+            expert_numels=[],
+            hcg=FakeHcg(self.world),
+        )
+        gcs.build_grad_comm_scheduler(opt_no_wrap)
+        self._report_order(opt_no_wrap, [0, 1, 2])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt_no_wrap)
+        mock_logger.info.assert_called_once()
+        msg_no_wrap = mock_logger.info.call_args[0][0]
+        self.assertIn(
+            "same-step predecessors (intra/inter/expert): 0/0/0 -> 0/0/0",
+            msg_no_wrap,
+        )
+        self.assertIn(
+            "same-step min ring depths (intra/inter/expert): -1/-1/-1 -> -1/-1/-1",
+            msg_no_wrap,
+        )
 
     def test_reconfigure_recomputes_recv_pool_ring_on_small_pool(self):
         # Small intra/inter pool where order changes ring offsets and depths
