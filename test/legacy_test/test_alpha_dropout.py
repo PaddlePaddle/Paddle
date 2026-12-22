@@ -536,6 +536,70 @@ class TestFeatureAlphaDropoutClassAPI(unittest.TestCase):
                 np.testing.assert_allclose(res[0], input, rtol=1e-05)
 
 
+class TestAlphaDropoutInputAlias(unittest.TestCase):
+    def setUp(self):
+        np.random.seed(123)
+        self.places = get_places()
+
+    def test_dygraph_input_alias(self):
+        for place in self.places:
+            with base.dygraph.guard(place):
+                in_np = np.random.random([40, 40]).astype("float32")
+                x = paddle.to_tensor(in_np)
+                x.stop_gradient = False
+
+                res1 = paddle.nn.functional.alpha_dropout(input=x, p=0.0)
+                res2 = paddle.nn.functional.alpha_dropout(
+                    input=x, p=0.0, training=False
+                )
+                res3 = paddle.nn.functional.alpha_dropout(input=x, p=1.0)
+
+                np.testing.assert_allclose(res1.numpy(), in_np, rtol=1e-05)
+                np.testing.assert_allclose(res2.numpy(), in_np, rtol=1e-05)
+                np.testing.assert_allclose(
+                    res3.numpy(), np.zeros_like(in_np), rtol=1e-05
+                )
+
+                res1.backward()
+                self.assertEqual(x.grad.dtype, x.dtype)
+                self.assertEqual(x.grad.shape, x.shape)
+                self.assertTrue((x.grad == 1).all())
+
+    def test_static_input_alias(self):
+        for place in self.places:
+            paddle.enable_static()
+            main_prog = paddle.static.Program()
+            startup_prog = paddle.static.Program()
+            with paddle.static.program_guard(main_prog, startup_prog):
+                x = paddle.static.data(
+                    name="input", shape=[40, 40], dtype="float32"
+                )
+                res1 = paddle.nn.functional.alpha_dropout(input=x, p=0.0)
+                res2 = paddle.nn.functional.alpha_dropout(
+                    input=x, p=0.0, training=False
+                )
+                res3 = paddle.nn.functional.alpha_dropout(input=x, p=1.0)
+
+                in_np = np.random.random([40, 40]).astype("float32")
+                exe = base.Executor(place)
+                fetches = exe.run(
+                    main_prog,
+                    feed={"input": in_np},
+                    fetch_list=[res1, res2, res3],
+                )
+                np.testing.assert_allclose(fetches[0], in_np, rtol=1e-05)
+                np.testing.assert_allclose(fetches[1], in_np, rtol=1e-05)
+                np.testing.assert_allclose(
+                    fetches[2], np.zeros_like(in_np), rtol=1e-05
+                )
+
+    def test_duplicate_alias_error(self):
+        with base.dygraph.guard(paddle.CPUPlace()):
+            x = paddle.to_tensor([1.0, 2.0], dtype="float32")
+            with self.assertRaises(TypeError):
+                paddle.nn.functional.alpha_dropout(x=x, input=x, p=0.0)
+
+
 if __name__ == '__main__':
     paddle.enable_static()
     unittest.main()

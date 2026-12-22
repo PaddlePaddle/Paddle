@@ -1877,6 +1877,7 @@ def _feature_alpha_dropout_impl(
         return x
 
 
+@param_one_alias(["x", "input"])
 def alpha_dropout(
     x: Tensor,
     p: float = 0.5,
@@ -1891,6 +1892,7 @@ def alpha_dropout(
 
     Args:
         x (Tensor): The input tensor. The data type is bfloat16, float16, float32 or float64.
+            Alias: ``input``.
         p (float | int, optional): Probability of setting units to zero. Default 0.5.
         training (bool, optional): A flag indicating whether it is in train phrase or not. Default True.
         name (str | None, optional): Name for the operation (optional, default is None). For more information, please refer to :ref:`api_guide_Name`.
