@@ -187,7 +187,8 @@ class NCCLCommContext final : public CommContext {
   // the first call, in the same order relative to other collective calls. The
   // device communicator has full GIN connectivity when rail_only is false
   // (NCCL_GIN_CONNECTION_FULL) or rail-only GIN connectivity when rail_only is
-  // true (NCCL_GIN_CONNECTION_RAIL), one GIN signal and no GIN counter;
+  // true (NCCL_GIN_CONNECTION_RAIL; requires runtime NCCL 2.31.0 or newer),
+  // one GIN signal and no GIN counter;
   // gin_context_count is a hint for the number of GIN contexts, the number
   // created is NCCLDevCommInfo::gin_context_count. Later calls return the
   // cached device communicator and must pass the same hint and rail_only

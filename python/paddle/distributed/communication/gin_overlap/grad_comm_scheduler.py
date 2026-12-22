@@ -716,8 +716,8 @@ def _gin_contexts():
 def _gin_connection_type():
     """GIN connection topology for device communicators (controlled by
     GIN_CONNECTION_TYPE, falling back to PADDLE_GIN_CONNECTION_TYPE,
-    default 'rail'). Allowed values: 'rail' (NCCL_GIN_CONNECTION_RAIL) or
-    'full' (NCCL_GIN_CONNECTION_FULL)."""
+    default 'rail'). Allowed values: 'rail' (NCCL_GIN_CONNECTION_RAIL;
+    requires runtime NCCL >= 2.31.0) or 'full' (NCCL_GIN_CONNECTION_FULL)."""
     raw = os.getenv("GIN_CONNECTION_TYPE")
     env_name = "GIN_CONNECTION_TYPE"
     if raw is None or raw.strip() == "":

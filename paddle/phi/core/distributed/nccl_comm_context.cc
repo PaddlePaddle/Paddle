@@ -336,6 +336,24 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
           "the device API entry points (ncclDevCommCreate, "
           "ncclDevCommDestroy, ncclGetLsaDevicePointer, "
           "ncclCommWindowRegister); NCCL 2.30.7 or newer is required."));
+  if (rail_only) {
+    // GDAKI rankStride support (honoring NCCL_GIN_CONNECTION_RAIL instead of
+    // silently falling back to full-mesh QPs) was introduced in NCCL 2.31.0.
+    constexpr int kMinNcclVersionForGinRail = 23100;
+    int nccl_version = 0;
+    NCCL_CHECK(phi::dynload::ncclGetVersion(&nccl_version));
+    if (nccl_version < kMinNcclVersionForGinRail) {
+      PADDLE_THROW(common::errors::Unimplemented(
+          "Rail-only GIN (NCCL_GIN_CONNECTION_RAIL) requires runtime NCCL "
+          "2.31.0 or newer (version code >= %d), because older NCCL versions "
+          "ignore rankStride in GDAKI and silently fall back to "
+          "NCCL_GIN_CONNECTION_FULL, but the loaded NCCL version code is %d. "
+          "Please upgrade NCCL to 2.31.0 or newer, or explicitly set "
+          "GIN_CONNECTION_TYPE=full (or PADDLE_GIN_CONNECTION_TYPE=full).",
+          kMinNcclVersionForGinRail,
+          nccl_version));
+    }
+  }
   PADDLE_ENFORCE_NOT_NULL(
       nccl_comm_,
       common::errors::PreconditionNotMet(
