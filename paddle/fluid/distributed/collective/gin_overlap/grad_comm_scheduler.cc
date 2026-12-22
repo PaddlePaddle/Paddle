@@ -173,6 +173,18 @@ GinGradCommScheduler::GinGradCommScheduler(
                         num_expert));
   InitGroup(kGinDenseBucket, config.dense_group, config.dense_windows);
   if (config.use_intra_nvls && groups_[kGinDenseBucket].ranks_per_node > 1) {
+    int cc_major = 0;
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaDeviceGetAttribute(
+        &cc_major, cudaDevAttrComputeCapabilityMajor, device_id_));
+    PADDLE_ENFORCE_GE(
+        cc_major,
+        9,
+        common::errors::PreconditionNotMet(
+            "GinGradCommScheduler with use_intra_nvls=true requires GPU "
+            "compute capability >= 9.0 for multimem.ld_reduce PTX, but "
+            "device %d has compute capability major %d.",
+            device_id_,
+            cc_major));
     Group& dense = groups_[kGinDenseBucket];
     const phi::distributed::NCCLDevCommInfo dev_comm_info =
         config.dense_group->GetDevCommInfo();
@@ -183,6 +195,16 @@ GinGradCommScheduler::GinGradCommScheduler(
             "GinGradCommScheduler with use_intra_nvls=true requires the "
             "sharding process group's device communicator to be created with "
             "lsa_multimem=true."));
+    PADDLE_ENFORCE_EQ(
+        dev_comm_info.lsa_size,
+        dense.ranks_per_node,
+        common::errors::PreconditionNotMet(
+            "GinGradCommScheduler with use_intra_nvls=true requires the "
+            "sharding device communicator's LSA team size (%d) to equal "
+            "ranks_per_node (%d), because multimem.ld_reduce reduces across "
+            "the entire LSA team.",
+            dev_comm_info.lsa_size,
+            dense.ranks_per_node));
     dense.send_multimem = static_cast<char*>(
         config.dense_group->LsaMultimemPointer(dense.windows.send_window, 0));
     PADDLE_ENFORCE_EQ(

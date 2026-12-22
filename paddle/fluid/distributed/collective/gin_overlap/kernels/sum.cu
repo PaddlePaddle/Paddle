@@ -12,15 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// sum.cu: the sum kernel declared in sum.h. It has two uses:
+// sum.cu: the sum kernels declared in sum.h. It has three entry points:
 //   - intra-node sum: SumKernel<false, true, true>, 512 threads, through
 //     LaunchIntraNodeSum; the sources are the ranks of the node.
+//   - opt-in intra-node NVLS multimem sum: IntraNodeMultimemSumKernel, 1024
+//     threads, through LaunchIntraNodeMultimemSum (enabled via
+//     PADDLE_GIN_INTRA_NVLS=1); uses NVSwitch hardware multicast tree
+//     add-reduce (multimem.ld_reduce.global.add.v4.f32) directly over the send
+//     window. Because hardware tree reduction uses a different floating-point
+//     summation order than SumKernel's ring order, it is not guaranteed to be
+//     bitwise identical to LaunchIntraNodeSum (keep PADDLE_GIN_INTRA_NVLS
+//     fixed when aligning loss/grad bitwise or reproducing exact runs).
 //   - final sum: SumKernel<true, false, false>, 256 threads, through
 //     LaunchFinalSum; the sources are the nodes (dense bucket,
 //     self_index = node index) or the ranks of the expert group (expert
 //     bucket, self_index = rank in the group).
 //
-// Constraints
+// Constraints (for SumKernel)
 //   - Summation order: ring order, starting at self_index + 1 and going once
 //     around, from sum = 0.
 //   - kScale = true: each term is __fadd_rn(sum, __fmul_rn(value, scale)).
@@ -198,6 +206,10 @@ __device__ __forceinline__ float4 MultimemLdReduceV4F32(const float4* addr) {
 // multicast load-reduces per thread to hide NVSwitch latency at small CTA
 // counts. Each rank reduces and writes only its own column (node, rank_in_node)
 // so intra-node columns are mutually disjoint.
+// Note: unlike SumKernel's deterministic ring summation order, hardware
+// multimem.ld_reduce performs a tree add-reduce in NVSwitch, so results are
+// not guaranteed bitwise identical to LaunchIntraNodeSum (opt-in via
+// PADDLE_GIN_INTRA_NVLS=1; fix the switch for bitwise precision comparisons).
 template <int kUnroll>
 __global__ void IntraNodeMultimemSumKernel(float* grad,
                                            const float* mm_grad,

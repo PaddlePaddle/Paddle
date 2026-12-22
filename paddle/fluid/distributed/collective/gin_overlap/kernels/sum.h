@@ -100,6 +100,10 @@ cudaError_t LaunchIntraNodeSum(float* grad,
 //   mm_grad: LSA multimem (multicast) pointer to the same send window buffer.
 // Requires numel % 4 == 0, 16-byte aligned grad and mm_grad, num_blocks >= 1,
 // num_threads in [32, 1024] and a multiple of 32, and SM 9.0+ hardware.
+// Note: hardware multicast tree add-reduce differs in summation order from
+// LaunchIntraNodeSum's deterministic ring order and is not guaranteed bitwise
+// identical to it (opt-in via PADDLE_GIN_INTRA_NVLS=1; pin the switch across
+// runs for bitwise precision alignment or exact reproducibility).
 cudaError_t LaunchIntraNodeMultimemSum(float* grad,
                                        const float* mm_grad,
                                        size_t numel,

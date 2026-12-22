@@ -191,7 +191,10 @@ struct GinGradCommSchedulerConfig {
   // LaunchIntraNodeSum over intra_recv with NVLS hardware multicast
   // load-reduce (LaunchIntraNodeMultimemSum) directly over the dense send
   // window. Requires dense_group's device communicator to be created with
-  // lsa_multimem=true.
+  // lsa_multimem=true and GPU compute capability >= 9.0. Note: NVLS hardware
+  // tree add-reduce differs in summation order from LaunchIntraNodeSum's
+  // deterministic ring order and is not guaranteed bitwise identical to the
+  // default path.
   bool use_intra_nvls{false};
 };
 

@@ -384,25 +384,15 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
       NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
   if (lsa_multimem) {
     PADDLE_ENFORCE_EQ(
-        phi::dynload::ncclCommQueryProperties.IsValid() &&
-            phi::dynload::ncclGetLsaMultimemDevicePointer.IsValid(),
+        IsLsaMultimemSupported(),
         true,
         common::errors::Unavailable(
-            "LSA multimem (NVLS) was requested, but the loaded NCCL library "
-            "does not provide ncclCommQueryProperties or "
-            "ncclGetLsaMultimemDevicePointer."));
-    ncclCommProperties_t comm_props = MakeNcclCommProperties();
-    NCCL_CHECK(phi::dynload::ncclCommQueryProperties(nccl_comm_, &comm_props));
-    PADDLE_ENFORCE_EQ(
-        comm_props.multimemSupport,
-        true,
-        common::errors::Unavailable(
-            "LSA multimem (NVLS) was requested, but ncclCommQueryProperties "
-            "reported multimemSupport=false on this communicator. Ensure "
+            "LSA multimem (NVLS) was requested, but this communicator does "
+            "not support multimem. Ensure the loaded NCCL library provides "
+            "ncclCommQueryProperties and ncclGetLsaMultimemDevicePointer, "
             "NCCL_NVLS_ENABLE=1 is explicitly set in the environment (and not "
-            "overridden to 0 by NCCL configuration) and that the system "
-            "supports NVLS multicast (NVSwitch and compute capability 9.0 or "
-            "newer)."));
+            "overridden to 0 by NCCL configuration), and the system supports "
+            "NVLS multicast (NVSwitch and compute capability 9.0 or newer)."));
     requirements.lsaMultimem = true;
   }
   requirements.ginConnectionType = NCCL_GIN_CONNECTION_FULL;

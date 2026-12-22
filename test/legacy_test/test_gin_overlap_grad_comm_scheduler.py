@@ -304,6 +304,62 @@ class TestRecvPoolSizes(unittest.TestCase):
             with self.subTest(largest_bucket=largest_bucket):
                 self.assertEqual(gcs._auto_pool_bytes(largest_bucket), pool_gib * 2**30)  # fmt: skip
 
+    def test_auto_pool_with_custom_granularity(self):
+        gran_128m = 128 * 2**20
+        for largest_slot, expected in (
+            (4096, gran_128m),
+            (16 * 2**20, gran_128m),
+            (64 * 2**20, gran_128m),
+            (64 * 2**20 + 4096, 2 * gran_128m),
+            (128 * 2**20, 2 * gran_128m),
+        ):
+            with self.subTest(largest_slot=largest_slot):
+                self.assertEqual(
+                    gcs._auto_pool_bytes(largest_slot, gran_128m), expected
+                )
+
+    def test_nvls_auto_pools_always_hold_at_least_two_inter_slots(self):
+        # Multi-node NVLS omits intra_recv and sizes inter_recv via
+        # _auto_pool_bytes(inter_bound, (1 GiB // L) aligned down to 4 KB).
+        # Verify >= 2 * max_inter_slot across power-of-2 and non-power-of-2 L
+        # (e.g. L = 3, 6, 12 where post-hoc 1 GiB // L could drop below 2 slots).
+        for nodes in (2, 4, 16):
+            for ranks_per_node in (2, 3, 6, 8, 12, 16):
+                granularity = max(
+                    4096, (2**30 // ranks_per_node) // 4096 * 4096
+                )
+                for target_mb in (1, 128, 256, 512, 1024):
+                    shard_numel = max(
+                        4,
+                        (target_mb * 2**20)
+                        // (4 * nodes * ranks_per_node)
+                        // 4
+                        * 4,
+                    )
+                    with self.subTest(
+                        nodes=nodes,
+                        ranks_per_node=ranks_per_node,
+                        target_mb=target_mb,
+                    ):
+                        largest = 4 * shard_numel * nodes * ranks_per_node
+                        inter_slot = gcs._align(nodes * shard_numel * 4)
+                        inter_bound = gcs._align(inter_slot, 4096)
+                        sizes = gcs._recv_pool_sizes(
+                            [0, inter_bound, 0],
+                            self.TEXTS,
+                            0.0,
+                            0.0,
+                            (inter_bound, 0),
+                            dense_auto_granularity=granularity,
+                        )
+                        self.assertEqual(sizes[0], 0)
+                        self.assertEqual(sizes[1] % 4096, 0)
+                        self.assertGreaterEqual(sizes[1], 2 * inter_slot)
+                        self.assertGreaterEqual(sizes[1], 2 * inter_bound)
+                        self.assertLessEqual(
+                            sizes[1], gcs._auto_pool_bytes(largest)
+                        )
+
     def test_auto_dense_pool_is_split_like_an_explicit_one(self):
         # 4 nodes x 8 ranks, largest dense bucket 3 GiB + 4 KB -> auto 7 GiB, the same split as 7 GiB set by hand
         largest = 3 * 2**30 + 4096
@@ -2688,15 +2744,105 @@ class TestIntraNvls(BuildTestCase):
         dense_rows = [r for r in new_table if r[0] == DENSE]
         self.assertTrue(all(r[7] == -1 and r[8] >= 1 for r in dense_rows))
 
+    def test_nvls_multi_node_auto_pool_preserves_two_slot_invariant(self):
+        # Verify _Layout under multi-node NVLS preserves >= 2 * max_inter_slot
+        # (and distinct ring offsets / depth_1 >= 2) for 2n x 8g x 128 MiB,
+        # 2n x 8g x 1 GiB (128 MiB inter slot), non-power-of-2 2n x 6g x 512 MiB,
+        # and mixed bucket sizes.
+        auto_cfg = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        cases = (
+            (
+                "2 nodes x 8 ranks x four 128 MiB buckets",
+                2,
+                8,
+                [128 * 2**20 // 4] * 4,
+                128 * 2**20,
+            ),
+            (
+                "2 nodes x 8 ranks x two 1 GiB buckets (128 MiB inter slot)",
+                2,
+                8,
+                [2**30 // 4] * 2,
+                256 * 2**20,
+            ),
+            (
+                "2 nodes x 6 ranks x two 512 MiB buckets (non-power-of-2 L)",
+                2,
+                6,
+                # 512 MiB rounded down to a multiple of 4 * 12 floats (192 B)
+                [(512 * 2**20 // 4) // 48 * 48] * 2,
+                None,
+            ),
+            (
+                "2 nodes x 8 ranks x mixed 128/64/32/16 MiB buckets",
+                2,
+                8,
+                [
+                    128 * 2**20 // 4,
+                    64 * 2**20 // 4,
+                    32 * 2**20 // 4,
+                    16 * 2**20 // 4,
+                ],
+                128 * 2**20,
+            ),
+            (
+                "2 nodes x 8 ranks x mixed 1 GiB / 256 MiB / 128 MiB buckets",
+                2,
+                8,
+                [2**30 // 4, 256 * 2**20 // 4, 128 * 2**20 // 4],
+                256 * 2**20,
+            ),
+        )
+        for desc, num_nodes, ranks_per_node, numels, expected_inter in cases:
+            with self.subTest(desc):
+                world_size = num_nodes * ranks_per_node
+                world = FakeGroup(
+                    range(world_size),
+                    rank=0,
+                    group_id=1,
+                    ranks_per_node=ranks_per_node,
+                )
+                with mock.patch.dict(
+                    os.environ, {"PADDLE_LOCAL_SIZE": str(ranks_per_node)}
+                ):
+                    dense_layout = gcs._GroupLayout(world, "sharding")
+                    layout = gcs._Layout(
+                        dense_layout,
+                        None,
+                        numels,
+                        [],
+                        (list(range(len(numels))), []),
+                        auto_cfg,
+                        use_intra_nvls=True,
+                    )
+                max_inter_slot = max(layout.segment_slots[1])
+                self.assertEqual(layout.segment_bytes[0], 0)
+                self.assertGreaterEqual(
+                    layout.dense_recv_bytes, 2 * max_inter_slot
+                )
+                self.assertGreaterEqual(
+                    layout.segment_bytes[1], 2 * layout.lower_bounds[1]
+                )
+                self.assertEqual(layout.dense_recv_bytes % 4096, 0)
+                if expected_inter is not None:
+                    self.assertEqual(layout.dense_recv_bytes, expected_inter)
+                # Two consecutive buckets must not collapse to the same slot.
+                self.assertNotEqual(layout.offsets[1][0], layout.offsets[1][1])
+                rows = layout.bucket_table()
+                self.assertTrue(all(r[7] == -1 and r[8] >= 2 for r in rows))
+
     def test_nvls_multimem_unavailable_raises_clearly(self):
         # Case 1: C++ GetOrCreateDevComm raises when NCCL_NVLS_ENABLE=0.
         self.world.process_group.dev_comm_error = RuntimeError(
-            "LSA multimem (NVLS) was requested, but ncclCommQueryProperties "
-            "reported multimemSupport=false"
+            "LSA multimem (NVLS) was requested, but this communicator does "
+            "not support multimem"
         )
         with (
             mock.patch.dict(os.environ, {"PADDLE_GIN_INTRA_NVLS": "1"}),
-            self.assertRaisesRegex(RuntimeError, "multimemSupport=false"),
+            self.assertRaisesRegex(RuntimeError, "does not support multimem"),
         ):
             gcs.build_grad_comm_scheduler(self.v2_opt())
 

@@ -29,6 +29,21 @@ Layout
   - Host window, dense group: one signal counter per dense bucket; 16 intra-node credits; one inter-node credit per
     node; 16 intra-node arrival counters per dense bucket; the dense 2D-gather arrival counters. Expert group: one
     signal counter per expert bucket; one expert credit per group rank; the expert 2D-gather arrival counters.
+  - Opt-in intra-node NVLS mode (``PADDLE_GIN_INTRA_NVLS=1``, default ``0``; requires ``NCCL_NVLS_ENABLE=1``,
+    NVSwitch, and SM 9.0+): when ``ranks_per_node > 1``, the sharding group requests ``lsa_multimem=True`` on its
+    device communicator, ``INTRA_COPY`` skips ``CopyToPeers`` (keeping only the lightweight LSA arrival signal), and
+    ``INTRA_SUM`` reduces ``send_window`` in place via NVLS ``multimem.ld_reduce``. In this mode the dense intra-node
+    recv segment disappears (``segment_bytes[0] = 0``, ``bucket_table()`` ``depth_0 == -1``), leaving only the
+    inter-node segment in ``dense_recv_bytes`` (``0`` on single-node, where ``_GroupWindows`` allocates a 4 KiB
+    placeholder window). On multi-node with auto sizing (``gin_overlap_dense_recv_pool_gb <= 0``), the inter-node
+    segment is sized directly from its largest slot bound via ``_auto_pool_bytes(lower_bounds[1], (1 GiB // L)
+    aligned down to 4 KB)``, preserving the ``>= 2`` largest-slot ring invariant while releasing the unused
+    ``(L - 1) / L`` intra-node share. Peers still return one ``credit_intra`` per dense bucket after ``INTRA_SUM``,
+    and ``FinishStep`` waits until every local peer's ``credit_intra`` reaches ``(step + 1) * num_dense`` before
+    returning so the next step cannot overwrite ``send_window`` early. Numerically, default ``0`` has zero precision
+    change; enabling ``1`` replaces the deterministic ring summation order with NVSwitch hardware tree add-reduce
+    (not guaranteed bitwise identical to the default ring path; pin ``PADDLE_GIN_INTRA_NVLS`` across runs when
+    performing bitwise loss/grad alignment or exact reproducibility checks).
   - The layout must be identical on all ranks (dense over the sharding group, expert over the moe_sharding group);
     init checks it with a crc.
 Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets nd..nd+ne-1
@@ -71,12 +86,20 @@ TAIL_EXTRA_MARKS = 1024
 # Intra-node arrival counters per dense bucket (ranks per node <= 16).
 _MAX_RANKS_PER_NODE = 16
 # Opt-in environment variable to replace intra-node CopyToPeers + INTRA_SUM
-# over intra_recv with NVLS multicast load-reduce over send_window (default 0).
+# over intra_recv with NVLS multicast load-reduce over send_window (default 0;
+# requires NCCL_NVLS_ENABLE=1, NVSwitch, and SM 9.0+). Note: default 0 keeps
+# the deterministic ring summation order (zero precision change); enabling 1
+# switches intra-node reduction to hardware multicast tree add-reduce, which
+# is not guaranteed bitwise identical to the default ring path (pin this
+# variable when aligning loss/grad bitwise or reproducing exact runs).
 _INTRA_NVLS_ENV = "PADDLE_GIN_INTRA_NVLS"
 
 
 def _intra_nvls_enabled():
-    """Whether PADDLE_GIN_INTRA_NVLS is enabled (default 0, opt-in)."""
+    """Whether PADDLE_GIN_INTRA_NVLS is enabled (default 0, opt-in).
+    Enabling this changes intra-node summation from deterministic ring order
+    to NVSwitch hardware tree add-reduce (not guaranteed bitwise identical to
+    the default path; keep this switch fixed for bitwise precision checks)."""
     raw = os.getenv(_INTRA_NVLS_ENV, "0").strip()
     if not raw:
         return False
@@ -395,11 +418,13 @@ def _recv_pool_ring(order, slot_bytes, size):
     return offset, distance
 
 
-def _auto_pool_bytes(largest_bucket_bytes):
-    """Recv pool of a kind when its size is not set: 2 x the largest bucket, rounded up to a whole GiB. A segment
-    slot is at most one bucket ((L - 1) / L of it intra-node, 1 / L inter-node, all of it for experts), so this
-    holds at least two of the largest slots."""
-    return -(-2 * largest_bucket_bytes // 2**30) * 2**30
+def _auto_pool_bytes(largest_bucket_bytes, granularity=2**30):
+    """Recv pool of a kind when its size is not set: 2 x `largest_bucket_bytes`, rounded up to a whole `granularity`
+    (default 1 GiB). For the standard layout a segment slot is at most one bucket ((L - 1) / L of it intra-node,
+    1 / L inter-node, all of it for experts); under multi-node NVLS (inter-node segment only) this is called directly
+    on the largest inter-node slot bound with granularity 1 GiB // L (4 KB aligned), so every active segment holds at
+    least two of its largest slots."""
+    return -(-2 * largest_bucket_bytes // granularity) * granularity
 
 
 def _recv_pool_sizes(
@@ -408,28 +433,27 @@ def _recv_pool_sizes(
     dense_gb,
     expert_gb,
     largest_bucket_bytes,
-    dense_auto_divisor=1,
+    dense_auto_granularity=2**30,
 ):
     """Sizes (bytes, multiples of 4 KB) of the three segments. dense_gb / expert_gb <= 0 = auto (_auto_pool_bytes of
-    largest_bucket_bytes = (largest dense bucket, largest expert bucket) in bytes). The dense pool is split between
-    the intra-node and inter-node segments in proportion to their lower bounds. When dense_auto_divisor > 1 (NVLS
-    enabled on multi-node, where intra_recv is omitted), the auto dense pool is scaled down by dense_auto_divisor
-    while remaining at least dense_bound."""
+    largest_bucket_bytes = (largest dense target, largest expert bucket) in bytes). The dense pool is split between
+    the intra-node and inter-node segments in proportion to their lower bounds. Under multi-node NVLS (intra_recv
+    omitted, lower_bounds[0] == 0), the caller passes the largest inter-node slot bound as largest_bucket_bytes[0]
+    and (1 GiB // ranks_per_node) rounded down to 4 KB as dense_auto_granularity, so the inter-node segment preserves
+    the >= 2 largest-slot invariant without allocating the unused intra-node share."""
     sizes = list(lower_bounds)
     dense_bound = lower_bounds[0] + lower_bounds[1]
     dense_text = f"gin_overlap_dense_recv_pool_gb={dense_gb:g}" + (
         " (auto)" if dense_gb <= 0 else ""
     )
     if dense_bound > 0:
-        if dense_gb > 0:
-            dense_pool = int(dense_gb * 2**30)
-        else:
-            dense_pool = _auto_pool_bytes(largest_bucket_bytes[0])
-            if dense_auto_divisor > 1:
-                dense_pool = max(
-                    dense_bound,
-                    (dense_pool // dense_auto_divisor) // 4096 * 4096,
-                )
+        dense_pool = (
+            int(dense_gb * 2**30)
+            if dense_gb > 0
+            else _auto_pool_bytes(
+                largest_bucket_bytes[0], dense_auto_granularity
+            )
+        )
         if dense_pool < dense_bound:
             raise RuntimeError(
                 f"{dense_text}: the pool of {dense_pool / 2**30:.3f} GiB is too small: the lower bounds of the "
@@ -571,13 +595,21 @@ class _Layout:
             f"{'dense' if i < 2 else 'expert'}#{largest_bucket[i]}, slot {local_bounds[i] / 2**30:.3f} GiB)"
             for i in range(3)
         ]
+        dense_auto_target = (
+            lower_bounds[1] if self.use_intra_nvls else int(dense_bounds[2])
+        )
+        dense_auto_granularity = (
+            max(4096, (2**30 // ranks_per_node) // 4096 * 4096)
+            if self.use_intra_nvls
+            else 2**30
+        )
         segment_bytes = _recv_pool_sizes(
             lower_bounds,
             bound_texts,
             cfg.gin_overlap_dense_recv_pool_gb,
             cfg.gin_overlap_expert_recv_pool_gb,
-            (int(dense_bounds[2]), int(expert_bounds[1])),
-            dense_auto_divisor=ranks_per_node if self.use_intra_nvls else 1,
+            (dense_auto_target, int(expert_bounds[1])),
+            dense_auto_granularity=dense_auto_granularity,
         )
         # whether each segment was auto-sized (pool size <= 0), for the init log
         dense_auto = cfg.gin_overlap_dense_recv_pool_gb <= 0
