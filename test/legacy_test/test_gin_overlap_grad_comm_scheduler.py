@@ -1566,15 +1566,15 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                     self.assertRaisesRegex(ValueError, env_key),
                 ):
                     gcs._gin_contexts()
-        # GIN_CONTEXTS takes precedence over PADDLE_GIN_CONTEXTS; blank falls back
+        # PADDLE_GIN_CONTEXTS takes precedence over GIN_CONTEXTS; blank falls back
         with mock.patch.dict(
-            os.environ, {"GIN_CONTEXTS": "4", "PADDLE_GIN_CONTEXTS": "8"}
-        ):
-            self.assertEqual(gcs._gin_contexts(), 4)
-        with mock.patch.dict(
-            os.environ, {"GIN_CONTEXTS": " ", "PADDLE_GIN_CONTEXTS": "8"}
+            os.environ, {"PADDLE_GIN_CONTEXTS": "8", "GIN_CONTEXTS": "4"}
         ):
             self.assertEqual(gcs._gin_contexts(), 8)
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONTEXTS": " ", "GIN_CONTEXTS": "4"}
+        ):
+            self.assertEqual(gcs._gin_contexts(), 4)
 
     def test_gin_connection_type_default_and_env_overrides(self):
         self.assertEqual(gcs._gin_connection_type(), "rail")
@@ -1597,19 +1597,21 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                     self.assertRaisesRegex(ValueError, env_key),
                 ):
                     gcs._gin_connection_type()
+        # PADDLE_GIN_CONNECTION_TYPE takes precedence over GIN_CONNECTION_TYPE;
+        # blank falls back to GIN_CONNECTION_TYPE.
         with mock.patch.dict(
             os.environ,
             {
-                "GIN_CONNECTION_TYPE": "full",
                 "PADDLE_GIN_CONNECTION_TYPE": "rail",
+                "GIN_CONNECTION_TYPE": "full",
             },
         ):
-            self.assertEqual(gcs._gin_connection_type(), "full")
+            self.assertEqual(gcs._gin_connection_type(), "rail")
         with mock.patch.dict(
             os.environ,
             {
-                "GIN_CONNECTION_TYPE": " ",
-                "PADDLE_GIN_CONNECTION_TYPE": "full",
+                "PADDLE_GIN_CONNECTION_TYPE": " ",
+                "GIN_CONNECTION_TYPE": "full",
             },
         ):
             self.assertEqual(gcs._gin_connection_type(), "full")
@@ -1670,8 +1672,9 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         opt = self.v2_opt()
         with self.assertRaisesRegex(
             RuntimeError,
-            "moe_sharding group has ranks_per_node=2.*ep < local_size.*"
-            "NCCL_GIN_CONNECTION_RAIL",
+            r"moe_sharding group has ranks_per_node=2.*"
+            r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
+            r"PADDLE_GIN_CONNECTION_TYPE=full",
         ):
             gcs.build_grad_comm_scheduler(opt)
         self.assertEqual(self.world.process_group.dev_comm_calls, [])
@@ -1729,13 +1732,115 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         self.assertEqual(self.moe_group.process_group.dev_comm_calls, [])
 
         # Allowed when explicitly switched to full connection
-        with mock.patch.dict(os.environ, {"GIN_CONNECTION_TYPE": "full"}):
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "full"}
+        ):
             built = gcs.build_grad_comm_scheduler(self.v2_opt())
         self.assertIsInstance(built, RecordingScheduler)
         self.assertEqual(self.world.process_group.dev_comm_calls, [(2, False)])
         self.assertEqual(
             self.moe_group.process_group.dev_comm_calls, [(2, False)]
         )
+
+    def test_dense_sharding_cross_rail_ranks_per_node_1_raises_under_rail(self):
+        # 9 nodes x 8 GPUs, sharding group [0, 9, 18, 27, 36, 45, 54, 63]:
+        # ranks_per_node=1 on each node, but local GPU rails differ (0..7).
+        with mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "8"}):
+            self.world = FakeGroup(
+                [0, 9, 18, 27, 36, 45, 54, 63],
+                rank=0,
+                group_id=1,
+                ranks_per_node=1,
+            )
+            opt = self.v2_opt(
+                dense_numels=[256], expert_numels=[], hcg=FakeHcg(self.world)
+            )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"sharding group members span multiple local GPU rails "
+                r"\[0, 1, 2, 3, 4, 5, 6, 7\].*NCCL_GIN_CONNECTION_RAIL",
+            ):
+                gcs.build_grad_comm_scheduler(opt)
+            self.assertEqual(self.world.process_group.dev_comm_calls, [])
+            self.assertIsNone(gcs.scheduler)
+
+            # Direct _GroupWindows also rejects cross-rail dense layout
+            bad_dense_layout = gcs._GroupLayout(self.world, "sharding")
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"sharding group members span multiple local GPU rails",
+            ):
+                gcs._GroupWindows(bad_dense_layout, 4096, 4096, 4096)
+            self.assertEqual(self.world.process_group.dev_comm_calls, [])
+
+            # Allowed when explicitly switched to full connection
+            with mock.patch.dict(
+                os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "full"}
+            ):
+                built = gcs.build_grad_comm_scheduler(opt)
+            self.assertIsInstance(built, RecordingScheduler)
+            self.assertEqual(
+                self.world.process_group.dev_comm_calls, [(2, False)]
+            )
+
+    def test_dense_sharding_mismatched_multi_rank_node_rails_raises_under_rail(
+        self,
+    ):
+        # 2 nodes x 8 GPUs, ranks=[0, 3, 6, 9, 12, 15]: ranks_per_node=3,
+        # node 0 uses local rails (0, 3, 6) while node 1 uses (1, 4, 7).
+        with mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "8"}):
+            self.world = FakeGroup(
+                [0, 3, 6, 9, 12, 15], rank=0, group_id=1, ranks_per_node=3
+            )
+            opt = self.v2_opt(
+                dense_numels=[240], expert_numels=[], hcg=FakeHcg(self.world)
+            )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"sharding group nodes have mismatched local GPU rail layouts.*"
+                r"NCCL_GIN_CONNECTION_RAIL",
+            ):
+                gcs.build_grad_comm_scheduler(opt)
+            self.assertEqual(self.world.process_group.dev_comm_calls, [])
+            self.assertIsNone(gcs.scheduler)
+
+            with mock.patch.dict(
+                os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "full"}
+            ):
+                built = gcs.build_grad_comm_scheduler(opt)
+            self.assertIsInstance(built, RecordingScheduler)
+            self.assertEqual(
+                self.world.process_group.dev_comm_calls, [(2, False)]
+            )
+
+    def test_dense_sharding_aligned_non_contiguous_rails_allowed_under_rail(
+        self,
+    ):
+        # Valid rail-aligned dense layouts where global_rank % local_size != rank_in_node:
+        # 1) ranks_per_node=1, all on rail 2: [2, 10, 18, 26]
+        # 2) ranks_per_node=4, both nodes on rails (0, 2, 4, 6)
+        for case, ranks, rpn, numel in (
+            ("rpn=1 rail=2", [2, 10, 18, 26], 1, 256),
+            ("rpn=4 rails=(0,2,4,6)", [0, 2, 4, 6, 8, 10, 12, 14], 4, 256),
+        ):
+            with (
+                self.subTest(case),
+                mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "8"}),
+            ):
+                gcs.scheduler = None
+                self.world = FakeGroup(
+                    ranks, rank=0, group_id=1, ranks_per_node=rpn
+                )
+                opt = self.v2_opt(
+                    dense_numels=[numel],
+                    expert_numels=[],
+                    hcg=FakeHcg(self.world),
+                )
+                built = gcs.build_grad_comm_scheduler(opt)
+                self.assertIsInstance(built, RecordingScheduler)
+                self.assertEqual(
+                    self.world.process_group.dev_comm_calls, [(2, True)]
+                )
 
     def test_invalid_env_raises_before_dev_comm(self):
         for env in ({"GIN_CONTEXTS": "0"}, {"GIN_CONNECTION_TYPE": "bad"}):
@@ -1880,7 +1985,7 @@ class TestDynamicReleaseOrder(BuildTestCase):
 
     def test_rank0_logs_reconfigure_summary_and_matching_skip(self):
         self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
-        self.moe_group = FakeGroup([0, 1], rank=0, group_id=2, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1)
 
         opt = self.v2_opt()
         gcs.build_grad_comm_scheduler(opt)

@@ -15,8 +15,11 @@
 import ctypes
 import os
 
+import paddle
 import paddle.distributed as dist
+from paddle.base import core
 from paddle.distributed.collective import (
+    _nccl_symmetric_empty,
     restart_process_group,
     shutdown_process_group,
 )
@@ -32,6 +35,7 @@ GIN_UNAVAILABLE_MESSAGE = (
 SKIP_FILE_ENV = "GIN_DEV_COMM_TEST_SKIP_FILE"
 
 _GIN_CONTEXT_COUNT = 4
+_MIN_NCCL_VERSION_FOR_RAIL = 23100
 _WINDOW_ALIGNMENT = 4096
 
 
@@ -77,13 +81,16 @@ class GinDevCommTestCase:
             return str(error)
         return None
 
-    def _check_dev_comm_info(self, dev_comm_info):
+    def _check_dev_comm_info(self, dev_comm_info, expected_rail_only=False):
         assert dev_comm_info["rank"] == self._rank, dev_comm_info
         assert dev_comm_info["nranks"] == self._world, dev_comm_info
         # Two GPUs of one node: one LSA team holding both ranks.
         assert dev_comm_info["lsa_size"] == self._world, dev_comm_info
         assert dev_comm_info["lsa_rank"] == self._rank, dev_comm_info
         assert dev_comm_info["gin_context_count"] >= 1, dev_comm_info
+        assert dev_comm_info["gin_rail_only"] is expected_rail_only, (
+            dev_comm_info
+        )
 
     def _check_host_window(self, pg, requested_bytes):
         window, cpu_ptr, window_bytes = pg.alloc_host_window(requested_bytes)
@@ -100,11 +107,15 @@ class GinDevCommTestCase:
         return window, cpu_ptr, window_bytes
 
     def test_dev_comm_info(self):
-        self._check_dev_comm_info(self._dev_comm_info)
+        self._check_dev_comm_info(self._dev_comm_info, expected_rail_only=False)
         # Later calls return the cached device communicator.
         cached = self._pg.get_or_create_dev_comm(_GIN_CONTEXT_COUNT)
         assert cached == self._dev_comm_info, cached
-        # The default hint is 4.
+        assert (
+            self._pg.get_or_create_dev_comm(_GIN_CONTEXT_COUNT, rail_only=False)
+            == self._dev_comm_info
+        )
+        # The default hint is 4, rail_only=False.
         assert self._pg.get_or_create_dev_comm() == self._dev_comm_info
         _raises(
             ValueError,
@@ -112,6 +123,74 @@ class GinDevCommTestCase:
             self._pg.get_or_create_dev_comm,
             2,
         )
+        _raises(
+            ValueError,
+            "rail_only=false, but got rail_only=true",
+            self._pg.get_or_create_dev_comm,
+            _GIN_CONTEXT_COUNT,
+            rail_only=True,
+        )
+
+    def test_dev_comm_rail_only(self):
+        group = dist.new_group(list(range(self._world)))
+        pg = group.process_group
+        if core.nccl_version() < _MIN_NCCL_VERSION_FOR_RAIL:
+            _raises(
+                NotImplementedError,
+                "requires runtime NCCL 2.31.0 or newer",
+                pg.get_or_create_dev_comm,
+                2,
+                rail_only=True,
+            )
+            dist.barrier(group=group)
+            return
+
+        dev_comm_info = pg.get_or_create_dev_comm(2, rail_only=True)
+        self._check_dev_comm_info(dev_comm_info, expected_rail_only=True)
+        assert pg.get_or_create_dev_comm(2, rail_only=True) == dev_comm_info
+        _raises(
+            ValueError,
+            "rail_only=true, but got rail_only=false",
+            pg.get_or_create_dev_comm,
+            2,
+            rail_only=False,
+        )
+        # Exercise C++ GinGradCommScheduler::InitGroup rail validation: on a
+        # 2-GPU single-node group (ranks_per_node == 2) with rail_only=True,
+        # passing it as expert_group (moe_sharding) must raise InvalidArgument.
+        if hasattr(core, "gin_overlap"):
+            send_buf = _nccl_symmetric_empty([1024], paddle.float32)
+            recv_buf = _nccl_symmetric_empty([1024], paddle.float32)
+            send_win = pg.register_comm_buffer(send_buf)
+            recv_win = pg.register_comm_buffer(recv_buf)
+            paddle.device.synchronize()
+            host_win, _, _ = pg.alloc_host_window(4096)
+            wins = (send_win, recv_win, host_win)
+            buckets = [
+                (core.gin_overlap.DENSE_BUCKET, 0, 0, 4, 512, 0, 0, -1, -1),
+                (core.gin_overlap.EXPERT_BUCKET, 0, 0, 4, 0, 0, 0, -1, -1),
+            ]
+            _raises(
+                ValueError,
+                "moe_sharding group has ranks_per_node=2",
+                core.gin_overlap.GinGradCommScheduler,
+                dense_group=pg,
+                expert_group=pg,
+                dense_windows=wins,
+                expert_windows=wins,
+                buckets=buckets,
+                dense_order=[0],
+                expert_order=[1],
+                credit_intra_offset=256,
+                credit_inter_offset=512,
+                credit_expert_offset=256,
+                gather=[],
+                num_window_marks=16,
+                num_tail_marks=16,
+            )
+            pg.deregister_comm_buffer(recv_buf)
+            pg.deregister_comm_buffer(send_buf)
+        dist.barrier(group=group)
 
     def test_alloc_host_window(self):
         windows = set()
@@ -164,6 +243,7 @@ class GinDevCommTestCase:
         # In this order: the last two cases tear down self._group.
         for name in (
             "test_dev_comm_info",
+            "test_dev_comm_rail_only",
             "test_alloc_host_window",
             "test_host_window_before_dev_comm",
             "test_shutdown_and_restart",

@@ -33,6 +33,18 @@ Layout
     init checks it with a crc.
 Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets nd..nd+ne-1
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
+
+Environment Variables
+  - ``PADDLE_GIN_CONNECTION_TYPE`` (compatibility alias ``GIN_CONNECTION_TYPE`` with lower precedence): GIN connection
+    topology for device communicators. Allowed values are ``'rail'`` (default, ``NCCL_GIN_CONNECTION_RAIL``) and
+    ``'full'`` (``NCCL_GIN_CONNECTION_FULL``). Default ``'rail'`` requires runtime NCCL >= 2.31.0 and rail-aligned
+    group topologies (``sharding`` nodes must share the same local GPU rail layout; ``moe_sharding`` must have
+    ``ranks_per_node == 1`` with all members on the same local GPU rail). Incompatible topologies or older NCCL
+    versions fail explicitly with guidance to set ``PADDLE_GIN_CONNECTION_TYPE=full`` rather than silently falling
+    back.
+  - ``PADDLE_GIN_CONTEXTS`` (compatibility alias ``GIN_CONTEXTS`` with lower precedence): positive integer hint (>= 1)
+    for GIN contexts requested per device communicator; default ``2`` (reduced from ``8`` to lower per-GPU GDAKI QP
+    usage).
 """
 
 import copy
@@ -58,11 +70,12 @@ GinGradCommScheduler = _LIB.GinGradCommScheduler if _LIB is not None else None
 
 _BUILD_HINT = (
     "this Paddle was built without gin_overlap (WITH_GIN_OVERLAP): it needs WITH_DISTRIBUTE, WITH_GPU and WITH_NCCL, "
-    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h, and a CUDA arch >= 9.0"
+    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h (runtime NCCL >= 2.31.0 for default rail mode), "
+    "and a CUDA arch >= 9.0"
 )
 
-# Default GIN contexts requested for each device communicator (a hint).
-# Overridden by GIN_CONTEXTS or PADDLE_GIN_CONTEXTS.
+# Default GIN contexts requested for each device communicator (a hint; reduced from 8 to 2).
+# Overridden by PADDLE_GIN_CONTEXTS (compatibility alias GIN_CONTEXTS).
 GIN_CONTEXTS = 2
 # Size of the mark ring of release().
 NUM_WINDOW_MARKS = 1024
@@ -719,13 +732,13 @@ class _Layout:
 
 def _gin_contexts():
     """GIN context count hint requested for each device communicator
-    (controlled by GIN_CONTEXTS, falling back to PADDLE_GIN_CONTEXTS,
-    default GIN_CONTEXTS=2). Must be an integer >= 1."""
-    raw = os.getenv("GIN_CONTEXTS")
-    env_name = "GIN_CONTEXTS"
+    (controlled by PADDLE_GIN_CONTEXTS, falling back to compatibility alias
+    GIN_CONTEXTS, default GIN_CONTEXTS=2). Must be an integer >= 1."""
+    raw = os.getenv("PADDLE_GIN_CONTEXTS")
+    env_name = "PADDLE_GIN_CONTEXTS"
     if raw is None or raw.strip() == "":
-        raw = os.getenv("PADDLE_GIN_CONTEXTS")
-        env_name = "PADDLE_GIN_CONTEXTS"
+        raw = os.getenv("GIN_CONTEXTS")
+        env_name = "GIN_CONTEXTS"
     if raw is None or raw.strip() == "":
         return GIN_CONTEXTS
     try:
@@ -741,14 +754,15 @@ def _gin_contexts():
 
 def _gin_connection_type():
     """GIN connection topology for device communicators (controlled by
-    GIN_CONNECTION_TYPE, falling back to PADDLE_GIN_CONNECTION_TYPE,
-    default 'rail'). Allowed values: 'rail' (NCCL_GIN_CONNECTION_RAIL;
-    requires runtime NCCL >= 2.31.0) or 'full' (NCCL_GIN_CONNECTION_FULL)."""
-    raw = os.getenv("GIN_CONNECTION_TYPE")
-    env_name = "GIN_CONNECTION_TYPE"
+    PADDLE_GIN_CONNECTION_TYPE, falling back to compatibility alias
+    GIN_CONNECTION_TYPE, default 'rail'). Allowed values: 'rail'
+    (NCCL_GIN_CONNECTION_RAIL; requires runtime NCCL >= 2.31.0) or 'full'
+    (NCCL_GIN_CONNECTION_FULL)."""
+    raw = os.getenv("PADDLE_GIN_CONNECTION_TYPE")
+    env_name = "PADDLE_GIN_CONNECTION_TYPE"
     if raw is None or raw.strip() == "":
-        raw = os.getenv("PADDLE_GIN_CONNECTION_TYPE")
-        env_name = "PADDLE_GIN_CONNECTION_TYPE"
+        raw = os.getenv("GIN_CONNECTION_TYPE")
+        env_name = "GIN_CONNECTION_TYPE"
     if raw is None or raw.strip() == "":
         return "rail"
     value = raw.strip().lower()
@@ -759,33 +773,49 @@ def _gin_connection_type():
     return value
 
 
-def _validate_gin_connection_topology(expert_layout, rail_only):
-    """Rejects moe_sharding topologies that require cross-rail GIN puts under
-    rail-only mode (either ranks_per_node > 1 or members on different local
-    GPU indices across nodes, e.g. EP not a multiple of GPUs per node)."""
-    if expert_layout is None or not rail_only:
+def _validate_gin_connection_topology(layout, rail_only):
+    """Rejects communication group topologies that require cross-rail GIN puts
+    under rail-only mode:
+    - moe_sharding: requires ranks_per_node == 1 (expert puts and credits target
+      all ranks in the group, including same-node peers) and all members on the
+      same local GPU rail (global_rank % local_size).
+    - sharding (dense): intra-node communication uses LSA while inter-node puts
+      target the same rank_in_node on peer nodes, so every node must share the
+      same sequence of local GPU rails (global_rank % local_size).
+    """
+    if layout is None or not rail_only:
         return
-    if expert_layout.ranks_per_node > 1:
+    if layout.what == "moe_sharding" and layout.ranks_per_node > 1:
         raise RuntimeError(
-            f"gin_overlap: moe_sharding group has ranks_per_node={expert_layout.ranks_per_node} "
-            f"(> 1, GPUs per node={expert_layout.local_size}, i.e. ep < local_size), which is "
-            "unsupported under NCCL_GIN_CONNECTION_RAIL (rail_only=True) because expert puts "
-            "and credits target all ranks in moe_sharding including non-rail peers. "
-            "Use ep >= local_size (ranks_per_node == 1) or set "
-            "GIN_CONNECTION_TYPE=full (or PADDLE_GIN_CONNECTION_TYPE=full)."
+            f"gin_overlap: moe_sharding group has ranks_per_node={layout.ranks_per_node} "
+            f"(> 1, GPUs per node={layout.local_size}), which is unsupported under "
+            "NCCL_GIN_CONNECTION_RAIL (rail_only=True) because expert puts and credits "
+            "target all ranks in moe_sharding including non-rail peers. Ensure the "
+            "moe_sharding group has at most 1 member per node (ranks_per_node == 1) "
+            "or set PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full)."
         )
-    rails = sorted(
-        {r % expert_layout.local_size for r in expert_layout.group.ranks}
-    )
-    if len(rails) > 1:
+    ranks = list(layout.group.ranks)
+    rpn = layout.ranks_per_node
+    local_size = layout.local_size
+    node_rails = [
+        tuple(r % local_size for r in ranks[i : i + rpn])
+        for i in range(0, len(ranks), rpn)
+    ]
+    distinct_rails = sorted(set(node_rails))
+    if len(distinct_rails) > 1:
+        if rpn == 1:
+            rail_desc = str([t[0] for t in distinct_rails])
+            msg_detail = f"members span multiple local GPU rails {rail_desc}"
+        else:
+            msg_detail = f"nodes have mismatched local GPU rail layouts {distinct_rails[:8]}"
         raise RuntimeError(
-            "gin_overlap: moe_sharding group members span multiple local GPU rails "
-            f"{rails} (GPUs per node={expert_layout.local_size}, "
-            f"ranks={list(expert_layout.group.ranks)[:16]}), which is unsupported "
-            "under NCCL_GIN_CONNECTION_RAIL (rail_only=True) because cross-rail "
-            "inter-node puts have no GIN connection. Use an expert parallel degree "
-            "that is a multiple of GPUs per node or set GIN_CONNECTION_TYPE=full "
-            "(or PADDLE_GIN_CONNECTION_TYPE=full)."
+            f"gin_overlap: {layout.what} group {msg_detail} "
+            f"(GPUs per node={local_size}, ranks_per_node={rpn}, "
+            f"ranks={ranks[:16]}), which is unsupported under "
+            "NCCL_GIN_CONNECTION_RAIL (rail_only=True) because cross-rail "
+            "inter-node puts have no GIN connection. Ensure inter-node peers "
+            "share the same local GPU rail (global_rank % local_size) or set "
+            "PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full)."
         )
 
 
@@ -809,8 +839,7 @@ class _GroupWindows:
             gin_contexts = _gin_contexts()
         if rail_only is None:
             rail_only = _gin_connection_type() == "rail"
-        if layout.what == "moe_sharding":
-            _validate_gin_connection_topology(layout, rail_only)
+        _validate_gin_connection_topology(layout, rail_only)
 
         pg = layout.group.process_group
         self.layout = layout
@@ -1135,6 +1164,7 @@ def build_grad_comm_scheduler(opt):
         )
     dense_layout = _GroupLayout(world, "sharding")
     expert_layout = _GroupLayout(moe_group, "moe_sharding") if expert else None
+    _validate_gin_connection_topology(dense_layout, rail_only)
     _validate_gin_connection_topology(expert_layout, rail_only)
     order = (_release_order(opt, dense), _release_order(opt, expert))
     layout = _Layout(

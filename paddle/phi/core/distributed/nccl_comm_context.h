@@ -176,10 +176,15 @@ class NCCLCommContext final : public CommContext {
   // start and size of the registered buffer.
   bool GetWindowRange(void* window, void** base, size_t* bytes) const;
 
+  // Minimum runtime NCCL version required for rail-only GIN
+  // (NCCL_GIN_CONNECTION_RAIL), where GDAKI honors rankStride instead of
+  // silently falling back to full-mesh QPs.
+  static constexpr int kMinNcclVersionForGinRail = 23100;
+
   // True when Paddle was built with PADDLE_WITH_GIN_OVERLAP (the NCCL device
   // API: NCCL 2.30.7 or newer with nccl_device.h, CUDA 13.0 or newer, sm_90 or
-  // newer) and the loaded NCCL is 2.30.7 or newer and provides the host entry
-  // points of that API.
+  // newer) and the loaded NCCL is 2.30.7 or newer (2.31.0 or newer for
+  // rail_only=true) and provides the host entry points of that API.
   static bool IsDevCommSupported();
 
   // Returns the device communicator (ncclDevComm) of this communicator and

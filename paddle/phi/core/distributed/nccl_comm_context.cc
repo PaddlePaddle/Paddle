@@ -335,11 +335,11 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
           "The loaded NCCL library is older than 2.30.7 or does not provide "
           "the device API entry points (ncclDevCommCreate, "
           "ncclDevCommDestroy, ncclGetLsaDevicePointer, "
-          "ncclCommWindowRegister); NCCL 2.30.7 or newer is required."));
+          "ncclCommWindowRegister); NCCL 2.30.7 or newer is required "
+          "(runtime NCCL 2.31.0 or newer for rail_only=true)."));
   if (rail_only) {
     // GDAKI rankStride support (honoring NCCL_GIN_CONNECTION_RAIL instead of
     // silently falling back to full-mesh QPs) was introduced in NCCL 2.31.0.
-    constexpr int kMinNcclVersionForGinRail = 23100;
     int nccl_version = 0;
     NCCL_CHECK(phi::dynload::ncclGetVersion(&nccl_version));
     if (nccl_version < kMinNcclVersionForGinRail) {
@@ -349,7 +349,7 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
           "ignore rankStride in GDAKI and silently fall back to "
           "NCCL_GIN_CONNECTION_FULL, but the loaded NCCL version code is %d. "
           "Please upgrade NCCL to 2.31.0 or newer, or explicitly set "
-          "GIN_CONNECTION_TYPE=full (or PADDLE_GIN_CONNECTION_TYPE=full).",
+          "PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full).",
           kMinNcclVersionForGinRail,
           nccl_version));
     }
@@ -371,8 +371,21 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
   requirements.ginContextCount = gin_context_count;
   requirements.ginSignalCount = 1;
   requirements.ginCounterCount = 0;
-  NCCL_CHECK(phi::dynload::ncclDevCommCreate(
-      nccl_comm_, &requirements, &device_api.dev_comm));
+  const ncclResult_t dev_comm_res = phi::dynload::ncclDevCommCreate(
+      nccl_comm_, &requirements, &device_api.dev_comm);
+  if (dev_comm_res != ncclSuccess) {
+    if (rail_only) {
+      PADDLE_THROW(common::errors::External(
+          "ncclDevCommCreate failed with NCCL_GIN_CONNECTION_RAIL "
+          "(rail_only=true): %s. If this cluster does not support rail-only "
+          "GIN (e.g., railedGinType == NCCL_GIN_TYPE_NONE on "
+          "non-rail-optimized or single-NIC topologies), set "
+          "PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full) to "
+          "use NCCL_GIN_CONNECTION_FULL.",
+          phi::dynload::ncclGetErrorString(dev_comm_res)));
+    }
+    NCCL_CHECK(dev_comm_res);
+  }
   device_api.has_dev_comm = true;
   device_api.requested_gin_context_count = gin_context_count;
   device_api.requested_gin_rail_only = rail_only;
@@ -395,8 +408,8 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
 #else
   PADDLE_THROW(common::errors::Unavailable(
       "Paddle was not built with PADDLE_WITH_GIN_OVERLAP (the NCCL device "
-      "API: NCCL 2.30.7 or newer with nccl_device.h, CUDA 13.0 or newer, "
-      "sm_90 or newer)."));
+      "API: NCCL 2.30.7 or newer with nccl_device.h, runtime NCCL 2.31.0 or "
+      "newer for rail_only=true, CUDA 13.0 or newer, sm_90 or newer)."));
 #endif
 }
 
@@ -461,8 +474,8 @@ void* NCCLCommContext::LsaPointer(void* window, int lsa_index, size_t offset) {
 #else
   PADDLE_THROW(common::errors::Unavailable(
       "Paddle was not built with PADDLE_WITH_GIN_OVERLAP (the NCCL device "
-      "API: NCCL 2.30.7 or newer with nccl_device.h, CUDA 13.0 or newer, "
-      "sm_90 or newer)."));
+      "API: NCCL 2.30.7 or newer with nccl_device.h, runtime NCCL 2.31.0 or "
+      "newer for rail_only=true, CUDA 13.0 or newer, sm_90 or newer)."));
 #endif
 }
 
@@ -575,8 +588,8 @@ NCCLHostWindow NCCLCommContext::AllocHostWindow(size_t bytes) {
 #else
   PADDLE_THROW(common::errors::Unavailable(
       "Paddle was not built with PADDLE_WITH_GIN_OVERLAP (the NCCL device "
-      "API: NCCL 2.30.7 or newer with nccl_device.h, CUDA 13.0 or newer, "
-      "sm_90 or newer)."));
+      "API: NCCL 2.30.7 or newer with nccl_device.h, runtime NCCL 2.31.0 or "
+      "newer for rail_only=true, CUDA 13.0 or newer, sm_90 or newer)."));
 #endif
 }
 
