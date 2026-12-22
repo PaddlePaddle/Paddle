@@ -106,6 +106,21 @@ NCCLCommContext::NCCLCommContext(
   NCCL_CHECK(phi::dynload::ncclGetVersion(&nccl_version_));
 }
 
+NCCLCommContext::NCCLCommContext(int rank, int size, ncclComm_t nccl_comm)
+    : CommContext(rank, size),
+      nccl_version_(0),
+      nccl_comm_(nccl_comm),
+      nranks(size_),
+      myrank(rank_),
+      param(0),
+      device_api_(std::make_unique<DeviceApiState>()) {
+  PADDLE_ENFORCE_NOT_NULL(
+      nccl_comm_,
+      common::errors::InvalidArgument(
+          "The NCCL communicator passed to NCCLCommContext cannot be null."));
+  NCCL_CHECK(phi::dynload::ncclGetVersion(&nccl_version_));
+}
+
 NCCLCommContext::~NCCLCommContext() = default;
 
 void NCCLCommContext::CreateNCCLComm(
@@ -177,6 +192,9 @@ void NCCLCommContext::DestroyNCCLComm() {
     DestroyDevComm();
     DeregisterAllWindows();
     FreeAllHostWindowMemory();
+    if (dev_ctx_ != nullptr) {
+      dev_ctx_->set_nccl_comm(nullptr);
+    }
     NCCL_CHECK(phi::dynload::ncclCommDestroy(nccl_comm_));
     nccl_comm_ = nullptr;
   }

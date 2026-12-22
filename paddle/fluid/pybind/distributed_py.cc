@@ -152,6 +152,9 @@ void BindDistributed(py::module *m) {
           .def("size",
                &distributed::ProcessGroup::GetSize,
                py::call_guard<py::gil_scoped_release>())
+          .def("gid",
+               &distributed::ProcessGroup::GetGid,
+               py::call_guard<py::gil_scoped_release>())
           .def("name",
                &distributed::ProcessGroup::GetBackendName,
                py::call_guard<py::gil_scoped_release>())
@@ -1283,6 +1286,11 @@ void BindDistributed(py::module *m) {
       .def("set_outer_wait", &distributed::ProcessGroupNCCL::SetOuterEventWait)
       .def("shutdown", &distributed::ProcessGroupNCCL::Shutdown)
       .def("restart", &distributed::ProcessGroupNCCL::Restart)
+      .def("split",
+           &distributed::ProcessGroupNCCL::Split,
+           py::arg("color"),
+           py::arg("key") = 0,
+           py::call_guard<py::gil_scoped_release>())
       .def(
           "eager_connect_ring_exchange",
           [](distributed::ProcessGroupNCCL &self,

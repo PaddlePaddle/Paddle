@@ -67,6 +67,33 @@ void CommContextManager::SetDeviceId(int dev_id) {
 }
 
 #if defined(PADDLE_WITH_NCCL) || defined(PADDLE_WITH_RCCL)
+namespace {
+
+void InitNCCLCommContextDeviceState(NCCLCommContext* nccl_comm_context,
+                                    int device_id) {
+  if (device_id < 0) {
+    return;
+  }
+  std::unique_ptr<phi::GPUContext> dev_ctx(
+      new phi::GPUContext(phi::GPUPlace(device_id)));
+  dev_ctx->set_nccl_comm(nccl_comm_context->GetNcclComm());
+  dev_ctx->SetAllocator(
+      phi::memory_utils::GetAllocator(device_id, dev_ctx->stream()));
+  dev_ctx->SetHostAllocator(phi::memory_utils::GetHostAllocator());
+  dev_ctx->SetZeroAllocator(phi::memory_utils::GetZeroAllocator(device_id));
+  dev_ctx->SetHostZeroAllocator(phi::memory_utils::GetHostZeroAllocator());
+  dev_ctx->SetPinnedAllocator(phi::memory_utils::GetPinnedAllocator());
+  dev_ctx->PartialInitWithAllocator();
+  auto compute_event = phi::memory_utils::GetCudaEvent(device_id);
+  auto comm_event = phi::memory_utils::GetCudaEvent(device_id);
+
+  nccl_comm_context->SetDevContext(std::move(dev_ctx));
+  nccl_comm_context->SetComputeEvent(std::move(compute_event));
+  nccl_comm_context->SetCommEvent(std::move(comm_event));
+}
+
+}  // namespace
+
 void CommContextManager::CreateNCCLCommContext(
     const std::shared_ptr<Store>& store,
     const std::string& unique_comm_key,
@@ -106,28 +133,30 @@ void CommContextManager::CreateNCCLCommContext(
           << ", nccl_id: " << SerializeNCCLUniqueId(nccl_id);
   auto nccl_comm_context = std::make_unique<NCCLCommContext>(
       rank, size, nccl_id, nccl_comm_init_option, nccl_config_ptr);
-  if (CommContextManager::device_id != -1) {
-    std::unique_ptr<phi::GPUContext> dev_ctx(
-        new phi::GPUContext(phi::GPUPlace(CommContextManager::device_id)));
-    dev_ctx->SetAllocator(phi::memory_utils::GetAllocator(
-        CommContextManager::device_id, dev_ctx->stream()));
-    dev_ctx->SetHostAllocator(phi::memory_utils::GetHostAllocator());
-    dev_ctx->SetZeroAllocator(
-        phi::memory_utils::GetZeroAllocator(CommContextManager::device_id));
-    dev_ctx->SetHostZeroAllocator(phi::memory_utils::GetHostZeroAllocator());
-    dev_ctx->SetPinnedAllocator(phi::memory_utils::GetPinnedAllocator());
-    dev_ctx->PartialInitWithAllocator();
-    auto compute_event =
-        phi::memory_utils::GetCudaEvent(CommContextManager::device_id);
-    auto comm_event =
-        phi::memory_utils::GetCudaEvent(CommContextManager::device_id);
-
-    nccl_comm_context->SetDevContext(std::move(dev_ctx));
-    nccl_comm_context->SetComputeEvent(std::move(compute_event));
-    nccl_comm_context->SetCommEvent(std::move(comm_event));
-  }
+  InitNCCLCommContextDeviceState(nccl_comm_context.get(),
+                                 CommContextManager::device_id);
 
   comm_context_manager.SetStore(store);
+  comm_context_manager.Emplace(unique_comm_key, std::move(nccl_comm_context));
+}
+
+void CommContextManager::CreateNCCLCommContextFromComm(
+    const std::string& unique_comm_key,
+    int rank,
+    int size,
+    ncclComm_t nccl_comm,
+    int device_id) {
+  auto& comm_context_manager = CommContextManager::GetInstance();
+  PADDLE_ENFORCE_EQ(
+      comm_context_manager.Has(unique_comm_key),
+      false,
+      errors::AlreadyExists("The unique key %s already exists in the map.",
+                            unique_comm_key));
+  auto nccl_comm_context =
+      std::make_unique<NCCLCommContext>(rank, size, nccl_comm);
+  const int target_device_id =
+      device_id >= 0 ? device_id : CommContextManager::device_id;
+  InitNCCLCommContextDeviceState(nccl_comm_context.get(), target_device_id);
   comm_context_manager.Emplace(unique_comm_key, std::move(nccl_comm_context));
 }
 
@@ -396,6 +425,10 @@ CommContext* CommContextManager::Get(const std::string& unique_comm_key) const {
       errors::NotFound("Can not find unique key %s in map.", unique_comm_key));
 
   return id_to_comm_context_.at(unique_comm_key).get();
+}
+
+void CommContextManager::Erase(const std::string& unique_comm_key) {
+  id_to_comm_context_.erase(unique_comm_key);
 }
 
 #if defined(PADDLE_WITH_NCCL) || defined(PADDLE_WITH_RCCL)

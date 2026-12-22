@@ -79,6 +79,7 @@ class NCCLCommContext final : public CommContext {
       ncclUniqueId nccl_id,
       int nccl_comm_init_option = 0,
       std::shared_ptr<phi::distributed::NCCLConfig> nccl_config_ptr = nullptr);
+  NCCLCommContext(int rank, int size, ncclComm_t nccl_comm);
   ~NCCLCommContext() override;
 
   int GetNcclVersion();

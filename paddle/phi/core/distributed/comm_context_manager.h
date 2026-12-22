@@ -62,6 +62,8 @@ class CommContextManager {
 
   PADDLE_API CommContext* Get(const std::string& unique_comm_key) const;
 
+  PADDLE_API void Erase(const std::string& unique_comm_key);
+
 #if defined(PADDLE_WITH_NCCL) || defined(PADDLE_WITH_RCCL)
   int GetRingId(const ncclComm_t& comm) const;
 #endif
@@ -92,6 +94,12 @@ class CommContextManager {
                                int rank,
                                const std::string& hash_key = "",
                                const P2POption* opt = nullptr);
+  PADDLE_API static void CreateNCCLCommContextFromComm(
+      const std::string& unique_comm_key,
+      int rank,
+      int size,
+      ncclComm_t nccl_comm,
+      int device_id = -1);
 #endif
 
 #if defined(PADDLE_WITH_GLOO)

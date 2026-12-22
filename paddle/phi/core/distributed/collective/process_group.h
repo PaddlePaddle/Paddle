@@ -558,6 +558,13 @@ class ProcessGroupMapFromGid {
 
   void insert(int gid, ProcessGroup* pg) { map_[gid] = pg; }
 
+  void erase(int gid, ProcessGroup* pg) {
+    auto it = map_.find(gid);
+    if (it != map_.end() && it->second == pg) {
+      map_.erase(it);
+    }
+  }
+
   ProcessGroup* get(int gid) {
     auto it = map_.find(gid);
     if (it == map_.end()) {

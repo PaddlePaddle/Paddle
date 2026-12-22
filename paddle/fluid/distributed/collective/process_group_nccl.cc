@@ -14,6 +14,7 @@
 
 #include "paddle/fluid/distributed/collective/process_group_nccl.h"
 
+#include <atomic>
 #include <cstring>
 
 #include "glog/logging.h"
@@ -234,8 +235,43 @@ ProcessGroupNCCL::ProcessGroupNCCL(
     EagerConnect();
   }
 }
+
+ProcessGroupNCCL::ProcessGroupNCCL(
+    SplitTag,
+    int rank,
+    int size,
+    int gid,
+    int64_t timeout,
+    int nccl_comm_init_option,
+    std::shared_ptr<phi::distributed::NCCLConfig> nccl_config_ptr)
+    : ProcessGroupWithStream(rank, size, gid),
+      store_(nullptr),
+      place_to_calc_event_(),
+      place_to_calc_ctx_(),
+      place_to_comm_ctx_(),
+      p2p_comm_seq_(),
+      place_to_group_key_(),
+      pg_timeout_(timeout),
+      nccl_comm_init_option_(nccl_comm_init_option),
+      allocation_stream_pairs_(),
+      place_to_p2p_opts_(),
+      create_count_(0),
+      nccl_config_ptr_(std::move(nccl_config_ptr)),
+      is_split_(true) {}
+
 ProcessGroupNCCL::~ProcessGroupNCCL() {
   LOG(INFO) << "ProcessGroupNCCL destruct ";
+  if (gid_ != kIgnoreId) {
+    auto map = distributed::ProcessGroupMapFromGid::getInstance();
+    map->erase(gid_, this);
+  }
+  if (is_split_) {
+    auto& comm_context_manager =
+        phi::distributed::CommContextManager::GetInstance();
+    for (const auto& kv : place_to_group_key_) {
+      comm_context_manager.Erase(kv.second);
+    }
+  }
   if (FLAGS_enable_async_trace) {
     auto& comm_task_manager = phi::distributed::CommTaskManager::GetInstance();
     comm_task_manager.Stop();
@@ -986,6 +1022,12 @@ void ProcessGroupNCCL::CreateNCCLEnvCache(
     CommType comm_type,
     int p2p_rank,
     std::shared_ptr<phi::distributed::NCCLConfig> nccl_config_ptr) {
+  PADDLE_ENFORCE_NOT_NULL(
+      store_,
+      common::errors::PreconditionNotMet(
+          "ProcessGroupNCCL created by Split() has no backing Store and "
+          "cannot lazily initialize a communicator for key '%s'.",
+          place_key));
   VLOG(3) << "init nccl rank_in_group: " << rank_ << ", nranks: " << size_
           << ", gid: " << gid_ << ", place key: " << place_key
           << ", store_key: " << store_key;
@@ -1093,10 +1135,21 @@ void ProcessGroupNCCL::Shutdown() {
     std::string store_key = key_iter->second;
     auto nccl_comm_ctx = this->GetCommContext(&store_key);
     nccl_comm_ctx->DestroyNCCLComm();
+    if (is_split_) {
+      auto comm_iter = place_to_comm_ctx_.find(key_iter->first);
+      if (comm_iter != place_to_comm_ctx_.end()) {
+        comm_iter->second->set_nccl_comm(nullptr);
+      }
+    }
   }
 }
 
 void ProcessGroupNCCL::Restart() {
+  PADDLE_ENFORCE_NOT_NULL(
+      store_,
+      common::errors::Unimplemented(
+          "Restart() is not supported for a ProcessGroupNCCL created by "
+          "Split() because it has no backing Store."));
   for (auto key_iter = place_to_group_key_.begin();
        key_iter != place_to_group_key_.end();
        ++key_iter) {
@@ -1107,6 +1160,130 @@ void ProcessGroupNCCL::Restart() {
         store_, store_key, rank_, std::to_string(create_count_), &p2p_opts);
   }
   create_count_++;
+}
+
+std::shared_ptr<ProcessGroupNCCL> ProcessGroupNCCL::Split(int color, int key) {
+#if defined(PADDLE_WITH_NCCL) && NCCL_VERSION_CODE >= 21800
+  PADDLE_ENFORCE_EQ(
+      phi::dynload::ncclCommSplit.IsValid(),
+      true,
+      common::errors::Unimplemented(
+          "ncclCommSplit is not provided by the loaded NCCL library "
+          "(NCCL 2.18.1 or newer is required)."));
+  PADDLE_ENFORCE_EQ(
+      s_group_call_counter,
+      static_cast<uint64_t>(0),
+      common::errors::PreconditionNotMet(
+          "ProcessGroupNCCL::Split() cannot be called inside an active "
+          "ncclGroupStart/ncclGroupEnd block."));
+
+  const int device_id = phi::backends::gpu::GetCurrentDeviceId();
+  const auto place = phi::GPUPlace(device_id);
+  platform::CUDADeviceGuard cuda_guard(place);
+
+  auto* parent_comm_ctx = GetOrCreateCommContext(place, CommType::ALLREDUCE);
+  ncclComm_t parent_comm = parent_comm_ctx->GetNcclComm();
+  PADDLE_ENFORCE_NOT_NULL(
+      parent_comm,
+      common::errors::PreconditionNotMet(
+          "Parent ProcessGroupNCCL (gid=%d) has no valid NCCL communicator on "
+          "device %d.",
+          gid_,
+          device_id));
+
+  const int nccl_color = color < 0 ? NCCL_SPLIT_NOCOLOR : color;
+  ncclComm_t child_comm = nullptr;
+  NCCL_CHECK(phi::dynload::ncclCommSplit(
+      parent_comm, nccl_color, key, &child_comm, nullptr));
+
+  if (nccl_color == NCCL_SPLIT_NOCOLOR || child_comm == nullptr) {
+    return nullptr;
+  }
+
+  int child_size = 0;
+  int child_rank = 0;
+  NCCL_CHECK(phi::dynload::ncclCommCount(child_comm, &child_size));
+  NCCL_CHECK(phi::dynload::ncclCommUserRank(child_comm, &child_rank));
+
+  // Negative local gid starting from -2: avoids kIgnoreId (-1) so
+  // ProcessGroupMapFromGid tracks the child, and never collides with any
+  // non-negative gid assigned by dist.new_group().
+  static std::atomic<int> next_split_gid{-2};
+  const int child_gid = next_split_gid.fetch_sub(1, std::memory_order_relaxed);
+
+  auto child_pg = std::shared_ptr<ProcessGroupNCCL>(
+      new ProcessGroupNCCL(SplitTag{},
+                           child_rank,
+                           child_size,
+                           child_gid,
+                           pg_timeout_,
+                           nccl_comm_init_option_,
+                           nccl_config_ptr_));
+
+  const std::string place_key = GetKeyFromPlace(place);
+  std::string store_key;
+  child_pg->GetStoreKey(place_key, CommType::ALLREDUCE, &store_key);
+
+  phi::distributed::CommContextManager::CreateNCCLCommContextFromComm(
+      store_key, child_rank, child_size, child_comm, device_id);
+
+  auto* child_comm_ctx = child_pg->GetCommContext(&store_key);
+
+  auto comm_ctx = std::make_unique<phi::GPUContext>(place);
+  comm_ctx->set_nccl_comm(child_comm_ctx->GetNcclComm());
+
+  if (FLAGS_enable_async_trace) {
+    size_t gpu_global_rank_size = sizeof(int);
+    auto gpu_global_rank =
+        phi::memory_utils::Alloc(place, gpu_global_rank_size);
+    phi::memory_utils::Copy(GPUPlace(),
+                            gpu_global_rank->ptr(),
+                            CPUPlace(),
+                            &global_rank_,
+                            gpu_global_rank_size);
+
+    size_t gpu_global_ranks_size = child_size * sizeof(int);
+    auto gpu_global_ranks =
+        phi::memory_utils::Alloc(place, gpu_global_ranks_size);
+    NCCL_CHECK(phi::dynload::ncclAllGather(gpu_global_rank->ptr(),
+                                           gpu_global_ranks->ptr(),
+                                           1,
+                                           ncclInt,
+                                           child_comm_ctx->GetNcclComm(),
+                                           comm_ctx->stream()));
+
+    std::vector<int> global_ranks(child_size);
+    phi::memory_utils::Copy(CPUPlace(),
+                            global_ranks.data(),
+                            GPUPlace(),
+                            gpu_global_ranks->ptr(),
+                            gpu_global_ranks_size);
+    phi::distributed::CommContextManager::GetInstance().AddGroupRanks(
+        store_key, global_ranks);
+  }
+
+  auto* calc_ctx = static_cast<phi::GPUContext*>(
+      phi::DeviceContextPool::Instance().Get(place));
+
+  child_pg->place_to_calc_event_.emplace(
+      place_key,
+      platform::DeviceEvent(place, platform::GenerateDeviceEventFlag()));
+  child_pg->place_to_calc_ctx_.emplace(place_key, calc_ctx);
+  child_pg->place_to_comm_ctx_.emplace(place_key, std::move(comm_ctx));
+  child_pg->place_to_p2p_opts_.emplace(
+      place_key,
+      phi::distributed::P2POption({false, 0, child_size, child_rank}));
+
+  VLOG(3) << "Split ProcessGroupNCCL parent gid=" << gid_
+          << " -> child gid=" << child_gid << ", rank=" << child_rank
+          << ", size=" << child_size << ", color=" << color << ", key=" << key
+          << ", store_key=" << store_key << ", ncclcomm=" << child_comm;
+  return child_pg;
+#else
+  PADDLE_THROW(common::errors::Unimplemented(
+      "ProcessGroupNCCL::Split requires Paddle compiled with NCCL 2.18.1 or "
+      "newer (ncclCommSplit is unavailable)."));
+#endif
 }
 phi::CUDAStream ProcessGroupNCCL::GetStream(const Place& place) {
   const auto& place_key = GetKeyFromPlace(place);

@@ -178,6 +178,11 @@ NCCL_RAND_ROUTINE_EACH_AFTER_2703(DECLARE_DYNAMIC_LOAD_NCCL_WRAP)
 NCCL_RAND_ROUTINE_EACH_AFTER_21100(DECLARE_DYNAMIC_LOAD_NCCL_WRAP)
 #endif
 
+#if NCCL_VERSION_CODE >= 21800
+#define NCCL_RAND_ROUTINE_EACH_AFTER_21800(__macro) __macro(ncclCommSplit);
+NCCL_RAND_ROUTINE_EACH_AFTER_21800(DECLARE_DYNAMIC_LOAD_NCCL_WRAP)
+#endif
+
 // Entry points the zero-SM (NCCL_CTA_POLICY_ZERO) communication paths need.
 // The individual symbols appeared earlier (ncclCommInitRankConfig in 2.14,
 // ncclMemAlloc in 2.19, ncclCommWindowRegister in 2.27, ncclAlltoAll in 2.29),

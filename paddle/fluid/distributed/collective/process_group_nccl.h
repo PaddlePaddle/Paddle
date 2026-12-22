@@ -198,6 +198,14 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
 
   void Shutdown();
   void Restart();
+
+  // Splits this communicator on the current GPU device using ncclCommSplit
+  // without touching the TCPStore. Ranks passing the same non-negative `color`
+  // form a new child ProcessGroupNCCL ordered by `key`. Passing a negative
+  // `color` (NCCL_SPLIT_NOCOLOR) participates in the collective split and
+  // returns nullptr.
+  std::shared_ptr<ProcessGroupNCCL> Split(int color, int key = 0);
+
   phi::CUDAStream GetStream(const Place& place);
   void SetOuterEventWait(bool outer_wait);
 
@@ -266,6 +274,15 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   void Flush(gpuStream_t stream);
 
  private:
+  struct SplitTag {};
+  ProcessGroupNCCL(SplitTag,
+                   int rank,
+                   int size,
+                   int gid,
+                   int64_t timeout,
+                   int nccl_comm_init_option,
+                   std::shared_ptr<phi::distributed::NCCLConfig> nccl_config);
+
   std::shared_ptr<ProcessGroupNCCL::NCCLTask> CreateTask(const Place& place,
                                                          int rank,
                                                          CommType op_type,
@@ -369,6 +386,7 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   std::shared_ptr<phi::distributed::NCCLConfig> nccl_config_ptr_;
 
   bool outer_wait_{false};
+  bool is_split_{false};
 };
 
 }  //  namespace distributed
