@@ -75,7 +75,9 @@ class TestBatchNormGlobalStatsDecomp(unittest.TestCase):
         prog = self.build_program(shape, data_format, use_global_stats, dtype)
         orig_shape, new_shape, ops = self.decompose_and_collect_ops(prog)
         self.assertEqual(
-            orig_shape, new_shape, f"shape changed for {shape}/{data_format}/{dtype}"
+            orig_shape,
+            new_shape,
+            f"shape changed for {shape}/{data_format}/{dtype}",
         )
         self.assertNotIn("pd_op.batch_norm_", ops)
         self.assertNotIn("pd_op.batch_norm", ops)
@@ -129,10 +131,18 @@ class TestBatchNormGlobalStatsBackward(unittest.TestCase):
                 paddle.static.InputSpec(
                     shape=[None, self.shape[1], None, None], dtype=self.dtype
                 ),
-                paddle.static.InputSpec(shape=[self.shape[1]], dtype=self.dtype),
-                paddle.static.InputSpec(shape=[self.shape[1]], dtype=self.dtype),
-                paddle.static.InputSpec(shape=[self.shape[1]], dtype=self.dtype),
-                paddle.static.InputSpec(shape=[self.shape[1]], dtype=self.dtype),
+                paddle.static.InputSpec(
+                    shape=[self.shape[1]], dtype=self.dtype
+                ),
+                paddle.static.InputSpec(
+                    shape=[self.shape[1]], dtype=self.dtype
+                ),
+                paddle.static.InputSpec(
+                    shape=[self.shape[1]], dtype=self.dtype
+                ),
+                paddle.static.InputSpec(
+                    shape=[self.shape[1]], dtype=self.dtype
+                ),
             ],
             full_graph=True,
         )
