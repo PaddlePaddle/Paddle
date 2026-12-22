@@ -1243,7 +1243,8 @@ int GinGradCommScheduler::SubmitMeshRowPut(int kind, int bucket) {
     put.counter_offset = static_cast<size_t>(bucket_desc.signal_offset);
     puts.push_back(put);
   }
-  row_group.pg->Put(puts, stream_put_);
+  // Spread consecutive bucket puts across all GIN contexts.
+  row_group.pg->Put(puts, stream_put_, 0, position_[bucket]);
   PADDLE_ENFORCE_GPU_SUCCESS(cudaEventRecord(event_put_[bucket], stream_put_));
   return C - 1;
 }
@@ -1342,7 +1343,8 @@ int GinGradCommScheduler::SubmitMeshColPut(int kind, int bucket) {
     put.counter_offset = static_cast<size_t>(bucket_desc.col_signal_offset);
     puts.push_back(put);
   }
-  col_group.pg->Put(puts, stream_col_put_);
+  // Spread consecutive bucket puts across all GIN contexts.
+  col_group.pg->Put(puts, stream_col_put_, 0, position_[bucket]);
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaEventRecord(event_col_put_[bucket], stream_col_put_));
   return R - 1;
@@ -1432,7 +1434,8 @@ int GinGradCommScheduler::SubmitDensePut(int bucket) {
       put.counter_offset = static_cast<size_t>(bucket_desc.signal_offset);
       puts.push_back(put);
     }
-    group.pg->Put(puts, stream_put_);
+    // Spread consecutive bucket puts across all GIN contexts.
+    group.pg->Put(puts, stream_put_, 0, position_[bucket]);
     num_signals = num_nodes - 1;
   }
   PADDLE_ENFORCE_GPU_SUCCESS(cudaEventRecord(event_put_[bucket], stream_put_));
@@ -1471,7 +1474,8 @@ int GinGradCommScheduler::SubmitExpertPut(int bucket) {
       put.counter_offset = static_cast<size_t>(bucket_desc.signal_offset);
       puts.push_back(put);
     }
-    group.pg->Put(puts, stream_put_);
+    // Spread consecutive bucket puts across all GIN contexts.
+    group.pg->Put(puts, stream_put_, 0, position_[bucket]);
     num_signals = group.size - 1;
   }
   PADDLE_ENFORCE_GPU_SUCCESS(cudaEventRecord(event_put_[bucket], stream_put_));
