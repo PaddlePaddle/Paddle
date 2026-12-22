@@ -1588,7 +1588,9 @@ class _GroupWindows:
     """Windows of one group (collective over the group): send and recv windows from ncclMemAlloc, registered with
     register_comm_buffer and zeroed; the host window from alloc_host_window; then the device communicator, whose LSA
     team must match the node layout. When `shared_send` is provided, reuses that already-allocated send tensor and
-    registers it on this group without allocating a second send buffer."""
+    registers it on this group without allocating a second send buffer. When `verify_group` is provided, runs the
+    12-byte verification all_reduce on `verify_group` instead of `layout.group` so that GIN-only subgroups never run a
+    standard NCCL collective."""
 
     def __init__(
         self,
@@ -1599,6 +1601,7 @@ class _GroupWindows:
         gin_contexts=None,
         rail_only=None,
         shared_send=None,
+        verify_group=None,
     ):
         from paddle.distributed.collective import _nccl_symmetric_empty
 
@@ -1639,7 +1642,13 @@ class _GroupWindows:
             and dev_comm["lsa_rank"] == layout.rank_in_node
             and actual_rail_only == rail_only
         )
-        # MIN of [usable, -ranks_per_node, ranks_per_node]: all usable, and the max and min of ranks_per_node agree
+        # MIN of [usable, -ranks_per_node, ranks_per_node]: all usable, and the max and min of ranks_per_node agree.
+        # In mesh2d mode, run this check on the parent group (verify_group) rather than the newly created row/col
+        # subgroup so that GIN-only subgroups never execute a standard NCCL collective and therefore avoid activating
+        # lazy NCCL_RUNTIME_CONNECT collective channel buffers.
+        reduce_group = (
+            verify_group if verify_group is not None else layout.group
+        )
         usable_and_ranks_per_node = paddle.to_tensor(
             [dev_comm_usable, -layout.ranks_per_node, layout.ranks_per_node],
             dtype="int32",
@@ -1647,7 +1656,7 @@ class _GroupWindows:
         dist.all_reduce(
             usable_and_ranks_per_node,
             op=dist.ReduceOp.MIN,
-            group=layout.group,
+            group=reduce_group,
         )
         if int(usable_and_ranks_per_node[0]) != 1 or int(
             -usable_and_ranks_per_node[1]
@@ -2032,6 +2041,7 @@ def build_grad_comm_scheduler(opt):
             layout.dense_host_bytes,
             gin_contexts=gin_contexts,
             rail_only=rail_only,
+            verify_group=dense_layout.group,
         )
         dense_col_windows = _GroupWindows(
             dense_col_layout,
@@ -2041,6 +2051,7 @@ def build_grad_comm_scheduler(opt):
             gin_contexts=gin_contexts,
             rail_only=rail_only,
             shared_send=dense_windows.send,
+            verify_group=dense_layout.group,
         )
         dense_sched_pg = dense_row_layout.group.process_group
     else:
@@ -2069,6 +2080,7 @@ def build_grad_comm_scheduler(opt):
                 layout.expert_host_bytes,
                 gin_contexts=gin_contexts,
                 rail_only=rail_only,
+                verify_group=expert_layout.group,
             )
             expert_col_windows = _GroupWindows(
                 expert_col_layout,
@@ -2078,6 +2090,7 @@ def build_grad_comm_scheduler(opt):
                 gin_contexts=gin_contexts,
                 rail_only=rail_only,
                 shared_send=expert_windows.send,
+                verify_group=expert_layout.group,
             )
             expert_sched_pg = expert_row_layout.group.process_group
         else:

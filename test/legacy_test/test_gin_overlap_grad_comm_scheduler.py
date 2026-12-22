@@ -905,6 +905,90 @@ class TestGroupWindows(LayoutTestCase):
                     gcs._GroupWindows(self.dense_layout, 4096, 4096, 4096)
                 process_group.dev_comm[key] = saved
 
+    def test_verify_group_direct_default_and_parent_override(self):
+        # Direct mode (verify_group=None): verification all_reduce uses layout.group.
+        direct_calls = []
+
+        def record_all_reduce(tensor, op=None, group=None):
+            direct_calls.append(
+                (
+                    group,
+                    op,
+                    list(tensor.shape),
+                    tensor.dtype,
+                    tensor.numpy().tolist(),
+                )
+            )
+
+        with mock.patch.object(gcs.dist, "all_reduce", record_all_reduce):
+            gcs._GroupWindows(self.dense_layout, 4096, 4096, 4096)
+        self.assertEqual(len(direct_calls), 1)
+        group, op, shape, dtype, vals = direct_calls[0]
+        self.assertIs(group, self.dense_layout.group)
+        self.assertEqual(op, gcs.dist.ReduceOp.MIN)
+        self.assertEqual(shape, [3])
+        self.assertEqual(dtype, paddle.int32)
+        self.assertEqual(vals, [1, -2, 2])
+
+        # With verify_group=parent_group: verification all_reduce runs on parent_group
+        # and never touches layout.group.
+        sub_group = FakeGroup([0, 1], rank=1, group_id=10, ranks_per_node=2)
+        sub_layout = gcs._GroupLayout(sub_group, "sharding_row")
+        parent_calls = []
+
+        def record_parent_all_reduce(tensor, op=None, group=None):
+            parent_calls.append((group, op, tensor.numpy().tolist()))
+
+        with mock.patch.object(
+            gcs.dist, "all_reduce", record_parent_all_reduce
+        ):
+            gcs._GroupWindows(
+                sub_layout,
+                4096,
+                4096,
+                4096,
+                verify_group=self.world,
+            )
+        self.assertEqual(len(parent_calls), 1)
+        self.assertIs(parent_calls[0][0], self.world)
+        self.assertIsNot(parent_calls[0][0], sub_group)
+        self.assertEqual(parent_calls[0][1], gcs.dist.ReduceOp.MIN)
+        self.assertEqual(parent_calls[0][2], [1, -2, 2])
+
+        # Remote failure on another rank in verify_group (dev_comm_usable == 0 or
+        # mismatched ranks_per_node) still raises RuntimeError across the whole group.
+        for label, remote_vec in (
+            ("remote dev_comm_usable == 0", [0, -2, 2]),
+            ("remote ranks_per_node mismatch", [1, -4, 4]),
+        ):
+            with self.subTest(label):
+                seen_groups = []
+
+                def failing_parent_all_reduce(
+                    tensor, op=None, group=None, _remote=remote_vec
+                ):
+                    seen_groups.append(group)
+                    other = paddle.to_tensor(_remote, dtype="int32")
+                    tensor.copy_(paddle.minimum(tensor, other), False)
+
+                with (
+                    mock.patch.object(
+                        gcs.dist, "all_reduce", failing_parent_all_reduce
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        "device communicator of the sharding_row group is unusable",
+                    ),
+                ):
+                    gcs._GroupWindows(
+                        sub_layout,
+                        4096,
+                        4096,
+                        4096,
+                        verify_group=self.world,
+                    )
+                self.assertEqual(seen_groups, [self.world])
+
 
 def send_window(numel):
     return SimpleNamespace(send=paddle.zeros([numel], dtype="float32"))
@@ -3450,6 +3534,176 @@ class TestMesh2DBuilder(BuildTestCase):
         self.assertGreater(dense_g[4], 0)  # col_arrive_offset in col_host
         self.assertEqual(len(expert_g), 5)
         self.assertEqual(expert_g[4], 0)
+
+    def test_build_mesh2d_verify_group_never_runs_all_reduce_on_subgroups(self):
+        # Mesh2d (dense + expert): every dist.all_reduce (including all 4
+        # _GroupWindows checks) must run on the parent group (world / moe) and
+        # NEVER on row_group / col_group.
+        my_rank = 11
+        local_size = 2
+        world = FakeGroup(range(16), rank=my_rank, group_id=1, ranks_per_node=2)
+        moe_ranks = list(range(1, 16, 2))
+        moe = FakeGroup(moe_ranks, rank=5, group_id=2, ranks_per_node=1)
+        self.world = world
+        self.moe_group = moe
+        _, fake_new_group = self._make_fake_new_group(my_rank, local_size)
+        hcg = FakeHcg(world, moe)
+        hcg._fsdp_comm_lists = lambda is_expert=False: (
+            [list(range(0, 16, 2)), moe_ranks]
+            if is_expert
+            else [list(range(16))]
+        )
+        opt = self.v2_opt(
+            dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+        )
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+
+        mesh_all_reduce_calls = []
+
+        def record_all_reduce(tensor, op=None, group=None):
+            mesh_all_reduce_calls.append(
+                (group, op, list(tensor.shape), tensor.dtype)
+            )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": str(local_size),
+                    "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                    "PADDLE_GIN_MESH_SHAPE": "2x4",
+                    "PADDLE_GIN_MESH_THRESHOLD": "4",
+                },
+            ),
+            mock.patch.object(gcs.dist, "new_group", fake_new_group),
+            mock.patch.object(gcs.dist, "all_reduce", record_all_reduce),
+            mock.patch.object(gcs.dist, "get_rank", lambda: 0),
+        ):
+            gcs.build_grad_comm_scheduler(opt)
+
+        _, dense_row_win, expert_row_win = opt._gin_scheduler_state
+        dense_col_win, expert_col_win = opt._gin_mesh_state
+        subgroups = {
+            dense_row_win.layout.group,
+            dense_col_win.layout.group,
+            expert_row_win.layout.group,
+            expert_col_win.layout.group,
+        }
+        for group, _op, _shape, _dtype in mesh_all_reduce_calls:
+            self.assertNotIn(group, subgroups)
+            self.assertIn(group, {world, moe})
+
+        verify_calls = [
+            group
+            for group, op, shape, dtype in mesh_all_reduce_calls
+            if op == gcs.dist.ReduceOp.MIN
+            and shape == [3]
+            and dtype == paddle.int32
+        ]
+        # dense_row + dense_col verified on world; expert_row + expert_col on moe
+        self.assertEqual(verify_calls, [world, world, moe, moe])
+
+        # Direct mode: _GroupWindows verification all_reduce stays on layout.group
+        gcs.scheduler = None
+        opt_direct = self.v2_opt(
+            dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+        )
+        direct_all_reduce_calls = []
+
+        def record_direct_all_reduce(tensor, op=None, group=None):
+            direct_all_reduce_calls.append(
+                (group, op, list(tensor.shape), tensor.dtype)
+            )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": str(local_size),
+                    "PADDLE_GIN_INTER_ALGO": "direct",
+                },
+            ),
+            mock.patch.object(gcs.dist, "all_reduce", record_direct_all_reduce),
+            mock.patch.object(gcs.dist, "get_rank", lambda: 0),
+        ):
+            gcs.build_grad_comm_scheduler(opt_direct)
+
+        direct_verify_calls = [
+            group
+            for group, op, shape, dtype in direct_all_reduce_calls
+            if op == gcs.dist.ReduceOp.MIN
+            and shape == [3]
+            and dtype == paddle.int32
+        ]
+        self.assertEqual(direct_verify_calls, [world, moe])
+
+        # Remote failure in mesh2d: another rank has unusable dev_comm or
+        # mismatched ranks_per_node on dense_col -> propagated through parent
+        # world all_reduce and raises RuntimeError without touching subgroups.
+        for label, remote_vec in (
+            ("remote dev_comm_usable == 0 on col", [0, -1, 1]),
+            ("remote ranks_per_node mismatch on col", [1, -2, 2]),
+        ):
+            with self.subTest(label):
+                gcs.scheduler = None
+                opt_fail = self.v2_opt(
+                    dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+                )
+                created_subgroups = []
+
+                def tracking_new_group(ranks):
+                    g = fake_new_group(ranks)
+                    created_subgroups.append(g)
+                    return g
+
+                verify_idx = 0
+                seen_groups = []
+
+                def fail_on_second_verify(
+                    tensor, op=None, group=None, _remote=remote_vec
+                ):
+                    nonlocal verify_idx
+                    seen_groups.append(group)
+                    if (
+                        op == gcs.dist.ReduceOp.MIN
+                        and list(tensor.shape) == [3]
+                        and tensor.dtype == paddle.int32
+                    ):
+                        verify_idx += 1
+                        if verify_idx == 2:
+                            other = paddle.to_tensor(_remote, dtype="int32")
+                            tensor.copy_(paddle.minimum(tensor, other), False)
+
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "PADDLE_LOCAL_SIZE": str(local_size),
+                            "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                            "PADDLE_GIN_MESH_SHAPE": "2x4",
+                            "PADDLE_GIN_MESH_THRESHOLD": "4",
+                        },
+                    ),
+                    mock.patch.object(
+                        gcs.dist, "new_group", tracking_new_group
+                    ),
+                    mock.patch.object(
+                        gcs.dist, "all_reduce", fail_on_second_verify
+                    ),
+                    mock.patch.object(gcs.dist, "get_rank", lambda: 0),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        "device communicator of the sharding_col group is unusable",
+                    ),
+                ):
+                    gcs.build_grad_comm_scheduler(opt_fail)
+
+                for group in seen_groups:
+                    self.assertNotIn(group, created_subgroups)
+                    self.assertIn(group, {world, moe})
 
 
 class TestMesh2DEndToEndSimulation(SingleProcessTestCase):
