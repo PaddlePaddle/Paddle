@@ -42,7 +42,15 @@ inline bool ComputeCopy2DSpan(size_t width,
   return true;
 }
 
-// One peer's 2D intra-node copy geometry for
+// Returns true when intra-node copies should use per-peer 2D strided copies
+// (Copy2DToPeers) instead of a single batched 1D copy (CopyToPeers).
+// When num_nodes == 1, each peer only has one contiguous block, so a single
+// cudaMemcpyBatchAsync submits all (ranks_per_node - 1) copies in one API call.
+// When num_nodes > 1, 2D copies collapse (ranks_per_node - 1) * num_nodes
+// discrete blocks into (ranks_per_node - 1) strided 2D copies.
+inline bool UseGinIntraCopy2D(int num_nodes) { return num_nodes > 1; }
+
+// One peer's intra-node copy geometry for
 // GinGradCommScheduler::SubmitIntraCopy.
 struct GinIntraCopy2DSpec {
   int local_rank{0};

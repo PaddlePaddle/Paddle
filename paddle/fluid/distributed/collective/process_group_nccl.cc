@@ -83,7 +83,6 @@ void CheckGinSupported() {
           "loaded NCCL library that provides the device API."));
 }
 
-#ifdef PADDLE_WITH_GIN_OVERLAP
 // Checks that [offset, offset + bytes) lies in `window` and that `offset` is
 // a multiple of `alignment`, and returns the start of the window's buffer.
 // `range_name` names the argument in the error.
@@ -123,6 +122,7 @@ void* CheckWindowRange(phi::distributed::NCCLCommContext* comm_context,
   return window_base;
 }
 
+#ifdef PADDLE_WITH_GIN_OVERLAP
 // Size and alignment of a counter.
 constexpr size_t kCounterBytes = sizeof(uint64_t);
 #endif
@@ -1747,6 +1747,42 @@ void ProcessGroupNCCL::IncrementPeerCounter(
 #endif
 }
 
+std::pair<const void*, void*> ProcessGroupNCCL::ResolveLsaCopyPointers(
+    phi::distributed::NCCLCommContext* comm_context,
+    const phi::distributed::NCCLDevCommInfo& dev_comm_info,
+    int peer,
+    void* src_window,
+    size_t src_offset,
+    size_t src_span,
+    void* dst_window,
+    size_t dst_offset,
+    size_t dst_span,
+    const char* op_name) const {
+  const int lsa_index = PeerToLsaIndex(dev_comm_info, peer);
+  PADDLE_ENFORCE_GE(
+      lsa_index,
+      0,
+      common::errors::InvalidArgument(
+          "%s() needs a peer in the LSA team of "
+          "rank %d (ranks %d to %d), but got %d.",
+          op_name,
+          rank_,
+          rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size,
+          rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size +
+              dev_comm_info.lsa_size - 1,
+          peer));
+  PADDLE_ENFORCE_NE(peer,
+                    rank_,
+                    common::errors::InvalidArgument(
+                        "%s() cannot target this rank (%d).", op_name, rank_));
+  const void* src_window_base = CheckWindowRange(
+      comm_context, src_window, src_offset, src_span, 1, "source");
+  CheckWindowRange(
+      comm_context, dst_window, dst_offset, dst_span, 1, "destination");
+  return {static_cast<const char*>(src_window_base) + src_offset,
+          comm_context->LsaPointer(dst_window, lsa_index, dst_offset)};
+}
+
 void ProcessGroupNCCL::CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
                                    gpuStream_t stream) {
   CheckGinSupported();
@@ -1763,42 +1799,22 @@ void ProcessGroupNCCL::CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
   srcs.reserve(copies.size());
   sizes.reserve(copies.size());
   for (const auto& copy : copies) {
-    const int lsa_index = PeerToLsaIndex(dev_comm_info, copy.peer);
-    PADDLE_ENFORCE_GE(
-        lsa_index,
-        0,
-        common::errors::InvalidArgument(
-            "CopyToPeers() needs a peer in the LSA team of "
-            "rank %d (ranks %d to %d), but got %d.",
-            rank_,
-            rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size,
-            rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size +
-                dev_comm_info.lsa_size - 1,
-            copy.peer));
-    PADDLE_ENFORCE_NE(
-        copy.peer,
-        rank_,
-        common::errors::InvalidArgument(
-            "CopyToPeers() cannot target this rank (%d).", rank_));
     PADDLE_ENFORCE_GT(
         copy.bytes,
         static_cast<size_t>(0),
         common::errors::InvalidArgument("A copy must move at least one byte."));
-    const void* src_window_base = CheckWindowRange(comm_context,
-                                                   copy.src_window,
-                                                   copy.src_offset,
-                                                   copy.bytes,
-                                                   1,
-                                                   "source");
-    CheckWindowRange(comm_context,
-                     copy.dst_window,
-                     copy.dst_offset,
-                     copy.bytes,
-                     1,
-                     "destination");
-    dsts.push_back(
-        comm_context->LsaPointer(copy.dst_window, lsa_index, copy.dst_offset));
-    srcs.push_back(static_cast<const char*>(src_window_base) + copy.src_offset);
+    const auto ptrs = ResolveLsaCopyPointers(comm_context,
+                                             dev_comm_info,
+                                             copy.peer,
+                                             copy.src_window,
+                                             copy.src_offset,
+                                             copy.bytes,
+                                             copy.dst_window,
+                                             copy.dst_offset,
+                                             copy.bytes,
+                                             "CopyToPeers");
+    srcs.push_back(ptrs.first);
+    dsts.push_back(ptrs.second);
     sizes.push_back(copy.bytes);
   }
   cudaMemcpyAttributes copy_attrs;
@@ -1815,6 +1831,9 @@ void ProcessGroupNCCL::CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
                                                   &attr_start_copy,
                                                   1,
                                                   stream));
+#else
+  static_cast<void>(copies);
+  static_cast<void>(stream);
 #endif
 }
 
@@ -1832,23 +1851,6 @@ void ProcessGroupNCCL::Copy2DToPeers(
   dsts.reserve(copies.size());
   srcs.reserve(copies.size());
   for (const auto& copy : copies) {
-    const int lsa_index = PeerToLsaIndex(dev_comm_info, copy.peer);
-    PADDLE_ENFORCE_GE(
-        lsa_index,
-        0,
-        common::errors::InvalidArgument(
-            "Copy2DToPeers() needs a peer in the LSA team of "
-            "rank %d (ranks %d to %d), but got %d.",
-            rank_,
-            rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size,
-            rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size +
-                dev_comm_info.lsa_size - 1,
-            copy.peer));
-    PADDLE_ENFORCE_NE(
-        copy.peer,
-        rank_,
-        common::errors::InvalidArgument(
-            "Copy2DToPeers() cannot target this rank (%d).", rank_));
     PADDLE_ENFORCE_GT(
         copy.width,
         static_cast<size_t>(0),
@@ -1894,17 +1896,18 @@ void ProcessGroupNCCL::Copy2DToPeers(
             copy.width,
             copy.height,
             copy.dst_pitch));
-    const void* src_window_base = CheckWindowRange(
-        comm_context, copy.src_window, copy.src_offset, src_span, 1, "source");
-    CheckWindowRange(comm_context,
-                     copy.dst_window,
-                     copy.dst_offset,
-                     dst_span,
-                     1,
-                     "destination");
-    dsts.push_back(
-        comm_context->LsaPointer(copy.dst_window, lsa_index, copy.dst_offset));
-    srcs.push_back(static_cast<const char*>(src_window_base) + copy.src_offset);
+    const auto ptrs = ResolveLsaCopyPointers(comm_context,
+                                             dev_comm_info,
+                                             copy.peer,
+                                             copy.src_window,
+                                             copy.src_offset,
+                                             src_span,
+                                             copy.dst_window,
+                                             copy.dst_offset,
+                                             dst_span,
+                                             "Copy2DToPeers");
+    srcs.push_back(ptrs.first);
+    dsts.push_back(ptrs.second);
   }
   for (size_t i = 0; i < copies.size(); ++i) {
     PADDLE_ENFORCE_GPU_SUCCESS(cudaMemcpy2DAsync(dsts[i],

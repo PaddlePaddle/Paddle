@@ -640,11 +640,12 @@ bool GinGradCommScheduler::BlockedExpertFinalSum(int bucket,
 // The Submit* functions submit one op of one bucket; the remote conditions
 // were checked before. Work waits only on current_mark_ and local events.
 
-// INTRA_COPY (stream_intra_copy_): wait on the mark -> for each other local
-// rank in ring-rotated order, one 2D strided copy writes this rank's
-// `num_nodes` blocks of column `local_rank` into row `row` of that peer's
-// intra-node segment -> this rank's arrival counter of the bucket on each
-// local peer is incremented by 1 (after all 2D copies, same stream) -> record
+// INTRA_COPY (stream_intra_copy_): wait on the mark -> in ring-rotated peer
+// order, write this rank's `num_nodes` blocks of column `local_rank` into row
+// `row` of that peer's intra-node segment (single batched CopyToPeers when
+// num_nodes == 1, or `ranks_per_node - 1` 2D strided copies via Copy2DToPeers
+// when num_nodes > 1) -> this rank's arrival counter of the bucket on each
+// local peer is incremented by 1 (after all copies, same stream) -> record
 // the event. Nothing is submitted with one rank per node.
 void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
   const Group& group = groups_[kGinDenseBucket];
@@ -667,23 +668,9 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
                                bucket_desc.send_offset,
                                bucket_desc.recv_offset[0],
                                block_bytes);
-  std::vector<Copy2DToPeersArgs> copies;
   std::vector<IncrementPeerCounterArgs> arrivals;
-  copies.reserve(specs.size());
   arrivals.reserve(specs.size());
   for (const GinIntraCopy2DSpec& spec : specs) {
-    Copy2DToPeersArgs copy;
-    copy.src_window = group.windows.send_window;
-    copy.src_offset = spec.src_offset;
-    copy.src_pitch = spec.src_pitch;
-    copy.dst_window = group.windows.recv_window;
-    copy.dst_offset = spec.dst_offset;
-    copy.dst_pitch = spec.dst_pitch;
-    copy.width = spec.width;
-    copy.height = spec.height;
-    copy.peer = spec.peer;
-    copies.push_back(copy);
-
     IncrementPeerCounterArgs arrival;
     arrival.peer = spec.peer;
     arrival.counter_window = group.windows.host_window;
@@ -691,7 +678,38 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
                                                  kCounterBytes * rank_in_node);
     arrivals.push_back(arrival);
   }
-  group.pg->Copy2DToPeers(copies, stream_intra_copy_);
+  if (UseGinIntraCopy2D(num_nodes)) {
+    std::vector<Copy2DToPeersArgs> copies;
+    copies.reserve(specs.size());
+    for (const GinIntraCopy2DSpec& spec : specs) {
+      Copy2DToPeersArgs copy;
+      copy.src_window = group.windows.send_window;
+      copy.src_offset = spec.src_offset;
+      copy.src_pitch = spec.src_pitch;
+      copy.dst_window = group.windows.recv_window;
+      copy.dst_offset = spec.dst_offset;
+      copy.dst_pitch = spec.dst_pitch;
+      copy.width = spec.width;
+      copy.height = spec.height;
+      copy.peer = spec.peer;
+      copies.push_back(copy);
+    }
+    group.pg->Copy2DToPeers(copies, stream_intra_copy_);
+  } else {
+    std::vector<CopyToPeersArgs> copies;
+    copies.reserve(specs.size());
+    for (const GinIntraCopy2DSpec& spec : specs) {
+      CopyToPeersArgs copy;
+      copy.src_window = group.windows.send_window;
+      copy.src_offset = spec.src_offset;
+      copy.dst_window = group.windows.recv_window;
+      copy.dst_offset = spec.dst_offset;
+      copy.peer = spec.peer;
+      copy.bytes = spec.width;
+      copies.push_back(copy);
+    }
+    group.pg->CopyToPeers(copies, stream_intra_copy_);
+  }
   group.pg->IncrementPeerCounter(arrivals, stream_intra_copy_);
   if (step_prof_active_) {
     RecordOpProfileEnd(kGinProfIntraCopy, bucket, stream_intra_copy_);

@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "paddle/fluid/distributed/collective/gin_overlap/kernels/comm_args.h"
@@ -355,6 +356,21 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // is in another LSA team. Raises when `peer` is not a rank of this group.
   int PeerToLsaIndex(const phi::distributed::NCCLDevCommInfo& dev_comm_info,
                      int peer) const;
+
+  // Validates an LSA peer copy (LSA membership, non-self peer, and source /
+  // destination window bounds for byte spans `src_span` and `dst_span`) and
+  // returns {local_src_ptr, remote_lsa_dst_ptr}.
+  std::pair<const void*, void*> ResolveLsaCopyPointers(
+      phi::distributed::NCCLCommContext* comm_context,
+      const phi::distributed::NCCLDevCommInfo& dev_comm_info,
+      int peer,
+      void* src_window,
+      size_t src_offset,
+      size_t src_span,
+      void* dst_window,
+      size_t dst_offset,
+      size_t dst_span,
+      const char* op_name) const;
 
  private:
   std::shared_ptr<phi::distributed::Store> store_;

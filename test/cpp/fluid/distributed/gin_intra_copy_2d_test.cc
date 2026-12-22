@@ -78,11 +78,94 @@ TEST(GinIntraCopy2DTest, ComputeCopy2DSpanOverflowBoundaries) {
       ComputeCopy2DSpan(kRemainder + 1, kRowsMinusOne + 1, kPitch, &span));
 }
 
+TEST(GinIntraCopy2DTest, PathSelectionSingleNodeVsMultiNode) {
+  EXPECT_FALSE(UseGinIntraCopy2D(0));
+  EXPECT_FALSE(UseGinIntraCopy2D(1));
+  EXPECT_TRUE(UseGinIntraCopy2D(2));
+  EXPECT_TRUE(UseGinIntraCopy2D(8));
+  EXPECT_TRUE(UseGinIntraCopy2D(256));
+}
+
 TEST(GinIntraCopy2DTest, DegenerateTopologiesReturnEmpty) {
   EXPECT_TRUE(BuildGinIntraCopy2DSpecs(0, 0, 1, 4, 0, 0, 64).empty());
   EXPECT_TRUE(BuildGinIntraCopy2DSpecs(0, 0, 0, 4, 0, 0, 64).empty());
   EXPECT_TRUE(BuildGinIntraCopy2DSpecs(0, 0, 8, 0, 0, 0, 64).empty());
   EXPECT_TRUE(BuildGinIntraCopy2DSpecs(0, 0, 8, 4, 0, 0, 0).empty());
+}
+
+TEST(GinIntraCopy2DTest, SingleNodeBatched1DGeometryAndRingOrder) {
+  constexpr int kNumNodes = 1;
+  constexpr int kRanksPerNode = 8;
+  constexpr int64_t kSendOffset = 256;
+  constexpr int64_t kRecvOffset = 512;
+  constexpr int64_t kBlockBytes = 64;
+
+  ASSERT_FALSE(UseGinIntraCopy2D(kNumNodes));
+  for (int r = 0; r < kRanksPerNode; ++r) {
+    const auto specs = BuildGinIntraCopy2DSpecs(/*node_index=*/0,
+                                                r,
+                                                kRanksPerNode,
+                                                kNumNodes,
+                                                kSendOffset,
+                                                kRecvOffset,
+                                                kBlockBytes);
+    ASSERT_EQ(static_cast<int>(specs.size()), kRanksPerNode - 1);
+    for (int step = 0; step < kRanksPerNode - 1; ++step) {
+      const GinIntraCopy2DSpec& spec = specs[step];
+      const int expected_local = (r + step + 1) % kRanksPerNode;
+      const int expected_row = expected_local > r ? r : r - 1;
+      EXPECT_EQ(spec.local_rank, expected_local);
+      EXPECT_EQ(spec.peer, expected_local);
+      EXPECT_EQ(spec.row, expected_row);
+      EXPECT_EQ(spec.height, static_cast<size_t>(1));
+      EXPECT_EQ(spec.width, static_cast<size_t>(kBlockBytes));
+      EXPECT_EQ(
+          spec.src_offset,
+          static_cast<size_t>(kSendOffset + expected_local * kBlockBytes));
+      EXPECT_EQ(spec.dst_offset,
+                static_cast<size_t>(kRecvOffset + expected_row * kBlockBytes));
+    }
+  }
+}
+
+TEST(GinIntraCopy2DTest, MultiNode2DGeometryAndPitch) {
+  constexpr int kNumNodes = 4;
+  constexpr int kRanksPerNode = 8;
+  constexpr int kNodeIndex = 2;
+  constexpr int64_t kSendOffset = 128;
+  constexpr int64_t kRecvOffset = 1024;
+  constexpr int64_t kBlockBytes = 96;
+
+  ASSERT_TRUE(UseGinIntraCopy2D(kNumNodes));
+  for (int r = 0; r < kRanksPerNode; ++r) {
+    const auto specs = BuildGinIntraCopy2DSpecs(kNodeIndex,
+                                                r,
+                                                kRanksPerNode,
+                                                kNumNodes,
+                                                kSendOffset,
+                                                kRecvOffset,
+                                                kBlockBytes);
+    ASSERT_EQ(static_cast<int>(specs.size()), kRanksPerNode - 1);
+    for (int step = 0; step < kRanksPerNode - 1; ++step) {
+      const GinIntraCopy2DSpec& spec = specs[step];
+      const int expected_local = (r + step + 1) % kRanksPerNode;
+      const int expected_row = expected_local > r ? r : r - 1;
+      EXPECT_EQ(spec.local_rank, expected_local);
+      EXPECT_EQ(spec.peer, kNodeIndex * kRanksPerNode + expected_local);
+      EXPECT_EQ(spec.row, expected_row);
+      EXPECT_EQ(spec.width, static_cast<size_t>(kBlockBytes));
+      EXPECT_EQ(spec.height, static_cast<size_t>(kNumNodes));
+      EXPECT_EQ(spec.src_pitch,
+                static_cast<size_t>(kRanksPerNode * kBlockBytes));
+      EXPECT_EQ(spec.dst_pitch, static_cast<size_t>(kBlockBytes));
+      EXPECT_EQ(
+          spec.src_offset,
+          static_cast<size_t>(kSendOffset + expected_local * kBlockBytes));
+      EXPECT_EQ(spec.dst_offset,
+                static_cast<size_t>(kRecvOffset +
+                                    expected_row * kNumNodes * kBlockBytes));
+    }
+  }
 }
 
 TEST(GinIntraCopy2DTest, RingRotationAndWindowBounds) {
@@ -192,7 +275,8 @@ TEST(GinIntraCopy2DTest, Simulated2DCopyMatchesDiscreteReference) {
     std::vector<std::vector<uint8_t>> recv_ref(
         l, std::vector<uint8_t>(recv_win_bytes, 0xA5));
 
-    // Simulate 2D copy path.
+    // Simulate SubmitIntraCopy dispatch: single batched 1D copy when
+    // num_nodes == 1, and per-peer 2D strided copy when num_nodes > 1.
     for (int sender = 0; sender < l; ++sender) {
       const auto specs = BuildGinIntraCopy2DSpecs(
           /*node_index=*/0,
@@ -202,12 +286,21 @@ TEST(GinIntraCopy2DTest, Simulated2DCopyMatchesDiscreteReference) {
           kSendOffset,
           kRecvOffset,
           block_bytes);
-      for (const GinIntraCopy2DSpec& spec : specs) {
-        for (size_t row_idx = 0; row_idx < spec.height; ++row_idx) {
-          std::memcpy(recv_2d[spec.local_rank].data() + spec.dst_offset +
-                          row_idx * spec.dst_pitch,
-                      send_bufs[sender].data() + spec.src_offset +
-                          row_idx * spec.src_pitch,
+      if (UseGinIntraCopy2D(n)) {
+        for (const GinIntraCopy2DSpec& spec : specs) {
+          for (size_t row_idx = 0; row_idx < spec.height; ++row_idx) {
+            std::memcpy(recv_2d[spec.local_rank].data() + spec.dst_offset +
+                            row_idx * spec.dst_pitch,
+                        send_bufs[sender].data() + spec.src_offset +
+                            row_idx * spec.src_pitch,
+                        spec.width);
+          }
+        }
+      } else {
+        for (const GinIntraCopy2DSpec& spec : specs) {
+          ASSERT_EQ(spec.height, static_cast<size_t>(1));
+          std::memcpy(recv_2d[spec.local_rank].data() + spec.dst_offset,
+                      send_bufs[sender].data() + spec.src_offset,
                       spec.width);
         }
       }
