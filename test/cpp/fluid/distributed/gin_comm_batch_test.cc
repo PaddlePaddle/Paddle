@@ -39,6 +39,27 @@ TEST(GinCommBatchTest, ResolvePutGridBlocks) {
   EXPECT_EQ(ResolvePutGridBlocks(1), 1);
   EXPECT_EQ(ResolvePutGridBlocks(4), 4);
   EXPECT_EQ(ResolvePutGridBlocks(kMaxOpsPerLaunch), kMaxOpsPerLaunch);
+
+  // Verify the grid-stride mapping used by PutKernel covers [0, count)
+  // exactly once for both default (num_blocks=0) and explicit num_blocks > 0.
+  for (int num_blocks : {0, 1, 2, 4, kMaxOpsPerLaunch}) {
+    const int grid_blocks = ResolvePutGridBlocks(num_blocks);
+    const int stride = grid_blocks * kMaxOpsPerLaunch;
+    for (int count : {1, 2, 7, kMaxOpsPerLaunch - 1, kMaxOpsPerLaunch}) {
+      std::vector<int> visits(static_cast<size_t>(count), 0);
+      for (int block = 0; block < grid_blocks; ++block) {
+        for (int thread = 0; thread < kMaxOpsPerLaunch; ++thread) {
+          const int put_index = block * kMaxOpsPerLaunch + thread;
+          for (int i = put_index; i < count; i += stride) {
+            ++visits[static_cast<size_t>(i)];
+          }
+        }
+      }
+      for (int i = 0; i < count; ++i) {
+        EXPECT_EQ(visits[static_cast<size_t>(i)], 1);
+      }
+    }
+  }
 }
 
 TEST(GinCommBatchTest, ComputePutBatchContextOffset) {

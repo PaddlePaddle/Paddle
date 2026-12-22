@@ -474,5 +474,110 @@ TEST(GinOverlapSumTest, InvalidLayoutsAreRejected) {
   ExpectSameBits(recv, device_recv.CopyToHost(), "recv");
 }
 
+TEST(GinOverlapSumTest, Vector256AndBlockClampingEdgeCases) {
+  // Large enough to trigger the 256-bit Float8 path (offset=0, numel%8==0,
+  // total_vec8 >= num_blocks * num_threads), plus 16-byte-only float4 fallback
+  // (offset=4 or numel%8==4), scalar fallback (offset=1), and block clamping
+  // on small workloads.
+  const float scale = 1.0f / 6144.0f;
+  for (size_t off : {size_t{0}, size_t{4}, size_t{1}}) {
+    for (size_t numel : {size_t{32}, size_t{1365 * 4}, size_t{5464}}) {
+      CheckIntraNodeSum({numel,
+                         /*ranks_per_node=*/8,
+                         /*num_nodes=*/16,
+                         /*rank_in_node=*/3,
+                         off,
+                         off,
+                         /*num_blocks=*/4,
+                         /*num_threads=*/256});
+      CheckFinalSum({numel,
+                     /*num_sources=*/24,
+                     /*self_index=*/11,
+                     scale,
+                     off,
+                     off,
+                     /*num_blocks=*/64,
+                     /*num_threads=*/256});
+    }
+    // Exercise LaunchFinalSum 256-bit Float8 path (total_vec8 = 2048 >= 1024),
+    // 128-bit float4 fallback (off=4), and scalar fallback (off=1).
+    for (int num_sources : {8, 17}) {
+      CheckFinalSum({/*numel=*/16384,
+                     num_sources,
+                     /*self_index=*/3,
+                     scale,
+                     off,
+                     off,
+                     /*num_blocks=*/4,
+                     /*num_threads=*/256});
+    }
+  }
+
+  // Zero-element early return and invalid launch config rejection.
+  EXPECT_EQ(cudaSuccess,
+            LaunchIntraNodeSum(nullptr, nullptr, 0, 8, 4, 0, 16, nullptr, 512));
+  EXPECT_EQ(cudaSuccess,
+            LaunchFinalSum(nullptr, nullptr, 0, 8, 0, scale, 64, nullptr, 256));
+  EXPECT_EQ(cudaErrorInvalidConfiguration,
+            LaunchIntraNodeSum(nullptr, nullptr, 16, 8, 4, 0, 0, nullptr, 512));
+  EXPECT_EQ(cudaErrorInvalidConfiguration,
+            LaunchFinalSum(nullptr, nullptr, 16, 8, 0, scale, 64, nullptr, 0));
+
+  // Negative-zero sign-bit preservation: +0.f + (-0.f) == +0.f on all paths
+  // (256-bit Float8, 128-bit float4, scalar) and specializations (1, 8).
+  for (size_t off : {size_t{0}, size_t{4}, size_t{1}}) {
+    for (int rpn : {1, 8}) {
+      const int num_nodes = 4;
+      const size_t numel = 4096;
+      const std::vector<float> grad(
+          static_cast<size_t>(num_nodes) * rpn * numel, -0.0f);
+      const std::vector<float> intra_recv(
+          rpn > 1 ? static_cast<size_t>(rpn - 1) * num_nodes * numel : 0,
+          -0.0f);
+      std::vector<float> expected = grad;
+      for (int node = 0; node < num_nodes; ++node) {
+        const size_t base = static_cast<size_t>(node) * rpn * numel;
+        std::fill_n(expected.begin() + base, numel, +0.0f);
+      }
+      DeviceFloats d_grad(grad, off);
+      DeviceFloats d_recv(intra_recv, off);
+      ASSERT_EQ(cudaSuccess,
+                LaunchIntraNodeSum(d_grad.data(),
+                                   rpn > 1 ? d_recv.data() : nullptr,
+                                   numel,
+                                   rpn,
+                                   num_nodes,
+                                   /*rank_in_node=*/0,
+                                   /*num_blocks=*/4,
+                                   /*stream=*/nullptr,
+                                   /*num_threads=*/256));
+      CHECK_CUDA(cudaDeviceSynchronize());
+      ExpectSameBits(expected, d_grad.CopyToHost(), "IntraNodeSum -0.0f");
+    }
+
+    for (int num_sources : {1, 8}) {
+      const size_t numel = 8192;
+      const std::vector<float> shard(numel, -0.0f);
+      const std::vector<float> recv(static_cast<size_t>(num_sources) * numel,
+                                    -0.0f);
+      const std::vector<float> expected(numel, +0.0f);
+      DeviceFloats d_shard(shard, off);
+      DeviceFloats d_recv(recv, off);
+      ASSERT_EQ(cudaSuccess,
+                LaunchFinalSum(d_shard.data(),
+                               d_recv.data(),
+                               numel,
+                               num_sources,
+                               /*self_index=*/0,
+                               /*scale=*/0.5f,
+                               /*num_blocks=*/4,
+                               /*stream=*/nullptr,
+                               /*num_threads=*/256));
+      CHECK_CUDA(cudaDeviceSynchronize());
+      ExpectSameBits(expected, d_shard.CopyToHost(), "FinalSum -0.0f");
+    }
+  }
+}
+
 }  // namespace distributed
 }  // namespace paddle
