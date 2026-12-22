@@ -255,8 +255,6 @@ GinGradCommScheduler::GinGradCommScheduler(
               << num_hier_gathers << "/" << gather_.size() << " buckets";
   }
 
-  PrepareStaticBatches();
-
   ready_.assign(num_buckets, 0);
   scale_.assign(num_buckets, 1.f);
   reported_.assign(num_buckets, 0);
@@ -461,184 +459,6 @@ void GinGradCommScheduler::CheckTables(
           "%s lies outside its window or is misaligned.", bad_range.str()));
 }
 
-std::vector<std::vector<gin_overlap::PutBatch>>
-GinGradCommScheduler::BuildBucketPutBatches(
-    const std::vector<GinBucketDesc>& buckets) const {
-  std::vector<std::vector<gin_overlap::PutBatch>> result(buckets.size());
-  const Group& dense = groups_[kGinDenseBucket];
-  const Group& expert = groups_[kGinExpertBucket];
-  for (size_t bucket = 0; bucket < buckets.size(); ++bucket) {
-    const GinBucketDesc& bucket_desc = buckets[bucket];
-    const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
-    if (bucket_desc.kind == kGinDenseBucket) {
-      if (dense.num_nodes <= 1) continue;
-      std::vector<PutArgs> puts;
-      puts.reserve(static_cast<size_t>(dense.num_nodes - 1));
-      for (int peer_index = 0; peer_index < dense.num_nodes - 1; ++peer_index) {
-        const int peer_node =
-            (dense.node_index + 1 + peer_index) % dense.num_nodes;
-        PutArgs put;
-        put.src_window = dense.windows.send_window;
-        put.src_offset = static_cast<size_t>(
-            bucket_desc.send_offset +
-            (static_cast<int64_t>(peer_node) * dense.ranks_per_node +
-             dense.rank_in_node) *
-                block_bytes);
-        put.dst_window = dense.windows.recv_window;
-        put.dst_offset = static_cast<size_t>(bucket_desc.recv_offset[1] +
-                                             dense.node_index * block_bytes);
-        put.bytes = static_cast<size_t>(block_bytes);
-        put.peer = peer_node * dense.ranks_per_node + dense.rank_in_node;
-        put.counter_window = dense.windows.host_window;
-        put.counter_offset = static_cast<size_t>(bucket_desc.signal_offset);
-        puts.push_back(put);
-      }
-      result[bucket] = dense.pg->PreparePutBatches(puts);
-    } else {
-      if (expert.size <= 1) continue;
-      std::vector<PutArgs> puts;
-      puts.reserve(static_cast<size_t>(expert.size - 1));
-      for (int peer_index = 0; peer_index < expert.size - 1; ++peer_index) {
-        const int peer = (expert.rank + 1 + peer_index) % expert.size;
-        PutArgs put;
-        put.src_window = expert.windows.send_window;
-        put.src_offset =
-            static_cast<size_t>(bucket_desc.send_offset + peer * block_bytes);
-        put.dst_window = expert.windows.recv_window;
-        put.dst_offset = static_cast<size_t>(bucket_desc.recv_offset[0] +
-                                             expert.rank * block_bytes);
-        put.bytes = static_cast<size_t>(block_bytes);
-        put.peer = peer;
-        put.counter_window = expert.windows.host_window;
-        put.counter_offset = static_cast<size_t>(bucket_desc.signal_offset);
-        puts.push_back(put);
-      }
-      result[bucket] = expert.pg->PreparePutBatches(puts);
-    }
-  }
-  return result;
-}
-
-void GinGradCommScheduler::PrepareStaticBatches() {
-  const Group& dense = groups_[kGinDenseBucket];
-  const Group& expert = groups_[kGinExpertBucket];
-
-  bucket_put_batches_ = BuildBucketPutBatches(buckets_);
-
-  bucket_intra_arrive_batches_.assign(buckets_.size(), {});
-  if (dense.ranks_per_node >= 2) {
-    for (int bucket : dense_order_) {
-      const GinBucketDesc& bucket_desc = buckets_[bucket];
-      std::vector<IncrementPeerCounterArgs> arrivals;
-      arrivals.reserve(static_cast<size_t>(dense.ranks_per_node - 1));
-      for (int local_rank = 0; local_rank < dense.ranks_per_node;
-           ++local_rank) {
-        if (local_rank == dense.rank_in_node) continue;
-        IncrementPeerCounterArgs arrival;
-        arrival.peer = dense.node_index * dense.ranks_per_node + local_rank;
-        arrival.counter_window = dense.windows.host_window;
-        arrival.counter_offset = static_cast<size_t>(
-            bucket_desc.arrive_offset + kCounterBytes * dense.rank_in_node);
-        arrivals.push_back(arrival);
-      }
-      bucket_intra_arrive_batches_[bucket] =
-          dense.pg->PrepareIncrementPeerCounterBatches(arrivals);
-    }
-  }
-
-  if (dense.ranks_per_node > 1) {
-    std::vector<IncrementPeerCounterArgs> credits;
-    credits.reserve(static_cast<size_t>(dense.ranks_per_node - 1));
-    for (int local_rank = 0; local_rank < dense.ranks_per_node; ++local_rank) {
-      if (local_rank == dense.rank_in_node) continue;
-      IncrementPeerCounterArgs credit;
-      credit.peer = dense.node_index * dense.ranks_per_node + local_rank;
-      credit.counter_window = dense.windows.host_window;
-      credit.counter_offset = static_cast<size_t>(
-          credit_intra_offset_ + kCounterBytes * dense.rank_in_node);
-      credits.push_back(credit);
-    }
-    dense_intra_credit_batches_ =
-        dense.pg->PrepareIncrementPeerCounterBatches(credits);
-  }
-
-  if (dense.num_nodes > 1) {
-    std::vector<IncrementPeerCounterArgs> credits;
-    credits.reserve(static_cast<size_t>(dense.num_nodes - 1));
-    for (int node = 0; node < dense.num_nodes; ++node) {
-      if (node == dense.node_index) continue;
-      IncrementPeerCounterArgs credit;
-      credit.peer = node * dense.ranks_per_node + dense.rank_in_node;
-      credit.counter_window = dense.windows.host_window;
-      credit.counter_offset = static_cast<size_t>(
-          credit_inter_offset_ + kCounterBytes * dense.node_index);
-      credits.push_back(credit);
-    }
-    dense_inter_credit_batches_ =
-        dense.pg->PrepareIncrementPeerCounterBatches(credits);
-  }
-
-  if (!expert_order_.empty() && expert.size > 1) {
-    std::vector<IncrementPeerCounterArgs> credits;
-    credits.reserve(static_cast<size_t>(expert.size - 1));
-    for (int group_rank = 0; group_rank < expert.size; ++group_rank) {
-      if (group_rank == expert.rank) continue;
-      IncrementPeerCounterArgs credit;
-      credit.peer = group_rank;
-      credit.counter_window = expert.windows.host_window;
-      credit.counter_offset = static_cast<size_t>(credit_expert_offset_ +
-                                                  kCounterBytes * expert.rank);
-      credits.push_back(credit);
-    }
-    expert_credit_batches_ =
-        expert.pg->PrepareIncrementPeerCounterBatches(credits);
-  }
-
-  for (GatherEntry& gather : gather_) {
-    if (gather.route.is_owner) continue;
-    const int bucket = gather.gather_desc.bucket;
-    const GinBucketDesc& bucket_desc = buckets_[bucket];
-    const Group& group = GroupOf(bucket);
-    const int64_t shard_bytes = bucket_desc.shard_numel * kFloatBytes;
-    const GinGatherTransfer xfer =
-        BuildGinGatherTransfer(gather.route,
-                               group.rank,
-                               group.ranks_per_node,
-                               gather.gather_desc.owner,
-                               bucket_desc.send_offset,
-                               shard_bytes,
-                               gather.gather_desc.arrive_offset,
-                               gather.gather_desc.intra_arrive_offset,
-                               kCounterBytes);
-    gather.is_intra = xfer.is_intra;
-    if (xfer.is_intra) {
-      gather.intra_copy.src_window = group.windows.send_window;
-      gather.intra_copy.src_offset = static_cast<size_t>(xfer.offset);
-      gather.intra_copy.dst_window = group.windows.send_window;
-      gather.intra_copy.dst_offset = static_cast<size_t>(xfer.offset);
-      gather.intra_copy.peer = xfer.peer;
-      gather.intra_copy.bytes = static_cast<size_t>(xfer.bytes);
-      IncrementPeerCounterArgs arrival;
-      arrival.peer = xfer.peer;
-      arrival.counter_window = group.windows.host_window;
-      arrival.counter_offset = static_cast<size_t>(xfer.counter_offset);
-      gather.intra_arrive_batches =
-          group.pg->PrepareIncrementPeerCounterBatches({arrival});
-    } else {
-      PutArgs put;
-      put.src_window = group.windows.send_window;
-      put.src_offset = static_cast<size_t>(xfer.offset);
-      put.dst_window = group.windows.send_window;
-      put.dst_offset = static_cast<size_t>(xfer.offset);
-      put.bytes = static_cast<size_t>(xfer.bytes);
-      put.peer = xfer.peer;
-      put.counter_window = group.windows.host_window;
-      put.counter_offset = static_cast<size_t>(xfer.counter_offset);
-      gather.put_batches = group.pg->PreparePutBatches({put});
-    }
-  }
-}
-
 void GinGradCommScheduler::CreateStreamsAndEvents(int num_window_marks,
                                                   int num_tail_marks) {
   stream_intra_copy_ = CreateStream();
@@ -839,7 +659,9 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
     RecordOpProfileStart(kGinProfIntraCopy, bucket, stream_intra_copy_);
   }
   std::vector<CopyToPeersArgs> copies;
+  std::vector<IncrementPeerCounterArgs> arrivals;
   copies.reserve(static_cast<size_t>(ranks_per_node - 1) * num_nodes);
+  arrivals.reserve(static_cast<size_t>(ranks_per_node - 1));
   for (int local_rank = 0; local_rank < ranks_per_node; ++local_rank) {
     if (local_rank == rank_in_node) continue;
     const int peer = group.node_index * ranks_per_node + local_rank;
@@ -860,10 +682,15 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
       copy.bytes = static_cast<size_t>(block_bytes);
       copies.push_back(copy);
     }
+    IncrementPeerCounterArgs arrival;
+    arrival.peer = peer;
+    arrival.counter_window = group.windows.host_window;
+    arrival.counter_offset = static_cast<size_t>(bucket_desc.arrive_offset +
+                                                 kCounterBytes * rank_in_node);
+    arrivals.push_back(arrival);
   }
   group.pg->CopyToPeers(copies, stream_intra_copy_);
-  group.pg->LaunchPreparedIncrementPeerCounterBatches(
-      bucket_intra_arrive_batches_[bucket], stream_intra_copy_);
+  group.pg->IncrementPeerCounter(arrivals, stream_intra_copy_);
   if (step_prof_active_) {
     RecordOpProfileEnd(kGinProfIntraCopy, bucket, stream_intra_copy_);
   }
@@ -894,8 +721,18 @@ void GinGradCommScheduler::SubmitIntraSum(int bucket) {
       intra_sum_blocks_,
       stream_intra_sum_));
   if (ranks_per_node > 1) {
-    group.pg->LaunchPreparedIncrementPeerCounterBatches(
-        dense_intra_credit_batches_, stream_intra_sum_);
+    std::vector<IncrementPeerCounterArgs> credits;
+    credits.reserve(static_cast<size_t>(ranks_per_node - 1));
+    for (int local_rank = 0; local_rank < ranks_per_node; ++local_rank) {
+      if (local_rank == rank_in_node) continue;
+      IncrementPeerCounterArgs credit;
+      credit.peer = group.node_index * ranks_per_node + local_rank;
+      credit.counter_window = group.windows.host_window;
+      credit.counter_offset = static_cast<size_t>(credit_intra_offset_ +
+                                                  kCounterBytes * rank_in_node);
+      credits.push_back(credit);
+    }
+    group.pg->IncrementPeerCounter(credits, stream_intra_sum_);
   }
   if (step_prof_active_) {
     RecordOpProfileEnd(
@@ -912,7 +749,10 @@ void GinGradCommScheduler::SubmitIntraSum(int bucket) {
 // Returns how much the peers' signal counters grow.
 int GinGradCommScheduler::SubmitDensePut(int bucket) {
   const Group& group = groups_[kGinDenseBucket];
+  const GinBucketDesc& bucket_desc = buckets_[bucket];
+  const int ranks_per_node = group.ranks_per_node;
   const int num_nodes = group.num_nodes;
+  const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_put_, event_intra_sum_[bucket], 0));
   PADDLE_ENFORCE_GPU_SUCCESS(
@@ -922,8 +762,27 @@ int GinGradCommScheduler::SubmitDensePut(int bucket) {
   }
   int num_signals = 0;
   if (num_nodes > 1) {
-    group.pg->LaunchPreparedPutBatches(bucket_put_batches_[bucket],
-                                       stream_put_);
+    std::vector<PutArgs> puts;
+    puts.reserve(static_cast<size_t>(num_nodes - 1));
+    for (int peer_index = 0; peer_index < num_nodes - 1; ++peer_index) {
+      const int peer_node = (group.node_index + 1 + peer_index) % num_nodes;
+      PutArgs put;
+      put.src_window = group.windows.send_window;
+      put.src_offset = static_cast<size_t>(
+          bucket_desc.send_offset +
+          (static_cast<int64_t>(peer_node) * ranks_per_node +
+           group.rank_in_node) *
+              block_bytes);
+      put.dst_window = group.windows.recv_window;
+      put.dst_offset = static_cast<size_t>(bucket_desc.recv_offset[1] +
+                                           group.node_index * block_bytes);
+      put.bytes = static_cast<size_t>(block_bytes);
+      put.peer = peer_node * ranks_per_node + group.rank_in_node;
+      put.counter_window = group.windows.host_window;
+      put.counter_offset = static_cast<size_t>(bucket_desc.signal_offset);
+      puts.push_back(put);
+    }
+    group.pg->Put(puts, stream_put_);
     num_signals = num_nodes - 1;
   }
   if (step_prof_active_) {
@@ -939,6 +798,8 @@ int GinGradCommScheduler::SubmitDensePut(int bucket) {
 // signal counters grow.
 int GinGradCommScheduler::SubmitExpertPut(int bucket) {
   const Group& group = groups_[kGinExpertBucket];
+  const GinBucketDesc& bucket_desc = buckets_[bucket];
+  const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_put_, current_mark_, 0));
   if (step_prof_active_) {
@@ -946,8 +807,24 @@ int GinGradCommScheduler::SubmitExpertPut(int bucket) {
   }
   int num_signals = 0;
   if (group.size > 1) {
-    group.pg->LaunchPreparedPutBatches(bucket_put_batches_[bucket],
-                                       stream_put_);
+    std::vector<PutArgs> puts;
+    puts.reserve(static_cast<size_t>(group.size - 1));
+    for (int peer_index = 0; peer_index < group.size - 1; ++peer_index) {
+      const int peer = (group.rank + 1 + peer_index) % group.size;
+      PutArgs put;
+      put.src_window = group.windows.send_window;
+      put.src_offset =
+          static_cast<size_t>(bucket_desc.send_offset + peer * block_bytes);
+      put.dst_window = group.windows.recv_window;
+      put.dst_offset = static_cast<size_t>(bucket_desc.recv_offset[0] +
+                                           group.rank * block_bytes);
+      put.bytes = static_cast<size_t>(block_bytes);
+      put.peer = peer;
+      put.counter_window = group.windows.host_window;
+      put.counter_offset = static_cast<size_t>(bucket_desc.signal_offset);
+      puts.push_back(put);
+    }
+    group.pg->Put(puts, stream_put_);
     num_signals = group.size - 1;
   }
   if (step_prof_active_) {
@@ -986,8 +863,18 @@ void GinGradCommScheduler::SubmitDenseFinalSum(int bucket) {
       final_sum_blocks_,
       stream_final_sum_));
   if (group.num_nodes > 1) {
-    group.pg->LaunchPreparedIncrementPeerCounterBatches(
-        dense_inter_credit_batches_, stream_final_sum_);
+    std::vector<IncrementPeerCounterArgs> credits;
+    credits.reserve(static_cast<size_t>(group.num_nodes - 1));
+    for (int node = 0; node < group.num_nodes; ++node) {
+      if (node == group.node_index) continue;
+      IncrementPeerCounterArgs credit;
+      credit.peer = node * group.ranks_per_node + group.rank_in_node;
+      credit.counter_window = group.windows.host_window;
+      credit.counter_offset = static_cast<size_t>(
+          credit_inter_offset_ + kCounterBytes * group.node_index);
+      credits.push_back(credit);
+    }
+    group.pg->IncrementPeerCounter(credits, stream_final_sum_);
   }
   if (step_prof_active_) {
     RecordOpProfileEnd(
@@ -1020,8 +907,18 @@ void GinGradCommScheduler::SubmitExpertFinalSum(int bucket) {
       final_sum_blocks_,
       stream_final_sum_));
   if (group.size > 1) {
-    group.pg->LaunchPreparedIncrementPeerCounterBatches(expert_credit_batches_,
-                                                        stream_final_sum_);
+    std::vector<IncrementPeerCounterArgs> credits;
+    credits.reserve(static_cast<size_t>(group.size - 1));
+    for (int group_rank = 0; group_rank < group.size; ++group_rank) {
+      if (group_rank == group.rank) continue;
+      IncrementPeerCounterArgs credit;
+      credit.peer = group_rank;
+      credit.counter_window = group.windows.host_window;
+      credit.counter_offset = static_cast<size_t>(credit_expert_offset_ +
+                                                  kCounterBytes * group.rank);
+      credits.push_back(credit);
+    }
+    group.pg->IncrementPeerCounter(credits, stream_final_sum_);
   }
   if (step_prof_active_) {
     RecordOpProfileEnd(
@@ -1040,21 +937,49 @@ void GinGradCommScheduler::SubmitExpertFinalSum(int bucket) {
 void GinGradCommScheduler::SubmitGatherPut(int entry, cudaEvent_t wait_event) {
   const GatherEntry& gather = gather_[entry];
   const int bucket = gather.gather_desc.bucket;
+  const GinBucketDesc& bucket_desc = buckets_[bucket];
   const Group& group = GroupOf(bucket);
+  const int64_t shard_bytes = bucket_desc.shard_numel * kFloatBytes;
+  const GinGatherTransfer xfer =
+      BuildGinGatherTransfer(gather.route,
+                             group.rank,
+                             group.ranks_per_node,
+                             gather.gather_desc.owner,
+                             bucket_desc.send_offset,
+                             shard_bytes,
+                             gather.gather_desc.arrive_offset,
+                             gather.gather_desc.intra_arrive_offset,
+                             kCounterBytes);
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_gather_put_, wait_event, 0));
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfGather, bucket, stream_gather_put_);
   }
-  if (gather.is_intra) {
-    group.pg->CopyToPeers({gather.intra_copy}, stream_gather_put_);
-    group.pg->LaunchPreparedIncrementPeerCounterBatches(
-        gather.intra_arrive_batches, stream_gather_put_);
+  if (xfer.is_intra) {
+    CopyToPeersArgs copy;
+    copy.src_window = group.windows.send_window;
+    copy.src_offset = static_cast<size_t>(xfer.offset);
+    copy.dst_window = group.windows.send_window;
+    copy.dst_offset = static_cast<size_t>(xfer.offset);
+    copy.peer = xfer.peer;
+    copy.bytes = static_cast<size_t>(xfer.bytes);
+    group.pg->CopyToPeers({copy}, stream_gather_put_);
+    IncrementPeerCounterArgs arrival;
+    arrival.peer = xfer.peer;
+    arrival.counter_window = group.windows.host_window;
+    arrival.counter_offset = static_cast<size_t>(xfer.counter_offset);
+    group.pg->IncrementPeerCounter({arrival}, stream_gather_put_);
   } else {
-    group.pg->LaunchPreparedPutBatches(gather.put_batches,
-                                       stream_gather_put_,
-                                       0,
-                                       next_gather_put_ctx_offset_++);
+    PutArgs put;
+    put.src_window = group.windows.send_window;
+    put.src_offset = static_cast<size_t>(xfer.offset);
+    put.dst_window = group.windows.send_window;
+    put.dst_offset = static_cast<size_t>(xfer.offset);
+    put.bytes = static_cast<size_t>(xfer.bytes);
+    put.peer = xfer.peer;
+    put.counter_window = group.windows.host_window;
+    put.counter_offset = static_cast<size_t>(xfer.counter_offset);
+    group.pg->Put({put}, stream_gather_put_, 0, next_gather_put_ctx_offset_++);
   }
   if (step_prof_active_) {
     RecordOpProfileEnd(kGinProfGather, bucket, stream_gather_put_);
@@ -1993,13 +1918,11 @@ void GinGradCommScheduler::ReconfigureOrder(
   set_positions(dense_order, kGinDenseBucket, num_dense, "dense");
   set_positions(expert_order, kGinExpertBucket, num_expert, "expert");
   CheckTables(buckets, expert_order);
-  auto new_bucket_put_batches = BuildBucketPutBatches(buckets);
 
   buckets_ = buckets;
   dense_order_ = dense_order;
   expert_order_ = expert_order;
   position_ = std::move(new_position);
-  bucket_put_batches_ = std::move(new_bucket_put_batches);
 }
 
 void GinGradCommScheduler::InitProfileEventsLocked() {

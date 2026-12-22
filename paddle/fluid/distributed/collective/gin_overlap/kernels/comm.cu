@@ -111,7 +111,7 @@ cudaError_t LaunchPut(const void* dev_comm,
                       int num_gin_contexts,
                       int num_blocks,
                       cudaStream_t stream) {
-  const int grid_blocks = ResolvePutGridBlocks(num_blocks);
+  const int grid_blocks = num_blocks > 0 ? num_blocks : 1;
   PutKernel<<<grid_blocks, kMaxOpsPerLaunch, 0, stream>>>(
       *static_cast<const ncclDevComm*>(dev_comm), batch, num_gin_contexts);
   return cudaGetLastError();

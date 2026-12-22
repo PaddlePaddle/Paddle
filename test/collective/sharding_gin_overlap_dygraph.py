@@ -94,7 +94,8 @@ MUON_OWNER_PARTITION_MB = 64.0
 # orthogonalizes each of them on its own whatever the owner partition.
 HIDDEN_SIZES = (512, 768, 512, 512)
 # Expert MLP width (2 MiB fp32 per weight -> 1 MiB shard per rank on 2 GPUs,
-# exercising large-byte PutKernel(ncclCoopThread) transfers on a single node).
+# exercising SubmitExpertPut -> LaunchPut -> PutKernel<<<1, 32>>>
+# (ncclCoopThread) transfers on a single node).
 EXPERT_INTERMEDIATE_SIZE = 1024
 HEAD_SIZE = 256
 

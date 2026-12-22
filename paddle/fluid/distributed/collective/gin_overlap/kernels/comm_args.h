@@ -23,7 +23,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 namespace paddle {
 namespace distributed {
@@ -66,96 +65,6 @@ struct CopyToPeersArgs {
   int peer{0};
   size_t bytes{0};
 };
-
-namespace gin_overlap {
-
-constexpr int kMaxOpsPerLaunch = 32;
-
-// The operations of one launch: puts[0, count) / increments[0, count).
-struct PutBatch {
-  PutArgs puts[kMaxOpsPerLaunch];
-  int count{0};
-  int context_offset{0};
-};
-
-struct IncrementPeerCounterBatch {
-  IncrementPeerCounterArgs increments[kMaxOpsPerLaunch];
-  int count{0};
-};
-
-// Resolves the grid size of PutKernel: 0 (or non-positive) defaults to a
-// single warp block (<<<1, kMaxOpsPerLaunch>>>).
-inline int ResolvePutGridBlocks(int num_blocks) {
-  return num_blocks > 0 ? num_blocks : 1;
-}
-
-// Computes the starting GIN context index for a prepared PutBatch without
-// signed integer overflow.
-inline int ComputePutBatchContextOffset(int base_context_offset,
-                                        int batch_context_offset,
-                                        int num_gin_contexts) {
-  return (base_context_offset % num_gin_contexts +
-          batch_context_offset % num_gin_contexts) %
-         num_gin_contexts;
-}
-
-// Splits `puts` into PutBatch chunks of at most kMaxOpsPerLaunch entries.
-// Each batch stores its starting op index in `puts` as context_offset
-// (0, kMaxOpsPerLaunch, 2 * kMaxOpsPerLaunch, ...).
-inline std::vector<PutBatch> PackPutBatches(const std::vector<PutArgs>& puts) {
-  std::vector<PutBatch> batches;
-  if (puts.empty()) {
-    return batches;
-  }
-  batches.reserve((puts.size() + kMaxOpsPerLaunch - 1) / kMaxOpsPerLaunch);
-  PutBatch batch{};
-  int batch_start = 0;
-  for (size_t i = 0; i < puts.size(); ++i) {
-    batch.puts[batch.count++] = puts[i];
-    if (batch.count == kMaxOpsPerLaunch) {
-      batch.context_offset = batch_start;
-      batches.push_back(batch);
-      batch = PutBatch{};
-      batch_start += kMaxOpsPerLaunch;
-    }
-  }
-  if (batch.count > 0) {
-    batch.context_offset = batch_start;
-    batches.push_back(batch);
-  }
-  return batches;
-}
-
-// Splits `increments` into IncrementPeerCounterBatch chunks of at most
-// kMaxOpsPerLaunch entries, resolving each entry's lsa_counter via
-// `resolve_lsa_counter(index, increment)`.
-template <typename ResolveLsaCounter>
-inline std::vector<IncrementPeerCounterBatch> PackIncrementPeerCounterBatches(
-    const std::vector<IncrementPeerCounterArgs>& increments,
-    ResolveLsaCounter&& resolve_lsa_counter) {
-  std::vector<IncrementPeerCounterBatch> batches;
-  if (increments.empty()) {
-    return batches;
-  }
-  batches.reserve((increments.size() + kMaxOpsPerLaunch - 1) /
-                  kMaxOpsPerLaunch);
-  IncrementPeerCounterBatch batch{};
-  for (size_t i = 0; i < increments.size(); ++i) {
-    IncrementPeerCounterArgs& batched = batch.increments[batch.count++];
-    batched = increments[i];
-    batched.lsa_counter = resolve_lsa_counter(i, increments[i]);
-    if (batch.count == kMaxOpsPerLaunch) {
-      batches.push_back(batch);
-      batch = IncrementPeerCounterBatch{};
-    }
-  }
-  if (batch.count > 0) {
-    batches.push_back(batch);
-  }
-  return batches;
-}
-
-}  // namespace gin_overlap
 
 }  // namespace distributed
 }  // namespace paddle
