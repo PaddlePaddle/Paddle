@@ -38,6 +38,23 @@
 namespace paddle {
 namespace distributed {
 
+// ProcessGroupNCCL::Copy2DToPeers: a 2D strided copy of `height` rows of
+// `width` bytes each, with source row pitch `src_pitch` and destination row
+// pitch `dst_pitch`, from `src_offset` of this rank's `src_window` to
+// `dst_offset` of `dst_window` on `peer`, which must be in this rank's LSA
+// team.
+struct Copy2DToPeersArgs {
+  void* src_window{nullptr};
+  size_t src_offset{0};
+  size_t src_pitch{0};
+  void* dst_window{nullptr};
+  size_t dst_offset{0};
+  size_t dst_pitch{0};
+  size_t width{0};
+  size_t height{0};
+  int peer{0};
+};
+
 class ProcessGroupNCCL final : public ProcessGroupWithStream {
  public:
   class NCCLTask final : public ProcessGroupWithStream::TaskStream,
@@ -260,6 +277,11 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // cudaMemcpyBatchAsync for the whole list.
   void CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
                    gpuStream_t stream);
+
+  // Issues 2D strided copies to windows of peers in this rank's LSA team on
+  // `stream`, using cudaMemcpy2DAsync for each entry.
+  void Copy2DToPeers(const std::vector<Copy2DToPeersArgs>& copies,
+                     gpuStream_t stream);
 
   // Flushes every GIN context on `stream`: after it, the sources of the puts
   // issued so far may be reused.

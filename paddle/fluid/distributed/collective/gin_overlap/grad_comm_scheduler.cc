@@ -22,6 +22,7 @@
 
 #include "glog/logging.h"
 #include "paddle/common/errors.h"
+#include "paddle/fluid/distributed/collective/gin_overlap/intra_copy_2d.h"
 #include "paddle/fluid/distributed/collective/gin_overlap/kernels/sum.h"
 #include "paddle/fluid/distributed/collective/process_group_nccl.h"
 #include "paddle/phi/api/include/context_pool.h"
@@ -639,12 +640,12 @@ bool GinGradCommScheduler::BlockedExpertFinalSum(int bucket,
 // The Submit* functions submit one op of one bucket; the remote conditions
 // were checked before. Work waits only on current_mark_ and local events.
 
-// INTRA_COPY (stream_intra_copy_): wait on the mark -> this rank's blocks of
-// column `local_rank` go to row `row` of the intra-node segment of node-local
-// rank `local_rank` -> this rank's arrival counter of the bucket on
-// `local_rank` is incremented by 1 (after
-// the copies, same stream) -> record the event. Nothing is submitted with one
-// rank per node.
+// INTRA_COPY (stream_intra_copy_): wait on the mark -> for each other local
+// rank in ring-rotated order, one 2D strided copy writes this rank's
+// `num_nodes` blocks of column `local_rank` into row `row` of that peer's
+// intra-node segment -> this rank's arrival counter of the bucket on each
+// local peer is incremented by 1 (after all 2D copies, same stream) -> record
+// the event. Nothing is submitted with one rank per node.
 void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
   const Group& group = groups_[kGinDenseBucket];
   const GinBucketDesc& bucket_desc = buckets_[bucket];
@@ -658,38 +659,39 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfIntraCopy, bucket, stream_intra_copy_);
   }
-  std::vector<CopyToPeersArgs> copies;
+  const std::vector<GinIntraCopy2DSpec> specs =
+      BuildGinIntraCopy2DSpecs(group.node_index,
+                               rank_in_node,
+                               ranks_per_node,
+                               num_nodes,
+                               bucket_desc.send_offset,
+                               bucket_desc.recv_offset[0],
+                               block_bytes);
+  std::vector<Copy2DToPeersArgs> copies;
   std::vector<IncrementPeerCounterArgs> arrivals;
-  copies.reserve(static_cast<size_t>(ranks_per_node - 1) * num_nodes);
-  arrivals.reserve(static_cast<size_t>(ranks_per_node - 1));
-  for (int local_rank = 0; local_rank < ranks_per_node; ++local_rank) {
-    if (local_rank == rank_in_node) continue;
-    const int peer = group.node_index * ranks_per_node + local_rank;
-    // this rank's row on receiver local_rank
-    const int row = local_rank > rank_in_node ? rank_in_node : rank_in_node - 1;
-    for (int node = 0; node < num_nodes; ++node) {
-      CopyToPeersArgs copy;
-      copy.src_window = group.windows.send_window;
-      copy.src_offset = static_cast<size_t>(
-          bucket_desc.send_offset +
-          (static_cast<int64_t>(node) * ranks_per_node + local_rank) *
-              block_bytes);
-      copy.dst_window = group.windows.recv_window;
-      copy.dst_offset = static_cast<size_t>(
-          bucket_desc.recv_offset[0] +
-          (static_cast<int64_t>(row) * num_nodes + node) * block_bytes);
-      copy.peer = peer;
-      copy.bytes = static_cast<size_t>(block_bytes);
-      copies.push_back(copy);
-    }
+  copies.reserve(specs.size());
+  arrivals.reserve(specs.size());
+  for (const GinIntraCopy2DSpec& spec : specs) {
+    Copy2DToPeersArgs copy;
+    copy.src_window = group.windows.send_window;
+    copy.src_offset = spec.src_offset;
+    copy.src_pitch = spec.src_pitch;
+    copy.dst_window = group.windows.recv_window;
+    copy.dst_offset = spec.dst_offset;
+    copy.dst_pitch = spec.dst_pitch;
+    copy.width = spec.width;
+    copy.height = spec.height;
+    copy.peer = spec.peer;
+    copies.push_back(copy);
+
     IncrementPeerCounterArgs arrival;
-    arrival.peer = peer;
+    arrival.peer = spec.peer;
     arrival.counter_window = group.windows.host_window;
     arrival.counter_offset = static_cast<size_t>(bucket_desc.arrive_offset +
                                                  kCounterBytes * rank_in_node);
     arrivals.push_back(arrival);
   }
-  group.pg->CopyToPeers(copies, stream_intra_copy_);
+  group.pg->Copy2DToPeers(copies, stream_intra_copy_);
   group.pg->IncrementPeerCounter(arrivals, stream_intra_copy_);
   if (step_prof_active_) {
     RecordOpProfileEnd(kGinProfIntraCopy, bucket, stream_intra_copy_);
