@@ -443,7 +443,15 @@ def _split_mesh_pool_segments(
     bounds, bound_texts, pool_gb, largest_bucket_bytes, pool_name
 ):
     """Splits a recv pool proportionally across len(bounds) segments (each
-    rounded down to 4 KB), ensuring every segment meets its lower bound."""
+    rounded down to 4 KB), ensuring every segment meets its lower bound.
+
+    When ``pool_gb <= 0`` (auto mode), sizes the pool with
+    ``_auto_pool_bytes(max(largest_bucket_bytes, total_bound))`` so that
+    ``pool >= 2 * total_bound`` (rounded up to a whole GiB). Because every
+    segment lower bound is 4 KB-aligned, each mesh segment (and the
+    proportionally sized col_group segments) holds at least two maximum-sized
+    slots, matching the ``direct`` auto-pool guarantee even when mesh segment
+    bounds sum to more than one bucket (e.g. ``row_send + row_recv``)."""
     total_bound = sum(bounds)
     if total_bound <= 0:
         return [0] * len(bounds)
@@ -451,7 +459,7 @@ def _split_mesh_pool_segments(
     pool = (
         int(pool_gb * 2**30)
         if pool_gb > 0
-        else _auto_pool_bytes(largest_bucket_bytes)
+        else _auto_pool_bytes(max(largest_bucket_bytes, total_bound))
     )
     if pool < total_bound:
         raise RuntimeError(

@@ -3062,16 +3062,16 @@ class TestMesh2DBuilder(BuildTestCase):
                 [8192, 8192],
                 ["seg0", "seg1"],
                 gib(4096),
-                "test_pool",
                 0,
+                "test_pool",
             )
         with self.assertRaisesRegex(RuntimeError, "after the split"):
             gcs._split_mesh_pool_segments(
                 [5000, 5000],
                 ["seg0", "seg1"],
                 gib(10000),
-                "test_pool",
                 0,
+                "test_pool",
             )
 
         dense_layout = gcs._GroupLayout(world, "sharding")
@@ -3607,6 +3607,248 @@ class TestMesh2DEndToEndSimulation(SingleProcessTestCase):
 
     def test_simulation_2x4x1_8_gpus_single_rank_per_node(self):
         self._run_mesh2d_simulation(mesh_rows=2, mesh_cols=4, ranks_per_node=1)
+
+
+class TestMesh2DAutoRecvPool(SingleProcessTestCase):
+    """Verifies auto recv pool sizing in mesh2d for both dense and expert
+    groups so every mesh segment holds >= 2 maximum-sized slots instead of
+    degrading to ring depth 1 when total_bound > largest_bucket_bytes."""
+
+    def test_expert_mesh2d_auto_pool_512mib_promotes_to_2gib_and_depth_ge_2(
+        self,
+    ):
+        # 24 nodes x 8 GPUs/node for dense; expert mesh2d 2x12 (C_e=12, L_e=1).
+        # Bucket size M <= 512 MiB: row_send (~512 MiB) + row_recv (~469.3 MiB)
+        # = ~981.3 MiB -> 2 * total_bound = ~1.92 GiB -> auto pool rounds up to
+        # 2 GiB (not 1 GiB) so every segment holds >= 2 slots (depth >= 2).
+        r_e, c_e = 2, 12
+        n_nodes, local_size = r_e * c_e, 8
+        world = FakeGroup(
+            range(n_nodes * local_size),
+            rank=0,
+            group_id=1,
+            ranks_per_node=local_size,
+        )
+        moe = FakeGroup(
+            [node * local_size for node in range(n_nodes)],
+            rank=0,
+            group_id=2,
+            ranks_per_node=1,
+        )
+        with mock.patch.dict(
+            os.environ, {"PADDLE_LOCAL_SIZE": str(local_size)}
+        ):
+            dense_layout = gcs._GroupLayout(world, "sharding")
+            expert_layout = gcs._GroupLayout(moe, "moe_sharding")
+
+        # Exact largest multiple of n_nodes with 4 * numel <= 512 MiB (2**29 B)
+        shard_512 = (512 * 2**20 // 4) // n_nodes
+        exp_numel_512 = shard_512 * n_nodes
+        self.assertLessEqual(exp_numel_512 * 4, 2**29)
+        dense_numels = [4 * dense_layout.size * 16]
+        expert_numels = [exp_numel_512] * 4
+        cfg_auto = SimpleNamespace(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        layout = gcs._Layout(
+            dense_layout,
+            expert_layout,
+            dense_numels,
+            expert_numels,
+            ([0], [3, 2, 1, 0]),
+            cfg_auto,
+            dense_mesh=None,
+            expert_mesh=(r_e, c_e),
+        )
+        # Auto pool must promote to 2 GiB (within 2 * 4 KB rounding slack)
+        self.assertGreater(layout.expert_recv_bytes, 2**30)
+        self.assertLessEqual(2 * 2**30 - layout.expert_recv_bytes, 2 * 4096)
+
+        mr = layout.expert_mesh_rings
+        row_send_slot = gcs._align(c_e * r_e * shard_512 * 4)
+        row_recv_slot = gcs._align((c_e - 1) * r_e * shard_512 * 4)
+        col_work_slot = gcs._align(r_e * shard_512 * 4)
+        col_recv_slot = gcs._align((r_e - 1) * shard_512 * 4)
+        self.assertGreaterEqual(mr["row_send_seg"], 2 * row_send_slot)
+        self.assertGreaterEqual(mr["row_recv_seg"], 2 * row_recv_slot)
+        self.assertGreaterEqual(mr["col_work_seg"], 2 * col_work_slot)
+        self.assertGreaterEqual(mr["col_recv_seg"], 2 * col_recv_slot)
+        for key in (
+            "row_send_dist",
+            "row_recv_dist",
+            "col_work_dist",
+            "col_recv_dist",
+        ):
+            self.assertEqual(len(mr[key]), 4)
+            for depth in mr[key].values():
+                self.assertGreaterEqual(depth, 2)
+
+        # At M <= 256 MiB with C_e=12, total_bound ~= 491 MiB, so
+        # 2 * total_bound ~= 982 MiB <= 1 GiB: auto pool stays at 1 GiB
+        # without extra memory while still keeping ring depth >= 2.
+        shard_256 = (256 * 2**20 // 4) // n_nodes
+        layout_256 = gcs._Layout(
+            dense_layout,
+            expert_layout,
+            dense_numels,
+            [shard_256 * n_nodes] * 4,
+            ([0], [3, 2, 1, 0]),
+            cfg_auto,
+            dense_mesh=None,
+            expert_mesh=(r_e, c_e),
+        )
+        self.assertLessEqual(layout_256.expert_recv_bytes, 2**30)
+        self.assertLessEqual(2**30 - layout_256.expert_recv_bytes, 2 * 4096)
+        for key in (
+            "row_send_dist",
+            "row_recv_dist",
+            "col_work_dist",
+            "col_recv_dist",
+        ):
+            for depth in layout_256.expert_mesh_rings[key].values():
+                self.assertGreaterEqual(depth, 2)
+
+        # Manual pool_gb > 0 preserves explicit sizing (not auto-upgraded) and
+        # still rejects pools smaller than total_bound.
+        cfg_explicit = SimpleNamespace(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=1.0,
+        )
+        layout_explicit = gcs._Layout(
+            dense_layout,
+            expert_layout,
+            dense_numels,
+            expert_numels,
+            ([0], [3, 2, 1, 0]),
+            cfg_explicit,
+            dense_mesh=None,
+            expert_mesh=(r_e, c_e),
+        )
+        self.assertLessEqual(layout_explicit.expert_recv_bytes, 2**30)
+        self.assertLessEqual(
+            2**30 - layout_explicit.expert_recv_bytes, 2 * 4096
+        )
+
+        cfg_too_small = SimpleNamespace(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.5,
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, r"gin_overlap_expert_recv_pool_gb=0\.5.*too small"
+        ):
+            gcs._Layout(
+                dense_layout,
+                expert_layout,
+                dense_numels,
+                expert_numels,
+                ([0], [3, 2, 1, 0]),
+                cfg_too_small,
+                dense_mesh=None,
+                expert_mesh=(r_e, c_e),
+            )
+
+    def test_dense_mesh2d_auto_pool_512mib_promotes_to_2gib_and_depth_ge_2(
+        self,
+    ):
+        # L=8, R=2, C=32 (64 nodes, 512 ranks), M=512 MiB:
+        # intra=448 MiB, row_send=64 MiB, row_recv=62 MiB -> total_bound=574 MiB
+        # > M=512 MiB -> auto pool promotes to 2 GiB so every segment holds >= 2
+        # slots (3 slots here) and every bucket has ring depth >= 2.
+        r_d, c_d, local_size = 2, 32, 8
+        n_nodes = r_d * c_d
+        world_size = n_nodes * local_size
+        world = FakeGroup(
+            range(world_size),
+            rank=0,
+            group_id=1,
+            ranks_per_node=local_size,
+        )
+        with mock.patch.dict(
+            os.environ, {"PADDLE_LOCAL_SIZE": str(local_size)}
+        ):
+            dense_layout = gcs._GroupLayout(world, "sharding")
+
+        numel_512 = 512 * 2**20 // 4
+        shard_512 = numel_512 // world_size
+        self.assertEqual(numel_512 % (4 * world_size), 0)
+        cfg_auto = SimpleNamespace(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        layout = gcs._Layout(
+            dense_layout,
+            None,
+            [numel_512] * 3,
+            [],
+            ([2, 1, 0], []),
+            cfg_auto,
+            dense_mesh=(r_d, c_d),
+            expert_mesh=None,
+        )
+        # Auto pool must promote to 2 GiB (within 3 * 4 KB rounding slack)
+        self.assertGreater(layout.dense_recv_bytes, 2**30)
+        self.assertLessEqual(2 * 2**30 - layout.dense_recv_bytes, 3 * 4096)
+
+        mr = layout.dense_mesh_rings
+        intra_slot = gcs._align((local_size - 1) * n_nodes * shard_512 * 4)
+        row_send_slot = gcs._align(c_d * r_d * shard_512 * 4)
+        row_recv_slot = gcs._align((c_d - 1) * r_d * shard_512 * 4)
+        col_work_slot = gcs._align(r_d * shard_512 * 4)
+        col_recv_slot = gcs._align((r_d - 1) * shard_512 * 4)
+        self.assertGreaterEqual(layout.segment_bytes[0], 2 * intra_slot)
+        self.assertGreaterEqual(mr["row_send_seg"], 2 * row_send_slot)
+        self.assertGreaterEqual(mr["row_recv_seg"], 2 * row_recv_slot)
+        self.assertGreaterEqual(mr["col_work_seg"], 2 * col_work_slot)
+        self.assertGreaterEqual(mr["col_recv_seg"], 2 * col_recv_slot)
+        for dist_map in (
+            layout.distance[0],
+            mr["row_send_dist"],
+            mr["row_recv_dist"],
+            mr["col_work_dist"],
+            mr["col_recv_dist"],
+        ):
+            self.assertEqual(len(dist_map), 3)
+            for depth in dist_map.values():
+                self.assertGreaterEqual(depth, 2)
+
+    def test_split_mesh_pool_segments_auto_and_explicit_pool_gb(self):
+        # total_bound > largest_bucket_bytes -> auto pool sizes by total_bound
+        dense_bounds = [448 * 2**20, 64 * 2**20, 62 * 2**20]
+        dense_sizes = gcs._split_mesh_pool_segments(
+            dense_bounds,
+            ["intra", "row_send", "row_recv"],
+            0.0,
+            512 * 2**20,
+            "dense_pool",
+        )
+        self.assertLessEqual(2 * 2**30 - sum(dense_sizes), 3 * 4096)
+        for seg, bound in zip(dense_sizes, dense_bounds):
+            self.assertGreaterEqual(seg, 2 * bound)
+
+        # largest_bucket_bytes > total_bound -> preserves direct auto floor
+        direct_like = gcs._split_mesh_pool_segments(
+            [256 * 2**20],
+            ["intra"],
+            -1.0,
+            600 * 2**20,
+            "dense_pool",
+        )
+        self.assertEqual(direct_like, [2 * 2**30])
+
+        # Explicit pool_gb > 0 stays exact and does not auto-grow
+        explicit = gcs._split_mesh_pool_segments(
+            dense_bounds,
+            ["intra", "row_send", "row_recv"],
+            1.0,
+            512 * 2**20,
+            "dense_pool",
+        )
+        self.assertLessEqual(2**30 - sum(explicit), 3 * 4096)
+        self.assertEqual(
+            gcs._split_mesh_pool_segments([0, 0], ["a", "b"], 0.0, 0, "p"),
+            [0, 0],
+        )
 
 
 if __name__ == "__main__":
