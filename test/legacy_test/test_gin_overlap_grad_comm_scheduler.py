@@ -2958,6 +2958,23 @@ class TestMesh2DBuilder(BuildTestCase):
         self.assertEqual(expert_row_win.layout.group.ranks, [9, 11, 13, 15])
         self.assertEqual(expert_col_win.layout.group.ranks, [3, 11])
 
+        # Verify 2-wave dist.new_group ordering: all row groups before all col groups
+        expected_dense_groups = [
+            list(range(0, 8)),
+            list(range(8, 16)),
+            *([i, i + 8] for i in range(8)),
+        ]
+        expected_expert_groups = [
+            [0, 2, 4, 6],
+            [1, 3, 5, 7],
+            [8, 10, 12, 14],
+            [9, 11, 13, 15],
+            *([i, i + 8] for i in range(8)),
+        ]
+        self.assertEqual(
+            created_groups, expected_dense_groups + expected_expert_groups
+        )
+
         # Shared send tensor registered on BOTH row_group and col_group (zero dup alloc)
         self.assertIs(dense_col_win.send, dense_row_win.send)
         self.assertIs(expert_col_win.send, expert_row_win.send)
@@ -3055,6 +3072,325 @@ class TestMesh2DBuilder(BuildTestCase):
         self.assertEqual(row_layout.size, 8)
         self.assertEqual(col_layout.size, 2)
 
+    def test_build_mesh2d_subgroups_new_group_two_wave_order(self):
+        # Verify dist.new_group() always creates ALL row subgroups (wave 1)
+        # strictly before ALL column subgroups (wave 2), with stable
+        # lexicographical order within each wave and identical global order
+        # across all ranks and sibling groups.
+
+        # Case 1: 2x2 mesh, L=1 (4 ranks). Must be (0,1),(2,3),(0,2),(1,3)
+        # rather than lexicographically interleaved (0,1),(0,2),(1,3),(2,3).
+        expected_2x2 = [[0, 1], [2, 3], [0, 2], [1, 3]]
+        for my_rank, exp_row, exp_col in (
+            (0, [0, 1], [0, 2]),
+            (3, [2, 3], [1, 3]),
+        ):
+            with self.subTest(case="2x2_L1", my_rank=my_rank):
+                grp = FakeGroup(
+                    range(4), rank=my_rank, group_id=1, ranks_per_node=1
+                )
+                created, fake_new_group = self._make_fake_new_group(my_rank, 1)
+                with (
+                    mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "1"}),
+                    mock.patch.object(gcs.dist, "get_world_size", lambda: 4),
+                    mock.patch.object(gcs.dist, "new_group", fake_new_group),
+                ):
+                    layout = gcs._GroupLayout(grp, "sharding")
+                    row_l, col_l = gcs._build_mesh2d_subgroups(
+                        layout, (2, 2), hcg=None, is_expert=False
+                    )
+                self.assertEqual(created, expected_2x2)
+                self.assertEqual(row_l.group.ranks, exp_row)
+                self.assertEqual(col_l.group.ranks, exp_col)
+
+        # Case 2: 2x4 mesh, L=8 (8 nodes x 8 GPUs/node = 64 ranks).
+        # Wave 1: 2 disjoint 32-rank rows; Wave 2: 32 disjoint 2-rank cols.
+        expected_rows_l8 = [list(range(0, 32)), list(range(32, 64))]
+        expected_cols_l8 = [[i, i + 32] for i in range(32)]
+        for my_rank, exp_row, exp_col in (
+            (0, list(range(0, 32)), [0, 32]),
+            (45, list(range(32, 64)), [13, 45]),
+        ):
+            with self.subTest(case="2x4_L8", my_rank=my_rank):
+                grp = FakeGroup(
+                    range(64), rank=my_rank, group_id=1, ranks_per_node=8
+                )
+                created, fake_new_group = self._make_fake_new_group(my_rank, 8)
+                with (
+                    mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "8"}),
+                    mock.patch.object(gcs.dist, "get_world_size", lambda: 64),
+                    mock.patch.object(gcs.dist, "new_group", fake_new_group),
+                ):
+                    layout = gcs._GroupLayout(grp, "sharding")
+                    row_l, col_l = gcs._build_mesh2d_subgroups(
+                        layout, (2, 4), hcg=None, is_expert=False
+                    )
+                self.assertEqual(created, expected_rows_l8 + expected_cols_l8)
+                self.assertEqual(row_l.group.ranks, exp_row)
+                self.assertEqual(col_l.group.ranks, exp_col)
+
+        # Case 3: Multi-sibling (2x4, L=1, EP=2 on 16 ranks) and (2x2, L=4,
+        # TP=2 on 32 ranks = 4 nodes x 8 GPUs/node). All rows across all
+        # siblings must strictly precede all cols, and groups within each wave
+        # must be pairwise disjoint.
+        ep_s0 = list(range(0, 16, 2))
+        ep_s1 = list(range(1, 16, 2))
+        expected_ep_rows = [
+            [0, 2, 4, 6],
+            [1, 3, 5, 7],
+            [8, 10, 12, 14],
+            [9, 11, 13, 15],
+        ]
+        expected_ep_cols = [[i, i + 8] for i in range(8)]
+        ep_orders = []
+        for sibling, my_rank, exp_row, exp_col in (
+            (ep_s0, 0, [0, 2, 4, 6], [0, 8]),
+            (ep_s1, 11, [9, 11, 13, 15], [3, 11]),
+        ):
+            with self.subTest(case="2x4_L1_2siblings", my_rank=my_rank):
+                grp = FakeGroup(
+                    sibling,
+                    rank=sibling.index(my_rank),
+                    group_id=2,
+                    ranks_per_node=1,
+                )
+                hcg = FakeHcg(grp, grp)
+                hcg._fsdp_comm_lists = lambda is_expert=False: [ep_s1, ep_s0]
+                created, fake_new_group = self._make_fake_new_group(my_rank, 2)
+                with (
+                    mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+                    mock.patch.object(gcs.dist, "get_world_size", lambda: 16),
+                    mock.patch.object(gcs.dist, "new_group", fake_new_group),
+                ):
+                    layout = gcs._GroupLayout(grp, "moe_sharding")
+                    row_l, col_l = gcs._build_mesh2d_subgroups(
+                        layout, (2, 4), hcg=hcg, is_expert=True
+                    )
+                self.assertEqual(created, expected_ep_rows + expected_ep_cols)
+                ep_orders.append(created)
+                self.assertEqual(row_l.group.ranks, exp_row)
+                self.assertEqual(col_l.group.ranks, exp_col)
+                # Wave 1 rows are pairwise disjoint; wave 2 cols are pairwise disjoint
+                wave1_flat = [r for g in created[:4] for r in g]
+                wave2_flat = [r for g in created[4:] for r in g]
+                self.assertEqual(sorted(wave1_flat), list(range(16)))
+                self.assertEqual(sorted(wave2_flat), list(range(16)))
+        self.assertEqual(ep_orders[0], ep_orders[1])
+
+        tp_s0 = [n * 8 + l for n in range(4) for l in range(0, 4)]
+        tp_s1 = [n * 8 + l for n in range(4) for l in range(4, 8)]
+        expected_tp_rows = sorted([tp_s0[:8], tp_s0[8:], tp_s1[:8], tp_s1[8:]])
+        expected_tp_cols = sorted(
+            [[tp_s0[i], tp_s0[i + 8]] for i in range(8)]
+            + [[tp_s1[i], tp_s1[i + 8]] for i in range(8)]
+        )
+        tp_orders = []
+        for sibling, my_rank in ((tp_s0, 0), (tp_s1, 29)):
+            with self.subTest(case="2x2_L4_2siblings", my_rank=my_rank):
+                grp = FakeGroup(
+                    sibling,
+                    rank=sibling.index(my_rank),
+                    group_id=1,
+                    ranks_per_node=4,
+                )
+                hcg = FakeHcg(grp)
+                hcg._fsdp_comm_lists = lambda is_expert=False: [tp_s1, tp_s0]
+                created, fake_new_group = self._make_fake_new_group(my_rank, 8)
+                with (
+                    mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "8"}),
+                    mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
+                    mock.patch.object(gcs.dist, "new_group", fake_new_group),
+                ):
+                    layout = gcs._GroupLayout(grp, "sharding")
+                    row_l, col_l = gcs._build_mesh2d_subgroups(
+                        layout, (2, 2), hcg=hcg, is_expert=False
+                    )
+                self.assertEqual(created, expected_tp_rows + expected_tp_cols)
+                tp_orders.append(created)
+                self.assertEqual(row_l.size, 8)
+                self.assertEqual(col_l.size, 2)
+        self.assertEqual(tp_orders[0], tp_orders[1])
+
+    def test_build_mesh2d_subgroups_all_gather_object_fallback(self):
+        # 1) Priority path: when hcg._fsdp_comm_lists provides valid sibling
+        # lists containing my_ranks, dist.all_gather_object() is never called.
+        sibling0 = list(range(0, 16))
+        sibling1 = list(range(16, 32))
+        grp0 = FakeGroup(sibling0, rank=11, group_id=1, ranks_per_node=2)
+        hcg_valid = FakeHcg(grp0)
+        hcg_valid._fsdp_comm_lists = lambda is_expert=False: [
+            sibling0,
+            sibling1,
+        ]
+
+        def forbid_all_gather_object(*args, **kwargs):
+            raise AssertionError(
+                "dist.all_gather_object() must not be called on priority path"
+            )
+
+        created_prio, fake_new_group_prio = self._make_fake_new_group(11, 2)
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+            mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
+            mock.patch.object(
+                gcs.dist, "all_gather_object", forbid_all_gather_object
+            ),
+            mock.patch.object(gcs.dist, "new_group", fake_new_group_prio),
+        ):
+            layout0 = gcs._GroupLayout(grp0, "sharding")
+            row_p, col_p = gcs._build_mesh2d_subgroups(
+                layout0, (2, 4), hcg=hcg_valid, is_expert=False
+            )
+        self.assertEqual(row_p.group.ranks, list(range(8, 16)))
+        self.assertEqual(col_p.group.ranks, [3, 11])
+
+        # 2) Single global group (len(my_ranks) == world_size) with hcg=None
+        # also never calls dist.all_gather_object().
+        _, fake_new_group_single = self._make_fake_new_group(11, 2)
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+            mock.patch.object(gcs.dist, "get_world_size", lambda: 16),
+            mock.patch.object(
+                gcs.dist, "all_gather_object", forbid_all_gather_object
+            ),
+            mock.patch.object(gcs.dist, "new_group", fake_new_group_single),
+        ):
+            row_s, col_s = gcs._build_mesh2d_subgroups(
+                layout0, (2, 4), hcg=None, is_expert=False
+            )
+        self.assertEqual(row_s.group.ranks, list(range(8, 16)))
+        self.assertEqual(col_s.group.ranks, [3, 11])
+
+        # 3) Fallback path: when len(my_ranks) < world_size and hcg is None or
+        # lacks valid _fsdp_comm_lists, dist.all_gather_object() discovers all
+        # sibling groups on the global default group and builds subgroups in
+        # identical 2-wave order across every sibling rank.
+        hcg_no_lists = FakeHcg(grp0)
+        hcg_empty_lists = FakeHcg(grp0)
+        hcg_empty_lists._fsdp_comm_lists = lambda is_expert=False: []
+        hcg_missing_me = FakeHcg(grp0)
+        hcg_missing_me._fsdp_comm_lists = lambda is_expert=False: [sibling1]
+
+        expected_rows = [
+            list(range(0, 8)),
+            list(range(8, 16)),
+            list(range(16, 24)),
+            list(range(24, 32)),
+        ]
+        expected_cols = [
+            *([i, i + 8] for i in range(8)),
+            *([i, i + 8] for i in range(16, 24)),
+        ]
+        expected_all = expected_rows + expected_cols
+        self.assertEqual(created_prio, expected_all)
+
+        for label, hcg_case, sib, my_rank, exp_row, exp_col in (
+            ("hcg=None sibling0", None, sibling0, 11, list(range(8, 16)), [3, 11]),
+            ("hcg=None sibling1", None, sibling1, 27, list(range(24, 32)), [19, 27]),
+            ("hcg without _fsdp_comm_lists", hcg_no_lists, sibling0, 11, list(range(8, 16)), [3, 11]),
+            ("hcg empty _fsdp_comm_lists", hcg_empty_lists, sibling0, 11, list(range(8, 16)), [3, 11]),
+            ("hcg omits my_ranks", hcg_missing_me, sibling0, 11, list(range(8, 16)), [3, 11]),
+        ):  # fmt: skip
+            with self.subTest(case=label):
+                grp = FakeGroup(
+                    sib, rank=sib.index(my_rank), group_id=1, ranks_per_node=2
+                )
+                gather_calls = []
+
+                def fake_all_gather_object(object_list, obj, group=None):
+                    gather_calls.append((list(object_list), list(obj), group))
+                    # Simulate per-rank all_gather_object across all 32 ranks
+                    # (shuffled/reversed order with per-rank duplicates).
+                    object_list.extend(
+                        [list(sibling1)] * 16 + [list(sibling0)] * 16
+                    )
+
+                created, fake_new_group = self._make_fake_new_group(my_rank, 2)
+                with (
+                    mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+                    mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
+                    mock.patch.object(
+                        gcs.dist, "all_gather_object", fake_all_gather_object
+                    ),
+                    mock.patch.object(gcs.dist, "new_group", fake_new_group),
+                ):
+                    layout = gcs._GroupLayout(grp, "sharding")
+                    row_l, col_l = gcs._build_mesh2d_subgroups(
+                        layout, (2, 4), hcg=hcg_case, is_expert=False
+                    )
+                self.assertEqual(gather_calls, [([], list(sib), None)])
+                self.assertEqual(created, expected_all)
+                self.assertEqual(row_l.group.ranks, exp_row)
+                self.assertEqual(col_l.group.ranks, exp_col)
+
+        # 4) Error guards when all_gather_object fails or returns invalid data
+        _, fake_new_group_err = self._make_fake_new_group(11, 2)
+        error_cases = (
+            (
+                "all_gather_object raises",
+                lambda out, obj, group=None: (_ for _ in ()).throw(
+                    RuntimeError("comm timeout")
+                ),
+                r"group size=16 < world_size=32.*all_gather_object\(\) failed.*comm timeout.*misalign dist\.new_group",
+            ),
+            (
+                "all_gather_object returns empty",
+                lambda out, obj, group=None: None,
+                r"group size=16 < world_size=32.*all_gather_object\(\) did not return valid.*misalign dist\.new_group",
+            ),
+            (
+                "all_gather_object returns non-list elements",
+                lambda out, obj, group=None: out.extend([None] * 32),
+                r"group size=16 < world_size=32.*all_gather_object\(\) did not return valid.*misalign dist\.new_group",
+            ),
+            (
+                "all_gather_object omits my_ranks",
+                lambda out, obj, group=None: out.extend([list(sibling1)] * 32),
+                r"group size=16 < world_size=32.*misalign dist\.new_group",
+            ),
+            (
+                "all_gather_object sibling length mismatch",
+                lambda out, obj, group=None: out.extend(
+                    [list(sibling0), list(range(16, 20))]
+                ),
+                r"sibling sharding group has 4 ranks, expected 16 for mesh 2x4 x 2",
+            ),
+            (
+                "all_gather_object incomplete coverage",
+                lambda out, obj, group=None: out.extend([list(sibling0)]),
+                r"incomplete sibling rank lists covering 16/32 ranks.*misalign dist\.new_group",
+            ),
+        )
+        for label, bad_gather, pattern in error_cases:
+            with (
+                self.subTest(error_case=label),
+                mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+                mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
+                mock.patch.object(gcs.dist, "all_gather_object", bad_gather),
+                mock.patch.object(gcs.dist, "new_group", fake_new_group_err),
+                self.assertRaisesRegex(RuntimeError, pattern),
+            ):
+                gcs._build_mesh2d_subgroups(
+                    layout0, (2, 4), hcg=None, is_expert=False
+                )
+
+        # Missing dist.all_gather_object attribute also raises clear RuntimeError
+        fake_dist = SimpleNamespace(
+            get_world_size=lambda: 32,
+            new_group=fake_new_group_err,
+        )
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
+            mock.patch.object(gcs, "dist", fake_dist),
+            self.assertRaisesRegex(
+                RuntimeError,
+                r"group size=16 < world_size=32.*misalign dist\.new_group",
+            ),
+        ):
+            gcs._build_mesh2d_subgroups(
+                layout0, (2, 4), hcg=None, is_expert=False
+            )
+
     def test_build_mesh2d_subgroups_pg_split_preferred_no_hcg(self):
         # When parent process_group supports split(color, key), mesh2d builds
         # row_group and col_group in 2 in-place splits with ZERO dist.new_group
@@ -3144,6 +3480,11 @@ class TestMesh2DBuilder(BuildTestCase):
                 "dist.new_group() must not be called when pg.split is available"
             )
 
+        def forbid_all_gather_object(*args, **kwargs):
+            raise AssertionError(
+                "dist.all_gather_object() must not be called when pg.split is available"
+            )
+
         # Case 1: Dense 2x4 mesh x 2 GPUs/node = 16 ranks inside 32-rank world,
         # hcg=None, rank 11 -> node=5 (row=1, col=1, local=1), row_key=3.
         dense_group = FakeGroup(
@@ -3157,6 +3498,9 @@ class TestMesh2DBuilder(BuildTestCase):
             mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
             mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
             mock.patch.object(gcs.dist, "new_group", forbid_new_group),
+            mock.patch.object(
+                gcs.dist, "all_gather_object", forbid_all_gather_object
+            ),
         ):
             dense_layout = gcs._GroupLayout(dense_group, "sharding")
             row_layout, col_layout = gcs._build_mesh2d_subgroups(
@@ -3189,6 +3533,9 @@ class TestMesh2DBuilder(BuildTestCase):
             mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}),
             mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
             mock.patch.object(gcs.dist, "new_group", forbid_new_group),
+            mock.patch.object(
+                gcs.dist, "all_gather_object", forbid_all_gather_object
+            ),
         ):
             moe_layout = gcs._GroupLayout(moe_group, "moe_sharding")
             e_row, e_col = gcs._build_mesh2d_subgroups(
@@ -3233,6 +3580,9 @@ class TestMesh2DBuilder(BuildTestCase):
             ),
             mock.patch.object(gcs.dist, "get_world_size", lambda: 32),
             mock.patch.object(gcs.dist, "new_group", forbid_new_group),
+            mock.patch.object(
+                gcs.dist, "all_gather_object", forbid_all_gather_object
+            ),
             mock.patch.object(gcs.dist, "get_rank", lambda: 0),
         ):
             built = gcs.build_grad_comm_scheduler(opt)
