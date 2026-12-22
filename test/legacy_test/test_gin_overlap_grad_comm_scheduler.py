@@ -3201,6 +3201,30 @@ class TestMesh2DBuilder(BuildTestCase):
                 hcg=None,
             )
 
+        # Case 6: NCCL_COMM_SPLIT_SHARE_RESOURCES=1 is rejected before split()
+        # because split children would share the parent's GIN state.
+        share_calls = []
+        share_group = FakeGroup(range(16), rank=0, group_id=1, ranks_per_node=2)
+        share_group.process_group = SimpleNamespace(
+            split=lambda c, k=0: share_calls.append((c, k))
+        )
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": "2",
+                    "NCCL_COMM_SPLIT_SHARE_RESOURCES": "1",
+                },
+            ),
+            self.assertRaisesRegex(
+                RuntimeError, "NCCL_COMM_SPLIT_SHARE_RESOURCES=1"
+            ),
+        ):
+            gcs._build_mesh2d_subgroups(
+                gcs._GroupLayout(share_group, "sharding"), (2, 4), hcg=None
+            )
+        self.assertEqual(share_calls, [])
+
     def test_build_mesh2d_forced_dense_with_small_expert_fallback(self):
         # Forcing PADDLE_GIN_INTER_ALGO=mesh2d on 8-node dense + 2-node expert:
         # dense uses mesh2d (2x4), small expert (< 4 nodes) logs warning and

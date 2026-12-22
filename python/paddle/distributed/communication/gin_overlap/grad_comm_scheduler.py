@@ -1430,6 +1430,13 @@ def _build_mesh2d_subgroups(group_layout, mesh_shape, hcg, is_expert=False):
 
     parent_pg = getattr(group_layout.group, "process_group", None)
     if parent_pg is not None and hasattr(parent_pg, "split"):
+        if os.environ.get("NCCL_COMM_SPLIT_SHARE_RESOURCES", "").strip() == "1":
+            raise RuntimeError(
+                "gin_overlap: mesh2d subgroup creation via pg.split() is not "
+                "supported when NCCL_COMM_SPLIT_SHARE_RESOURCES=1 because "
+                "split child communicators would share the parent's GIN state; "
+                "unset NCCL_COMM_SPLIT_SHARE_RESOURCES or set it to 0."
+            )
         from paddle.distributed.communication.group import Group
 
         row_key = my_col * ranks_per_node + my_local
