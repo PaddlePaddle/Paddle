@@ -596,7 +596,7 @@ class TestAlphaDropoutInputAlias(unittest.TestCase):
     def test_duplicate_alias_error(self):
         with base.dygraph.guard(paddle.CPUPlace()):
             x = paddle.to_tensor([1.0, 2.0], dtype="float32")
-            with self.assertRaises(TypeError):
+            with self.assertRaises(ValueError):
                 paddle.nn.functional.alpha_dropout(x=x, input=x, p=0.0)
 
 
