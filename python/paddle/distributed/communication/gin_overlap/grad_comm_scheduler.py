@@ -697,14 +697,13 @@ class _Layout:
                 f"{names[i]} {self.segment_bytes[i] / 2**30:.3f} GiB ({'auto' if self.auto_sized[i] else 'set'}, lower bound "
                 f"{self.lower_bounds[i] / 2**30:.3f}, median slot {median_slot / 2**20:.1f} MiB, holds {slots_held})"
             )
-        num_buckets = (
-            len(self.dense_order),
-            len(self.dense_order),
-            len(self.expert_order),
-        )
         same_step_predecessors = [
-            sum(1 for d in self.distance[i].values() if d < num_buckets[i])
-            for i in range(3)
+            count
+            for count, _ in (
+                _same_step_ring_stats(self.dense_order, self.distance[0]),
+                _same_step_ring_stats(self.dense_order, self.distance[1]),
+                _same_step_ring_stats(self.expert_order, self.distance[2]),
+            )
         ]
         if dist.get_rank() == 0:
             logger.info(

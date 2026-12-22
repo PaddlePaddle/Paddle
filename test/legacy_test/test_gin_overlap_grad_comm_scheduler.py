@@ -828,9 +828,19 @@ class TestLayout(LayoutTestCase):
         )
         self.assertIn("median slot 0.0 MiB, holds 2", message)
         self.assertIn("expert segment 0.000 GiB (set, lower bound", message)
-        # dense: every bucket (d = 1, 1, 2 < 3 buckets); expert: none (d = 2 = number of buckets)
+        # dense order [2, 0, 1] has distances {2: 1, 0: 1, 1: 2}: bucket 2 at
+        # pos=0 wraps onto the previous step (d=1 > pos) and is excluded,
+        # leaving 2 same-step predecessors; expert has none (d=2 at pos=0, 1)
+        expected_same_step = [
+            gcs._same_step_ring_stats(order, distance)[0]
+            for order, distance in zip(
+                (layout.dense_order, layout.dense_order, layout.expert_order),
+                layout.distance,
+            )
+        ]
+        self.assertEqual(expected_same_step, [2, 2, 0])
         self.assertIn(
-            "intra-node 3 / inter-node 3 / expert 0; windows windows text",
+            "predecessors in the same step: intra-node 2 / inter-node 2 / expert 0; windows windows text",
             message,
         )
         with (
@@ -839,6 +849,35 @@ class TestLayout(LayoutTestCase):
         ):
             layout.log("windows text")
         logger.info.assert_not_called()
+
+    def test_log_excludes_cross_step_wrap_and_matches_ring_stats(self):
+        # 4 dense buckets in order [0, 1, 2, 3] with slots [2048, 1024, 1024, 2048] B
+        # in 4096 B segments: bucket 0 at pos=0 has cross-step wrap d=1 onto
+        # tail bucket 3, while only bucket 3 at pos=3 has a same-step predecessor (d=3).
+        layout = self.layout(
+            dense_numels=[1024, 512, 512, 1024],
+            expert_numels=[128, 64],
+            order=([0, 1, 2, 3], [1, 0]),
+        )
+        self.assertEqual(layout.distance[0], {0: 1, 1: 4, 2: 4, 3: 3})
+        self.assertEqual(layout.distance[1], {0: 1, 1: 4, 2: 4, 3: 3})
+        expected = [
+            gcs._same_step_ring_stats(order, distance)[0]
+            for order, distance in zip(
+                (layout.dense_order, layout.dense_order, layout.expert_order),
+                layout.distance,
+            )
+        ]
+        self.assertEqual(expected, [1, 1, 0])
+        with mock.patch.object(gcs, "logger") as logger:
+            layout.log("windows text")
+        message = logger.info.call_args[0][0]
+        self.assertIn("[gin_overlap] init:", message)
+        self.assertIn(
+            f"predecessors in the same step: intra-node {expected[0]} / "
+            f"inter-node {expected[1]} / expert {expected[2]}; windows windows text",
+            message,
+        )
 
 
 class TestGroupWindows(LayoutTestCase):
@@ -1878,7 +1917,15 @@ class TestDynamicReleaseOrder(BuildTestCase):
             use_comm,
         )
 
-        gcs.build_grad_comm_scheduler(opt)
+        with mock.patch.object(gcs, "logger") as init_logger:
+            gcs.build_grad_comm_scheduler(opt)
+        init_logger.info.assert_called_once()
+        init_msg = init_logger.info.call_args[0][0]
+        self.assertIn("[gin_overlap] init:", init_msg)
+        self.assertIn(
+            "predecessors in the same step: intra-node 2 / inter-node 2 / expert 0",
+            init_msg,
+        )
         self.assertEqual(opt._gin_scheduler_state[0].dense_order, [0, 3, 1, 2])
         self._report_order(opt, [0, 1, 2, 3, 4, 5])
         with mock.patch.object(gcs, "logger") as mock_logger:
