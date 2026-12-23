@@ -545,23 +545,28 @@ def _plan_group_recv_pool(kind, group_layout, numels, order, mesh, pool_gb):
         )
     if mesh is not None:
         r_dim, c_dim = mesh
-        row_specs.extend(
-            (
+        if is_dense:
+            row_specs.append(
                 (
                     "row_send",
                     f"{kind} mesh2d row_send segment",
                     _slots(c_dim * r_dim),
-                ),
-                (
-                    "row_recv",
-                    f"{kind} mesh2d row_recv segment",
-                    _slots((c_dim - 1) * r_dim),
-                ),
+                )
+            )
+        row_specs.append(
+            (
+                "row_recv",
+                f"{kind} mesh2d row_recv segment",
+                _slots((c_dim - 1) * r_dim),
             )
         )
         col_specs.extend(
             (
-                ("col_work", "row_send", _slots(r_dim)),
+                (
+                    "col_work",
+                    "row_send" if is_dense else "row_recv",
+                    _slots(r_dim),
+                ),
                 ("col_recv", "row_recv", _slots(r_dim - 1)),
             )
         )
@@ -631,10 +636,15 @@ def _plan_group_recv_pool(kind, group_layout, numels, order, mesh, pool_gb):
         c_seg = _proportional_col_segment(pair_seg, pair_bound, cb)
         col_recv_bytes = _place(key, slots, c_seg, cb, col_recv_bytes)
 
+    mesh_keys = (
+        ("row_send", "row_recv", "col_work", "col_recv")
+        if is_dense
+        else ("row_recv", "col_work", "col_recv")
+    )
     mesh_rings = (
         {
             f"{k}_{f}": v
-            for k in ("row_send", "row_recv", "col_work", "col_recv")
+            for k in mesh_keys
             for f, v in zip(
                 ("base", "seg", "slots", "off", "dist"),
                 (segs[k][0], segs[k][1], segs[k][3], segs[k][4], segs[k][5]),
@@ -780,8 +790,9 @@ class _Layout:
 
         def _combine(segs, direct_key, is_mesh):
             p = segs["row_recv" if is_mesh else direct_key]
-            extra_s = segs["row_send"][1] if is_mesh else 0
-            extra_b = segs["row_send"][2] if is_mesh else 0
+            has_row_send = "row_send" in segs
+            extra_s = segs["row_send"][1] if has_row_send else 0
+            extra_b = segs["row_send"][2] if has_row_send else 0
             return p, p[1] + extra_s, p[2] + extra_b
 
         d_intra = d_segs["intra"]
@@ -818,6 +829,8 @@ class _Layout:
                 return None, off, dist_map
             updated = dict(mr)
             for key in ("row_send", "row_recv", "col_work", "col_recv"):
+                if f"{key}_slots" not in mr:
+                    continue
                 updated[f"{key}_off"], updated[f"{key}_dist"] = _recv_pool_ring(
                     order, mr[f"{key}_slots"], mr[f"{key}_seg"]
                 )
@@ -908,10 +921,13 @@ class _Layout:
                 return base_row
             if mr is None:
                 return (*base_row, 0, -1, 0, -1, 0, -1, 0)
+            has_row_send = "row_send_base" in mr
             return (
                 *base_row,
-                mr["row_send_base"] + mr["row_send_off"].get(i, 0),
-                mr["row_send_dist"].get(i, -1),
+                mr["row_send_base"] + mr["row_send_off"].get(i, 0)
+                if has_row_send
+                else 0,
+                mr["row_send_dist"].get(i, -1) if has_row_send else 0,
                 mr["col_work_base"] + mr["col_work_off"].get(i, 0),
                 mr["col_work_dist"].get(i, -1),
                 mr["col_recv_base"] + mr["col_recv_off"].get(i, 0),
@@ -979,10 +995,15 @@ class _Layout:
                 f"{self.lower_bounds[i] / 2**30:.3f}, "
             )
             if mr is not None:
+                mesh_row_keys = (
+                    ("row_send", "row_recv")
+                    if "row_send_seg" in mr
+                    else ("row_recv",)
+                )
                 detail = ", ".join(
                     f"{k} {mr[f'{k}_seg'] / 2**30:.3f} GiB "
                     f"({self._fmt_slot(mr[f'{k}_slots'], mr[f'{k}_seg'])})"
-                    for k in ("row_send", "row_recv")
+                    for k in mesh_row_keys
                 )
             else:
                 detail = self._fmt_slot(
@@ -1218,11 +1239,22 @@ def _resolve_inter_strategy(
     return "direct", None
 
 
-def _mesh2d_subgroup_rank_tuples(rank_lists, mesh_shape, ranks_per_node, what):
+def _mesh2d_subgroup_rank_tuples(
+    rank_lists, mesh_shape, ranks_per_node, what, col_major=False
+):
     """Returns ``(sorted_row_tuples, sorted_col_tuples)`` across all unique
     sibling groups in ``rank_lists`` for an ``R x C`` mesh with
-    ``ranks_per_node`` members per node."""
+    ``ranks_per_node`` members per node.
+
+    Row-major (``col_major=False``, dense) maps ``(r, c, l) -> (r * C + c) * L + l``.
+    Column-major (``col_major=True``, expert with ``L == 1``) maps ``(r, c) -> c * R + r``.
+    """
     rows, cols = mesh_shape
+    if col_major and ranks_per_node != 1:
+        raise RuntimeError(
+            f"gin_overlap: column-major mesh2d for {what} requires "
+            f"ranks_per_node == 1, got {ranks_per_node}"
+        )
     expected_len = rows * cols * ranks_per_node
     unique_rank_lists = sorted({tuple(r) for r in rank_lists})
     row_rank_tuples = set()
@@ -1234,24 +1266,32 @@ def _mesh2d_subgroup_rank_tuples(rank_lists, mesh_shape, ranks_per_node, what):
                 f"{len(ranks)} ranks, expected {expected_len} for "
                 f"mesh {rows}x{cols} x {ranks_per_node}"
             )
-        for r in range(rows):
-            row_rank_tuples.add(
-                tuple(
-                    ranks[
-                        r * cols * ranks_per_node : (r + 1)
-                        * cols
-                        * ranks_per_node
-                    ]
+        if col_major:
+            for r in range(rows):
+                row_rank_tuples.add(
+                    tuple(ranks[c * rows + r] for c in range(cols))
                 )
-            )
-        for c in range(cols):
-            for l_idx in range(ranks_per_node):
-                col_rank_tuples.add(
+            for c in range(cols):
+                col_rank_tuples.add(tuple(ranks[c * rows : (c + 1) * rows]))
+        else:
+            for r in range(rows):
+                row_rank_tuples.add(
                     tuple(
-                        ranks[(r * cols + c) * ranks_per_node + l_idx]
-                        for r in range(rows)
+                        ranks[
+                            r * cols * ranks_per_node : (r + 1)
+                            * cols
+                            * ranks_per_node
+                        ]
                     )
                 )
+            for c in range(cols):
+                for l_idx in range(ranks_per_node):
+                    col_rank_tuples.add(
+                        tuple(
+                            ranks[(r * cols + c) * ranks_per_node + l_idx]
+                            for r in range(rows)
+                        )
+                    )
     return sorted(row_rank_tuples), sorted(col_rank_tuples)
 
 
@@ -1267,7 +1307,9 @@ def _make_mesh2d_nccl_config():
     return dist.create_nccl_config({"num_rma_ctx": 0})
 
 
-def _create_mesh2d_new_groups(rank_lists, mesh_shape, ranks_per_node, what):
+def _create_mesh2d_new_groups(
+    rank_lists, mesh_shape, ranks_per_node, what, col_major=False
+):
     """Creates all unique row subgroups in wave 1 and all unique column
     subgroups in wave 2 via ``dist.new_group()`` in deterministic global order.
 
@@ -1279,7 +1321,7 @@ def _create_mesh2d_new_groups(rank_lists, mesh_shape, ranks_per_node, what):
     Passes ``nccl_config`` with ``num_rma_ctx=0`` when supported so these
     GIN-only subgroups do not spawn Host RMA proxy threads or full-mesh RMA QPs."""
     row_tuples, col_tuples = _mesh2d_subgroup_rank_tuples(
-        rank_lists, mesh_shape, ranks_per_node, what
+        rank_lists, mesh_shape, ranks_per_node, what, col_major=col_major
     )
     nccl_config = _make_mesh2d_nccl_config()
     new_group_kwargs = (
@@ -1377,21 +1419,33 @@ def _build_mesh2d_subgroups(
     (``len(my_ranks) < world_size``) fail fast with ``RuntimeError``."""
     rows, cols = mesh_shape
     ranks_per_node = group_layout.ranks_per_node
+    col_major = is_expert
+    if col_major and ranks_per_node != 1:
+        raise RuntimeError(
+            f"gin_overlap: column-major mesh2d for {group_layout.what} requires "
+            f"ranks_per_node == 1, got {ranks_per_node}"
+        )
     my_ranks = tuple(group_layout.group.ranks)
-    my_row = group_layout.node_index // cols
-    my_col = group_layout.node_index % cols
     my_local = group_layout.rank_in_node
-    my_row_ranks = tuple(
-        my_ranks[
-            my_row * cols * ranks_per_node : (my_row + 1)
-            * cols
-            * ranks_per_node
-        ]
-    )
-    my_col_ranks = tuple(
-        my_ranks[(r * cols + my_col) * ranks_per_node + my_local]
-        for r in range(rows)
-    )
+    if col_major:
+        my_col = group_layout.node_index // rows
+        my_row = group_layout.node_index % rows
+        my_row_ranks = tuple(my_ranks[c * rows + my_row] for c in range(cols))
+        my_col_ranks = tuple(my_ranks[my_col * rows : (my_col + 1) * rows])
+    else:
+        my_row = group_layout.node_index // cols
+        my_col = group_layout.node_index % cols
+        my_row_ranks = tuple(
+            my_ranks[
+                my_row * cols * ranks_per_node : (my_row + 1)
+                * cols
+                * ranks_per_node
+            ]
+        )
+        my_col_ranks = tuple(
+            my_ranks[(r * cols + my_col) * ranks_per_node + my_local]
+            for r in range(rows)
+        )
 
     if sibling_rank_lists is not None:
         all_rank_lists = sibling_rank_lists
@@ -1419,7 +1473,11 @@ def _build_mesh2d_subgroups(
         all_rank_lists = [list(my_ranks)]
 
     built = _create_mesh2d_new_groups(
-        all_rank_lists, mesh_shape, ranks_per_node, group_layout.what
+        all_rank_lists,
+        mesh_shape,
+        ranks_per_node,
+        group_layout.what,
+        col_major=col_major,
     )
     row_layout = _GroupLayout(built[my_row_ranks], f"{group_layout.what}_row")
     col_layout = _GroupLayout(built[my_col_ranks], f"{group_layout.what}_col")
@@ -1957,7 +2015,13 @@ def _setup_mesh2d_subgroups(
                     sibling_rank_lists=rank_lists,
                 )
             else:
-                _create_mesh2d_new_groups(rank_lists, mesh_key, other_rpn, what)
+                _create_mesh2d_new_groups(
+                    rank_lists,
+                    mesh_key,
+                    other_rpn,
+                    what,
+                    col_major=is_expert,
+                )
     elif mesh_shape is not None:
         row_layout, col_layout = _build_mesh2d_subgroups(
             group_layout, mesh_shape, hcg, is_expert=is_expert
@@ -1970,7 +2034,9 @@ def _setup_mesh2d_subgroups(
                 "non-expert PP stage because hcg._fsdp_comm_lists(is_expert=True) "
                 "returned no sibling rank lists"
             )
-        _create_mesh2d_new_groups(comm_lists, sync_mesh_for_pp, other_rpn, what)
+        _create_mesh2d_new_groups(
+            comm_lists, sync_mesh_for_pp, other_rpn, what, col_major=is_expert
+        )
     return row_layout, col_layout
 
 

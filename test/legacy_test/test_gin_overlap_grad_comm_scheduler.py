@@ -3383,13 +3383,20 @@ class TestMesh2DBuilder(BuildTestCase):
         rows, cols = [], []
         for s in starts:
             if is_expert:
+                # Column-major (R=2, C=4, L=1):
+                #   row r -> [s + r*2 + c*4] (stride R=2 in sibling indices)
+                #   col c -> [s + c*4, s + c*4 + 2] (contiguous R=2 sibling indices)
                 rows.extend(
-                    list(range(base, base + 8, 2))
-                    for base in (s, s + 1, s + 8, s + 9)
+                    list(range(s + offset, s + 16, 4)) for offset in range(4)
+                )
+                cols.extend(
+                    [s + blk + k, s + blk + k + 2]
+                    for blk in range(0, 16, 4)
+                    for k in (0, 1)
                 )
             else:
                 rows.extend((list(range(s, s + 8)), list(range(s + 8, s + 16))))
-            cols.extend([i, i + 8] for i in range(s, s + 8))
+                cols.extend([i, i + 8] for i in range(s, s + 8))
         return rows + cols
 
     def _make_fake_new_group(self, my_global_rank, local_size):
@@ -3583,8 +3590,10 @@ class TestMesh2DBuilder(BuildTestCase):
                 e_row.layout.group.ranks,
                 e_col.layout.group.ranks,
             ),
-            (list(range(8, 16)), [3, 11], [9, 11, 13, 15], [3, 11]),
+            (list(range(8, 16)), [3, 11], [3, 7, 11, 15], [9, 11]),
         )
+        self.assertIn("row_send_seg", layout.dense_mesh_rings)
+        self.assertNotIn("row_send_seg", layout.expert_mesh_rings)
         self.assertEqual(
             created,
             [
@@ -3616,8 +3625,13 @@ class TestMesh2DBuilder(BuildTestCase):
         self.assertEqual(len(kw["buckets"]), 5)
         for row in kw["buckets"]:
             self.assertEqual(len(row), 16)
-            for idx in (10, 12, 14):
-                self.assertGreaterEqual(row[idx], 1)
+            if row[0] == DENSE:
+                for idx in (10, 12, 14):
+                    self.assertGreaterEqual(row[idx], 1)
+            else:
+                self.assertEqual((row[9], row[10]), (0, 0))
+                for idx in (7, 12, 14):
+                    self.assertGreaterEqual(row[idx], 1)
 
         info = log_text(gcs.logger.info)
         for snippet in (
@@ -3799,8 +3813,8 @@ class TestMesh2DBuilder(BuildTestCase):
             [ep_s1, ep_s0],
             self._exp_2x4_groups([0], is_expert=True),
             (
-                (ep_s0, 0, [0, 2, 4, 6], [0, 8]),
-                (ep_s1, 11, [9, 11, 13, 15], [3, 11]),
+                (ep_s0, 0, [0, 4, 8, 12], [0, 2]),
+                (ep_s1, 11, [3, 7, 11, 15], [9, 11]),
             ),
         )
         self.assertEqual(
@@ -4143,7 +4157,11 @@ class TestMesh2DBuilder(BuildTestCase):
         self.assertEqual(
             (len(dense_row), dense_row[9:]), (16, (0, -1, 0, -1, 0, -1, 0))
         )
-        self.assertGreaterEqual(expert_row[10], 1)
+        self.assertNotIn("row_send_seg", layout.expert_mesh_rings)
+        self.assertEqual((expert_row[9], expert_row[10]), (0, 0))
+        self.assertGreaterEqual(expert_row[7], 1)
+        self.assertGreaterEqual(expert_row[12], 1)
+        self.assertGreaterEqual(expert_row[14], 1)
         info = log_text(gcs.logger.info)
         self.assertIn("dense inter_algo=direct", info)
         self.assertIn("expert inter_algo=mesh2d (2x4)", info)
@@ -4382,8 +4400,7 @@ class TestMesh2DBuilder(BuildTestCase):
             r_dim, c_dim = (
                 new_layout.dense_mesh if is_d else new_layout.expert_mesh
             )
-            for key, off, depth, span in (
-                ("row_send", new_row[9], new_row[10], c_dim * r_dim * sb),
+            checks = [
                 (
                     "row_recv",
                     new_row[6 if is_d else 5],
@@ -4392,7 +4409,15 @@ class TestMesh2DBuilder(BuildTestCase):
                 ),
                 ("col_work", new_row[11], new_row[12], r_dim * sb),
                 ("col_recv", new_row[13], new_row[14], (r_dim - 1) * sb),
-            ):
+            ]
+            if is_d:
+                checks.insert(
+                    0, ("row_send", new_row[9], new_row[10], c_dim * r_dim * sb)
+                )
+            else:
+                self.assertEqual((new_row[9], new_row[10]), (0, 0))
+                self.assertNotIn("row_send_base", mr)
+            for key, off, depth, span in checks:
                 self.assertTrue(1 <= depth <= 3)
                 self.assertGreaterEqual(off, mr[f"{key}_base"])
                 self.assertLessEqual(
@@ -4643,7 +4668,9 @@ class TestMesh2DBuilder(BuildTestCase):
                     )
 
     def test_mesh2d_log_holds_counts_row_send_and_row_recv_accurately(self):
-        # 2x4 mesh (N=8), L=2 -> dense pool 264 KiB gives exact holds=3; expert 112 KiB gives holds=2.
+        # 2x4 mesh (N=8), L=2 -> dense pool 264 KiB gives exact holds=3;
+        # expert has no row_send (only row_recv slot = 6 * 4 KiB = 24 KiB),
+        # so 112 KiB gives holds=4 (vs holds=3 for direct 32 KiB slot).
         cfg = sharding_config(
             gin_overlap_dense_recv_pool_gb=gib(264 * 1024),
             gin_overlap_expert_recv_pool_gb=gib(112 * 1024),
@@ -4655,11 +4682,11 @@ class TestMesh2DBuilder(BuildTestCase):
             "dense intra-node segment",
             "median slot 0.0 MiB, holds 3)",
             "row_send 0.000 GiB (median slot 0.0 MiB, holds 3), row_recv 0.000 GiB (median slot 0.0 MiB, holds 3))",
-            "row_send 0.000 GiB (median slot 0.0 MiB, holds 2), row_recv 0.000 GiB (median slot 0.0 MiB, holds 2))",
+            "expert segment 0.000 GiB (set, lower bound 0.000, row_recv 0.000 GiB (median slot 0.0 MiB, holds 4))",
         ):
             self.assertIn(tok, msg)
         self.assertNotIn("holds 7", msg)
-        self.assertNotIn("holds 4", msg)
+        self.assertEqual(msg.count("row_send "), 1)
 
 
 class TestMesh2DEndToEndSimulation(SingleProcessTestCase):
@@ -5037,6 +5064,244 @@ class TestMesh2DEndToEndSimulation(SingleProcessTestCase):
                     s, b, step_idx, b_idx, owners[b_idx], expected_shards
                 )
 
+    def _run_expert_colmajor_mesh2d_simulation(self, R, C):
+        """End-to-end simulation of column-major expert mesh2d (L == 1,
+        E = R * C, global_rank = col * R + row) without row_send / prep:
+        ROW_PUT (direct from send_window) -> ROW_SUM (self_values direct from
+        send_window) -> COL_PUT -> FINAL_SUM -> Col-Major Two-Hop 2D GATHER."""
+        import numpy as np
+
+        E = R * C
+        shard_numels, order = [8, 12, 16], [2, 0, 1]
+        dense_numels = [4 * E * 4]
+        expert_numels = [s * E for s in shard_numels]
+        world = FakeGroup(range(E), rank=0, group_id=1, ranks_per_node=1)
+        moe = FakeGroup(range(E), rank=0, group_id=2, ranks_per_node=1)
+        with mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "1"}):
+            d_lay = gcs._GroupLayout(world, "sharding")
+            e_lay = gcs._GroupLayout(moe, "moe_sharding")
+
+        max_s = max(shard_numels)
+        # Tight expert recv pool at exact (E - R) * max_s lower bound (no row_send).
+        tight_exp_pool = gcs._align((C - 1) * R * max_s * 4, 4096)
+        cfg = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=gib(tight_exp_pool),
+        )
+        layout = gcs._Layout(
+            d_lay,
+            e_lay,
+            dense_numels,
+            expert_numels,
+            ([0], order),
+            cfg,
+            expert_mesh=(R, C),
+        )
+        self.assertEqual(layout.lower_bounds[2], tight_exp_pool)
+        self.assertNotIn("row_send_seg", layout.expert_mesh_rings)
+        table = layout.bucket_table()[1:]  # skip the single dummy dense bucket
+        self.assertEqual(
+            (len(table), *(len(r) for r in table)), (3, 16, 16, 16)
+        )
+        for row in table:
+            self.assertEqual((row[0], row[9], row[10]), (EXPERT, 0, 0))
+
+        r_host = [
+            np.zeros(layout.expert_host_bytes // 8, dtype=np.uint64)
+            for _ in range(E)
+        ]
+        c_host = [
+            np.zeros(layout.expert_col_host_bytes // 8, dtype=np.uint64)
+            for _ in range(E)
+        ]
+        c_row = layout.credit[2] // 8
+        c_col = layout.credit_expert_col // 8
+        g_row_base = layout.gather_expert[0]
+        g_col_base = layout.gather_expert_col
+
+        send_len = max(layout.expert_send_bytes, 4096) // 4
+        r_recv_len = max(layout.expert_recv_bytes, 4096) // 4
+        c_recv_len = max(layout.expert_col_recv_bytes, 4096) // 4
+        rng = np.random.default_rng(1337 + R * 100 + C)
+        extra_scales, owners = [1.0, 2.5, 0.75], [0, E // 2, E - 1]
+
+        for step_idx in range(2):
+            send_buf = [np.zeros(send_len, dtype=np.float32) for _ in range(E)]
+            r_recv = [
+                np.full(r_recv_len, np.nan, dtype=np.float32) for _ in range(E)
+            ]
+            c_recv = [
+                np.full(c_recv_len, np.nan, dtype=np.float32) for _ in range(E)
+            ]
+            orig_grads = {}
+            for b_idx, s_n in enumerate(shard_numels):
+                g_all = rng.uniform(-2.0, 2.0, size=(E, E, s_n)).astype(
+                    np.float32
+                )
+                orig_grads[b_idx] = g_all
+                so = table[b_idx][1] // 4
+                for g in range(E):
+                    send_buf[g][so : so + E * s_n] = g_all[g].reshape(-1)
+
+            for pos, b_idx in enumerate(order):
+                row = table[b_idx]
+                send_f = row[1] // 4
+                rr_f = row[5] // 4  # expert row_recv is recv_offset[0]
+                cw_f = row[11] // 4
+                cr_f = row[13] // 4
+                r_sig = row[2] // 8
+                c_sig = row[15] // 8
+                s_n = row[3]
+                row_blk = R * s_n
+                scale = np.float32(extra_scales[b_idx] / float(E))
+
+                def ct(d, _st=step_idx, _p=pos):
+                    return 0 if d < 0 else max(0, _st * len(order) + _p - d + 1)
+
+                # Stage 1: ROW_PUT directly from send_window[peer_col * R] -> peer's row_recv
+                t_rr = ct(row[7])
+                for g in range(E):
+                    c_g, r_g = divmod(g, R)
+                    for k in range(C - 1):
+                        p_c = (c_g + 1 + k) % C
+                        self.assertGreaterEqual(
+                            int(r_host[g][c_row + p_c]), t_rr
+                        )
+                        pg = p_c * R + r_g  # same row r_g, peer col p_c
+                        slot = c_g - (1 if c_g > p_c else 0)
+                        r_recv[pg][
+                            rr_f + slot * row_blk : rr_f + (slot + 1) * row_blk
+                        ] = send_buf[g][
+                            send_f + p_c * row_blk : send_f
+                            + (p_c + 1) * row_blk
+                        ]
+                        r_host[pg][r_sig] += 1
+
+                # Stage 2: ROW_SUM reads self directly from send_window[my_col * R] + row_recv
+                t_cw = ct(row[12])
+                for g in range(E):
+                    c_g, r_g = divmod(g, R)
+                    self.assertEqual(
+                        int(r_host[g][r_sig]), (step_idx + 1) * (C - 1)
+                    )
+                    self._check_peers(c_host[g], c_col, R, r_g, t_cw)
+                    srcs = [
+                        (
+                            send_buf[g][
+                                send_f + c_g * row_blk : send_f
+                                + (c_g + 1) * row_blk
+                            ]
+                            if i == c_g
+                            else r_recv[g][
+                                rr_f
+                                + (i - (1 if i > c_g else 0)) * row_blk : rr_f
+                                + (i - (1 if i > c_g else 0) + 1) * row_blk
+                            ]
+                        )
+                        for i in range(C)
+                    ]
+                    c_recv[g][cw_f : cw_f + row_blk] = self._ring_sum(srcs, c_g)
+                    for p_c in range(C):
+                        if p_c != c_g:
+                            r_host[p_c * R + r_g][c_row + c_g] += 1
+
+                # Stage 3: COL_PUT from col_work[peer_row] -> peer's col_recv
+                t_cr = ct(row[14])
+                for g in range(E):
+                    c_g, r_g = divmod(g, R)
+                    for k in range(R - 1):
+                        p_r = (r_g + 1 + k) % R
+                        self.assertGreaterEqual(
+                            int(c_host[g][c_col + p_r]), t_cr
+                        )
+                        pg = c_g * R + p_r  # same col c_g, peer row p_r
+                        slot = r_g - (1 if r_g > p_r else 0)
+                        c_recv[pg][
+                            cr_f + slot * s_n : cr_f + (slot + 1) * s_n
+                        ] = c_recv[g][cw_f + p_r * s_n : cw_f + (p_r + 1) * s_n]
+                        c_host[pg][c_sig] += 1
+
+                # Stage 4: FINAL_SUM writes send_window[c_g * R + r_g] and verifies exact bits
+                expected_shards = {}
+                for g in range(E):
+                    c_g, r_g = divmod(g, R)
+                    self.assertEqual(
+                        int(c_host[g][c_sig]), (step_idx + 1) * (R - 1)
+                    )
+                    srcs = [
+                        (
+                            c_recv[g][cw_f + r_g * s_n : cw_f + (r_g + 1) * s_n]
+                            if i == r_g
+                            else c_recv[g][
+                                cr_f + (i - (1 if i > r_g else 0)) * s_n : cr_f
+                                + (i - (1 if i > r_g else 0) + 1) * s_n
+                            ]
+                        )
+                        for i in range(R)
+                    ]
+                    res = self._ring_sum(srcs, r_g, scale=scale)
+                    send_buf[g][send_f + g * s_n : send_f + (g + 1) * s_n] = res
+                    expected_shards[g] = res
+                    for p_r in range(R):
+                        if p_r != r_g:
+                            c_host[c_g * R + p_r][c_col + r_g] += 1
+
+                    # Bitwise check against two-level ring-order ground truth
+                    row_sums = [
+                        self._ring_sum(
+                            [
+                                orig_grads[b_idx][cc * R + rr, g, :]
+                                for cc in range(C)
+                            ],
+                            c_g,
+                        )
+                        for rr in range(R)
+                    ]
+                    bit_ref = self._ring_sum(row_sums, r_g, scale=scale)
+                    np.testing.assert_array_equal(res, bit_ref)
+                    fp64_ref = orig_grads[b_idx][:, g, :].astype(
+                        np.float64
+                    ).sum(axis=0) * float(scale)
+                    np.testing.assert_allclose(
+                        res, fp64_ref, rtol=1e-5, atol=1e-5
+                    )
+
+                # Stage 5: Col-Major Two-Hop 2D GATHER (Hop 1 col_group -> Hop 2 row_group)
+                owner = owners[b_idx]
+                o_c, o_r = divmod(owner, R)
+                g_row = (g_row_base + 8 * b_idx) // 8
+                g_col = (g_col_base + 8 * b_idx) // 8
+
+                for g in range(E):
+                    c_g, r_g = divmod(g, R)
+                    if r_g != o_r:
+                        dst = c_g * R + o_r
+                        off = send_f + g * s_n
+                        send_buf[dst][off : off + s_n] = send_buf[g][
+                            off : off + s_n
+                        ]
+                        c_host[dst][g_col] += 1
+                for g in range(E):
+                    c_g, r_g = divmod(g, R)
+                    if r_g == o_r and c_g != o_c:
+                        self.assertEqual(
+                            int(c_host[g][g_col]), (step_idx + 1) * (R - 1)
+                        )
+                        off = send_f + c_g * row_blk
+                        send_buf[owner][off : off + row_blk] = send_buf[g][
+                            off : off + row_blk
+                        ]
+                        r_host[owner][g_row] += 1
+                self.assertEqual(
+                    (int(c_host[owner][g_col]), int(r_host[owner][g_row])),
+                    ((step_idx + 1) * (R - 1), (step_idx + 1) * (C - 1)),
+                )
+                for g in range(E):
+                    off = send_f + g * s_n
+                    np.testing.assert_array_equal(
+                        send_buf[owner][off : off + s_n], expected_shards[g]
+                    )
+
     def test_simulation_2x4x2_16_gpus(self):
         self._run_mesh2d_simulation(2, 4, 2)
 
@@ -5045,6 +5310,12 @@ class TestMesh2DEndToEndSimulation(SingleProcessTestCase):
 
     def test_simulation_2x4x1_8_gpus_single_rank_per_node(self):
         self._run_mesh2d_simulation(2, 4, 1)
+
+    def test_simulation_expert_colmajor_2x4(self):
+        self._run_expert_colmajor_mesh2d_simulation(2, 4)
+
+    def test_simulation_expert_colmajor_3x4(self):
+        self._run_expert_colmajor_mesh2d_simulation(3, 4)
 
 
 class TestMesh2DAutoRecvPool(SingleProcessTestCase):
@@ -5065,6 +5336,7 @@ class TestMesh2DAutoRecvPool(SingleProcessTestCase):
         extra_seg_slots=(),
         extra_dists=(),
         check_slots=True,
+        has_row_send=True,
     ):
         if target_gib >= 2:
             self.assertGreater(recv_bytes, (target_gib - 1) * 2**30)
@@ -5073,32 +5345,39 @@ class TestMesh2DAutoRecvPool(SingleProcessTestCase):
         self.assertLessEqual(
             target_gib * 2**30 - recv_bytes, slack_pages * 4096
         )
+        mesh_keys = (
+            ("row_send", "row_recv", "col_work", "col_recv")
+            if has_row_send
+            else ("row_recv", "col_work", "col_recv")
+        )
+        if not has_row_send:
+            self.assertNotIn("row_send_seg", mr)
         if check_slots:
-            for seg, slot in (
+            seg_slots = [
                 *extra_seg_slots,
-                (mr["row_send_seg"], gcs._align(c_dim * r_dim * shard * 4)),
                 (
                     mr["row_recv_seg"],
                     gcs._align((c_dim - 1) * r_dim * shard * 4),
                 ),
                 (mr["col_work_seg"], gcs._align(r_dim * shard * 4)),
                 (mr["col_recv_seg"], gcs._align((r_dim - 1) * shard * 4)),
-            ):
+            ]
+            if has_row_send:
+                seg_slots.append(
+                    (mr["row_send_seg"], gcs._align(c_dim * r_dim * shard * 4))
+                )
+            for seg, slot in seg_slots:
                 self.assertGreaterEqual(seg, 2 * slot)
-        for dmap in (
-            *extra_dists,
-            *(
-                mr[f"{k}_dist"]
-                for k in ("row_send", "row_recv", "col_work", "col_recv")
-            ),
-        ):
+        for dmap in (*extra_dists, *(mr[f"{k}_dist"] for k in mesh_keys)):
             self.assertEqual(len(dmap), num_buckets)
             self.assertTrue(all(d >= 2 for d in dmap.values()))
 
-    def test_expert_mesh2d_auto_pool_512mib_promotes_to_2gib_and_depth_ge_2(
-        self,
-    ):
-        r_e, c_e, local_sz = 2, 12, 8
+    def test_expert_mesh2d_colmajor_pool_bound_and_depth_improvement(self):
+        # 8x12 expert (E=96, R=8, C=12, L=1): without row_send, lower bound is
+        # (E - R) * shard = 88 * shard (vs 96 * shard direct and 184 * shard
+        # with row_send), giving 96/88 = 1.091x ring depth and fitting a 512 MiB
+        # bucket with depth >= 2 inside a 1 GiB auto pool.
+        r_e, c_e, local_sz = 8, 12, 8
         n_nodes = r_e * c_e
         world = FakeGroup(
             range(n_nodes * local_sz),
@@ -5118,7 +5397,7 @@ class TestMesh2DAutoRecvPool(SingleProcessTestCase):
                 gcs._GroupLayout(moe, "moe_sharding"),
             )
 
-        def make_lay(shard_n, exp_gb=0.0):
+        def make_lay(shard_n, exp_gb=0.0, use_mesh=True):
             cfg = sharding_config(
                 gin_overlap_dense_recv_pool_gb=0.0,
                 gin_overlap_expert_recv_pool_gb=exp_gb,
@@ -5127,49 +5406,56 @@ class TestMesh2DAutoRecvPool(SingleProcessTestCase):
                 d_lay,
                 e_lay,
                 [4 * d_lay.size * 16],
-                [shard_n * n_nodes] * 4,
-                ([0], [3, 2, 1, 0]),
+                [shard_n * n_nodes] * 12,
+                ([0], list(reversed(range(12)))),
                 cfg,
-                expert_mesh=(r_e, c_e),
+                expert_mesh=(r_e, c_e) if use_mesh else None,
             )
 
-        shard_512, shard_256 = (
-            (512 * 2**20 // 4) // n_nodes,
-            (256 * 2**20 // 4) // n_nodes,
-        )
+        shard_512 = (512 * 2**20 // 4) // n_nodes
         self.assertLessEqual(shard_512 * n_nodes * 4, 2**29)
         lay = make_lay(shard_512)
+        expected_bound = gcs._align(
+            gcs._align((n_nodes - r_e) * shard_512 * 4), 4096
+        )
+        self.assertEqual(lay.lower_bounds[2], expected_bound)
+        self.assertAlmostEqual(
+            (n_nodes * shard_512 * 4) / ((n_nodes - r_e) * shard_512 * 4),
+            96.0 / 88.0,
+            places=6,
+        )
         self._assert_mesh_auto_pool(
             lay.expert_recv_bytes,
-            2,
-            2,
+            1,
+            1,
             lay.expert_mesh_rings,
             r_e,
             c_e,
             shard_512,
-            4,
+            12,
+            has_row_send=False,
         )
+        for row in lay.bucket_table()[1:]:
+            self.assertEqual((row[9], row[10]), (0, 0))
 
-        lay_256 = make_lay(shard_256)
-        self._assert_mesh_auto_pool(
-            lay_256.expert_recv_bytes,
-            1,
-            2,
-            lay_256.expert_mesh_rings,
-            r_e,
-            c_e,
-            shard_256,
-            4,
-            check_slots=False,
+        # Fixed pool sized to 12 * (88 * s): mesh2d holds all 12 buckets without
+        # same-step wrap (min depth == 12), while direct (96 * s) wraps at 11.
+        shard_96m = (96 * 2**20 // 4) // n_nodes
+        pool_12x88 = gib(12 * gcs._align((n_nodes - r_e) * shard_96m * 4))
+        lay_mesh = make_lay(shard_96m, exp_gb=pool_12x88, use_mesh=True)
+        lay_direct = make_lay(shard_96m, exp_gb=pool_12x88, use_mesh=False)
+        self.assertEqual(
+            min(lay_mesh.expert_mesh_rings["row_recv_dist"].values()), 12
         )
+        self.assertLess(min(lay_direct.distance[2].values()), 12)
 
-        lay_exp = make_lay(shard_512, exp_gb=1.0)
-        self.assertLessEqual(lay_exp.expert_recv_bytes, 2**30)
-        self.assertLessEqual(2**30 - lay_exp.expert_recv_bytes, 2 * 4096)
+        # Explicit pool above (E - R) * s (~469.3 MiB) succeeds; below raises.
+        lay_half = make_lay(shard_512, exp_gb=0.5)
+        self.assertEqual(lay_half.expert_recv_bytes, 2**29)
         with self.assertRaisesRegex(
-            RuntimeError, r"gin_overlap_expert_recv_pool_gb=0\.5.*too small"
+            RuntimeError, r"gin_overlap_expert_recv_pool_gb=0\.4.*too small"
         ):
-            make_lay(shard_512, exp_gb=0.5)
+            make_lay(shard_512, exp_gb=0.4)
 
     def test_dense_mesh2d_auto_pool_512mib_promotes_to_2gib_and_depth_ge_2(
         self,

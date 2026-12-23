@@ -542,6 +542,7 @@ TEST(GinGatherRouteTest, Mesh2DTransferTwoHopSimulation) {
         auto build_xfer = [&](int rank) {
           return BuildGinMesh2DGatherTransfer(routes[rank],
                                               rank,
+                                              R,
                                               C,
                                               L,
                                               kSendBase,
@@ -619,6 +620,203 @@ TEST(GinGatherRouteTest, Mesh2DTransferTwoHopSimulation) {
         for (int rank = 0; rank < world_size; ++rank) {
           const uint8_t expected =
               static_cast<uint8_t>((step * 53 + rank) & 0x7F);
+          const int64_t off =
+              kSendBase + static_cast<int64_t>(rank) * kShardBytes;
+          for (int64_t b = 0; b < kShardBytes; ++b) {
+            EXPECT_EQ(send_windows[owner][off + b], expected);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(GinGatherRouteTest, Mesh2DRouteExhaustiveColMajor) {
+  struct MeshTopo {
+    int rows;
+    int cols;
+  };
+  const MeshTopo topologies[] = {{2, 4}, {3, 4}, {4, 3}};
+
+  for (const MeshTopo& topo : topologies) {
+    const int R = topo.rows;
+    const int C = topo.cols;
+    const int world_size = R * C;
+    for (int owner = 0; owner < world_size; ++owner) {
+      const int owner_c = owner / R;
+      const int owner_r = owner % R;
+
+      int owner_cnt = 0;
+      int hop1_col_sender_cnt = 0;
+      int hop2_row_relay_cnt = 0;
+
+      for (int rank = 0; rank < world_size; ++rank) {
+        const GinGatherRoute route = BuildGinMesh2DGatherRoute(
+            rank, R, C, /*ranks_per_node=*/1, owner, /*col_major=*/true);
+        const int c = rank / R;
+        const int r = rank % R;
+
+        EXPECT_EQ(route.algo, GinGatherAlgo::kMesh2D);
+        EXPECT_TRUE(route.col_major);
+        EXPECT_TRUE(route.intra_senders.empty());
+        if (rank == owner) {
+          ++owner_cnt;
+          EXPECT_EQ(route.role, GinGatherRole::kOwner);
+          EXPECT_TRUE(route.is_owner);
+          EXPECT_FALSE(route.is_relay);
+          EXPECT_EQ(route.send_target, -1);
+          EXPECT_EQ(route.num_row_senders, C - 1);
+          EXPECT_EQ(route.num_col_senders, R - 1);
+        } else if (r != owner_r) {
+          ++hop1_col_sender_cnt;
+          EXPECT_EQ(route.role, GinGatherRole::kMeshColRelay);
+          EXPECT_FALSE(route.is_owner);
+          EXPECT_FALSE(route.is_relay);
+          EXPECT_TRUE(route.use_col_group);
+          EXPECT_EQ(route.send_target, owner_r);
+          EXPECT_EQ(route.num_row_senders, 0);
+          EXPECT_EQ(route.num_col_senders, 0);
+        } else {
+          ++hop2_row_relay_cnt;
+          EXPECT_NE(c, owner_c);
+          EXPECT_EQ(route.role, GinGatherRole::kMeshRowRelay);
+          EXPECT_FALSE(route.is_owner);
+          EXPECT_TRUE(route.is_relay);
+          EXPECT_FALSE(route.use_col_group);
+          EXPECT_EQ(route.send_target, owner_c);
+          EXPECT_EQ(route.num_row_senders, 0);
+          EXPECT_EQ(route.num_col_senders, R - 1);
+        }
+      }
+      EXPECT_EQ(owner_cnt, 1);
+      EXPECT_EQ(hop1_col_sender_cnt, (R - 1) * C);
+      EXPECT_EQ(hop2_row_relay_cnt, C - 1);
+    }
+  }
+}
+
+TEST(GinGatherRouteTest, Mesh2DTransferTwoHopSimulationColMajor) {
+  struct MeshTopo {
+    int rows;
+    int cols;
+  };
+  const MeshTopo topologies[] = {{2, 4}, {3, 4}, {8, 12}};
+  constexpr int64_t kSendBase = 64;
+  constexpr int64_t kShardBytes = 16;
+  constexpr int64_t kCounterBytes = 8;
+  constexpr int64_t kRowArriveOff = 16;
+  constexpr int64_t kColArriveOff = 8;
+  constexpr int64_t kIntraArriveOff = 32;
+
+  for (const MeshTopo& topo : topologies) {
+    const int R = topo.rows;
+    const int C = topo.cols;
+    const int world_size = R * C;
+    const int64_t send_win_bytes = kSendBase + world_size * kShardBytes;
+    const int64_t row_host_slots = (kIntraArriveOff / kCounterBytes) + 1;
+    const int64_t col_host_slots = (kColArriveOff / kCounterBytes) + 1;
+
+    for (int owner = 0; owner < world_size; ++owner) {
+      std::vector<GinGatherRoute> routes(world_size);
+      for (int rank = 0; rank < world_size; ++rank) {
+        routes[rank] = BuildGinMesh2DGatherRoute(
+            rank, R, C, /*ranks_per_node=*/1, owner, /*col_major=*/true);
+      }
+      std::vector<std::vector<uint64_t>> row_host(
+          world_size, std::vector<uint64_t>(row_host_slots, 0));
+      std::vector<std::vector<uint64_t>> col_host(
+          world_size, std::vector<uint64_t>(col_host_slots, 0));
+
+      for (uint64_t step = 1; step <= 2; ++step) {
+        std::vector<std::vector<uint8_t>> send_windows(
+            world_size, std::vector<uint8_t>(send_win_bytes, 0xFF));
+        for (int rank = 0; rank < world_size; ++rank) {
+          const uint8_t tag = static_cast<uint8_t>((step * 59 + rank) & 0x7F);
+          std::memset(send_windows[rank].data() + kSendBase +
+                          static_cast<int64_t>(rank) * kShardBytes,
+                      tag,
+                      kShardBytes);
+        }
+
+        auto build_xfer = [&](int rank) {
+          return BuildGinMesh2DGatherTransfer(routes[rank],
+                                              rank,
+                                              R,
+                                              C,
+                                              /*ranks_per_node=*/1,
+                                              kSendBase,
+                                              kShardBytes,
+                                              kRowArriveOff,
+                                              kColArriveOff,
+                                              kIntraArriveOff,
+                                              kCounterBytes);
+        };
+
+        int64_t owner_received_bytes = 0;
+        // Phase 1: Hop-1 col senders (r != owner_r) put 1 shard along
+        // col_group to (owner_r, c).
+        for (int rank = 0; rank < world_size; ++rank) {
+          if (routes[rank].role != GinGatherRole::kMeshColRelay) continue;
+          EXPECT_FALSE(routes[rank].is_relay);
+          const GinGatherTransfer xfer = build_xfer(rank);
+          EXPECT_TRUE(xfer.valid);
+          EXPECT_FALSE(xfer.is_intra);
+          EXPECT_TRUE(xfer.use_col_group);
+          EXPECT_EQ(xfer.bytes, kShardBytes);
+          EXPECT_EQ(xfer.offset,
+                    kSendBase + static_cast<int64_t>(rank) * kShardBytes);
+          EXPECT_EQ(xfer.counter_offset, kColArriveOff);
+          ASSERT_GE(xfer.offset, kSendBase);
+          ASSERT_LE(xfer.offset + xfer.bytes, send_win_bytes);
+          const int col = rank / R;
+          const int peer_global = col * R + xfer.peer;
+          std::memcpy(send_windows[peer_global].data() + xfer.offset,
+                      send_windows[rank].data() + xfer.offset,
+                      xfer.bytes);
+          col_host[peer_global][xfer.counter_offset / kCounterBytes] += 1;
+          if (peer_global == owner) owner_received_bytes += xfer.bytes;
+        }
+
+        // Phase 2: Hop-2 row relays (r == owner_r, c != owner_c) wait for
+        // R - 1 same-col arrivals on col_group, then put contiguous column
+        // R * kShardBytes along row_group to owner.
+        for (int rank = 0; rank < world_size; ++rank) {
+          if (routes[rank].role != GinGatherRole::kMeshRowRelay) continue;
+          EXPECT_TRUE(routes[rank].is_relay);
+          EXPECT_EQ(col_host[rank][kColArriveOff / kCounterBytes],
+                    step * static_cast<uint64_t>(routes[rank].num_col_senders));
+          const GinGatherTransfer xfer = build_xfer(rank);
+          EXPECT_TRUE(xfer.valid);
+          EXPECT_FALSE(xfer.is_intra);
+          EXPECT_FALSE(xfer.use_col_group);
+          EXPECT_EQ(xfer.bytes, static_cast<int64_t>(R) * kShardBytes);
+          const int col = rank / R;
+          const int row = rank % R;
+          EXPECT_EQ(xfer.offset,
+                    kSendBase + static_cast<int64_t>(col * R) * kShardBytes);
+          EXPECT_EQ(xfer.counter_offset, kRowArriveOff);
+          ASSERT_GE(xfer.offset, kSendBase);
+          ASSERT_LE(xfer.offset + xfer.bytes, send_win_bytes);
+          const int peer_global = xfer.peer * R + row;
+          EXPECT_EQ(peer_global, owner);
+          std::memcpy(send_windows[peer_global].data() + xfer.offset,
+                      send_windows[rank].data() + xfer.offset,
+                      xfer.bytes);
+          row_host[peer_global][xfer.counter_offset / kCounterBytes] += 1;
+          owner_received_bytes += xfer.bytes;
+        }
+
+        // Owner transfer is a no-op; verify counters, total bytes, and payload.
+        EXPECT_FALSE(build_xfer(owner).valid);
+        EXPECT_EQ(col_host[owner][kColArriveOff / kCounterBytes],
+                  step * static_cast<uint64_t>(routes[owner].num_col_senders));
+        EXPECT_EQ(row_host[owner][kRowArriveOff / kCounterBytes],
+                  step * static_cast<uint64_t>(routes[owner].num_row_senders));
+        EXPECT_EQ(owner_received_bytes,
+                  static_cast<int64_t>(world_size - 1) * kShardBytes);
+        for (int rank = 0; rank < world_size; ++rank) {
+          const uint8_t expected =
+              static_cast<uint8_t>((step * 59 + rank) & 0x7F);
           const int64_t off =
               kSendBase + static_cast<int64_t>(rank) * kShardBytes;
           for (int64_t b = 0; b < kShardBytes; ++b) {

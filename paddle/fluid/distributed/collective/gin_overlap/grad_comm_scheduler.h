@@ -150,7 +150,9 @@ struct GinBucketDesc {
   int64_t depth[2]{-1, -1};
   // Mesh2D-only fields (ignored when mesh2d is inactive for this bucket's
   // kind):
-  //   row_send_offset: [C][R][shard_numel] slot in row_group recv window.
+  //   row_send_offset: [C][R][shard_numel] slot in dense row_group recv window
+  //     (0 with row_send_depth <= 0 for expert mesh2d, which is column-major
+  //     and reads directly from send_window).
   //   col_work_offset: [R][shard_numel] slot in col_group recv window.
   //   col_recv_offset: [R - 1][shard_numel] slot in col_group recv window.
   //   col_signal_offset: u64 signal counter in col_group host window.
@@ -256,7 +258,7 @@ struct GinBucketProfile {
   std::array<GinOpProfile, kGinProfNumOps> ops;
 };
 
-// Blocker codes stored in GinWindowProfile::blockers (1..6 and 9..15 match
+// Blocker codes stored in GinWindowProfile::blockers (1..6 and 9..16 match
 // remote/mesh counters: intra_credit, intra_arrive, inter_credit,
 // expert_credit, inter_signal, expert_signal, and mesh2d counters).
 enum GinProfBlocker : int {
@@ -277,6 +279,7 @@ enum GinProfBlocker : int {
   kGinProfBlockerLocalRowSum = 13,
   kGinProfBlockerLocalFinalSum = 14,
   kGinProfBlockerRowGatherArrive = 15,
+  kGinProfBlockerColGatherArrive = 16,
 };
 
 struct GinWindowProfile {
@@ -447,7 +450,7 @@ class GinGradCommScheduler {
                             uint64_t target,
                             int counter_kind,
                             Blocker* blocker) const;
-  bool BlockedRowSendFree(int kind, int bucket, Blocker* blocker) const;
+  bool BlockedRowSendFree(int bucket, Blocker* blocker) const;
   bool BlockedIntraCopy(int bucket, Blocker* blocker) const;
   bool BlockedIntraSum(int bucket, Blocker* blocker) const;
   bool BlockedPut(int kind, int bucket, Blocker* blocker) const;
@@ -478,7 +481,7 @@ class GinGradCommScheduler {
                      cudaEvent_t done_event,
                      int prof_op);
   void SubmitIntraCopy(int bucket);
-  void SubmitIntraSum(int kind, int bucket);
+  void SubmitIntraSum(int bucket);
   int SubmitPut(int kind, int bucket);
   void SubmitMeshRowSum(int kind, int bucket);
   int SubmitMeshColPut(int kind, int bucket);
@@ -527,9 +530,8 @@ class GinGradCommScheduler {
     kExpertFinalSum = 5,
     kDenseRowSum = 6,
     kDenseColPut = 7,
-    kExpertPrep = 8,
-    kExpertRowSum = 9,
-    kExpertColPut = 10,
+    kExpertRowSum = 8,
+    kExpertColPut = 9,
   };
 
   bool CheckOpQueueBlocker(OpQueue queue, int bucket, Blocker* blocker) const;
@@ -608,7 +610,6 @@ class GinGradCommScheduler {
   // kind into orders_[kind].
   int pos_intra_copy_{0};
   int pos_intra_sum_{0};
-  int pos_expert_prep_{0};
   int pos_put_[2]{0, 0};
   int pos_row_sum_[2]{0, 0};
   int pos_col_put_[2]{0, 0};

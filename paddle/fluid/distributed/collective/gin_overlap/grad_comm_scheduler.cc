@@ -56,6 +56,7 @@ enum Counter {
   kCounterLocalRowSum = kGinProfBlockerLocalRowSum,
   kCounterLocalFinalSum = kGinProfBlockerLocalFinalSum,
   kCounterRowGatherArrive = kGinProfBlockerRowGatherArrive,
+  kCounterColGatherArrive = kGinProfBlockerColGatherArrive,
 };
 
 constexpr int kAllOps = kGinOpIntraCopy | kGinOpIntraSum | kGinOpPut |
@@ -130,6 +131,8 @@ const char* CounterName(int counter) {
       return "local mesh2d final sum";
     case kCounterRowGatherArrive:
       return "mesh2d row gather arrival";
+    case kCounterColGatherArrive:
+      return "mesh2d col gather arrival";
     default:
       return "?";
   }
@@ -295,7 +298,8 @@ GinGradCommScheduler::GinGradCommScheduler(
                                               mesh_rows_[kind],
                                               mesh_cols_[kind],
                                               group.ranks_per_node,
-                                              gather_desc.owner);
+                                              gather_desc.owner,
+                                              /*col_major=*/!is_dense);
       ++num_mesh_gathers;
     } else {
       entry.route = BuildGinGatherRoute(is_dense,
@@ -605,14 +609,17 @@ void GinGradCommScheduler::CheckTables(
       const Group& col_group = col_groups_[kind];
       const int64_t R = mesh_rows_[kind];
       const int64_t C = mesh_cols_[kind];
-      is_valid_layout = is_valid_layout && bucket_desc.row_send_depth >= 1 &&
+      is_valid_layout = is_valid_layout &&
+                        (is_dense ? (bucket_desc.row_send_depth >= 1 &&
+                                     check_floats(bucket_desc.row_send_offset,
+                                                  C * R * numel,
+                                                  align,
+                                                  group.recv_bytes))
+                                  : (bucket_desc.row_send_offset == 0 &&
+                                     bucket_desc.row_send_depth <= 0)) &&
                         bucket_desc.depth[recv_idx] >= 1 &&
                         bucket_desc.col_work_depth >= 1 &&
                         bucket_desc.col_recv_depth >= 1 &&
-                        check_floats(bucket_desc.row_send_offset,
-                                     C * R * numel,
-                                     align,
-                                     group.recv_bytes) &&
                         check_floats(bucket_desc.recv_offset[recv_idx],
                                      (C - 1) * R * numel,
                                      align,
@@ -684,6 +691,9 @@ int GinGradCommScheduler::GlobalRank(int kind) const {
   if (!mesh_enabled_[kind]) return row_group.rank;
   const int row = col_groups_[kind].rank;
   const int col = row_group.node_index;
+  if (kind == kGinExpertBucket) {
+    return col * mesh_rows_[kind] + row;
+  }
   return (row * mesh_cols_[kind] + col) * row_group.ranks_per_node +
          row_group.rank_in_node;
 }
@@ -765,21 +775,20 @@ bool GinGradCommScheduler::BlockedByPeerCredits(const PeerRing& ring,
   return false;
 }
 
-bool GinGradCommScheduler::BlockedRowSendFree(int kind,
-                                              int bucket,
+bool GinGradCommScheduler::BlockedRowSendFree(int bucket,
                                               Blocker* blocker) const {
-  const int num_kind = static_cast<int>(orders_[kind].size());
+  const int num_dense = static_cast<int>(orders_[kGinDenseBucket].size());
   const uint64_t rs_target = CreditTarget(
-      num_kind, position_[bucket], buckets_[bucket].row_send_depth);
-  if (BlockedByPeerCredits(InterPeerRing(kind),
-                           credit_inter_offset_[kind],
+      num_dense, position_[bucket], buckets_[bucket].row_send_depth);
+  if (BlockedByPeerCredits(InterPeerRing(kGinDenseBucket),
+                           credit_inter_offset_[kGinDenseBucket],
                            rs_target,
                            kCounterRowCredit,
                            blocker)) {
     return true;
   }
   const uint64_t local_row_sum =
-      static_cast<uint64_t>(step_) * num_kind + pos_row_sum_[kind];
+      static_cast<uint64_t>(step_) * num_dense + pos_row_sum_[kGinDenseBucket];
   return BlockedByCounter(
       local_row_sum, rs_target, kCounterLocalRowSum, blocker);
 }
@@ -821,8 +830,7 @@ bool GinGradCommScheduler::BlockedIntraSum(int bucket, Blocker* blocker) const {
       return true;
     }
   }
-  return mesh_enabled_[kGinDenseBucket] &&
-         BlockedRowSendFree(kGinDenseBucket, bucket, blocker);
+  return mesh_enabled_[kGinDenseBucket] && BlockedRowSendFree(bucket, blocker);
 }
 
 // PUT (or mesh2d ROW_PUT): inter-node / expert / row credits from every other
@@ -1045,20 +1053,19 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
       cudaEventRecord(event_intra_copy_[bucket], stream_intra_copy_));
 }
 
-// INTRA_SUM / Expert mesh2d PREP (stream_intra_sum_): wait on the mark -> in
-// direct dense mode, sums each block of this rank's column over the node in
-// place; in mesh2d mode (dense or expert with ranks_per_node == 1), writes
-// column-major [C][R][shard] sums into row_send -> returns intra-node credits
-// when ranks_per_node > 1 -> records the event.
-void GinGradCommScheduler::SubmitIntraSum(int kind, int bucket) {
-  const Group& group = groups_[kind];
+// INTRA_SUM (stream_intra_sum_, dense only): wait on the mark -> in direct
+// mode, sums each block of this rank's column over the node in place; in
+// mesh2d mode, writes column-major [C][R][shard] sums into row_send -> returns
+// intra-node credits when ranks_per_node > 1 -> records the event.
+void GinGradCommScheduler::SubmitIntraSum(int bucket) {
+  const Group& group = groups_[kGinDenseBucket];
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const int ranks_per_node = group.ranks_per_node;
   const int rank_in_node = group.rank_in_node;
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_intra_sum_, current_mark_, 0));
-  if (mesh_enabled_[kind]) {
-    WaitPrevRingSlot(orders_[kind],
+  if (mesh_enabled_[kGinDenseBucket]) {
+    WaitPrevRingSlot(orders_[kGinDenseBucket],
                      bucket,
                      bucket_desc.row_send_depth,
                      stream_intra_sum_,
@@ -1068,7 +1075,7 @@ void GinGradCommScheduler::SubmitIntraSum(int kind, int bucket) {
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfIntraSum, bucket, stream_intra_sum_);
   }
-  if (mesh_enabled_[kind]) {
+  if (mesh_enabled_[kGinDenseBucket]) {
     PADDLE_ENFORCE_GPU_SUCCESS(LaunchMeshIntraSum(
         reinterpret_cast<float*>(group.recv + bucket_desc.row_send_offset),
         reinterpret_cast<const float*>(group.send + bucket_desc.send_offset),
@@ -1077,8 +1084,8 @@ void GinGradCommScheduler::SubmitIntraSum(int kind, int bucket) {
                            : nullptr,
         static_cast<size_t>(bucket_desc.shard_numel),
         ranks_per_node,
-        mesh_rows_[kind],
-        mesh_cols_[kind],
+        mesh_rows_[kGinDenseBucket],
+        mesh_cols_[kGinDenseBucket],
         rank_in_node,
         intra_sum_blocks_,
         stream_intra_sum_));
@@ -1093,11 +1100,9 @@ void GinGradCommScheduler::SubmitIntraSum(int kind, int bucket) {
         intra_sum_blocks_,
         stream_intra_sum_));
   }
-  if (kind == kGinDenseBucket) {
-    SendPeerCredits(IntraPeerRing(),
-                    credit_intra_offset_ + kCounterBytes * rank_in_node,
-                    stream_intra_sum_);
-  }
+  SendPeerCredits(IntraPeerRing(),
+                  credit_intra_offset_ + kCounterBytes * rank_in_node,
+                  stream_intra_sum_);
   if (step_prof_active_) {
     RecordOpProfileEnd(
         kGinProfIntraSum, bucket, stream_intra_sum_, intra_sum_blocks_);
@@ -1107,8 +1112,10 @@ void GinGradCommScheduler::SubmitIntraSum(int kind, int bucket) {
 }
 
 // PUT / Mesh2D ROW_PUT (stream_put_): sends one block per peer (direct
-// dense/expert or mesh2d contiguous R * shard_numel row block) and returns how
-// much the peers' signal counters grow.
+// dense/expert or mesh2d contiguous R * shard_numel row block; dense mesh2d
+// reads row_send in recv_window while column-major expert mesh2d reads
+// directly from send_window) and returns how much the peers' signal counters
+// grow.
 int GinGradCommScheduler::SubmitPut(int kind, int bucket) {
   const Group& group = groups_[kind];
   const GinBucketDesc& bucket_desc = buckets_[bucket];
@@ -1118,19 +1125,20 @@ int GinGradCommScheduler::SubmitPut(int kind, int bucket) {
   if (mesh_enabled_[kind]) {
     const int64_t row_block_bytes =
         static_cast<int64_t>(mesh_rows_[kind]) * block_bytes;
-    return SubmitRingPuts(bucket,
-                          InterPeerRing(kind),
-                          group.windows.recv_window,
-                          bucket_desc.row_send_offset,
-                          row_block_bytes,
-                          recv_base,
-                          /*compact_dst=*/true,
-                          row_block_bytes,
-                          bucket_desc.signal_offset,
-                          stream_put_,
-                          event_intra_sum_[bucket],
-                          event_put_[bucket],
-                          kGinProfPut);
+    return SubmitRingPuts(
+        bucket,
+        InterPeerRing(kind),
+        is_dense ? group.windows.recv_window : group.windows.send_window,
+        is_dense ? bucket_desc.row_send_offset : bucket_desc.send_offset,
+        row_block_bytes,
+        recv_base,
+        /*compact_dst=*/true,
+        row_block_bytes,
+        bucket_desc.signal_offset,
+        stream_put_,
+        is_dense ? event_intra_sum_[bucket] : nullptr,
+        event_put_[bucket],
+        kGinProfPut);
   }
   return SubmitRingPuts(
       bucket,
@@ -1151,28 +1159,30 @@ int GinGradCommScheduler::SubmitPut(int kind, int bucket) {
       kGinProfPut);
 }
 
-// Mesh2D ROW_SUM (stream_final_sum_): sums local row_send[col] + (C - 1)
-// received row blocks into col_work [R][shard_numel], then returns row_credit
-// to all (C - 1) row peers. Shares stream_final_sum_ with FINAL_SUM so the
-// two sum kernels never contend for SMs concurrently during backward; all
-// remote waits happen on the CPU before submission, and event_row_sum_[prev]
-// is recorded earlier on stream_final_sum_ than any col_work wrap wait on
-// event_col_put_[prev] / event_final_sum_[prev], keeping the stream DAG
-// strictly acyclic.
+// Mesh2D ROW_SUM (stream_final_sum_): sums local self column (row_send[col]
+// for dense, send[col] for column-major expert) + (C - 1) received row blocks
+// into col_work [R][shard_numel], then returns row_credit to all (C - 1) row
+// peers. Shares stream_final_sum_ with FINAL_SUM so the two sum kernels never
+// contend for SMs concurrently during backward; all remote waits happen on the
+// CPU before submission, and event_row_sum_[prev] is recorded earlier on
+// stream_final_sum_ than any col_work wrap wait on event_col_put_[prev] /
+// event_final_sum_[prev], keeping the stream DAG strictly acyclic.
 void GinGradCommScheduler::SubmitMeshRowSum(int kind, int bucket) {
   const Group& row_group = groups_[kind];
   const Group& col_group = col_groups_[kind];
   const GinBucketDesc& bucket_desc = buckets_[bucket];
+  const bool is_dense = kind == kGinDenseBucket;
   const int R = mesh_rows_[kind];
   const int C = mesh_cols_[kind];
   const int col = row_group.node_index;
   const int64_t row_block_numel =
       static_cast<int64_t>(R) * bucket_desc.shard_numel;
   const int64_t row_block_bytes = row_block_numel * kFloatBytes;
-  const int64_t row_recv_offset =
-      bucket_desc.recv_offset[kind == kGinDenseBucket ? 1 : 0];
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaStreamWaitEvent(stream_final_sum_, event_intra_sum_[bucket], 0));
+  const int64_t row_recv_offset = bucket_desc.recv_offset[is_dense ? 1 : 0];
+  if (is_dense) {
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaStreamWaitEvent(stream_final_sum_, event_intra_sum_[bucket], 0));
+  }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_final_sum_, current_mark_, 0));
   WaitPrevRingSlot(orders_[kind],
@@ -1184,10 +1194,12 @@ void GinGradCommScheduler::SubmitMeshRowSum(int kind, int bucket) {
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfRowSum, bucket, stream_final_sum_);
   }
+  const char* self_row_base =
+      is_dense ? (row_group.recv + bucket_desc.row_send_offset)
+               : (row_group.send + bucket_desc.send_offset);
   PADDLE_ENFORCE_GPU_SUCCESS(LaunchMeshRowSum(
       reinterpret_cast<float*>(col_group.recv + bucket_desc.col_work_offset),
-      reinterpret_cast<const float*>(
-          row_group.recv + bucket_desc.row_send_offset + col * row_block_bytes),
+      reinterpret_cast<const float*>(self_row_base + col * row_block_bytes),
       reinterpret_cast<const float*>(row_group.recv + row_recv_offset),
       static_cast<size_t>(row_block_numel),
       C,
@@ -1309,6 +1321,7 @@ void GinGradCommScheduler::SubmitGatherPut(int entry, cudaEvent_t wait_event) {
       mesh_enabled_[kind]
           ? BuildGinMesh2DGatherTransfer(gather.route,
                                          GlobalRank(kind),
+                                         mesh_rows_[kind],
                                          mesh_cols_[kind],
                                          group.ranks_per_node,
                                          bucket_desc.send_offset,
@@ -1384,8 +1397,10 @@ void GinGradCommScheduler::JoinBucket(int bucket, cudaStream_t stream) const {
         cudaStreamWaitEvent(stream, event_intra_copy_[bucket], 0));
   }
   if (mesh_enabled_[kind]) {
-    PADDLE_ENFORCE_GPU_SUCCESS(
-        cudaStreamWaitEvent(stream, event_intra_sum_[bucket], 0));
+    if (kind == kGinDenseBucket) {
+      PADDLE_ENFORCE_GPU_SUCCESS(
+          cudaStreamWaitEvent(stream, event_intra_sum_[bucket], 0));
+    }
     PADDLE_ENFORCE_GPU_SUCCESS(
         cudaStreamWaitEvent(stream, event_row_sum_[bucket], 0));
     PADDLE_ENFORCE_GPU_SUCCESS(
@@ -1465,35 +1480,18 @@ bool GinGradCommScheduler::ReleaseIntraCopy() {
 }
 
 bool GinGradCommScheduler::ReleaseIntraSum() {
-  bool released = ReleaseQueue(
+  return ReleaseQueue(
       orders_[kGinDenseBucket],
       &pos_intra_sum_,
       pos_intra_copy_,
       [&](int b) { return BlockedIntraSum(b, nullptr); },
-      [&](int b) {
-        Submit(kGinOpIntraSum, b, [&] { SubmitIntraSum(kGinDenseBucket, b); });
-      });
-  if (mesh_enabled_[kGinExpertBucket]) {
-    released |= ReleaseQueue(
-        orders_[kGinExpertBucket],
-        &pos_expert_prep_,
-        -1,
-        [&](int b) { return BlockedRowSendFree(kGinExpertBucket, b, nullptr); },
-        [&](int b) {
-          Submit(
-              kGinOpIntraSum, b, [&] { SubmitIntraSum(kGinExpertBucket, b); });
-        });
-  }
-  return released;
+      [&](int b) { Submit(kGinOpIntraSum, b, [&] { SubmitIntraSum(b); }); });
 }
 
 bool GinGradCommScheduler::ReleasePut() {
   bool released = false;
   for (int kind : {kGinDenseBucket, kGinExpertBucket}) {
-    const int prev_pos =
-        kind == kGinDenseBucket
-            ? pos_intra_sum_
-            : (mesh_enabled_[kGinExpertBucket] ? pos_expert_prep_ : -1);
+    const int prev_pos = kind == kGinDenseBucket ? pos_intra_sum_ : -1;
     released |= ReleaseQueue(
         orders_[kind],
         &pos_put_[kind],
@@ -1611,7 +1609,8 @@ bool GinGradCommScheduler::BlockedRelayGather(int entry,
                                               Blocker* blocker) const {
   const GatherEntry& gather = gather_[entry];
   const int bucket = gather.gather_desc.bucket;
-  const Group& group = GroupOf(bucket);
+  const int kind = buckets_[bucket].kind;
+  const Group& group = groups_[kind];
   const uint64_t target = static_cast<uint64_t>(step_ + 1);
   const GinIntraArriveCheck check = CheckGinIntraArrivals(
       gather.route.intra_senders, target, [&](int local_rank) {
@@ -1631,7 +1630,7 @@ bool GinGradCommScheduler::BlockedRelayGather(int entry,
     }
     return true;
   }
-  if (gather.route.role == GinGatherRole::kMeshColRelay) {
+  if (gather.route.num_row_senders > 0) {
     const uint64_t row_target =
         target * static_cast<uint64_t>(gather.route.num_row_senders);
     const uint64_t row_value =
@@ -1640,6 +1639,19 @@ bool GinGradCommScheduler::BlockedRelayGather(int entry,
       if (blocker) {
         *blocker =
             Blocker{kCounterRowGatherArrive, -1, -1, row_value, row_target};
+      }
+      return true;
+    }
+  }
+  if (gather.route.num_col_senders > 0) {
+    const uint64_t col_target =
+        target * static_cast<uint64_t>(gather.route.num_col_senders);
+    const uint64_t col_value =
+        HostCounter(col_groups_[kind], gather.gather_desc.col_arrive_offset);
+    if (col_value != col_target) {
+      if (blocker) {
+        *blocker =
+            Blocker{kCounterColGatherArrive, -1, -1, col_value, col_target};
       }
       return true;
     }
@@ -1691,7 +1703,6 @@ bool GinGradCommScheduler::IsStepDone() const {
             (pos_row_sum_[kind] >= num && pos_col_put_[kind] >= num));
   };
   return pos_intra_copy_ >= num_dense && pos_intra_sum_ >= num_dense &&
-         (!mesh_enabled_[kGinExpertBucket] || pos_expert_prep_ >= num_expert) &&
          kind_done(kGinDenseBucket, num_dense) &&
          kind_done(kGinExpertBucket, num_expert) && gather_pending_.empty() &&
          relay_gather_pending_.empty();
@@ -1817,7 +1828,7 @@ void GinGradCommScheduler::Release(int ops,
   int win_id = -1;
   auto snapshot_released = [&]() -> std::array<int, 7> {
     return {pos_intra_copy_,
-            pos_intra_sum_ + pos_expert_prep_,
+            pos_intra_sum_,
             pos_put_[0] + pos_col_put_[0],
             pos_put_[1] + pos_col_put_[1],
             pos_final_sum_[0] + pos_row_sum_[0],
@@ -1870,11 +1881,7 @@ void GinGradCommScheduler::Release(int ops,
          pos_intra_copy_,
          OpQueue::kIntraSum},
         {kGinOpPut, 0, pos_put_[0], pos_intra_sum_, OpQueue::kDensePut},
-        {kGinOpPut,
-         1,
-         pos_put_[1],
-         mesh_enabled_[1] ? pos_expert_prep_ : -1,
-         OpQueue::kExpertPut},
+        {kGinOpPut, 1, pos_put_[1], -1, OpQueue::kExpertPut},
         {kGinOpFinalSum,
          0,
          pos_final_sum_[0],
@@ -2230,10 +2237,9 @@ bool GinGradCommScheduler::OwnedGatherPending(int entry,
   if (gather.route.algo == GinGatherAlgo::kMesh2D) {
     const uint64_t row_target =
         steps * static_cast<uint64_t>(gather.route.num_row_senders);
-    if (below_target(
-            HostCounter(group, gather.gather_desc.arrive_offset),
-            row_target,
-            "mesh2d row gather arrival counter (same-row Hop-1 senders)")) {
+    if (below_target(HostCounter(group, gather.gather_desc.arrive_offset),
+                     row_target,
+                     "mesh2d row gather arrival counter")) {
       return true;
     }
     const uint64_t col_target =
@@ -2241,8 +2247,7 @@ bool GinGradCommScheduler::OwnedGatherPending(int entry,
     if (below_target(HostCounter(col_groups_[kind],
                                  gather.gather_desc.col_arrive_offset),
                      col_target,
-                     "mesh2d col gather arrival counter (other-row Hop-2 "
-                     "relays)")) {
+                     "mesh2d col gather arrival counter")) {
       return true;
     }
   } else {
@@ -2273,7 +2278,6 @@ bool GinGradCommScheduler::OwnedGatherPending(int entry,
 void GinGradCommScheduler::ResetStep() {
   pos_intra_copy_ = 0;
   pos_intra_sum_ = 0;
-  pos_expert_prep_ = 0;
   for (int k : {kGinDenseBucket, kGinExpertBucket}) {
     pos_put_[k] = 0;
     pos_row_sum_[k] = 0;
@@ -2347,13 +2351,17 @@ void GinGradCommScheduler::ReconfigureOrder(
         (nxt.depth[0] < 0 ||
          (nxt.depth[0] >= 1 && nxt.depth[0] <= kind_count)) &&
         (nxt.depth[1] < 0 || (nxt.depth[1] >= 1 && nxt.depth[1] <= kind_count));
+    const bool is_dense_mesh = is_mesh && cur.kind == kGinDenseBucket;
     const bool valid_mesh_fields =
         cur.col_signal_offset == nxt.col_signal_offset &&
         (!is_mesh
              ? (nxt.row_send_depth == cur.row_send_depth &&
                 nxt.col_work_depth == cur.col_work_depth &&
                 nxt.col_recv_depth == cur.col_recv_depth)
-             : (nxt.row_send_depth >= 1 && nxt.row_send_depth <= kind_count &&
+             : ((is_dense_mesh ? (nxt.row_send_depth >= 1 &&
+                                  nxt.row_send_depth <= kind_count)
+                               : (nxt.row_send_offset == cur.row_send_offset &&
+                                  nxt.row_send_depth == cur.row_send_depth)) &&
                 nxt.col_work_depth >= 1 && nxt.col_work_depth <= kind_count &&
                 nxt.col_recv_depth >= 1 && nxt.col_recv_depth <= kind_count));
     PADDLE_ENFORCE_EQ(
@@ -2634,8 +2642,6 @@ bool GinGradCommScheduler::CheckOpQueueBlocker(OpQueue queue,
       return BlockedRowSum(kGinDenseBucket, bucket, blocker);
     case OpQueue::kDenseColPut:
       return BlockedColPut(kGinDenseBucket, bucket, blocker);
-    case OpQueue::kExpertPrep:
-      return BlockedRowSendFree(kGinExpertBucket, bucket, blocker);
     case OpQueue::kExpertRowSum:
       return BlockedRowSum(kGinExpertBucket, bucket, blocker);
     case OpQueue::kExpertColPut:
@@ -2695,21 +2701,10 @@ std::string GinGradCommScheduler::StuckReportLocked() const {
   };
   for (int kind : {kGinDenseBucket, kGinExpertBucket}) {
     const bool mesh = mesh_enabled_[kind];
-    if (kind == kGinExpertBucket && mesh) {
-      rows.push_back({"expert prep",
-                      kind,
-                      pos_expert_prep_,
-                      -1,
-                      "is not ready yet",
-                      OpQueue::kExpertPrep});
-    }
-    const int put_prev = kind == kGinDenseBucket
-                             ? pos_intra_sum_
-                             : (mesh ? pos_expert_prep_ : -1);
-    const char* put_nr =
-        kind == kGinDenseBucket
-            ? "has not had its intra sum released"
-            : (mesh ? "has not had its prep released" : "is not ready yet");
+    const int put_prev = kind == kGinDenseBucket ? pos_intra_sum_ : -1;
+    const char* put_nr = kind == kGinDenseBucket
+                             ? "has not had its intra sum released"
+                             : "is not ready yet";
     const auto& n = kKindNames[kind];
     const auto& q = kKindQueues[kind];
     rows.push_back(
