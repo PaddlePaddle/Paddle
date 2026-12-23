@@ -4700,6 +4700,120 @@ class TestMesh2DBuilder(BuildTestCase):
             gcs.build_grad_comm_scheduler(opt)
         self.assertEqual(new_group_calls, [])
 
+    def test_mesh2d_subgroups_pass_num_rma_ctx_zero_nccl_config(self):
+        # Every Wave-1 row and Wave-2 col dist.new_group() call created for
+        # mesh2d (dense + expert) must pass the NCCLConfig returned by
+        # dist.create_nccl_config({"num_rma_ctx": 0}).
+        my_rank = 11
+        local_size = 2
+        world = FakeGroup(range(16), rank=my_rank, group_id=1, ranks_per_node=2)
+        moe_ranks = list(range(1, 16, 2))
+        moe = FakeGroup(moe_ranks, rank=5, group_id=2, ranks_per_node=1)
+        self.world = world
+        self.moe_group = moe
+
+        hcg = FakeHcg(world, moe)
+        hcg._fsdp_comm_lists = lambda is_expert=False: (
+            [list(range(0, 16, 2)), moe_ranks]
+            if is_expert
+            else [list(range(16))]
+        )
+        opt = self.v2_opt(
+            dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+        )
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+
+        sentinel_cfg = object()
+        config_requests = []
+
+        def fake_create_nccl_config(cfg_dict):
+            config_requests.append(dict(cfg_dict))
+            return sentinel_cfg
+
+        created_calls = []
+        _, base_new_group = self._make_fake_new_group(my_rank, local_size)
+
+        def recording_new_group(ranks, nccl_config=None):
+            created_calls.append((list(ranks), nccl_config))
+            return base_new_group(ranks)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": str(local_size),
+                    "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                    "PADDLE_GIN_MESH_SHAPE": "2x4",
+                    "PADDLE_GIN_MESH_THRESHOLD": "4",
+                },
+            ),
+            mock.patch.object(
+                gcs.dist, "create_nccl_config", fake_create_nccl_config
+            ),
+            mock.patch.object(gcs.dist, "new_group", recording_new_group),
+            mock.patch.object(gcs.dist, "get_rank", lambda: 0),
+        ):
+            gcs.build_grad_comm_scheduler(opt)
+
+        self.assertEqual(
+            config_requests, [{"num_rma_ctx": 0}, {"num_rma_ctx": 0}]
+        )
+        self.assertEqual(len(created_calls), 10 + 12)
+        for _, cfg in created_calls:
+            self.assertIs(cfg, sentinel_cfg)
+
+    def test_make_mesh2d_nccl_config_fallback_and_create_api(self):
+        # Unsupported runtime / older binding falls back cleanly to None and
+        # calls dist.new_group without nccl_config.
+        for exc in (
+            TypeError("unexpected keyword argument 'num_rma_ctx'"),
+            RuntimeError("num_rma_ctx needs NCCL"),
+            ValueError("invalid"),
+        ):
+            with (
+                mock.patch.object(
+                    gcs.dist, "create_nccl_config", side_effect=exc
+                ),
+                mock.patch.object(gcs.logger, "warning") as warn_mock,
+            ):
+                self.assertIsNone(gcs._make_mesh2d_nccl_config())
+                self.assertTrue(warn_mock.called)
+
+        # Non-NCCL default backend returns None from dist.create_nccl_config.
+        with mock.patch.object(
+            paddle.distributed.collective, "_default_backend", None
+        ):
+            self.assertIsNone(gcs.dist.create_nccl_config({"num_rma_ctx": 0}))
+
+        # Verify C++/pybind NCCLConfig.create defaults, validation, and
+        # num_rma_ctx passthrough on CUDA builds.
+        core = paddle.base.core
+        if hasattr(core, "NCCLConfig"):
+            self.assertIsNotNone(core.NCCLConfig.create())
+            self.assertIsNotNone(core.NCCLConfig.create(num_rma_ctx=-1))
+            with self.assertRaises(ValueError):
+                core.NCCLConfig.create(num_rma_ctx=-2)
+            if (
+                paddle.is_compiled_with_cuda()
+                and not paddle.is_compiled_with_rocm()
+                and hasattr(core, "nccl_version")
+                and core.nccl_version() >= 23007
+            ):
+                cfg = core.NCCLConfig.create(num_rma_ctx=0)
+                self.assertIsInstance(cfg, core.NCCLConfig)
+                cfg_combined = core.NCCLConfig.create(
+                    commName="mesh2d_ut", ll_buffsize=0, num_rma_ctx=0
+                )
+                self.assertIsInstance(cfg_combined, core.NCCLConfig)
+                with mock.patch.object(
+                    paddle.distributed.collective, "_default_backend", "nccl"
+                ):
+                    via_dist = gcs.dist.create_nccl_config({"num_rma_ctx": 0})
+                    self.assertIsInstance(via_dist, core.NCCLConfig)
+
 
 class TestMesh2DEndToEndSimulation(SingleProcessTestCase):
     """End-to-end numerical & protocol simulation of the full two-hop mesh2d

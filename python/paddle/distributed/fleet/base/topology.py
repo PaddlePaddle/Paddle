@@ -87,7 +87,11 @@ def create_nccl_config(
             CPU proxy, so collectives consume no SM. It needs NCCL 2.30.7 or newer and
             only takes effect for buffers registered as NCCL symmetric memory windows,
             which is what the ``paddle.distributed.zero_sm`` helpers do; unregistered
-            buffers silently fall back to the SM-based path.
+            buffers silently fall back to the SM-based path. num_rma_ctx (int): number of
+            Host RMA proxy contexts (``ncclConfig_t.numRmaCtx``); ``0`` disables the Host
+            RMA proxy thread and RMA QP setup for this communicator while leaving other
+            communicators unaffected (requires NCCL 2.30.7+ headers and NCCL 2.29.0+
+            runtime).
 
     Returns:
         NCCLConfig (NCCLConfig | None): an object containing the information,

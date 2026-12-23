@@ -1564,6 +1564,26 @@ def _mesh2d_subgroup_rank_tuples(rank_lists, mesh_shape, ranks_per_node, what):
     return sorted(row_rank_tuples), sorted(col_rank_tuples)
 
 
+def _make_mesh2d_nccl_config():
+    """Creates an ``NCCLConfig`` with ``num_rma_ctx=0`` for GIN-only mesh2d
+    subgroups so NCCL skips Host RMA proxy thread and RMA QP setup on these
+    subgroups without affecting other communicators.
+
+    Returns ``None`` when the default backend is not NCCL or when Paddle / the
+    loaded NCCL runtime does not support ``num_rma_ctx``."""
+    if not hasattr(dist, "create_nccl_config"):
+        return None
+    try:
+        return dist.create_nccl_config({"num_rma_ctx": 0})
+    except (TypeError, RuntimeError, ValueError) as exc:
+        logger.warning(
+            "gin_overlap: failed to create NCCLConfig(num_rma_ctx=0) for "
+            "mesh2d subgroups (%s); falling back to default NCCL config",
+            exc,
+        )
+        return None
+
+
 def _create_mesh2d_new_groups(rank_lists, mesh_shape, ranks_per_node, what):
     """Creates all unique row subgroups in wave 1 and all unique column
     subgroups in wave 2 via ``dist.new_group()`` in deterministic global order.
@@ -1572,16 +1592,25 @@ def _create_mesh2d_new_groups(rank_lists, mesh_shape, ranks_per_node, what):
     ``C * L`` column groups in parallel under
     ``FLAGS_eager_communication_connection=1``, avoiding extra serialization
     waves from lexicographically interleaving column groups ahead of row groups
-    and skipping any column tuple already created in wave 1."""
+    and skipping any column tuple already created in wave 1.
+
+    Passes ``nccl_config`` with ``num_rma_ctx=0`` when supported so these
+    GIN-only subgroups do not spawn Host RMA proxy threads or full-mesh RMA QPs."""
     row_tuples, col_tuples = _mesh2d_subgroup_rank_tuples(
         rank_lists, mesh_shape, ranks_per_node, what
     )
+    nccl_config = _make_mesh2d_nccl_config()
+    new_group_kwargs = (
+        {"nccl_config": nccl_config} if nccl_config is not None else {}
+    )
     built = {}
     for sub_ranks in row_tuples:
-        built[sub_ranks] = dist.new_group(list(sub_ranks))
+        built[sub_ranks] = dist.new_group(list(sub_ranks), **new_group_kwargs)
     for sub_ranks in col_tuples:
         if sub_ranks not in built:
-            built[sub_ranks] = dist.new_group(list(sub_ranks))
+            built[sub_ranks] = dist.new_group(
+                list(sub_ranks), **new_group_kwargs
+            )
     return built
 
 

@@ -509,6 +509,9 @@ message NCCLConfig {
   // NCCL_CTA_POLICY_DEFAULT(0) / _EFFICIENCY(1) / _ZERO(2). _ZERO selects the
   // zero-SM communication path and only takes effect for registered buffers.
   optional int32 cta_policy = 9;
+  // Number of Host RMA proxy contexts (ncclConfig_t.numRmaCtx). Setting 0
+  // disables the Host RMA proxy thread and RMA QP setup for this communicator.
+  optional int32 num_rma_ctx = 10;
 }
 
 message DpConfig {
