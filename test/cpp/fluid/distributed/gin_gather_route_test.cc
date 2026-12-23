@@ -545,7 +545,6 @@ TEST(GinGatherRouteTest, Mesh2DTransferTwoHopSimulation) {
           const GinGatherTransfer xfer =
               BuildGinMesh2DGatherTransfer(routes[rank],
                                            rank,
-                                           R,
                                            C,
                                            L,
                                            kSendBase,
@@ -577,7 +576,6 @@ TEST(GinGatherRouteTest, Mesh2DTransferTwoHopSimulation) {
           const GinGatherTransfer xfer =
               BuildGinMesh2DGatherTransfer(routes[rank],
                                            rank,
-                                           R,
                                            C,
                                            L,
                                            kSendBase,
@@ -612,7 +610,6 @@ TEST(GinGatherRouteTest, Mesh2DTransferTwoHopSimulation) {
           const GinGatherTransfer xfer =
               BuildGinMesh2DGatherTransfer(routes[rank],
                                            rank,
-                                           R,
                                            C,
                                            L,
                                            kSendBase,

@@ -2042,35 +2042,50 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 {},
                 [0, 2],
                 1,
-                [(4, None, True), (2, None, True)],
+                [
+                    (4, None, True, "auto", 64, None),
+                    (2, None, True, "auto", 64),
+                ],
             ),
             (
                 "mismatched connection_type unset vs full",
                 {},
                 [0, 2],
                 1,
-                [(2, "full", False), (2, "full", False)],
+                [
+                    (2, "full", False, "auto", 64, None),
+                    (2, "full", False, "auto", 64),
+                ],
             ),
             (
                 "mismatched connection_type rail vs unset with moe rpn=2",
                 {"PADDLE_GIN_CONNECTION_TYPE": "rail"},
                 [0, 1],
                 2,
-                [(2, None, True), (2, None, False)],
+                [
+                    (2, None, True, "auto", 64, None),
+                    (2, None, False, "auto", 64),
+                ],
             ),
             (
                 "mismatched expert config over moe_group",
                 {},
                 [0, 2],
                 1,
-                [(2, None, True), (4, None, True)],
+                [
+                    (2, None, True, "auto", 64, None),
+                    (4, None, True, "auto", 64),
+                ],
             ),
             (
                 "mismatched expert_rail_only over moe_group",
                 {},
                 [0, 2],
                 1,
-                [(2, None, True), (2, None, False)],
+                [
+                    (2, None, True, "auto", 64, None),
+                    (2, None, False, "auto", 64),
+                ],
             ),
         )
         for case, env, moe_ranks, moe_rpn, peer_configs in cases:
@@ -2113,7 +2128,9 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         with mock.patch.object(
             gcs.dist,
             "all_reduce",
-            two_rank_max_all_reduce([(2, None, True), (2, None, True)]),
+            two_rank_max_all_reduce(
+                [(2, None, True, "auto", 64, None), (2, None, True, "auto", 64)]
+            ),
         ):
             gcs._check_gin_config_consistent(
                 dense_layout, expert_layout, 2, None, True, True
@@ -2122,7 +2139,8 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         # Dense group consistency check excludes expert_rail_only so
         # heterogeneous moe_sharding subgroups (with different ranks_per_node
         # and therefore different expert_rail_only) do not cause a false
-        # mismatch on dense_layout.group.
+        # mismatch on dense_layout.group; expert group excludes dense-only
+        # mesh_shape.
         recorded_checks = []
 
         def spy_all_ranks_same(checks, world):
@@ -2131,28 +2149,60 @@ class TestGinContextsAndConnectionType(BuildTestCase):
 
         with mock.patch.object(gcs, "_all_ranks_same", spy_all_ranks_same):
             gcs._check_gin_config_consistent(
-                dense_layout, expert_layout, 2, None, True, True
+                dense_layout,
+                expert_layout,
+                2,
+                None,
+                True,
+                True,
+                inter_algo="mesh2d",
+                mesh_threshold=32,
+                mesh_shape=(2, 4),
             )
             gcs._check_gin_config_consistent(
-                dense_layout, expert_layout, 2, None, True, False
+                dense_layout,
+                expert_layout,
+                2,
+                None,
+                True,
+                False,
+                inter_algo="mesh2d",
+                mesh_threshold=32,
+                mesh_shape=(2, 4),
             )
         self.assertEqual(
-            recorded_checks[0][0][0], ((2, None, True), dense_layout.group)
+            recorded_checks[0][0][0],
+            ((2, None, True, "mesh2d", 32, (2, 4)), dense_layout.group),
         )
         self.assertEqual(
-            recorded_checks[1][0][0], ((2, None, True), dense_layout.group)
+            recorded_checks[1][0][0],
+            ((2, None, True, "mesh2d", 32, (2, 4)), dense_layout.group),
         )
         self.assertEqual(
-            recorded_checks[0][0][1], ((2, None, True), expert_layout.group)
+            recorded_checks[0][0][1],
+            ((2, None, True, "mesh2d", 32), expert_layout.group),
         )
         self.assertEqual(
-            recorded_checks[1][0][1], ((2, None, False), expert_layout.group)
+            recorded_checks[1][0][1],
+            ((2, None, False, "mesh2d", 32), expert_layout.group),
         )
 
         # Direct mismatch on dense_rail_only or expert_rail_only still raises.
         for case, peer_objs in (
-            ("dense_rail_only mismatch", [(2, None, False), (2, None, True)]),
-            ("expert_rail_only mismatch", [(2, None, True), (2, None, False)]),
+            (
+                "dense_rail_only mismatch",
+                [
+                    (2, None, False, "auto", 64, None),
+                    (2, None, True, "auto", 64),
+                ],
+            ),
+            (
+                "expert_rail_only mismatch",
+                [
+                    (2, None, True, "auto", 64, None),
+                    (2, None, False, "auto", 64),
+                ],
+            ),
         ):
             with (
                 self.subTest(case),
@@ -5134,7 +5184,10 @@ class TestMesh2DBuilder(BuildTestCase):
                 gcs.dist,
                 "all_reduce",
                 two_rank_max_all_reduce(
-                    [(4, None, True, False), (2, None, False)]
+                    [
+                        (4, None, True, "mesh2d", 64, (2, 2)),
+                        (2, None, False, "mesh2d", 64),
+                    ]
                 ),
             ),
             mock.patch.object(
@@ -5153,6 +5206,161 @@ class TestMesh2DBuilder(BuildTestCase):
                 )
             )
         self.assertEqual(new_group_calls, [])
+
+    def test_mismatched_mesh2d_env_raises_before_strategy_layout_and_dev_comm(
+        self,
+    ):
+        # Verifies that cross-rank mismatches in PADDLE_GIN_INTER_ALGO,
+        # PADDLE_GIN_MESH_THRESHOLD, or PADDLE_GIN_MESH_SHAPE fail inside
+        # _check_gin_config_consistent BEFORE _resolve_inter_strategy(),
+        # _Layout's shape-dependent all_reduce (6-vs-3 / 5-vs-2), new_group(),
+        # or get_or_create_dev_comm() are ever entered.
+        cases = (
+            (
+                "inter_algo mesh2d vs direct on 4 nodes",
+                8,
+                [0, 2, 4, 6],
+                1,
+                {"PADDLE_GIN_INTER_ALGO": "mesh2d"},
+                [
+                    (2, None, True, "direct", 64, None),
+                    (2, None, True, "direct", 64),
+                ],
+                "PADDLE_GIN_INTER_ALGO",
+            ),
+            (
+                "inter_algo mesh2d vs auto on non-factorable 2 nodes (must not raise local ValueError)",
+                4,
+                [0, 2],
+                1,
+                {"PADDLE_GIN_INTER_ALGO": "mesh2d"},
+                [
+                    (2, None, True, "auto", 64, None),
+                    (2, None, True, "auto", 64),
+                ],
+                "PADDLE_GIN_INTER_ALGO",
+            ),
+            (
+                "mesh_threshold 1 vs 64 under auto on 4 nodes",
+                8,
+                [0, 2, 4, 6],
+                1,
+                {"PADDLE_GIN_MESH_THRESHOLD": "1"},
+                [
+                    (2, None, True, "auto", 64, None),
+                    (2, None, True, "auto", 64),
+                ],
+                "PADDLE_GIN_MESH_THRESHOLD",
+            ),
+            (
+                "mesh_shape 2x2 vs None on 4 nodes",
+                8,
+                [0, 2, 4, 6],
+                1,
+                {
+                    "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                    "PADDLE_GIN_MESH_SHAPE": "2x2",
+                },
+                [
+                    (2, None, True, "mesh2d", 64, None),
+                    (2, None, True, "mesh2d", 64),
+                ],
+                "PADDLE_GIN_MESH_SHAPE",
+            ),
+            (
+                "mesh_shape 2x4 (incompatible with 4 nodes) vs None (must not raise local ValueError)",
+                8,
+                [0, 2, 4, 6],
+                1,
+                {
+                    "PADDLE_GIN_INTER_ALGO": "auto",
+                    "PADDLE_GIN_MESH_SHAPE": "2x4",
+                },
+                [
+                    (2, None, True, "auto", 64, None),
+                    (2, None, True, "auto", 64),
+                ],
+                "PADDLE_GIN_MESH_SHAPE",
+            ),
+            (
+                "expert inter_algo mismatch over moe_group",
+                8,
+                [0, 2, 4, 6],
+                1,
+                {"PADDLE_GIN_INTER_ALGO": "mesh2d"},
+                [
+                    (2, None, True, "mesh2d", 64, None),
+                    (2, None, True, "direct", 64),
+                ],
+                "PADDLE_GIN_INTER_ALGO",
+            ),
+            (
+                "expert mesh_threshold mismatch over moe_group",
+                8,
+                [0, 2, 4, 6],
+                1,
+                {"PADDLE_GIN_MESH_THRESHOLD": "1"},
+                [
+                    (2, None, True, "auto", 1, None),
+                    (2, None, True, "auto", 64),
+                ],
+                "PADDLE_GIN_MESH_THRESHOLD",
+            ),
+        )
+        for (
+            case,
+            world_size,
+            moe_ranks,
+            moe_rpn,
+            env,
+            peer_configs,
+            expected_env_name,
+        ) in cases:
+            with self.subTest(case):
+                gcs.scheduler = None
+                world = FakeGroup(
+                    range(world_size), rank=0, group_id=1, ranks_per_node=2
+                )
+                moe = FakeGroup(
+                    moe_ranks, rank=0, group_id=2, ranks_per_node=moe_rpn
+                )
+                self.world = world
+                self.moe_group = moe
+                hcg = FakeHcg(world, moe)
+                opt = self.v2_opt(
+                    dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+                )
+                new_group_calls = []
+                with (
+                    mock.patch.dict(
+                        os.environ, {"PADDLE_LOCAL_SIZE": "2", **env}
+                    ),
+                    mock.patch.object(
+                        gcs.dist,
+                        "all_reduce",
+                        two_rank_max_all_reduce(peer_configs),
+                    ),
+                    mock.patch.object(
+                        gcs, "_resolve_inter_strategy"
+                    ) as mock_resolve,
+                    mock.patch.object(gcs, "_Layout") as mock_layout,
+                    mock.patch.object(
+                        gcs.dist,
+                        "new_group",
+                        lambda ranks, **kw: new_group_calls.append(list(ranks)),
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        rf"GIN communicator settings .* differ between ranks.*{expected_env_name}",
+                    ),
+                ):
+                    gcs.build_grad_comm_scheduler(opt)
+                mock_resolve.assert_not_called()
+                mock_layout.assert_not_called()
+                self.assertEqual(new_group_calls, [])
+                self.assertEqual(world.process_group.dev_comm_calls, [])
+                self.assertEqual(moe.process_group.dev_comm_calls, [])
+                self.assertIsNone(gcs.scheduler)
 
     def test_mesh2d_subgroups_pass_num_rma_ctx_zero_nccl_config(self):
         # Every Wave-1 row and Wave-2 col dist.new_group() call created for

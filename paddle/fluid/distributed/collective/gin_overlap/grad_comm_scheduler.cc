@@ -1658,7 +1658,6 @@ void GinGradCommScheduler::SubmitGatherPut(int entry, cudaEvent_t wait_event) {
       mesh_enabled_[kind]
           ? BuildGinMesh2DGatherTransfer(gather.route,
                                          GlobalRank(kind),
-                                         mesh_rows_[kind],
                                          mesh_cols_[kind],
                                          group.ranks_per_node,
                                          bucket_desc.send_offset,

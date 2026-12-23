@@ -242,7 +242,6 @@ inline GinGatherTransfer BuildGinGatherTransfer(const GinGatherRoute& route,
 inline GinGatherTransfer BuildGinMesh2DGatherTransfer(
     const GinGatherRoute& route,
     int rank,
-    int mesh_rows,
     int mesh_cols,
     int ranks_per_node,
     int64_t send_offset,
@@ -251,7 +250,6 @@ inline GinGatherTransfer BuildGinMesh2DGatherTransfer(
     int64_t col_arrive_offset,
     int64_t intra_arrive_offset,
     int64_t counter_bytes) {
-  (void)mesh_rows;
   GinGatherTransfer xfer;
   if (route.role == GinGatherRole::kOwner) return xfer;
   const int node_index = rank / ranks_per_node;

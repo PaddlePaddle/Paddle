@@ -1867,21 +1867,40 @@ def _check_gin_config_consistent(
     connection_type,
     dense_rail_only,
     expert_rail_only,
+    inter_algo="auto",
+    mesh_threshold=GIN_MESH_THRESHOLD,
+    mesh_shape=None,
 ):
-    """Collective: verifies all ranks agree on GIN communicator settings before
+    """Collective: verifies all ranks agree on GIN communicator and inter-node
+    strategy settings before _resolve_inter_strategy(), _Layout collectives, or
     any ncclDevCommCreate call (mismatched gin_contexts deadlocks inside NCCL
     GDAKI context creation; mismatched rail_only causes inconsistent
-    rankStride / barrier allocation)."""
+    rankStride / barrier allocation; mismatched inter_algo / mesh_threshold /
+    mesh_shape causes local ValueError divergence or mismatched-shape
+    all_reduce deadlocks inside _Layout)."""
     checks = [
         (
-            (gin_contexts, connection_type, dense_rail_only),
+            (
+                gin_contexts,
+                connection_type,
+                dense_rail_only,
+                inter_algo,
+                mesh_threshold,
+                mesh_shape,
+            ),
             dense_layout.group,
         )
     ]
     if expert_layout is not None:
         checks.append(
             (
-                (gin_contexts, connection_type, expert_rail_only),
+                (
+                    gin_contexts,
+                    connection_type,
+                    expert_rail_only,
+                    inter_algo,
+                    mesh_threshold,
+                ),
                 expert_layout.group,
             )
         )
@@ -1891,11 +1910,17 @@ def _check_gin_config_consistent(
             f"(gin_contexts={gin_contexts}, "
             f"connection_type={connection_type!r}, "
             f"dense_rail_only={dense_rail_only}, "
-            f"expert_rail_only={expert_rail_only}) differ between ranks "
+            f"expert_rail_only={expert_rail_only}, "
+            f"inter_algo={inter_algo!r}, "
+            f"mesh_threshold={mesh_threshold}, "
+            f"mesh_shape={mesh_shape!r}) differ between ranks "
             "(dense must match over the sharding group, expert over the "
-            "moe_sharding group); ensure PADDLE_GIN_CONTEXTS / GIN_CONTEXTS "
-            "and PADDLE_GIN_CONNECTION_TYPE / GIN_CONNECTION_TYPE are set "
-            "identically on every rank"
+            "moe_sharding group); ensure PADDLE_GIN_CONTEXTS / GIN_CONTEXTS, "
+            "PADDLE_GIN_CONNECTION_TYPE / GIN_CONNECTION_TYPE, "
+            "PADDLE_GIN_INTER_ALGO / GIN_INTER_ALGO, "
+            "PADDLE_GIN_MESH_THRESHOLD / GIN_MESH_THRESHOLD, and "
+            "PADDLE_GIN_MESH_SHAPE / GIN_MESH_SHAPE are set identically on "
+            "every rank"
         )
 
 
@@ -2313,6 +2338,9 @@ def build_grad_comm_scheduler(opt):
         connection_type,
         dense_rail_only,
         expert_rail_only,
+        inter_algo=inter_algo,
+        mesh_threshold=mesh_threshold,
+        mesh_shape=mesh_shape,
     )
     _validate_gin_connection_topology(dense_layout, dense_rail_only)
     _validate_gin_connection_topology(expert_layout, expert_rail_only)
