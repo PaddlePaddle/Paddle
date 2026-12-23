@@ -403,11 +403,25 @@ class GinGradCommScheduler {
     uint64_t target{0};
   };
 
+  // Peer ring indexing: peer(i) = i * stride + offset for i in [0, count).
+  struct PeerRing {
+    const Group& group;
+    int count;
+    int self;
+    int stride;
+    int offset;
+  };
+
   struct GatherEntry {
     GinGatherDesc gather_desc;
     GinGatherRoute route;
   };
 
+  PeerRing IntraPeerRing() const;
+  PeerRing InterPeerRing(int kind) const;
+  PeerRing ColPeerRing(int kind) const;
+
+  void LookupGroupWindows(Group* group, const GinGroupWindows& windows);
   void InitGroup(int kind,
                  ProcessGroupNCCL* pg,
                  const GinGroupWindows& windows);
@@ -424,32 +438,62 @@ class GinGradCommScheduler {
   uint64_t HostCounter(const Group& group, int64_t byte_offset) const;
   uint64_t CreditTarget(int num_buckets, int position, int64_t depth) const;
 
+  static bool BlockedByCounter(uint64_t value,
+                               uint64_t target,
+                               int counter_kind,
+                               Blocker* blocker);
+  bool BlockedByPeerCredits(const PeerRing& ring,
+                            int64_t credit_base,
+                            uint64_t target,
+                            int counter_kind,
+                            Blocker* blocker) const;
+  bool BlockedRowSendFree(int kind, int bucket, Blocker* blocker) const;
   bool BlockedIntraCopy(int bucket, Blocker* blocker) const;
   bool BlockedIntraSum(int bucket, Blocker* blocker) const;
-  bool BlockedExpertPrep(int bucket, Blocker* blocker) const;
-  bool BlockedDensePut(int bucket, Blocker* blocker) const;
-  bool BlockedExpertPut(int bucket, Blocker* blocker) const;
+  bool BlockedPut(int kind, int bucket, Blocker* blocker) const;
   bool BlockedRowSum(int kind, int bucket, Blocker* blocker) const;
   bool BlockedColPut(int kind, int bucket, Blocker* blocker) const;
-  bool BlockedDenseFinalSum(int bucket, Blocker* blocker) const;
-  bool BlockedExpertFinalSum(int bucket, Blocker* blocker) const;
+  bool BlockedFinalSum(int kind, int bucket, Blocker* blocker) const;
 
+  void SendPeerCredits(const PeerRing& ring,
+                       int64_t counter_offset,
+                       cudaStream_t stream);
+  void WaitPrevRingSlot(const std::vector<int>& order,
+                        int bucket,
+                        int64_t depth,
+                        cudaStream_t stream,
+                        const std::vector<cudaEvent_t>& ev1,
+                        const std::vector<cudaEvent_t>& ev2) const;
+  int SubmitRingPuts(int bucket,
+                     const PeerRing& ring,
+                     void* src_window,
+                     int64_t src_base,
+                     int64_t src_stride,
+                     int64_t dst_base,
+                     bool compact_dst,
+                     int64_t bytes,
+                     int64_t signal_offset,
+                     cudaStream_t stream,
+                     cudaEvent_t prev_event,
+                     cudaEvent_t done_event,
+                     int prof_op);
   void SubmitIntraCopy(int bucket);
-  void SubmitIntraSum(int bucket);
-  void SubmitExpertPrep(int bucket);
-  int SubmitDensePut(int bucket);
-  int SubmitExpertPut(int bucket);
-  int SubmitMeshRowPut(int kind, int bucket);
+  void SubmitIntraSum(int kind, int bucket);
+  int SubmitPut(int kind, int bucket);
   void SubmitMeshRowSum(int kind, int bucket);
   int SubmitMeshColPut(int kind, int bucket);
-  void SubmitMeshFinalSum(int kind, int bucket);
-  void SubmitDenseFinalSum(int bucket);
-  void SubmitExpertFinalSum(int bucket);
+  void SubmitFinalSum(int kind, int bucket);
   void SubmitGatherPut(int entry, cudaEvent_t wait_event);
   void DispatchGather(int entry, cudaEvent_t wait_event);
   void JoinBucket(int bucket, cudaStream_t stream) const;
   void Submit(int op, int bucket, const std::function<void()>& submit);
 
+  template <typename BlockedFn, typename SubmitFn>
+  bool ReleaseQueue(const std::vector<int>& order,
+                    int* pos,
+                    int prev_pos,
+                    BlockedFn&& blocked_fn,
+                    SubmitFn&& submit_fn);
   // The per-op release functions; the only place the release rules live.
   // Each returns whether it released anything.
   bool ReleaseIntraCopy();
@@ -512,12 +556,10 @@ class GinGradCommScheduler {
   int mesh_cols_[2]{1, 1};
   int64_t credit_col_offset_[2]{0, 0};
   int64_t credit_intra_offset_{0};
-  int64_t credit_inter_offset_{0};
-  int64_t credit_expert_offset_{0};
+  int64_t credit_inter_offset_[2]{0, 0};
 
   std::vector<GinBucketDesc> buckets_;
-  std::vector<int> dense_order_;
-  std::vector<int> expert_order_;
+  std::vector<int> orders_[2];
   // Position of each bucket in the order of its kind.
   std::vector<int> position_;
   // Gather entry of each bucket, -1 for a bucket that is not 2D.
@@ -562,19 +604,15 @@ class GinGradCommScheduler {
   std::vector<int64_t> gather_owner_step_;
 
   // ---- per-step release state (one writer, see the file header)
-  // Position in the fixed order each op is released up to; dense ops index
-  // dense_order_, expert ops expert_order_.
+  // Position in the fixed order each op is released up to; indexed by bucket
+  // kind into orders_[kind].
   int pos_intra_copy_{0};
   int pos_intra_sum_{0};
-  int pos_dense_put_{0};
-  int pos_dense_row_sum_{0};
-  int pos_dense_col_put_{0};
-  int pos_dense_final_sum_{0};
   int pos_expert_prep_{0};
-  int pos_expert_put_{0};
-  int pos_expert_row_sum_{0};
-  int pos_expert_col_put_{0};
-  int pos_expert_final_sum_{0};
+  int pos_put_[2]{0, 0};
+  int pos_row_sum_[2]{0, 0};
+  int pos_col_put_[2]{0, 0};
+  int pos_final_sum_[2]{0, 0};
   std::vector<unsigned char> ready_;
   std::vector<float> scale_;
   cudaEvent_t current_mark_{nullptr};
