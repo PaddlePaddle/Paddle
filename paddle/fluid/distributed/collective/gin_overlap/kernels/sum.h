@@ -54,18 +54,23 @@ struct SumLayout {
   size_t recv_shard_stride;
 };
 
-// Generic sum. <<<num_blocks, num_threads>>>
+// Generic sum. Launches up to <<<num_blocks, num_threads>>> (clamping the
+// effective grid block count to ceil_div(work_units, num_threads) and
+// returning early when layout.numel == 0).
 //   kScale        false: sum += value.
 //                 true:  sum = __fadd_rn(sum, __fmul_rn(value, scale)).
 //   kSkipSelf     recv has num_sources - 1 rows and no row for self_index
 //                 (true), or num_sources rows (false).
 //   kMultiShard   layout.num_shards may be greater than 1.
-// sum starts at 0. A float4 path is taken when numel and every stride that is
-// read are multiples of 4 and self_values and recv are 16-byte aligned;
-// otherwise a scalar path is taken. Both paths use the same summation order and
-// float operations. scale is ignored when kScale is false. Only two
-// instantiations exist: <false, true, true> (LaunchIntraNodeSum) and
-// <true, false, false> (LaunchFinalSum).
+// sum starts at 0. An adaptive 256-bit Float8 path is taken when numel and
+// every stride that is read are multiples of 8, self_values and recv are
+// 32-byte aligned, and total 256-bit vectors >= num_blocks * num_threads;
+// otherwise a 128-bit float4 path is taken when sizes/strides are multiples of
+// 4 and pointers are 16-byte aligned; otherwise a scalar path is taken. All
+// paths use the same summation order and float operations, producing identical
+// bits. scale is ignored when kScale is false. Only two instantiations exist:
+// <false, true, true> (LaunchIntraNodeSum) and <true, false, false>
+// (LaunchFinalSum).
 template <bool kScale, bool kSkipSelf, bool kMultiShard>
 cudaError_t LaunchSum(float* self_values,
                       const float* recv,

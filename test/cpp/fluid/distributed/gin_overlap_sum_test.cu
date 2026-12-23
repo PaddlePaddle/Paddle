@@ -342,10 +342,12 @@ TEST(GinOverlapSumTest, IntraNodeSumMatchesReference) {
   }
 }
 
-// numel 4 and 1000 with aligned pointers take the float4 path; numel 1, 3 and
-// 4097, or a pointer offset by one float, take the scalar path. 3 blocks of 64
-// threads do not divide any of these sizes. 8 sources fill one batch of the
-// float4 path; 9 and 17 add a partial batch, 16 a second full one.
+// numel 4 and 1000 with aligned pointers take the vectorized paths (256-bit
+// Float8 when 32-byte aligned and total_vec8 >= grid_threads, otherwise
+// 128-bit float4); numel 1, 3 and 4097, or a pointer offset by one float, take
+// the scalar path. 3 blocks of 64 threads do not divide any of these sizes.
+// 8 sources fill one batch of the float4 path; 9 and 17 add a partial batch,
+// 16 a second full one.
 TEST(GinOverlapSumTest, Float4AndScalarPathsMatchReference) {
   struct PointerOffsets {
     size_t self_offset;
@@ -475,10 +477,14 @@ TEST(GinOverlapSumTest, InvalidLayoutsAreRejected) {
 }
 
 TEST(GinOverlapSumTest, Vector256AndBlockClampingEdgeCases) {
-  // Large enough to trigger the 256-bit Float8 path (offset=0, numel%8==0,
-  // total_vec8 >= num_blocks * num_threads), plus 16-byte-only float4 fallback
-  // (offset=4 or numel%8==4), scalar fallback (offset=1), and block clamping
-  // on small workloads.
+  // CheckIntraNodeSum with off=0 and numel=5464 triggers the 256-bit Float8
+  // path (total_vec8 = 16 * 683 >= 4 * 256), while numel=32 exercises block
+  // clamping and float4 fallback, off=4 / numel=1365*4 exercise 16-byte-only
+  // float4 fallback, and off=1 exercises the scalar fallback.
+  // CheckFinalSum in this loop (num_blocks=64, num_threads=256) exercises
+  // float4/scalar paths with grid block clamping (total_vec8 < 16384); the
+  // dedicated numel=16384 loop below covers LaunchFinalSum's 256-bit Float8
+  // path.
   const float scale = 1.0f / 6144.0f;
   for (size_t off : {size_t{0}, size_t{4}, size_t{1}}) {
     for (size_t numel : {size_t{32}, size_t{1365 * 4}, size_t{5464}}) {
