@@ -161,6 +161,7 @@ def _fully_shard_manual_parallel(
     hsdp_outer="no_shard",
     stage1_optimizer=None,
     fsdp_degree=None,
+    merge_small_groups_mb=None,
 ):
     layers = module._layers if isinstance(module, MetaParallelBase) else module
     fsdp_module_groups = None
@@ -224,6 +225,7 @@ def _fully_shard_manual_parallel(
         reshard_filter=reshard_filter,
         keep_non_unit_gathered=keep_non_unit_gathered,
         hsdp_outer=hsdp_outer,
+        merge_small_groups_mb=merge_small_groups_mb,
     )
     layers._fsdp_context.set_grad_accum_steps(grad_accum_steps)
     if stage1_optimizer is not None:
@@ -287,6 +289,7 @@ def fully_shard(
     hsdp_outer: str = "no_shard",
     stage1_optimizer: MixedInnerOptimizer | None = None,
     fsdp_degree: int | None = None,
+    merge_small_groups_mb: float | None = None,
 ) -> paddle.nn.Layer:
     """
     Apply fully sharded data parallel (FSDP) to the given module.
@@ -371,6 +374,19 @@ def fully_shard(
             on one outer rank, which broadcasts the updated parameters to the
             others (HFSDP). Requires ``fsdp_outer_degree > 1``. Defaults to
             ``"no_shard"``.
+        merge_small_groups_mb (float | None, optional): Manual parallel mode
+            only. A unit may hold small buffer groups besides its main one
+            (e.g. fp32 1-D params or gate weights), each costing one
+            collective over the whole FSDP group per gather / reduce. Dense
+            trainable per-unit groups of at most this many MB are moved out
+            of their units, so the matching groups of all units fuse into
+            one non-unit buffer: all-gathered once per step and
+            reduce-scattered once after backward. Requires
+            ``keep_non_unit_gathered=True``, and costs one full copy of the
+            moved params plus their full grads during backward. The
+            reduce-scatter then sums a different message, so results are not
+            bitwise identical to the default. ``None`` or ``0`` disables it.
+            Defaults to None.
 
     Returns:
         module: A wrapper module that applies FSDP to the input module.
@@ -429,6 +445,10 @@ def fully_shard(
                 "hsdp_outer is manual parallel only; auto parallel mode does "
                 f"not support hsdp_outer={hsdp_outer!r}."
             )
+        if merge_small_groups_mb:
+            raise NotImplementedError(
+                "merge_small_groups_mb is manual parallel only."
+            )
         return _fully_shard_auto_parallel(*args)
     else:
         return _fully_shard_manual_parallel(
@@ -439,4 +459,5 @@ def fully_shard(
             hsdp_outer=hsdp_outer,
             stage1_optimizer=stage1_optimizer,
             fsdp_degree=fsdp_degree,
+            merge_small_groups_mb=merge_small_groups_mb,
         )
