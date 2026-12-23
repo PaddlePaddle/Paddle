@@ -15,8 +15,10 @@
 import ctypes
 import os
 
+import paddle
 import paddle.distributed as dist
 from paddle.distributed.collective import (
+    _nccl_symmetric_empty,
     restart_process_group,
     shutdown_process_group,
 )
@@ -135,6 +137,41 @@ class GinDevCommTestCase:
         self._check_dev_comm_info(pg.get_or_create_dev_comm(_GIN_CONTEXT_COUNT))
         dist.barrier(group=group)
 
+    def test_nccl_config_num_rma_ctx(self):
+        # Per-communicator num_rma_ctx=0 disables Host RMA proxy setup for this
+        # group without affecting default communicators or GIN dev_comm setup.
+        from paddle.distributed.fleet.base.topology import message2nccl_config
+        from paddle.distributed.fleet.proto import distributed_strategy_pb2
+
+        _raises(
+            ValueError,
+            "num_rma_ctx",
+            dist.create_nccl_config,
+            {"num_rma_ctx": -2},
+        )
+        default_cfg = dist.create_nccl_config({})
+        assert default_cfg is not None
+        proto_cfg = message2nccl_config(
+            distributed_strategy_pb2.NCCLConfig(num_rma_ctx=0)
+        )
+        assert proto_cfg is not None
+        no_rma_cfg = dist.create_nccl_config({"num_rma_ctx": 0})
+        assert no_rma_cfg is not None
+        group = dist.new_group(list(range(self._world)), nccl_config=no_rma_cfg)
+        pg = group.process_group
+        self._check_dev_comm_info(pg.get_or_create_dev_comm(_GIN_CONTEXT_COUNT))
+        buf = _nccl_symmetric_empty([1024], paddle.float32)
+        win = pg.register_comm_buffer(buf)
+        assert win != 0
+        self._check_host_window(pg, 4096)
+        x = paddle.full([4], float(self._rank + 1), dtype=paddle.float32)
+        dist.all_reduce(x, group=group)
+        paddle.device.synchronize()
+        expected = float(self._world * (self._world + 1) // 2)
+        assert float(x[0]) == expected, (float(x[0]), expected)
+        pg.deregister_comm_buffer(buf)
+        dist.barrier(group=group)
+
     def test_shutdown_and_restart(self):
         # Shutting the group down destroys the device communicator and frees
         # the host windows; after a restart another hint is accepted.
@@ -166,6 +203,7 @@ class GinDevCommTestCase:
             "test_dev_comm_info",
             "test_alloc_host_window",
             "test_host_window_before_dev_comm",
+            "test_nccl_config_num_rma_ctx",
             "test_shutdown_and_restart",
             "test_new_group_after_destroy",
         ):
