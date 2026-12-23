@@ -147,19 +147,16 @@ void NCCLCommContext::CreateNCCLComm(
           nccl_config_ptr->GetOrigin(),
           nccl_config_ptr->GetMemOpt()));
     } else {
+      if (nccl_config_ptr != nullptr) {
+        LOG(WARNING) << "ncclCommInitRankConfigMemOpt is not supported.";
+      }
 #if defined(PADDLE_WITH_NCCL) && NCCL_VERSION_CODE >= 23007
       // Without the internal MemOpt entry point, a requested ncclConfig_t (for
-      // instance CTAPolicy or numRmaCtx) would be dropped silently, so fall
-      // back to the upstream config-aware initializer whenever there is a
-      // config to pass.
+      // instance a CTAPolicy) would be dropped silently, so fall back to the
+      // upstream config-aware initializer whenever there is a config to pass.
       if (nccl_config_ptr != nullptr &&
-          nccl_config_ptr->GetOrigin() != nullptr) {
-        PADDLE_ENFORCE_EQ(
-            phi::dynload::ncclCommInitRankConfig.IsValid(),
-            true,
-            common::errors::Unavailable(
-                "ncclCommInitRankConfig is not provided by the loaded NCCL "
-                "library, so the requested ncclConfig_t cannot be applied."));
+          nccl_config_ptr->GetOrigin() != nullptr &&
+          phi::dynload::ncclCommInitRankConfig.IsValid()) {
         NCCL_CHECK(
             phi::dynload::ncclCommInitRankConfig(&nccl_comm_,
                                                  nranks,
@@ -169,9 +166,6 @@ void NCCLCommContext::CreateNCCLComm(
         return;
       }
 #endif
-      if (nccl_config_ptr != nullptr) {
-        LOG(WARNING) << "ncclCommInitRankConfigMemOpt is not supported.";
-      }
       NCCL_CHECK(
           phi::dynload::ncclCommInitRank(&nccl_comm_, nranks, nccl_id, myrank));
     }

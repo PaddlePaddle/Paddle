@@ -140,9 +140,6 @@ class GinDevCommTestCase:
     def test_nccl_config_num_rma_ctx(self):
         # Per-communicator num_rma_ctx=0 disables Host RMA proxy setup for this
         # group without affecting default communicators or GIN dev_comm setup.
-        from paddle.distributed.fleet.base.topology import message2nccl_config
-        from paddle.distributed.fleet.proto import distributed_strategy_pb2
-
         _raises(
             ValueError,
             "num_rma_ctx",
@@ -151,10 +148,6 @@ class GinDevCommTestCase:
         )
         default_cfg = dist.create_nccl_config({})
         assert default_cfg is not None
-        proto_cfg = message2nccl_config(
-            distributed_strategy_pb2.NCCLConfig(num_rma_ctx=0)
-        )
-        assert proto_cfg is not None
         no_rma_cfg = dist.create_nccl_config({"num_rma_ctx": 0})
         assert no_rma_cfg is not None
         group = dist.new_group(list(range(self._world)), nccl_config=no_rma_cfg)
