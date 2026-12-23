@@ -15,7 +15,8 @@
 import unittest
 
 import numpy as np
-from op_test import get_places
+from op_test import get_device_place, get_places, is_custom_device
+from paddle.base import core
 
 import paddle
 import paddle.nn.functional as F
@@ -283,6 +284,56 @@ class TestUnpool1DOpAPI_Compatibility(unittest.TestCase):
         np.testing.assert_allclose(
             output_unpool.numpy(), self.expected_output_unpool, rtol=1e-05
         )
+
+
+
+class TestUnpool1DOpFP16BF16Dygraph(unittest.TestCase):
+    def _run_dtype(self, place, dtype):
+        with paddle.base.dygraph.guard(place):
+            x_np = np.random.randint(1, 8, [2, 3, 4]).astype("float32")
+            indices_np = np.broadcast_to(
+                np.array([0, 3, 4, 7], dtype="int64"), [2, 3, 4]
+            ).copy()
+            grad_out_np = np.random.randint(1, 6, [2, 3, 8]).astype("float32")
+            x = paddle.to_tensor(x_np, dtype=dtype, stop_gradient=False)
+            indices = paddle.to_tensor(indices_np, dtype="int64")
+            out = F.max_unpool1d(x, indices, kernel_size=2, stride=2)
+            expected_out = unpool1dmax_forward_naive(
+                x_np, indices_np, [2], [2], [0], [8]
+            ).astype("float32")
+            np.testing.assert_allclose(
+                out.astype("float32").numpy(), expected_out, rtol=1e-3, atol=1e-3
+            )
+            grad_out = paddle.to_tensor(grad_out_np, dtype=dtype)
+            out.backward(grad_out)
+            self.assertIsNotNone(x.grad)
+            expected_grad = np.take_along_axis(grad_out_np, indices_np, axis=-1)
+            np.testing.assert_allclose(
+                x.grad.astype("float32").numpy(),
+                expected_grad,
+                rtol=1e-3,
+                atol=1e-3,
+            )
+            x0 = paddle.zeros([0, 3, 4], dtype=dtype)
+            x0.stop_gradient = False
+            idx0 = paddle.zeros([0, 3, 4], dtype="int64")
+            out0 = F.max_unpool1d(x0, idx0, kernel_size=2, stride=2)
+            self.assertEqual(list(out0.shape), [0, 3, 8])
+            out0.sum().backward()
+            self.assertIsNotNone(x0.grad)
+            self.assertEqual(list(x0.grad.shape), [0, 3, 4])
+
+    def test_cpu_fp16_bf16(self):
+        for dtype in ["float16", "bfloat16"]:
+            self._run_dtype(paddle.CPUPlace(), dtype)
+
+    def test_gpu_fp16_bf16(self):
+        if core.is_compiled_with_cuda() or is_custom_device():
+            place = get_device_place()
+            if core.is_float16_supported(place):
+                self._run_dtype(place, "float16")
+            if core.is_bfloat16_supported(place):
+                self._run_dtype(place, "bfloat16")
 
 
 if __name__ == '__main__':

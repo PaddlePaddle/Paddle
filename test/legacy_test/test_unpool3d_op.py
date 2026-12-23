@@ -16,7 +16,13 @@ import itertools
 import unittest
 
 import numpy as np
-from op_test import OpTest, get_places, is_custom_device
+from op_test import (
+    OpTest,
+    convert_float_to_uint16,
+    get_device_place,
+    get_places,
+    is_custom_device,
+)
 
 import paddle
 import paddle.nn.functional as F
@@ -506,6 +512,165 @@ class TestUnpool3DOpAPI_static(unittest.TestCase):
                 np.testing.assert_allclose(
                     fetches[0], expected_output_unpool, rtol=1e-05
                 )
+
+
+
+class TestUnpool3DOpFP16(OpTest):
+    def setUp(self):
+        self.op_type = "unpool3d"
+        self.python_api = max_unpool3d_wrapper
+        self.dtype = np.float16
+        self.shape = [1, 2, 4, 4, 4]
+        self.ksize = [2, 2, 2]
+        self.strides = [2, 2, 2]
+        self.paddings = [0, 0, 0]
+        self.output_size = _unpool_output_size(
+            np.empty(self.shape), self.ksize, self.strides, self.paddings, None
+        )
+        nsize, csize, dsize, hsize, wsize = self.shape
+        x_np = np.random.randint(0, 10, self.shape).astype(np.float16)
+        indices = np.random.permutation(
+            np.arange(
+                0,
+                self.output_size[0] * self.output_size[1] * self.output_size[2],
+            )
+        )[: dsize * hsize * wsize].reshape([dsize, hsize, wsize])
+        indices = np.broadcast_to(indices, self.shape).copy().astype("int32")
+        output = unpool3dmax_forward_naive(
+            x_np.astype("float32"),
+            indices,
+            self.ksize,
+            self.strides,
+            self.paddings,
+            self.output_size,
+        ).astype(np.float16)
+        self.inputs = {"X": x_np, "Indices": indices}
+        self.attrs = {
+            "strides": self.strides,
+            "paddings": self.paddings,
+            "ksize": self.ksize,
+            "unpooling_type": "max",
+            "output_size": self.output_size,
+        }
+        self.outputs = {"Out": output}
+
+    def test_check_output(self):
+        self.check_output(check_pir=True)
+
+    def test_check_grad(self):
+        self.check_grad(["X"], "Out", check_pir=True)
+
+
+@unittest.skipIf(
+    not (core.is_compiled_with_cuda() or is_custom_device())
+    or not core.is_bfloat16_supported(get_device_place()),
+    "core is not compiled with CUDA and does not support bfloat16",
+)
+class TestUnpool3DOpBF16(OpTest):
+    def setUp(self):
+        self.op_type = "unpool3d"
+        self.python_api = max_unpool3d_wrapper
+        self.dtype = np.uint16
+        self.shape = [1, 2, 4, 4, 4]
+        self.ksize = [2, 2, 2]
+        self.strides = [2, 2, 2]
+        self.paddings = [0, 0, 0]
+        self.output_size = _unpool_output_size(
+            np.empty(self.shape), self.ksize, self.strides, self.paddings, None
+        )
+        nsize, csize, dsize, hsize, wsize = self.shape
+        x_fp32 = np.random.randint(0, 10, self.shape).astype("float32")
+        indices = np.random.permutation(
+            np.arange(
+                0,
+                self.output_size[0] * self.output_size[1] * self.output_size[2],
+            )
+        )[: dsize * hsize * wsize].reshape([dsize, hsize, wsize])
+        indices = np.broadcast_to(indices, self.shape).copy().astype("int32")
+        output_fp32 = unpool3dmax_forward_naive(
+            x_fp32,
+            indices,
+            self.ksize,
+            self.strides,
+            self.paddings,
+            self.output_size,
+        ).astype("float32")
+        self.inputs = {
+            "X": convert_float_to_uint16(x_fp32),
+            "Indices": indices,
+        }
+        self.attrs = {
+            "strides": self.strides,
+            "paddings": self.paddings,
+            "ksize": self.ksize,
+            "unpooling_type": "max",
+            "output_size": self.output_size,
+        }
+        self.outputs = {"Out": convert_float_to_uint16(output_fp32)}
+
+    def test_check_output(self):
+        self.check_output_with_place(get_device_place(), check_pir=True)
+
+    def test_check_grad(self):
+        self.check_grad_with_place(
+            get_device_place(), ["X"], "Out", check_pir=True
+        )
+
+
+class TestUnpool3DOpFP16BF16Dygraph(unittest.TestCase):
+    def _run_dtype(self, place, dtype):
+        with paddle.base.dygraph.guard(place):
+            x_np = np.random.randint(1, 8, [1, 2, 2, 2, 2]).astype("float32")
+            indices_np = np.broadcast_to(
+                np.arange(0, 64, 8, dtype="int64").reshape([2, 2, 2]),
+                [1, 2, 2, 2, 2],
+            ).copy()
+            grad_out_np = np.random.randint(1, 6, [1, 2, 4, 4, 4]).astype(
+                "float32"
+            )
+            x = paddle.to_tensor(x_np, dtype=dtype, stop_gradient=False)
+            indices = paddle.to_tensor(indices_np, dtype="int64")
+            out = F.max_unpool3d(x, indices, kernel_size=2, stride=2)
+            expected_out = unpool3dmax_forward_naive(
+                x_np, indices_np, [2, 2, 2], [2, 2, 2], [0, 0, 0], [4, 4, 4]
+            ).astype("float32")
+            np.testing.assert_allclose(
+                out.astype("float32").numpy(), expected_out, rtol=1e-3, atol=1e-3
+            )
+            grad_out = paddle.to_tensor(grad_out_np, dtype=dtype)
+            out.backward(grad_out)
+            self.assertIsNotNone(x.grad)
+            expected_grad = np.take_along_axis(
+                grad_out_np.reshape([1, 2, 64]),
+                indices_np.reshape([1, 2, 8]),
+                axis=-1,
+            ).reshape([1, 2, 2, 2, 2])
+            np.testing.assert_allclose(
+                x.grad.astype("float32").numpy(),
+                expected_grad,
+                rtol=1e-3,
+                atol=1e-3,
+            )
+            x0 = paddle.zeros([0, 2, 2, 2, 2], dtype=dtype)
+            x0.stop_gradient = False
+            idx0 = paddle.zeros([0, 2, 2, 2, 2], dtype="int64")
+            out0 = F.max_unpool3d(x0, idx0, kernel_size=2, stride=2)
+            self.assertEqual(list(out0.shape), [0, 2, 4, 4, 4])
+            out0.sum().backward()
+            self.assertIsNotNone(x0.grad)
+            self.assertEqual(list(x0.grad.shape), [0, 2, 2, 2, 2])
+
+    def test_cpu_fp16_bf16(self):
+        for dtype in ["float16", "bfloat16"]:
+            self._run_dtype(paddle.CPUPlace(), dtype)
+
+    def test_gpu_fp16_bf16(self):
+        if core.is_compiled_with_cuda() or is_custom_device():
+            place = get_device_place()
+            if core.is_float16_supported(place):
+                self._run_dtype(place, "float16")
+            if core.is_bfloat16_supported(place):
+                self._run_dtype(place, "bfloat16")
 
 
 if __name__ == '__main__':

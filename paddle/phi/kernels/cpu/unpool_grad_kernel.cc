@@ -177,7 +177,9 @@ PD_REGISTER_KERNEL(unpool_grad,
                    phi::UnpoolGradKernel,
                    float,
                    double,
-                   int64_t) {}
+                   int64_t,
+                   phi::float16,
+                   phi::bfloat16) {}
 
 PD_REGISTER_KERNEL(unpool3d_grad,
                    CPU,
@@ -185,4 +187,6 @@ PD_REGISTER_KERNEL(unpool3d_grad,
                    phi::Unpool3dGradKernel,
                    float,
                    double,
-                   int64_t) {}
+                   int64_t,
+                   phi::float16,
+                   phi::bfloat16) {}

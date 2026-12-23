@@ -275,8 +275,16 @@ void Unpool3dKernel(const Context& dev_ctx,
 
 }  // namespace phi
 
-PD_REGISTER_KERNEL(
-    unpool, GPU, ALL_LAYOUT, phi::UnpoolKernel, int, float, double, int64_t) {}
+PD_REGISTER_KERNEL(unpool,
+                   GPU,
+                   ALL_LAYOUT,
+                   phi::UnpoolKernel,
+                   int,
+                   float,
+                   double,
+                   int64_t,
+                   phi::float16,
+                   phi::bfloat16) {}
 
 PD_REGISTER_KERNEL(unpool3d,
                    GPU,
@@ -285,4 +293,6 @@ PD_REGISTER_KERNEL(unpool3d,
                    int,
                    float,
                    double,
-                   int64_t) {}
+                   int64_t,
+                   phi::float16,
+                   phi::bfloat16) {}
