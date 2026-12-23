@@ -82,10 +82,11 @@ __global__ void GroupNormBackwardGetMeanAndVar(const T* x,
       CudaAtomicAddWithWarp(&(d_var[bid * groups + gid]),
                             static_cast<AccT>(d_var_data));
 
-      if (flags & kHasScale) {
+      // A frozen affine parameter is still an input but has no gradient output.
+      if ((flags & kHasScale) && d_scale != nullptr) {
         CudaAtomicAdd(&(d_scale[ccid]), static_cast<T>(d_scale_data));
       }
-      if (flags & kHasBias) {
+      if ((flags & kHasBias) && d_bias != nullptr) {
         CudaAtomicAdd(&(d_bias[ccid]), static_cast<T>(d_bias_data));
       }
     }
