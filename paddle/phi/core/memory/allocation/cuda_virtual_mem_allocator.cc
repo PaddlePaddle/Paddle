@@ -73,7 +73,6 @@ void CUDAVirtualMemAllocator::EnsureInitialized(size_t reservation_size) {
   bool did_init = false;
   std::call_once(init_flag_, [this, reservation_size, &did_init] {
     did_init = true;
-    platform::SetDeviceId(place_.device);
     paddle::platform::CUDADeviceGuard guard(place_.device);
 
     // Get the minimum granularity.

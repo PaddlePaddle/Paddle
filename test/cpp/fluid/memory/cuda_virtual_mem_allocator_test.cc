@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -27,6 +28,7 @@
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator.h"
 #include "paddle/phi/core/memory/allocation/virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/mem_utils.h"
+#include "paddle/phi/core/platform/cuda_device_guard.h"
 #include "paddle/phi/core/platform/device/gpu/gpu_info.h"
 
 namespace paddle {
@@ -175,6 +177,59 @@ TEST(CUDAVirtualMemAllocator, MapAtOutOfMemory) {
   EXPECT_THROW(allocator->MapAt(allocator->virtual_mem_base(),
                                 allocator->virtual_mem_size()),
                BadAlloc);
+}
+
+TEST(CUDAVirtualMemAllocator, EnsureInitializedPreservesCurrentDevice) {
+  int device_count = 0;
+  ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+  if (device_count < 2 || !IsVMMSupported(0) || !IsVMMSupported(1)) {
+    return;
+  }
+
+  // Ensure both GPU 0 and GPU 1 have active primary contexts.
+  ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+
+  // Run each direction on a fresh thread so thread-local first-restore state
+  // in ~CUDADeviceGuard() is always exercised deterministically.
+  auto verify_direction = [](int caller_dev, int target_dev) {
+    std::thread worker([caller_dev, target_dev]() {
+      ASSERT_EQ(cudaSetDevice(caller_dev), cudaSuccess);
+      int cur_dev = -1;
+
+      {
+        platform::CUDADeviceGuard guard(target_dev);
+        ASSERT_EQ(cudaGetDevice(&cur_dev), cudaSuccess);
+        EXPECT_EQ(cur_dev, target_dev);
+      }
+      ASSERT_EQ(cudaGetDevice(&cur_dev), cudaSuccess);
+      EXPECT_EQ(cur_dev, caller_dev);
+
+      auto allocator =
+          std::make_shared<CUDAVirtualMemAllocator>(phi::GPUPlace(target_dev));
+      allocator->EnsureInitialized(16ULL << 20);
+      ASSERT_EQ(cudaGetDevice(&cur_dev), cudaSuccess);
+      EXPECT_EQ(cur_dev, caller_dev);
+
+      phi::Allocation* chunk = allocator->MapAt(allocator->virtual_mem_base(),
+                                                allocator->granularity());
+      ASSERT_NE(chunk, nullptr);
+      ASSERT_EQ(cudaGetDevice(&cur_dev), cudaSuccess);
+      EXPECT_EQ(cur_dev, caller_dev);
+
+      allocator->UnmapAt(chunk);
+      ASSERT_EQ(cudaGetDevice(&cur_dev), cudaSuccess);
+      EXPECT_EQ(cur_dev, caller_dev);
+    });
+    worker.join();
+  };
+
+  // Direction A: active GPU 0 -> target GPU 1 (verifies prev_id_ == 0 restore).
+  verify_direction(0, 1);
+  // Direction B: active GPU 1 -> target GPU 0 (verifies non-zero restore).
+  verify_direction(1, 0);
 }
 
 TEST(VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator,
