@@ -833,7 +833,7 @@ def _check_gin_config_consistent(
     rankStride / barrier allocation)."""
     checks = [
         (
-            (gin_contexts, connection_type, dense_rail_only, expert_rail_only),
+            (gin_contexts, connection_type, dense_rail_only),
             dense_layout.group,
         )
     ]

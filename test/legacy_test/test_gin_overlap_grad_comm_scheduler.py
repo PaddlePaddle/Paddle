@@ -1913,28 +1913,35 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 {},
                 [0, 2],
                 1,
-                [(4, None, True, True), (2, None, True)],
+                [(4, None, True), (2, None, True)],
             ),
             (
                 "mismatched connection_type unset vs full",
                 {},
                 [0, 2],
                 1,
-                [(2, "full", False, False), (2, "full", False)],
+                [(2, "full", False), (2, "full", False)],
             ),
             (
                 "mismatched connection_type rail vs unset with moe rpn=2",
                 {"PADDLE_GIN_CONNECTION_TYPE": "rail"},
                 [0, 1],
                 2,
-                [(2, None, True, False), (2, None, False)],
+                [(2, None, True), (2, None, False)],
             ),
             (
                 "mismatched expert config over moe_group",
                 {},
                 [0, 2],
                 1,
-                [(2, None, True, True), (4, None, True)],
+                [(2, None, True), (4, None, True)],
+            ),
+            (
+                "mismatched expert_rail_only over moe_group",
+                {},
+                [0, 2],
+                1,
+                [(2, None, True), (2, None, False)],
             ),
         )
         for case, env, moe_ranks, moe_rpn, peer_configs in cases:
@@ -1977,11 +1984,62 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         with mock.patch.object(
             gcs.dist,
             "all_reduce",
-            two_rank_max_all_reduce([(2, None, True, True), (2, None, True)]),
+            two_rank_max_all_reduce([(2, None, True), (2, None, True)]),
         ):
             gcs._check_gin_config_consistent(
                 dense_layout, expert_layout, 2, None, True, True
             )
+
+        # Dense group consistency check excludes expert_rail_only so
+        # heterogeneous moe_sharding subgroups (with different ranks_per_node
+        # and therefore different expert_rail_only) do not cause a false
+        # mismatch on dense_layout.group.
+        recorded_checks = []
+
+        def spy_all_ranks_same(checks, world):
+            recorded_checks.append((list(checks), world))
+            return True
+
+        with mock.patch.object(gcs, "_all_ranks_same", spy_all_ranks_same):
+            gcs._check_gin_config_consistent(
+                dense_layout, expert_layout, 2, None, True, True
+            )
+            gcs._check_gin_config_consistent(
+                dense_layout, expert_layout, 2, None, True, False
+            )
+        self.assertEqual(
+            recorded_checks[0][0][0], ((2, None, True), dense_layout.group)
+        )
+        self.assertEqual(
+            recorded_checks[1][0][0], ((2, None, True), dense_layout.group)
+        )
+        self.assertEqual(
+            recorded_checks[0][0][1], ((2, None, True), expert_layout.group)
+        )
+        self.assertEqual(
+            recorded_checks[1][0][1], ((2, None, False), expert_layout.group)
+        )
+
+        # Direct mismatch on dense_rail_only or expert_rail_only still raises.
+        for case, peer_objs in (
+            ("dense_rail_only mismatch", [(2, None, False), (2, None, True)]),
+            ("expert_rail_only mismatch", [(2, None, True), (2, None, False)]),
+        ):
+            with (
+                self.subTest(case),
+                mock.patch.object(
+                    gcs.dist,
+                    "all_reduce",
+                    two_rank_max_all_reduce(peer_objs),
+                ),
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    "GIN communicator settings .* differ between ranks",
+                ),
+            ):
+                gcs._check_gin_config_consistent(
+                    dense_layout, expert_layout, 2, None, True, True
+                )
 
     def test_invalid_env_raises_before_dev_comm(self):
         for env in ({"GIN_CONTEXTS": "0"}, {"GIN_CONNECTION_TYPE": "bad"}):
