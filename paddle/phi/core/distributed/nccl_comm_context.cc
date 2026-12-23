@@ -374,17 +374,14 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
   const ncclResult_t dev_comm_res = phi::dynload::ncclDevCommCreate(
       nccl_comm_, &requirements, &device_api.dev_comm);
   if (dev_comm_res != ncclSuccess) {
-    if (rail_only) {
-      PADDLE_THROW(common::errors::External(
-          "ncclDevCommCreate failed with NCCL_GIN_CONNECTION_RAIL "
-          "(rail_only=true): %s. If this cluster does not support rail-only "
-          "GIN (e.g., railedGinType == NCCL_GIN_TYPE_NONE on "
-          "non-rail-optimized or single-NIC topologies), set "
-          "PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full) to "
-          "use NCCL_GIN_CONNECTION_FULL.",
-          phi::dynload::ncclGetErrorString(dev_comm_res)));
-    }
-    NCCL_CHECK(dev_comm_res);
+    PADDLE_THROW(common::errors::External(
+        "ncclDevCommCreate failed with %s (rail_only=%s, "
+        "gin_context_count=%d): %s. Check that the cluster, NCCL version, and "
+        "GPU Direct RDMA / GIN network configuration support NCCL GIN.",
+        rail_only ? "NCCL_GIN_CONNECTION_RAIL" : "NCCL_GIN_CONNECTION_FULL",
+        rail_only ? "true" : "false",
+        gin_context_count,
+        phi::dynload::ncclGetErrorString(dev_comm_res)));
   }
   device_api.has_dev_comm = true;
   device_api.requested_gin_context_count = gin_context_count;
