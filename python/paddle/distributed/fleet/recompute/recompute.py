@@ -132,16 +132,6 @@ _recompute_segment_holder = threading.local()
 
 
 @contextlib.contextmanager
-def _share_grad_holder():
-    previous = paddle.get_flags(['FLAGS_share_tensor_for_grad_tensor_holder'])
-    paddle.set_flags({'FLAGS_share_tensor_for_grad_tensor_holder': True})
-    try:
-        yield
-    finally:
-        paddle.set_flags(previous)
-
-
-@contextlib.contextmanager
 def _recompute_segment(ctx):
     """Publish *ctx* as the active recompute segment for the current thread.
 
@@ -896,12 +886,7 @@ class RecomputeFunction(PyLayer):
                 )
 
             # actually backward
-            grad_holder_ctx = (
-                _share_grad_holder()
-                if getattr(ctx, 'share_grad_holder', False)
-                else contextlib.nullcontext()
-            )
-            with paddle.amp.auto_cast(enable=False), grad_holder_ctx:
+            with paddle.amp.auto_cast(enable=False):
                 paddle.autograd.backward(
                     forward_outputs_with_grad, backward_inputs_with_grad
                 )

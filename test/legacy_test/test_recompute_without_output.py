@@ -51,7 +51,6 @@ class TestRecomputeEarlyReplay(unittest.TestCase):
             *leaves,
         )
         owner.outputs = (output,)
-        owner.ctx.share_grad_holder = False
         self.assertEqual(calls, [False])
         self.assertIsNotNone(owner.ctx)
         if early_replay:
@@ -96,7 +95,6 @@ class TestRecomputeEarlyReplay(unittest.TestCase):
             *leaves,
         )
         owner.outputs = (output,)
-        owner.ctx.share_grad_holder = False
         output.sum().backward()
         self.assertEqual(calls, [False, True])
         self.assertTrue(
