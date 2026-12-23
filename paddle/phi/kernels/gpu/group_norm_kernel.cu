@@ -645,6 +645,10 @@ __global__ void groupNormNDHWCScaleKernel(
 
   // Compute the variance.
   float var = sumSq * params.invDHWC - (mean * mean);
+  // Roundoff can make the variance negative for nearly constant groups.
+  if (var < 0.0f) {
+    var = 0.0f;
+  }
 
   if (params.var_data != nullptr) {
     params.var_data[ni * params.groups + gi] = var;

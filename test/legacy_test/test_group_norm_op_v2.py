@@ -410,6 +410,20 @@ class TestGroupNormAPIV2_With_NLC_fp16(unittest.TestCase):
 
 
 class TestGroupNormAPIV2_With_NHWC_fp16(unittest.TestCase):
+    @unittest.skipUnless(core.is_compiled_with_cuda(), "Requires CUDA")
+    def test_constant_input(self):
+        with base.dygraph.guard(base.CUDAPlace(0)):
+            # The two moments can round in opposite directions in FP32.
+            x = paddle.full([1, 1, 3, 128], 12.03125, dtype="float16")
+            y = paddle.nn.functional.group_norm(
+                x,
+                num_groups=32,
+                weight=paddle.ones([128], dtype=x.dtype),
+                bias=paddle.zeros([128], dtype=x.dtype),
+                data_format="NHWC",
+            )
+            np.testing.assert_allclose(y.numpy(), 0.0, atol=1e-3)
+
     def test_numerical_accuracy(self):
         if not (core.is_compiled_with_cuda() or is_custom_device()):
             return
