@@ -170,4 +170,20 @@ inline T GetValue(const Context& dev_ctx, const DenseTensor& x) {
 template <typename T = int32_t>
 std::vector<T> GetVectorFromTensor(const DenseTensor* x);
 
+#if defined(PADDLE_WITH_CUDA)
+/*! \brief Synchronize the active CUDA stream for `place` before a blocking
+ *  legacy-stream copy so producers on non-blocking streams finish before the
+ *  copy accesses device memory. No-op for non-GPU places, during CUDA Graph
+ *  capture, or when the device context has not been initialized.
+ *  \param place Target device place whose active CUDA stream to synchronize. */
+PADDLE_API void SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place);
+
+/*! \brief Synchronize the legacy default CUDA stream on `place` after a
+ *  blocking host-to-device or device-to-device write so subsequent consumers
+ *  on non-blocking streams observe the written data. No-op for non-GPU places
+ *  or during CUDA Graph capture.
+ *  \param place Target GPU device place whose legacy stream to synchronize. */
+PADDLE_API void SyncLegacyGPUStreamAfterBlockingDeviceWrite(const Place& place);
+#endif
+
 }  // namespace phi

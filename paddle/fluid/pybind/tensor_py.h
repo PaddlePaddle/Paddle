@@ -47,6 +47,7 @@ limitations under the License. */
 #include "paddle/phi/core/platform/device_context.h"
 #include "paddle/phi/core/platform/profiler/event_tracing.h"
 #include "paddle/phi/core/string_tensor.h"
+#include "paddle/phi/core/tensor_utils.h"
 #include "paddle/phi/kernels/strings/unicode.h"
 #include "pybind11/numpy.h"
 #include "pybind11/pybind11.h"
@@ -359,6 +360,9 @@ T TensorGetElement(const DenseTensor &self, size_t offset) {
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
     const T *a = self.data<T>();
     auto p = self.place();
+#if defined(PADDLE_WITH_CUDA)
+    phi::SyncCurrentGPUStreamBeforeBlockingCopy(p);
+#endif
     paddle::memory::Copy(CPUPlace(), &b, p, a + offset, sizeof(T), nullptr);
 #endif
   } else if (phi::is_custom_place(self.place())) {
@@ -395,7 +399,13 @@ void TensorSetElement(DenseTensor *self, size_t offset, T elem) {
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
     auto p = self->place();
     T *a = self->mutable_data<T>(p);
+#if defined(PADDLE_WITH_CUDA)
+    phi::SyncCurrentGPUStreamBeforeBlockingCopy(p);
+#endif
     paddle::memory::Copy(p, a + offset, CPUPlace(), &elem, sizeof(T), nullptr);
+#if defined(PADDLE_WITH_CUDA)
+    phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(p);
+#endif
 #endif
   } else if (phi::is_custom_place(self->place())) {
 #if defined(PADDLE_WITH_CUSTOM_DEVICE)
@@ -498,8 +508,10 @@ void SetTensorFromPyArrayT(
       paddle::platform::GpuMemcpySync(
           dst, array.data(), array.nbytes(), hipMemcpyHostToDevice);
 #else
+      phi::SyncCurrentGPUStreamBeforeBlockingCopy(place);
       paddle::platform::GpuMemcpySync(
           dst, array.data(), array.nbytes(), cudaMemcpyHostToDevice);
+      phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(place);
 #endif
 
     } else if (phi::is_cuda_pinned_place(place)) {
@@ -1077,6 +1089,10 @@ inline py::array TensorToPyArray(const DenseTensor &tensor,
     cpu_tensor.ResetHolder(std::shared_ptr<phi::Allocation>(
         tmp_allocation_ptr.release(), tmp_allocation_ptr.get_deleter()));
 
+#if defined(PADDLE_WITH_CUDA)
+    platform::CUDADeviceGuard dev_guard(tensor.place().GetDeviceId());
+    phi::SyncCurrentGPUStreamBeforeBlockingCopy(tensor.place());
+#endif
     paddle::platform::GpuMemcpySync(cpu_tensor.Holder()->ptr(),
                                     tensor.Holder()->ptr(),
                                     tensor.Holder()->size(),

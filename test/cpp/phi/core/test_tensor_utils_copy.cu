@@ -1,0 +1,141 @@
+// Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <vector>
+
+#include "paddle/phi/backends/context_pool.h"
+#include "paddle/phi/backends/gpu/gpu_context.h"
+#include "paddle/phi/core/cuda_stream.h"
+#include "paddle/phi/core/dense_tensor.h"
+#include "paddle/phi/core/tensor_utils.h"
+
+#ifdef PADDLE_WITH_CUDA
+namespace {
+
+__global__ void DelayedFillKernel(float* dst,
+                                  int n,
+                                  float val,
+                                  uint64_t spin_cycles) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    uint64_t start = clock64();
+    while (clock64() - start < spin_cycles) {
+    }
+  }
+  __syncthreads();
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    dst[idx] = val;
+  }
+}
+
+__global__ void CopyPlusOneKernel(const float* src, float* dst, int n) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    dst[idx] = src[idx] + 1.0f;
+  }
+}
+
+}  // namespace
+
+TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
+  phi::GPUPlace gpu0(0);
+  auto* ctx = static_cast<phi::GPUContext*>(
+      phi::DeviceContextPool::Instance().Get(gpu0));
+  phi::CUDAStream* main_stream = ctx->cuda_stream();
+  ASSERT_NE(main_stream, nullptr);
+
+  constexpr int kNumel = 256;
+  constexpr uint64_t kSpinCycles = 50000000ULL;
+
+  phi::CUDAStream nb_stream(
+      gpu0, /*priority=*/0, phi::CUDAStream::StreamFlag::kStreamNonBlocking);
+  ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
+
+  // 1. Producer on non-blocking stream -> blocking D2H copy must wait.
+  phi::DenseTensor d_src;
+  d_src.Resize({kNumel});
+  float* d_src_ptr = ctx->Alloc<float>(&d_src);
+  ASSERT_EQ(cudaMemsetAsync(
+                d_src_ptr, 0, kNumel * sizeof(float), nb_stream.raw_stream()),
+            cudaSuccess);
+  DelayedFillKernel<<<1, kNumel, 0, nb_stream.raw_stream()>>>(
+      d_src_ptr, kNumel, 42.5f, kSpinCycles);
+
+  phi::DenseTensor h_dst;
+  phi::Copy(*ctx, d_src, phi::CPUPlace(), /*blocking=*/true, &h_dst);
+  ASSERT_EQ(h_dst.numel(), kNumel);
+  for (int i = 0; i < kNumel; ++i) {
+    ASSERT_FLOAT_EQ(h_dst.data<float>()[i], 42.5f);
+  }
+
+  // 2. Small blocking H2D write -> non-blocking stream consumer must observe.
+  phi::DenseTensor h_src;
+  h_src.Resize({kNumel});
+  float* h_src_ptr = h_src.mutable_data<float>(phi::CPUPlace());
+  for (int i = 0; i < kNumel; ++i) {
+    h_src_ptr[i] = 7.25f;
+  }
+  phi::DenseTensor d_buf;
+  d_buf.Resize({kNumel});
+  float* d_buf_ptr = ctx->Alloc<float>(&d_buf);
+  ASSERT_EQ(cudaMemsetAsync(
+                d_buf_ptr, 0, kNumel * sizeof(float), nb_stream.raw_stream()),
+            cudaSuccess);
+  phi::Copy(*ctx, h_src, gpu0, /*blocking=*/true, &d_buf);
+
+  phi::DenseTensor d_out;
+  d_out.Resize({kNumel});
+  float* d_out_ptr = ctx->Alloc<float>(&d_out);
+  CopyPlusOneKernel<<<1, kNumel, 0, nb_stream.raw_stream()>>>(
+      d_buf_ptr, d_out_ptr, kNumel);
+  phi::DenseTensor h_out;
+  phi::Copy(*ctx, d_out, phi::CPUPlace(), /*blocking=*/true, &h_out);
+  for (int i = 0; i < kNumel; ++i) {
+    ASSERT_FLOAT_EQ(h_out.data<float>()[i], 8.25f);
+  }
+
+  // 3. Non-blocking producer -> blocking same-GPU D2D -> non-blocking consumer.
+  phi::DenseTensor d_mid;
+  d_mid.Resize({kNumel});
+  float* d_mid_ptr = ctx->Alloc<float>(&d_mid);
+  DelayedFillKernel<<<1, kNumel, 0, nb_stream.raw_stream()>>>(
+      d_src_ptr, kNumel, 13.5f, kSpinCycles);
+  phi::Copy(*ctx, d_src, gpu0, /*blocking=*/true, &d_mid);
+  CopyPlusOneKernel<<<1, kNumel, 0, nb_stream.raw_stream()>>>(
+      d_mid_ptr, d_out_ptr, kNumel);
+  phi::Copy(*ctx, d_out, phi::CPUPlace(), /*blocking=*/true, &h_out);
+  for (int i = 0; i < kNumel; ++i) {
+    ASSERT_FLOAT_EQ(h_out.data<float>()[i], 14.5f);
+  }
+
+  // 4. Direct helper APIs & streamless GPUContext safety.
+  phi::SyncCurrentGPUStreamBeforeBlockingCopy(phi::CPUPlace());
+  phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(phi::CPUPlace());
+  phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0);
+  phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(gpu0);
+
+  phi::GPUContext streamless_ctx(gpu0, /*init=*/false);
+  streamless_ctx.SetHostAllocator(&ctx->GetHostAllocator());
+  phi::DenseTensor h_uninit;
+  EXPECT_NO_THROW(phi::Copy(
+      streamless_ctx, d_mid, phi::CPUPlace(), /*blocking=*/true, &h_uninit));
+  ASSERT_EQ(h_uninit.numel(), kNumel);
+  EXPECT_FLOAT_EQ(h_uninit.data<float>()[0], 13.5f);
+
+  ctx->SetCUDAStream(main_stream, /*clear=*/false);
+}
+#endif  // PADDLE_WITH_CUDA
