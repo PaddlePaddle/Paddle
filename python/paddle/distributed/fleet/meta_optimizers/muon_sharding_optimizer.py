@@ -730,22 +730,31 @@ class MuonShardingOptimizer:
 
         Balances parameter bytes across machines first, spreads owners away
         from machines that already have nearby owners, and balances per-rank
-        bytes last. Every rank partitions over the same ``all_color_group_info``
-        and must reach the same answer, since owners become the reduce dst /
-        broadcast src, so all orderings here are total and all accumulators
-        integer.
+        bytes and local rail slots last. Every rank partitions over the same
+        ``all_color_group_info`` and must reach the same answer, since owners
+        become the reduce dst / broadcast src, so all orderings here are total
+        and all accumulators integer.
 
         Returns {(color_key, group_ranks): {local_rank_in_group: [name, ...]}}.
         """
-        # Step 1: order machines.
+        # Step 1: order machines and derive each rank's 0-based local rail slot.
         machines = list(
             dict.fromkeys(rank_to_machine[r] for r in sorted(rank_to_machine))
         )
         machine_index = {m: i for i, m in enumerate(machines)}
+        ranks_in_machine = defaultdict(list)
+        for r, m in rank_to_machine.items():
+            ranks_in_machine[m].append(r)
+        rank_to_rail = {}
+        for mranks in ranks_in_machine.values():
+            for rail_idx, r in enumerate(sorted(mranks)):
+                rank_to_rail[r] = rail_idx
 
         machine_load = defaultdict(int)  # machine -> owned parameter bytes
         rank_load = defaultdict(int)  # global rank -> owned parameter bytes
         machine_crowding = defaultdict(int)  # machine -> weighted owner count
+        rail_owner_count = defaultdict(int)  # rail -> number of owners assigned
+        rail_load = defaultdict(int)  # rail -> owned parameter bytes
 
         # Step 2: one bucket per (color, dtype), since a FusedCommBuffer never
         # mixes dtypes.
@@ -804,7 +813,8 @@ class MuonShardingOptimizer:
             active_ranks = min(min_active_ranks, len(group_ranks))
 
             # Step 5: pick owners -- least loaded machine, then least crowded,
-            # then the least loaded free rank on it.
+            # then the least loaded free rank on it, spreading ties across
+            # local rail slots so owners do not pile onto rail 0.
             candidate_machines = {rank_to_machine[r] for r in group_ranks}
             free_ranks_in_machine = defaultdict(list)
             for r in group_ranks:
@@ -836,9 +846,18 @@ class MuonShardingOptimizer:
                 if not machine_free_ranks:
                     candidate_machines.discard(machine)
                     continue
-                owner = min(machine_free_ranks, key=lambda r: (rank_load[r], r))
+                owner = min(
+                    machine_free_ranks,
+                    key=lambda r: (
+                        rank_load[r],
+                        rail_owner_count[rank_to_rail.get(r, 0)],
+                        rail_load[rank_to_rail.get(r, 0)],
+                        r,
+                    ),
+                )
                 machine_free_ranks.remove(owner)
                 owners.append(owner)
+                rail_owner_count[rank_to_rail.get(owner, 0)] += 1
 
                 # Crowding spreads the owners apart: the machine that just
                 # took one is penalised the most, and its neighbours by
@@ -875,6 +894,7 @@ class MuonShardingOptimizer:
                 nbytes = numel * itemsize
                 rank_load[owner] += nbytes
                 machine_load[rank_to_machine[owner]] += nbytes
+                rail_load[rank_to_rail.get(owner, 0)] += nbytes
 
         # Step 7: report the distribution. adjacent_pair_max tracks the backup
         # cost of the heaviest neighbouring pair.
@@ -889,6 +909,16 @@ class MuonShardingOptimizer:
                 ),
                 default=0.0,
             )
+            num_rails = max(rank_to_rail.values(), default=-1) + 1
+            rail_owners = [
+                sum(
+                    1
+                    for r, v in rank_load.items()
+                    if v > 0 and rank_to_rail.get(r, 0) == rail
+                )
+                for rail in range(num_rails)
+            ]
+            rail_mb = [rail_load[rail] / (1024**2) for rail in range(num_rails)]
             logger.info(
                 "[MuonSharding 2D placement] "
                 f"machines={len(machines)} "
@@ -897,7 +927,9 @@ class MuonShardingOptimizer:
                 f"per-machine MB={[f'{v:.1f}' for v in machine_mb]} | "
                 f"max={peak:.1f} min={min(machine_mb):.1f} "
                 f"spread={spread:.3f} "
-                f"adjacent_pair_max MB={adjacent_max:.1f}"
+                f"adjacent_pair_max MB={adjacent_max:.1f} | "
+                f"per-rail owners={rail_owners} "
+                f"per-rail MB={[f'{v:.1f}' for v in rail_mb]}"
             )
 
         return color_group_to_ranks
