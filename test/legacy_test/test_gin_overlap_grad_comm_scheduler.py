@@ -4805,40 +4805,112 @@ class TestMesh2DBuilder(BuildTestCase):
                 mr["col_recv_base"] + mr["col_recv_seg"],
             )
 
-    def test_mesh2d_rejects_cross_rail_dense_group_under_default_rail(self):
-        # Cross-rail dense group must fail under default rail mode before
-        # creating any mesh2d subgroups.
-        world = FakeGroup(
-            [0, 1, 10, 11, 16, 17, 26, 27],
-            rank=0,
-            group_id=1,
-            ranks_per_node=2,
-        )
+    def test_mesh2d_per_group_rail_and_config_consistency(self):
+        # 1) Under default unset env, dense mesh2d (2x2, rpn=2) uses RAIL on
+        # both row/col subgroups while moe_sharding with rpn=2 falls back to
+        # direct and automatically uses FULL.
+        world = FakeGroup(range(8), rank=0, group_id=1, ranks_per_node=2)
+        moe = FakeGroup([0, 1], rank=0, group_id=2, ranks_per_node=2)
         self.world = world
-        hcg = FakeHcg(world)
-        opt = self.v2_opt(expert_numels=[], hcg=hcg)
+        self.moe_group = moe
+        hcg = FakeHcg(world, moe)
+        hcg._fsdp_comm_lists = lambda is_expert=False: (
+            [[0, 1], [2, 3], [4, 5], [6, 7]] if is_expert else [list(range(8))]
+        )
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        opt = self.v2_opt(
+            dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+        )
+        _, fake_ng = self._make_fake_new_group(0, 2)
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": "2",
+                    "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                    "PADDLE_GIN_MESH_SHAPE": "2x2",
+                },
+            ),
+            mock.patch.object(gcs.dist, "new_group", fake_ng),
+        ):
+            built = gcs.build_grad_comm_scheduler(opt)
+        self.assertIsInstance(built, RecordingScheduler)
+        _, dense_win, expert_win = opt._gin_scheduler_state
+        dense_col_win, expert_col_win = opt._gin_mesh_state
+        self.assertTrue(dense_win.gin_rail_only)
+        self.assertTrue(dense_col_win.gin_rail_only)
+        self.assertFalse(expert_win.gin_rail_only)
+        self.assertIsNone(expert_col_win)
+
+        # 2) Explicit rail mode rejects moe_sharding with rpn=2 before creating
+        # any mesh2d subgroups.
+        gcs.scheduler = None
         new_group_calls = []
         with (
             mock.patch.dict(
                 os.environ,
                 {
-                    "PADDLE_LOCAL_SIZE": "8",
+                    "PADDLE_LOCAL_SIZE": "2",
+                    "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                    "PADDLE_GIN_MESH_SHAPE": "2x2",
+                    "PADDLE_GIN_CONNECTION_TYPE": "rail",
+                },
+            ),
+            mock.patch.object(
+                gcs.dist,
+                "new_group",
+                lambda ranks, **kw: new_group_calls.append(list(ranks)),
+            ),
+            self.assertRaisesRegex(
+                RuntimeError,
+                r"moe_sharding group has ranks_per_node=2.*"
+                r"NCCL_GIN_CONNECTION_RAIL",
+            ),
+        ):
+            gcs.build_grad_comm_scheduler(
+                self.v2_opt(
+                    dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+                )
+            )
+        self.assertEqual(new_group_calls, [])
+
+        # 3) Mismatched GIN settings across ranks fail before creating any
+        # mesh2d subgroups or devComms.
+        gcs.scheduler = None
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": "2",
                     "PADDLE_GIN_INTER_ALGO": "mesh2d",
                     "PADDLE_GIN_MESH_SHAPE": "2x2",
                 },
             ),
             mock.patch.object(
                 gcs.dist,
+                "all_reduce",
+                two_rank_max_all_reduce(
+                    [(4, None, True, False), (2, None, False)]
+                ),
+            ),
+            mock.patch.object(
+                gcs.dist,
                 "new_group",
-                lambda ranks: new_group_calls.append(list(ranks)),
+                lambda ranks, **kw: new_group_calls.append(list(ranks)),
             ),
             self.assertRaisesRegex(
                 RuntimeError,
-                r"sharding group nodes have mismatched local GPU rail layouts.*"
-                r"NCCL_GIN_CONNECTION_RAIL",
+                "GIN communicator settings .* differ between ranks",
             ),
         ):
-            gcs.build_grad_comm_scheduler(opt)
+            gcs.build_grad_comm_scheduler(
+                self.v2_opt(
+                    dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+                )
+            )
         self.assertEqual(new_group_calls, [])
 
     def test_mesh2d_subgroups_pass_num_rma_ctx_zero_nccl_config(self):
@@ -4907,27 +4979,28 @@ class TestMesh2DBuilder(BuildTestCase):
             self.assertIs(cfg, sentinel_cfg)
 
     def test_make_mesh2d_nccl_config_fallback_and_create_api(self):
-        # Unsupported runtime / older binding falls back cleanly to None and
-        # calls dist.new_group without nccl_config.
-        for exc in (
-            TypeError("unexpected keyword argument 'num_rma_ctx'"),
-            RuntimeError("num_rma_ctx needs NCCL"),
-            ValueError("invalid"),
+        # Failures creating NCCLConfig(num_rma_ctx=0) must propagate directly
+        # instead of silently falling back to default num_rma_ctx.
+        for exc_cls, msg in (
+            (TypeError, "unexpected keyword argument 'num_rma_ctx'"),
+            (RuntimeError, "num_rma_ctx needs NCCL"),
+            (ValueError, "invalid"),
         ):
             with (
                 mock.patch.object(
-                    gcs.dist, "create_nccl_config", side_effect=exc
+                    gcs.dist,
+                    "create_nccl_config",
+                    side_effect=exc_cls(msg),
                 ),
-                mock.patch.object(gcs.logger, "warning") as warn_mock,
+                self.assertRaisesRegex(exc_cls, msg),
             ):
-                self.assertIsNone(gcs._make_mesh2d_nccl_config())
-                self.assertTrue(warn_mock.called)
+                gcs._make_mesh2d_nccl_config()
 
         # Non-NCCL default backend returns None from dist.create_nccl_config.
         with mock.patch.object(
             paddle.distributed.collective, "_default_backend", None
         ):
-            self.assertIsNone(gcs.dist.create_nccl_config({"num_rma_ctx": 0}))
+            self.assertIsNone(gcs._make_mesh2d_nccl_config())
 
         # Verify C++/pybind NCCLConfig.create defaults, validation, and
         # num_rma_ctx passthrough on CUDA builds.
@@ -4952,8 +5025,70 @@ class TestMesh2DBuilder(BuildTestCase):
                 with mock.patch.object(
                     paddle.distributed.collective, "_default_backend", "nccl"
                 ):
-                    via_dist = gcs.dist.create_nccl_config({"num_rma_ctx": 0})
+                    via_dist = gcs._make_mesh2d_nccl_config()
                     self.assertIsInstance(via_dist, core.NCCLConfig)
+
+    def test_mesh2d_log_holds_counts_row_send_and_row_recv_accurately(self):
+        # 2x4 mesh (N=8 nodes), local_size=2, ranks_per_node=2 for dense
+        # (16 ranks) and ranks_per_node=1 for expert (8 ranks).
+        # With C=4, row_send_slot : row_recv_slot = 4 : 3. Previously, log()
+        # divided (row_send_seg + row_recv_seg) by median(row_recv_slots),
+        # inflating holds by (2C - 1) / (C - 1) = 7/3 (~2.33x).
+        with mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}):
+            dense_group = FakeGroup(
+                list(range(16)), rank=0, group_id=1, ranks_per_node=2
+            )
+            expert_group = FakeGroup(
+                list(range(0, 16, 2)), rank=0, group_id=2, ranks_per_node=1
+            )
+            dense_layout = gcs._GroupLayout(dense_group, "sharding")
+            expert_layout = gcs._GroupLayout(expert_group, "moe_sharding")
+            # Each dense bucket has shard_numel = 1024 (4 KiB):
+            #   intra_slot    = 1 * 8 * 4 KiB = 32 KiB
+            #   row_send_slot = 4 * 2 * 4 KiB = 32 KiB
+            #   row_recv_slot = 3 * 2 * 4 KiB = 24 KiB
+            # Dense pool = 3 * (32 + 32 + 24) KiB = 264 KiB -> exact holds=3
+            # for intra, row_send, and row_recv!
+            # Each expert bucket has shard_numel = 1024 (4 KiB):
+            #   row_send_slot = 4 * 2 * 4 KiB = 32 KiB
+            #   row_recv_slot = 3 * 2 * 4 KiB = 24 KiB
+            # Expert pool = 2 * (32 + 24) KiB = 112 KiB -> exact holds=2 for
+            # both row_send and row_recv (previously overcounted as 4)!
+            cfg = SimpleNamespace(
+                gin_overlap_dense_recv_pool_gb=gib(264 * 1024),
+                gin_overlap_expert_recv_pool_gb=gib(112 * 1024),
+            )
+            layout = gcs._Layout(
+                dense_layout,
+                expert_layout,
+                [16 * 1024, 16 * 1024],
+                [8 * 1024, 8 * 1024],
+                ([0, 1], [0, 1]),
+                cfg,
+                dense_mesh=(2, 4),
+                expert_mesh=(2, 4),
+            )
+            with (
+                mock.patch.object(gcs, "logger") as mock_logger,
+                mock.patch.object(gcs.dist, "get_rank", lambda: 0),
+            ):
+                layout.log("windows text")
+            msg = mock_logger.info.call_args[0][0]
+            self.assertIn("dense intra-node segment", msg)
+            self.assertIn("median slot 0.0 MiB, holds 3)", msg)
+            self.assertIn(
+                "row_send 0.000 GiB (median slot 0.0 MiB, holds 3), "
+                "row_recv 0.000 GiB (median slot 0.0 MiB, holds 3))",
+                msg,
+            )
+            self.assertIn(
+                "row_send 0.000 GiB (median slot 0.0 MiB, holds 2), "
+                "row_recv 0.000 GiB (median slot 0.0 MiB, holds 2))",
+                msg,
+            )
+            # Confirm inflated holds (7 for dense inter, 4 for expert) do not appear.
+            self.assertNotIn("holds 7", msg)
+            self.assertNotIn("holds 4", msg)
 
 
 class TestMesh2DEndToEndSimulation(SingleProcessTestCase):

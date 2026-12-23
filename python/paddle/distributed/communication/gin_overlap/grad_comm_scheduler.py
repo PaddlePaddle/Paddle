@@ -1256,17 +1256,54 @@ class _Layout:
             "dense inter-node segment",
             "expert segment",
         )
+        mesh_rings_by_seg = (
+            None,
+            self.dense_mesh_rings,
+            self.expert_mesh_rings,
+        )
         segment_texts = []
         for i in range(3):
-            slots = [x for x in self.segment_slots[i] if x > 0]
-            median_slot = statistics.median(slots) if slots else 0
-            slots_held = (
-                int(self.segment_bytes[i] // median_slot) if median_slot else 0
-            )
-            segment_texts.append(
-                f"{names[i]} {self.segment_bytes[i] / 2**30:.3f} GiB ({'auto' if self.auto_sized[i] else 'set'}, lower bound "
-                f"{self.lower_bounds[i] / 2**30:.3f}, median slot {median_slot / 2**20:.1f} MiB, holds {slots_held})"
-            )
+            mr = mesh_rings_by_seg[i]
+            if mr is not None:
+                row_send_slots = [x for x in mr["row_send_slots"] if x > 0]
+                row_recv_slots = [x for x in mr["row_recv_slots"] if x > 0]
+                row_send_median = (
+                    statistics.median(row_send_slots) if row_send_slots else 0
+                )
+                row_recv_median = (
+                    statistics.median(row_recv_slots) if row_recv_slots else 0
+                )
+                row_send_holds = (
+                    int(mr["row_send_seg"] // row_send_median)
+                    if row_send_median
+                    else 0
+                )
+                row_recv_holds = (
+                    int(mr["row_recv_seg"] // row_recv_median)
+                    if row_recv_median
+                    else 0
+                )
+                segment_texts.append(
+                    f"{names[i]} {self.segment_bytes[i] / 2**30:.3f} GiB "
+                    f"({'auto' if self.auto_sized[i] else 'set'}, lower bound "
+                    f"{self.lower_bounds[i] / 2**30:.3f}, "
+                    f"row_send {mr['row_send_seg'] / 2**30:.3f} GiB "
+                    f"(median slot {row_send_median / 2**20:.1f} MiB, holds {row_send_holds}), "
+                    f"row_recv {mr['row_recv_seg'] / 2**30:.3f} GiB "
+                    f"(median slot {row_recv_median / 2**20:.1f} MiB, holds {row_recv_holds}))"
+                )
+            else:
+                slots = [x for x in self.segment_slots[i] if x > 0]
+                median_slot = statistics.median(slots) if slots else 0
+                slots_held = (
+                    int(self.segment_bytes[i] // median_slot)
+                    if median_slot
+                    else 0
+                )
+                segment_texts.append(
+                    f"{names[i]} {self.segment_bytes[i] / 2**30:.3f} GiB ({'auto' if self.auto_sized[i] else 'set'}, lower bound "
+                    f"{self.lower_bounds[i] / 2**30:.3f}, median slot {median_slot / 2**20:.1f} MiB, holds {slots_held})"
+                )
         num_buckets = (
             len(self.dense_order),
             len(self.dense_order),
@@ -1571,19 +1608,11 @@ def _make_mesh2d_nccl_config():
     subgroups so NCCL skips Host RMA proxy thread and RMA QP setup on these
     subgroups without affecting other communicators.
 
-    Returns ``None`` when the default backend is not NCCL or when Paddle / the
-    loaded NCCL runtime does not support ``num_rma_ctx``."""
-    if not hasattr(dist, "create_nccl_config"):
-        return None
-    try:
-        return dist.create_nccl_config({"num_rma_ctx": 0})
-    except (TypeError, RuntimeError, ValueError) as exc:
-        logger.warning(
-            "gin_overlap: failed to create NCCLConfig(num_rma_ctx=0) for "
-            "mesh2d subgroups (%s); falling back to default NCCL config",
-            exc,
-        )
-        return None
+    Returns ``None`` when the default backend is not NCCL (handled by
+    ``dist.create_nccl_config``). Any error from ``dist.create_nccl_config``
+    propagates directly instead of silently falling back to default
+    ``num_rma_ctx``."""
+    return dist.create_nccl_config({"num_rma_ctx": 0})
 
 
 def _create_mesh2d_new_groups(rank_lists, mesh_shape, ranks_per_node, what):
