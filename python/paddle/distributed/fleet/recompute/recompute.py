@@ -665,10 +665,12 @@ class RecomputeFunction(PyLayer):
         offload_indices,
         custom_get_state_func,
         custom_set_state_func,
+        owner,
         *args,
     ):
         # store for recomputing
         ctx.run_function = run_function
+        ctx.owner = owner
         ctx.preserve_rng_state = preserve_rng_state
         ctx.preserve_external_rng_state = preserve_external_rng_state
         ctx.offload_indices = offload_indices
@@ -735,6 +737,14 @@ class RecomputeFunction(PyLayer):
         with _recompute_segment(ctx), paddle.no_grad(), _recompute_context:
             outputs = run_function(*spec.args, **spec.kwargs)
 
+        if isinstance(outputs, core.eager.Tensor):
+            output_tuple = (outputs,)
+        else:
+            output_tuple = tuple(outputs)
+        ctx.expected_output_count = len(output_tuple)
+        if owner is not None:
+            ctx.stale_outputs = output_tuple
+
         # save input for backward
         for i, leaf in enumerate(leaves):
             if i in ctx.offload_indices:
@@ -746,6 +756,8 @@ class RecomputeFunction(PyLayer):
                 cpu_arg._share_buffer_to(leaf)
 
         ctx.save_for_backward(*leaves)
+        if owner is not None:
+            owner.ctx = ctx
 
         # Protect tensors captured in run_function's Python __closure__ against
         # pipeline-parallel _clear_dataptr(); explicit tensor args are already
@@ -758,65 +770,91 @@ class RecomputeFunction(PyLayer):
         return outputs
 
     @staticmethod
+    def _recompute_forward(ctx):
+        """Replay a segment without consuming its output gradients.
+
+        The result is retained on ``ctx`` so a later PyLayer backward can use
+        an early replay instead of executing the segment again.
+        """
+        # Restore closure-captured tensors potentially emptied by
+        # pipeline-parallel _clear_dataptr() before re-running forward.
+        if getattr(ctx, '_has_held_tensors', False):
+            ctx._restore_held_tensors()
+
+        leaves = list(ctx.saved_tensor())
+        is_autograd_leaf = [lf.is_leaf for lf in leaves]
+        for i in ctx.offload_indices:
+            restored = leaves[i].to(
+                paddle.base.framework._current_expected_place()
+            )
+            restored.stop_gradient = leaves[i].stop_gradient
+            leaves[i] = restored
+        detached = detach_variable(tuple(leaves))
+        replay_args, replay_kwargs = ctx.spec.unflatten(detached)
+
+        tracer = framework._dygraph_tracer()
+        tracer._has_grad = True
+
+        if ctx.preserve_rng_state:
+            rng_ctx = switch_rng_state_tracker(
+                ctx.fw_rng_state,
+                ctx.fwd_rng_state_tracker,
+                ctx.fwd_numpy_state,
+                ctx.fwd_random_state,
+                ctx.fwd_custom_state,
+                ctx.custom_get_state_func,
+                ctx.custom_set_state_func,
+            )
+        else:
+            rng_ctx = contextlib.nullcontext()
+
+        with (
+            rng_ctx,
+            paddle.amp.auto_cast(
+                enable=ctx.is_fw_autocast,
+                custom_white_list=ctx.amp_white_list,
+                custom_black_list=ctx.amp_black_list,
+                level=ctx.amp_level,
+                dtype=ctx.amp_dtype,
+            ),
+            _recompute_context,
+            _recompute_segment(ctx),
+        ):
+            outputs = ctx.run_function(*replay_args, **replay_kwargs)
+
+        if isinstance(outputs, core.eager.Tensor):
+            outputs = (outputs,)
+        else:
+            outputs = tuple(outputs)
+        if len(outputs) != ctx.expected_output_count:
+            raise TypeError(
+                f"recompute: segment returned {len(outputs)} outputs for "
+                f"{ctx.expected_output_count} outputs in forward"
+            )
+
+        ctx.replay_leaves = detached
+        ctx.replay_is_autograd_leaf = tuple(is_autograd_leaf)
+        ctx.replay_outputs = outputs
+        if getattr(ctx, 'owner', None) is not None:
+            for stale_output, recomputed_output in zip(
+                ctx.stale_outputs, outputs
+            ):
+                if isinstance(stale_output, core.eager.Tensor) and isinstance(
+                    recomputed_output, core.eager.Tensor
+                ):
+                    recomputed_output._share_buffer_to(stale_output)
+        return outputs
+
+    @staticmethod
     def backward(ctx, *args):
         with paddle.base.dygraph.guard():
             # TODO need to check the recompute calling is valid or not
 
-            # Restore closure-captured tensors potentially emptied by
-            # pipeline-parallel _clear_dataptr() before re-running forward.
-            if getattr(ctx, '_has_held_tensors', False):
-                ctx._restore_held_tensors()
-
-            # Restore inputs
-            leaves = list(ctx.saved_tensor())
-            # Capture leaf-ness before the offload restore below: .to()/.cpu()
-            # create fresh tensors that always report is_leaf=True, losing
-            # whether the original input had an upstream producer.
-            is_autograd_leaf = [lf.is_leaf for lf in leaves]
-            for i in ctx.offload_indices:
-                restored = leaves[i].to(
-                    paddle.base.framework._current_expected_place()
-                )
-                # NOTE(zhiqiu): tensor.to(device) sets stop_gradient=True
-                restored.stop_gradient = leaves[i].stop_gradient
-                leaves[i] = restored
-            detached = detach_variable(tuple(leaves))
-            replay_args, replay_kwargs = ctx.spec.unflatten(detached)
-
-            # paddle.enable_grad()
-            tracer = framework._dygraph_tracer()
-            tracer._has_grad = True
-
-            # NOTE support AMP
-            # need restore auto_cast state as well as w/b list
-            if ctx.preserve_rng_state:
-                rng_ctx = switch_rng_state_tracker(
-                    ctx.fw_rng_state,
-                    ctx.fwd_rng_state_tracker,
-                    ctx.fwd_numpy_state,
-                    ctx.fwd_random_state,
-                    ctx.fwd_custom_state,
-                    ctx.custom_get_state_func,
-                    ctx.custom_set_state_func,
-                )
-            else:
-                rng_ctx = contextlib.nullcontext()
-            with (
-                rng_ctx,
-                paddle.amp.auto_cast(
-                    enable=ctx.is_fw_autocast,
-                    custom_white_list=ctx.amp_white_list,
-                    custom_black_list=ctx.amp_black_list,
-                    level=ctx.amp_level,
-                    dtype=ctx.amp_dtype,
-                ),
-                _recompute_context,
-                _recompute_segment(ctx),
-            ):
-                outputs = ctx.run_function(*replay_args, **replay_kwargs)
-
-            if isinstance(outputs, core.eager.Tensor):
-                outputs = (outputs,)
+            if getattr(ctx, 'replay_outputs', None) is None:
+                RecomputeFunction._recompute_forward(ctx)
+            outputs = ctx.replay_outputs
+            detached = ctx.replay_leaves
+            is_autograd_leaf = ctx.replay_is_autograd_leaf
             if len(outputs) != len(args):
                 raise TypeError(
                     f"recompute: segment returned {len(outputs)} outputs for "
@@ -882,7 +920,97 @@ class RecomputeFunction(PyLayer):
                 grads = tuple(grads)
             else:
                 grads = list(grads)
+            owner = getattr(ctx, 'owner', None)
+            if owner is not None:
+                owner.ctx = None
+                owner.outputs = None
+            ctx.replay_outputs = None
+            ctx.replay_leaves = None
+            ctx.owner = None
             return grads
+
+
+class RecomputeWithoutOutput:
+    """Retain a recompute graph that can be replayed before backward.
+
+    The normal backward hook remains the fallback.  ``run_recompute_now``
+    performs the same replay early and lets ``RecomputeFunction.backward`` use
+    the retained result without running the segment a second time.
+    """
+
+    def __init__(self):
+        self.ctx = None
+        self.outputs = None
+
+    @property
+    def pending(self):
+        return self.ctx is not None
+
+    def recompute(
+        self,
+        run_function,
+        *args,
+        preserve_rng_state=True,
+        preserve_external_rng_state=True,
+        offload_indices=None,
+        **kwargs,
+    ):
+        if self.ctx is not None:
+            raise RuntimeError(
+                'a RecomputeWithoutOutput owner can only be used once'
+            )
+
+        if custom_state_manager.custom_get_state_func is None:
+            if custom_state_manager.custom_set_state_func is not None:
+                raise TypeError(
+                    'custom_get_state_func and custom_set_state_func must be '
+                    'set together on custom_state_manager'
+                )
+            custom_get_state_func = lambda x=None: None
+            custom_set_state_func = lambda x=None: None
+        else:
+            custom_get_state_func = custom_state_manager.custom_get_state_func
+            custom_set_state_func = custom_state_manager.custom_set_state_func
+
+        leaves, spec = _rc_flatten(args, kwargs)
+        outputs = RecomputeFunction.apply(
+            run_function,
+            preserve_rng_state,
+            preserve_external_rng_state,
+            [] if offload_indices is None else offload_indices,
+            custom_get_state_func,
+            custom_set_state_func,
+            self,
+            spec,
+            *leaves,
+        )
+        self.outputs = outputs if isinstance(outputs, tuple) else (outputs,)
+        return outputs
+
+    def _recompute(self, _grad=None):
+        if self.ctx is None:
+            return
+        RecomputeFunction._recompute_forward(self.ctx)
+        self.ctx = None
+        self.outputs = None
+
+    def run_recompute_now(self):
+        """Replay the forward before autograd requests its backward."""
+        self._recompute()
+
+    def register_recompute(self, hook_tensor):
+        """Install the normal backward fallback on a tensor output."""
+        if not hook_tensor.stop_gradient:
+            hook_tensor.register_hook(self._recompute)
+
+    def _discard_outputs(self):
+        for output in self.outputs or ():
+            if output is not None:
+                output._clear_data()
+
+    def discard_output_and_register_recompute(self, hook_tensor):
+        self._discard_outputs()
+        self.register_recompute(hook_tensor)
 
 
 def _recompute_without_reentrant(
@@ -1240,6 +1368,7 @@ def recompute(function, *args, **kwargs):
             offload_indices,
             custom_get_state_func,
             custom_set_state_func,
+            None,
             spec,
             *leaves,
         )
