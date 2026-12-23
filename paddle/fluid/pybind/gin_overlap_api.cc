@@ -21,6 +21,10 @@
 
 #include "paddle/fluid/distributed/collective/gin_overlap/grad_comm_scheduler.h"
 #include "paddle/fluid/distributed/collective/process_group_nccl.h"
+#include "paddle/phi/api/include/context_pool.h"
+#include "paddle/phi/backends/gpu/gpu_context.h"
+#include "paddle/phi/backends/gpu/gpu_info.h"
+#include "paddle/phi/common/place.h"
 #include "pybind11/stl.h"
 
 namespace py = pybind11;
@@ -290,6 +294,58 @@ void BindGinOverlapApi(py::module* m) {
         }
         return StepProfileToPy(prof);
       });
+
+  // Internal test helper exposing ProcessGroupNCCL::Copy2DToPeers directly so
+  // multi-GPU tests can exercise strided 2D LSA copies (cudaMemcpy2DAsync) and
+  // their bounds/argument checks on real GPUs.
+  // Each copy tuple is:
+  //   (src_window, src_offset, src_pitch,
+  //    dst_window, dst_offset, dst_pitch,
+  //    width, height, peer).
+  using Copy2DTuple = std::tuple<uint64_t,
+                                 size_t,
+                                 size_t,
+                                 uint64_t,
+                                 size_t,
+                                 size_t,
+                                 size_t,
+                                 size_t,
+                                 int>;
+  gin.def(
+      "_copy_2d_to_peers",
+      [](ProcessGroupNCCL& pg, const std::vector<Copy2DTuple>& copies) {
+        std::vector<distributed::Copy2DToPeersArgs> args;
+        args.reserve(copies.size());
+        for (const auto& [src_win,
+                          src_off,
+                          src_pitch,
+                          dst_win,
+                          dst_off,
+                          dst_pitch,
+                          width,
+                          height,
+                          peer] : copies) {
+          distributed::Copy2DToPeersArgs item;
+          item.src_window = reinterpret_cast<void*>(src_win);
+          item.src_offset = src_off;
+          item.src_pitch = src_pitch;
+          item.dst_window = reinterpret_cast<void*>(dst_win);
+          item.dst_offset = dst_off;
+          item.dst_pitch = dst_pitch;
+          item.width = width;
+          item.height = height;
+          item.peer = peer;
+          args.push_back(item);
+        }
+        const auto place =
+            phi::GPUPlace(phi::backends::gpu::GetCurrentDeviceId());
+        auto* dev_ctx = static_cast<phi::GPUContext*>(
+            phi::DeviceContextPool::Instance().Get(place));
+        py::gil_scoped_release release;
+        pg.Copy2DToPeers(args, dev_ctx->stream());
+      },
+      py::arg("pg"),
+      py::arg("copies"));
 }
 
 }  // namespace pybind

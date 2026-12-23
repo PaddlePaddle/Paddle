@@ -699,6 +699,12 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
     std::vector<CopyToPeersArgs> copies;
     copies.reserve(specs.size());
     for (const GinIntraCopy2DSpec& spec : specs) {
+      PADDLE_ENFORCE_EQ(
+          spec.height,
+          static_cast<size_t>(1),
+          common::errors::InvalidArgument(
+              "1D CopyToPeers fallback expects spec.height == 1, but got %d.",
+              spec.height));
       CopyToPeersArgs copy;
       copy.src_window = group.windows.send_window;
       copy.src_offset = spec.src_offset;
