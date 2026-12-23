@@ -65,6 +65,10 @@ elseif(WITH_ROCM)
     test_dim
     SRCS test_dim.cu
     DEPS phi common)
+  hip_test(
+    test_tensor_utils_copy
+    SRCS test_tensor_utils_copy.cu
+    DEPS phi common)
 endif()
 
 cc_test(

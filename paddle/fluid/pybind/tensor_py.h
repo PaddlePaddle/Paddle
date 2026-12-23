@@ -360,9 +360,7 @@ T TensorGetElement(const DenseTensor &self, size_t offset) {
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
     const T *a = self.data<T>();
     auto p = self.place();
-#if defined(PADDLE_WITH_CUDA)
     phi::SyncCurrentGPUStreamBeforeBlockingCopy(p);
-#endif
     paddle::memory::Copy(CPUPlace(), &b, p, a + offset, sizeof(T), nullptr);
 #endif
   } else if (phi::is_custom_place(self.place())) {
@@ -399,13 +397,9 @@ void TensorSetElement(DenseTensor *self, size_t offset, T elem) {
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
     auto p = self->place();
     T *a = self->mutable_data<T>(p);
-#if defined(PADDLE_WITH_CUDA)
     phi::SyncCurrentGPUStreamBeforeBlockingCopy(p);
-#endif
     paddle::memory::Copy(p, a + offset, CPUPlace(), &elem, sizeof(T), nullptr);
-#if defined(PADDLE_WITH_CUDA)
     phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(p);
-#endif
 #endif
   } else if (phi::is_custom_place(self->place())) {
 #if defined(PADDLE_WITH_CUSTOM_DEVICE)
@@ -505,14 +499,13 @@ void SetTensorFromPyArrayT(
       platform::CUDADeviceGuard guard(place.device);
       auto dst = self->mutable_data<T>(place);
 #ifdef PADDLE_WITH_HIP
-      paddle::platform::GpuMemcpySync(
-          dst, array.data(), array.nbytes(), hipMemcpyHostToDevice);
+      const gpuMemcpyKind kind = hipMemcpyHostToDevice;
 #else
-      phi::SyncCurrentGPUStreamBeforeBlockingCopy(place);
-      paddle::platform::GpuMemcpySync(
-          dst, array.data(), array.nbytes(), cudaMemcpyHostToDevice);
-      phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(place);
+      const gpuMemcpyKind kind = cudaMemcpyHostToDevice;
 #endif
+      phi::SyncCurrentGPUStreamBeforeBlockingCopy(place);
+      paddle::platform::GpuMemcpySync(dst, array.data(), array.nbytes(), kind);
+      phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(place);
 
     } else if (phi::is_cuda_pinned_place(place)) {
       auto dst = self->mutable_data<T>(place);
@@ -1089,10 +1082,8 @@ inline py::array TensorToPyArray(const DenseTensor &tensor,
     cpu_tensor.ResetHolder(std::shared_ptr<phi::Allocation>(
         tmp_allocation_ptr.release(), tmp_allocation_ptr.get_deleter()));
 
-#if defined(PADDLE_WITH_CUDA)
     platform::CUDADeviceGuard dev_guard(tensor.place().GetDeviceId());
     phi::SyncCurrentGPUStreamBeforeBlockingCopy(tensor.place());
-#endif
     paddle::platform::GpuMemcpySync(cpu_tensor.Holder()->ptr(),
                                     tensor.Holder()->ptr(),
                                     tensor.Holder()->size(),

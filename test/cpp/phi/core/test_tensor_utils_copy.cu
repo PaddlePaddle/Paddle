@@ -19,11 +19,12 @@
 
 #include "paddle/phi/backends/context_pool.h"
 #include "paddle/phi/backends/gpu/gpu_context.h"
+#include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/core/cuda_stream.h"
 #include "paddle/phi/core/dense_tensor.h"
 #include "paddle/phi/core/tensor_utils.h"
 
-#ifdef PADDLE_WITH_CUDA
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 namespace {
 
 __global__ void DelayedFillKernel(float* dst,
@@ -49,6 +50,28 @@ __global__ void CopyPlusOneKernel(const float* src, float* dst, int n) {
   }
 }
 
+void LaunchDelayedFill(
+    float* dst, int n, float val, uint64_t spin_cycles, gpuStream_t stream) {
+#ifdef PADDLE_WITH_HIP
+  hipLaunchKernelGGL(
+      DelayedFillKernel, dim3(1), dim3(n), 0, stream, dst, n, val, spin_cycles);
+#else
+  DelayedFillKernel<<<1, n, 0, stream>>>(dst, n, val, spin_cycles);
+#endif
+}
+
+void LaunchCopyPlusOne(const float* src,
+                       float* dst,
+                       int n,
+                       gpuStream_t stream) {
+#ifdef PADDLE_WITH_HIP
+  hipLaunchKernelGGL(
+      CopyPlusOneKernel, dim3(1), dim3(n), 0, stream, src, dst, n);
+#else
+  CopyPlusOneKernel<<<1, n, 0, stream>>>(src, dst, n);
+#endif
+}
+
 }  // namespace
 
 TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
@@ -69,11 +92,10 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
   phi::DenseTensor d_src;
   d_src.Resize({kNumel});
   float* d_src_ptr = ctx->Alloc<float>(&d_src);
-  ASSERT_EQ(cudaMemsetAsync(
-                d_src_ptr, 0, kNumel * sizeof(float), nb_stream.raw_stream()),
-            cudaSuccess);
-  DelayedFillKernel<<<1, kNumel, 0, nb_stream.raw_stream()>>>(
-      d_src_ptr, kNumel, 42.5f, kSpinCycles);
+  phi::backends::gpu::GpuMemsetAsync(
+      d_src_ptr, 0, kNumel * sizeof(float), nb_stream.raw_stream());
+  LaunchDelayedFill(
+      d_src_ptr, kNumel, 42.5f, kSpinCycles, nb_stream.raw_stream());
 
   phi::DenseTensor h_dst;
   phi::Copy(*ctx, d_src, phi::CPUPlace(), /*blocking=*/true, &h_dst);
@@ -92,16 +114,14 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
   phi::DenseTensor d_buf;
   d_buf.Resize({kNumel});
   float* d_buf_ptr = ctx->Alloc<float>(&d_buf);
-  ASSERT_EQ(cudaMemsetAsync(
-                d_buf_ptr, 0, kNumel * sizeof(float), nb_stream.raw_stream()),
-            cudaSuccess);
+  phi::backends::gpu::GpuMemsetAsync(
+      d_buf_ptr, 0, kNumel * sizeof(float), nb_stream.raw_stream());
   phi::Copy(*ctx, h_src, gpu0, /*blocking=*/true, &d_buf);
 
   phi::DenseTensor d_out;
   d_out.Resize({kNumel});
   float* d_out_ptr = ctx->Alloc<float>(&d_out);
-  CopyPlusOneKernel<<<1, kNumel, 0, nb_stream.raw_stream()>>>(
-      d_buf_ptr, d_out_ptr, kNumel);
+  LaunchCopyPlusOne(d_buf_ptr, d_out_ptr, kNumel, nb_stream.raw_stream());
   phi::DenseTensor h_out;
   phi::Copy(*ctx, d_out, phi::CPUPlace(), /*blocking=*/true, &h_out);
   for (int i = 0; i < kNumel; ++i) {
@@ -112,11 +132,10 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
   phi::DenseTensor d_mid;
   d_mid.Resize({kNumel});
   float* d_mid_ptr = ctx->Alloc<float>(&d_mid);
-  DelayedFillKernel<<<1, kNumel, 0, nb_stream.raw_stream()>>>(
-      d_src_ptr, kNumel, 13.5f, kSpinCycles);
+  LaunchDelayedFill(
+      d_src_ptr, kNumel, 13.5f, kSpinCycles, nb_stream.raw_stream());
   phi::Copy(*ctx, d_src, gpu0, /*blocking=*/true, &d_mid);
-  CopyPlusOneKernel<<<1, kNumel, 0, nb_stream.raw_stream()>>>(
-      d_mid_ptr, d_out_ptr, kNumel);
+  LaunchCopyPlusOne(d_mid_ptr, d_out_ptr, kNumel, nb_stream.raw_stream());
   phi::Copy(*ctx, d_out, phi::CPUPlace(), /*blocking=*/true, &h_out);
   for (int i = 0; i < kNumel; ++i) {
     ASSERT_FLOAT_EQ(h_out.data<float>()[i], 14.5f);
@@ -138,4 +157,4 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
 
   ctx->SetCUDAStream(main_stream, /*clear=*/false);
 }
-#endif  // PADDLE_WITH_CUDA
+#endif  // defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
