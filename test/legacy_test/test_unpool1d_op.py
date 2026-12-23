@@ -16,10 +16,10 @@ import unittest
 
 import numpy as np
 from op_test import get_device_place, get_places, is_custom_device
-from paddle.base import core
 
 import paddle
 import paddle.nn.functional as F
+from paddle.base import core
 
 paddle.enable_static()
 paddle.seed(2022)
@@ -286,7 +286,6 @@ class TestUnpool1DOpAPI_Compatibility(unittest.TestCase):
         )
 
 
-
 class TestUnpool1DOpFP16BF16Dygraph(unittest.TestCase):
     def _run_dtype(self, place, dtype):
         with paddle.base.dygraph.guard(place):
@@ -302,7 +301,10 @@ class TestUnpool1DOpFP16BF16Dygraph(unittest.TestCase):
                 x_np, indices_np, [2], [2], [0], [8]
             ).astype("float32")
             np.testing.assert_allclose(
-                out.astype("float32").numpy(), expected_out, rtol=1e-3, atol=1e-3
+                out.astype("float32").numpy(),
+                expected_out,
+                rtol=1e-3,
+                atol=1e-3,
             )
             grad_out = paddle.to_tensor(grad_out_np, dtype=dtype)
             out.backward(grad_out)

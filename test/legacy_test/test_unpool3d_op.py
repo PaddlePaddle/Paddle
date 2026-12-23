@@ -514,7 +514,6 @@ class TestUnpool3DOpAPI_static(unittest.TestCase):
                 )
 
 
-
 class TestUnpool3DOpFP16(OpTest):
     def setUp(self):
         self.op_type = "unpool3d"
@@ -635,7 +634,10 @@ class TestUnpool3DOpFP16BF16Dygraph(unittest.TestCase):
                 x_np, indices_np, [2, 2, 2], [2, 2, 2], [0, 0, 0], [4, 4, 4]
             ).astype("float32")
             np.testing.assert_allclose(
-                out.astype("float32").numpy(), expected_out, rtol=1e-3, atol=1e-3
+                out.astype("float32").numpy(),
+                expected_out,
+                rtol=1e-3,
+                atol=1e-3,
             )
             grad_out = paddle.to_tensor(grad_out_np, dtype=dtype)
             out.backward(grad_out)
