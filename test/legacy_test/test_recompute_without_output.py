@@ -55,7 +55,11 @@ class TestRecomputeEarlyReplay(unittest.TestCase):
         self.assertEqual(calls, [False])
         self.assertIsNotNone(owner.ctx)
         if early_replay:
-            RecomputeFunction._recompute_forward(owner.ctx)
+            tracer = paddle.base.framework._dygraph_tracer()
+            with paddle.no_grad():
+                previous_has_grad = tracer._has_grad
+                RecomputeFunction._recompute_forward(owner.ctx)
+                self.assertEqual(tracer._has_grad, previous_has_grad)
             self.assertEqual(calls, [False, True])
         output.sum().backward()
         self.assertEqual(calls, [False, True])
