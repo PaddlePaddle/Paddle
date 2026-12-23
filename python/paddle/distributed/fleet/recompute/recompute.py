@@ -803,6 +803,7 @@ class RecomputeFunction(PyLayer):
         replay_args, replay_kwargs = ctx.spec.unflatten(detached)
 
         tracer = framework._dygraph_tracer()
+        previous_has_grad = tracer._has_grad
         tracer._has_grad = True
 
         if ctx.preserve_rng_state:
@@ -818,19 +819,22 @@ class RecomputeFunction(PyLayer):
         else:
             rng_ctx = contextlib.nullcontext()
 
-        with (
-            rng_ctx,
-            paddle.amp.auto_cast(
-                enable=ctx.is_fw_autocast,
-                custom_white_list=ctx.amp_white_list,
-                custom_black_list=ctx.amp_black_list,
-                level=ctx.amp_level,
-                dtype=ctx.amp_dtype,
-            ),
-            _recompute_context,
-            _recompute_segment(ctx),
-        ):
-            outputs = ctx.run_function(*replay_args, **replay_kwargs)
+        try:
+            with (
+                rng_ctx,
+                paddle.amp.auto_cast(
+                    enable=ctx.is_fw_autocast,
+                    custom_white_list=ctx.amp_white_list,
+                    custom_black_list=ctx.amp_black_list,
+                    level=ctx.amp_level,
+                    dtype=ctx.amp_dtype,
+                ),
+                _recompute_context,
+                _recompute_segment(ctx),
+            ):
+                outputs = ctx.run_function(*replay_args, **replay_kwargs)
+        finally:
+            tracer._has_grad = previous_has_grad
 
         if isinstance(outputs, core.eager.Tensor):
             outputs = (outputs,)
