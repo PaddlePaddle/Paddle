@@ -409,21 +409,40 @@ class TestGroupNormAPIV2_With_NLC_fp16(unittest.TestCase):
             )
 
 
-class TestGroupNormAPIV2_With_NHWC_fp16(unittest.TestCase):
+class TestGroupNormConstantInput(unittest.TestCase):
     @unittest.skipUnless(core.is_compiled_with_cuda(), "Requires CUDA")
     def test_constant_input(self):
+        # These constants can make E[x^2] - E[x]^2 round below -epsilon.
+        cases = [
+            ("float16", "NHWC", 3, 12.03125),
+            ("float16", "NCHW", 5, 15.1),
+            ("float32", "NHWC", 3, 12.8),
+            ("float32", "NCHW", 3, 12.1),
+            ("float64", "NHWC", 3, 1050001.01),
+        ]
         with base.dygraph.guard(base.CUDAPlace(0)):
-            # The two moments can round in opposite directions in FP32.
-            x = paddle.full([1, 1, 3, 128], 12.03125, dtype="float16")
-            y = paddle.nn.functional.group_norm(
-                x,
-                num_groups=32,
-                weight=paddle.ones([128], dtype=x.dtype),
-                bias=paddle.zeros([128], dtype=x.dtype),
-                data_format="NHWC",
-            )
-            np.testing.assert_allclose(y.numpy(), 0.0, atol=1e-3)
+            for dtype, layout, width, value in cases:
+                with self.subTest(dtype=dtype, layout=layout):
+                    shape = (
+                        [1, 1, width, 128]
+                        if layout == "NHWC"
+                        else [1, 128, 1, width]
+                    )
+                    x = paddle.full(shape, value, dtype=dtype)
+                    weight = paddle.ones([128], dtype=dtype)
+                    bias = paddle.zeros([128], dtype=dtype)
+                    for tensor in (x, weight, bias):
+                        tensor.stop_gradient = False
+                    y = paddle.nn.functional.group_norm(
+                        x, 32, weight=weight, bias=bias, data_format=layout
+                    )
+                    y.sum().backward()
+                    np.testing.assert_allclose(y.numpy(), 0.0, atol=1e-3)
+                    for tensor in (x, weight, bias):
+                        self.assertTrue(np.isfinite(tensor.grad.numpy()).all())
 
+
+class TestGroupNormAPIV2_With_NHWC_fp16(unittest.TestCase):
     def test_numerical_accuracy(self):
         if not (core.is_compiled_with_cuda() or is_custom_device()):
             return

@@ -620,6 +620,13 @@ inline __device__ void GroupNormCompute<bfloat16, 2>(
 }
 #endif
 
+// Roundoff in E[x^2] - E[x]^2 can make the variance negative.
+// Use a comparison instead of fmax so NaN inputs still propagate.
+template <typename T>
+__device__ __forceinline__ T ClampGroupNormVariance(T variance) {
+  return variance < T(0) ? T(0) : variance;
+}
+
 template <typename T, int THREADS_PER_CHANNEL>
 __global__ void groupNormNDHWCScaleKernel(
     const GroupNormNDHWCParams<T> params) {
@@ -644,11 +651,7 @@ __global__ void groupNormNDHWCScaleKernel(
   float sumSq = params.redBuffer[(2 * ni + 1) * params.groups + gi];
 
   // Compute the variance.
-  float var = sumSq * params.invDHWC - (mean * mean);
-  // Roundoff can make the variance negative for nearly constant groups.
-  if (var < 0.0f) {
-    var = 0.0f;
-  }
+  float var = ClampGroupNormVariance(sumSq * params.invDHWC - mean * mean);
 
   if (params.var_data != nullptr) {
     params.var_data[ni * params.groups + gi] = var;
@@ -1327,7 +1330,7 @@ __global__ void GroupNormForward(const T* x,
       auto ng = bid * groups + gid;
       AccT x_mean = mean[ng];
       AccT x_var = var[ng];
-      x_var = x_var - x_mean * x_mean;
+      x_var = ClampGroupNormVariance(x_var - x_mean * x_mean);
 
       AccT var_inv = rsqrt(x_var + epsilon);
       if (cid == 0 && threadIdx.x == 0) {
