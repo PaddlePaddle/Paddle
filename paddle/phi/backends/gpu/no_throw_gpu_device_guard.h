@@ -27,35 +27,23 @@ namespace backends {
 namespace gpu {
 
 // Non-throwing RAII device guard for destructors and teardown paths where the
-// CUDA/HIP runtime may already be unloading. Callers check `ok()` before
-// issuing device-scoped cleanup operations.
+// CUDA/HIP runtime may already be unloading.
 class NoThrowGPUDeviceGuard {
  public:
   explicit inline NoThrowGPUDeviceGuard(int dev_id) noexcept {
     int prev_id = -1;
 #ifdef PADDLE_WITH_HIP
-    if (hipGetDevice(&prev_id) != hipSuccess) {
-      return;
-    }
-    if (prev_id != dev_id) {
-      if (hipSetDevice(dev_id) != hipSuccess) {
-        return;
-      }
-      prev_id_ = prev_id;
-    }
-    ok_ = true;
+    if (hipGetDevice(&prev_id) == hipSuccess &&
+        (prev_id == dev_id || hipSetDevice(dev_id) == hipSuccess)) {
 #else
-    if (cudaGetDevice(&prev_id) != cudaSuccess) {
-      return;
-    }
-    if (prev_id != dev_id) {
-      if (cudaSetDevice(dev_id) != cudaSuccess) {
-        return;
-      }
-      prev_id_ = prev_id;
-    }
-    ok_ = true;
+    if (cudaGetDevice(&prev_id) == cudaSuccess &&
+        (prev_id == dev_id || cudaSetDevice(dev_id) == cudaSuccess)) {
 #endif
+      if (prev_id != dev_id) {
+        prev_id_ = prev_id;
+      }
+      ok_ = true;
+    }
   }
 
   inline ~NoThrowGPUDeviceGuard() noexcept {

@@ -18,6 +18,7 @@ limitations under the License. */
 
 #include "paddle/phi/backends/context_pool.h"
 #include "paddle/phi/backends/gpu/gpu_context.h"
+#include "paddle/phi/backends/gpu/no_throw_gpu_device_guard.h"
 #include "paddle/phi/core/cuda_stream.h"
 #endif
 
@@ -110,6 +111,7 @@ CUDAStream::~CUDAStream() {
   VLOG(10) << "~CUDAStream " << raw_stream();
   if (owned_ && stream_.id() != 0) {
     Synchronize();
+    bool deferred = false;
     if (DeviceContextPool::IsInitialized()) {
       const auto& ctx_map = DeviceContextPool::Instance().device_contexts();
       auto it = ctx_map.find(place_);
@@ -118,16 +120,21 @@ CUDAStream::~CUDAStream() {
               std::future_status::ready) {
         const auto& ctx_ptr = it->second.get();
         if (auto* gpu_ctx = dynamic_cast<GPUContext*>(ctx_ptr.get())) {
-          gpu_ctx->ReleaseStreamResources(raw_stream());
+          deferred = gpu_ctx->ReleaseStreamResources(raw_stream(),
+                                                     /*destroy_stream=*/true);
         }
       }
     }
-    backends::gpu::GPUDeviceGuard guard(place_.device);
+    if (!deferred) {
+      backends::gpu::NoThrowGPUDeviceGuard guard(place_.device);
+      if (guard.ok()) {
 #ifdef PADDLE_WITH_HIP
-    hipStreamDestroy(raw_stream());
+        (void)hipStreamDestroy(raw_stream());
 #else
-    cudaStreamDestroy(raw_stream());
+        (void)cudaStreamDestroy(raw_stream());
 #endif
+      }
+    }
   }
 }
 

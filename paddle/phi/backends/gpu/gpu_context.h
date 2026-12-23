@@ -110,10 +110,10 @@ class PADDLE_API GPUContext : public DeviceContext,
   gpuStream_t raw_stream_noexcept() const noexcept;
 
   /*! \brief  Release per-stream library handles and workspaces for `stream`.
-   *  Callers must not retain raw cuBLAS/cuDNN/cuSOLVER/cuSPARSE/Eigen handles
-   *  or workspace pointers obtained from this context across destruction of
-   *  the stream they belong to. */
-  void ReleaseStreamResources(gpuStream_t stream);
+   *  When `destroy_stream` is true and an entry is released, `stream` is
+   *  destroyed once the last concurrent reference drops, and true is returned.
+   */
+  bool ReleaseStreamResources(gpuStream_t stream, bool destroy_stream = false);
 
   /*! \brief  Return CUDAStream in the device context. */
   CUDAStream* cuda_stream() const;

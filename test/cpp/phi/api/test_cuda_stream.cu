@@ -15,9 +15,7 @@ limitations under the License. */
 #include <gtest/gtest.h>
 
 #include <atomic>
-#include <memory>
 #include <thread>
-#include <vector>
 
 #include "paddle/phi/api/include/context_pool.h"
 #include "paddle/phi/backends/context_pool.h"
@@ -84,20 +82,38 @@ TEST(CUDAStream, PerStreamHandlesAndConcurrentRelease) {
       reader_iters.fetch_add(1, std::memory_order_relaxed);
     }
   });
-  std::vector<std::unique_ptr<phi::CUDAStream>> retired;
   for (int i = 0; i < 16; ++i) {
-    auto tmp = std::make_unique<phi::CUDAStream>(gpu0);
-    ctx->SetCUDAStream(tmp.get(), /*clear=*/false);
+    phi::CUDAStream tmp(gpu0);
+    ctx->SetCUDAStream(&tmp, /*clear=*/false);
     EXPECT_NE(ctx->cublas_handle(), nullptr);
-    ctx->ReleaseStreamResources(tmp->raw_stream());
     ctx->SetCUDAStream(main_stream, /*clear=*/false);
-    retired.push_back(std::move(tmp));
   }
   stop.store(true, std::memory_order_release);
   reader.join();
   EXPECT_GT(reader_iters.load(std::memory_order_relaxed), 0);
-  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-  retired.clear();
+
+  phi::CUDAStream repl_stream(gpu0);
+  phi::GPUContext owned_ctx(gpu0, /*init=*/true);
+  cublasHandle_t old_pri = owned_ctx.cublas_handle();
+  ASSERT_NE(old_pri, nullptr);
+  owned_ctx.SetCUDAStream(owned_ctx.cuda_stream(), /*clear=*/true);
+  EXPECT_EQ(owned_ctx.cublas_handle(), old_pri);
+  owned_ctx.SetCUDAStream(&repl_stream, /*clear=*/true);
+  cublasHandle_t new_pri = owned_ctx.cublas_handle();
+  ASSERT_NE(new_pri, nullptr);
+  {
+    phi::CUDAStream sec(gpu0);
+    owned_ctx.SetCUDAStream(&sec, /*clear=*/false);
+    EXPECT_NE(owned_ctx.cublas_handle(), new_pri);
+    EXPECT_TRUE(owned_ctx.ReleaseStreamResources(sec.raw_stream()));
+  }
+  EXPECT_EQ(owned_ctx.cublas_handle(), new_pri);
+  const float alpha = 1.0f;
+  owned_ctx.CublasCall([&](phi::blasHandle_t h) {
+    EXPECT_EQ(phi::dynload::cublasSaxpy(h, kVecLen, &alpha, d_x, 1, d_y, 1),
+              CUBLAS_STATUS_SUCCESS);
+  });
+  ASSERT_EQ(cudaStreamSynchronize(repl_stream.raw_stream()), cudaSuccess);
   ASSERT_EQ(cudaFree(d_x), cudaSuccess);
   ASSERT_EQ(cudaFree(d_y), cudaSuccess);
 }
