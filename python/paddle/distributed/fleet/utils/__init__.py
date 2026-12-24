@@ -71,6 +71,10 @@ def recompute(
                 list (top-level Tensor args, grad-requiring Tensors from opt-in
                 flattening, top-level tuple Tensor elements) to offload to CPU
                 in forward and restore in backward.
+            offload_async (bool, default False, reentrant only): with
+                offload_indices, copy contiguous CUDA leaves to pinned memory
+                on a side stream and back in backward without blocking the
+                host; other leaves fall back to the synchronous path.
             flatten_containers (bool, default False, reentrant only): recursively
                 flatten every generic container so each reachable
                 grad-requiring Tensor gets its own slot.

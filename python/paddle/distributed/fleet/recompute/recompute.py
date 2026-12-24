@@ -36,6 +36,7 @@ from paddle.distributed.fleet.meta_parallel.parallel_layers.random import (
 from paddle.framework import core, in_dynamic_mode
 
 from ..utils.log_util import logger
+from ._async_offload import _manager as _async_offload_manager
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -663,6 +664,7 @@ class RecomputeFunction(PyLayer):
         preserve_rng_state,
         preserve_external_rng_state,
         offload_indices,
+        offload_async,
         custom_get_state_func,
         custom_set_state_func,
         *args,
@@ -736,8 +738,21 @@ class RecomputeFunction(PyLayer):
             outputs = run_function(*spec.args, **spec.kwargs)
 
         # save input for backward
+        async_indices = set()
+        if offload_async and ctx.offload_indices:
+            async_indices = {
+                i
+                for i in ctx.offload_indices
+                if _async_offload_manager.eligible(leaves[i])
+            }
+        if async_indices:
+            # D2H on a side stream; the leaf switches to the pinned copy once
+            # the copy completes. Ineligible leaves use the sync path below.
+            ctx._async_offload_state = _async_offload_manager.begin_offload(
+                {i: leaves[i] for i in sorted(async_indices)}
+            )
         for i, leaf in enumerate(leaves):
-            if i in ctx.offload_indices:
+            if i in ctx.offload_indices and i not in async_indices:
                 cpu_arg = (
                     leaf.pin_memory()
                     if core.is_compiled_with_cuda()
@@ -773,10 +788,18 @@ class RecomputeFunction(PyLayer):
             # create fresh tensors that always report is_leaf=True, losing
             # whether the original input had an upstream producer.
             is_autograd_leaf = [lf.is_leaf for lf in leaves]
+            target_place = paddle.base.framework._current_expected_place()
+            async_state = getattr(ctx, '_async_offload_state', None)
+            async_restored = (
+                _async_offload_manager.reload(async_state, target_place)
+                if async_state is not None
+                else {}
+            )
             for i in ctx.offload_indices:
-                restored = leaves[i].to(
-                    paddle.base.framework._current_expected_place()
-                )
+                if i in async_restored:
+                    restored = async_restored[i]
+                else:
+                    restored = leaves[i].to(target_place)
                 # NOTE(zhiqiu): tensor.to(device) sets stop_gradient=True
                 restored.stop_gradient = leaves[i].stop_gradient
                 leaves[i] = restored
@@ -1071,7 +1094,8 @@ def recompute(function, *args, **kwargs):
             zero gradient when it has an upstream producer (value-wise
             equivalent to eager's "no contribution").
         **kwargs(Dict): Kwargs should only contain two kinds of key-value params, the one is part of function's key-value params,
-            and the other contains 'preserve_rng_state', 'preserve_external_rng_state', 'use_reentrant', 'offload_indices' and 'flatten_containers'.
+            and the other contains 'preserve_rng_state', 'preserve_external_rng_state', 'use_reentrant', 'offload_indices',
+            'offload_async' and 'flatten_containers'.
             The key-value pair of preserve_rng_state is used to indicate whether to save the forward rng. If it is True,
             then the last forward rng value will be restored when the forward recalculation of backpropagation is performed,
             its default value is True.
@@ -1085,6 +1109,12 @@ def recompute(function, *args, **kwargs):
             leaf list (top-level tensor arguments, the grad-requiring tensors exposed by opt-in flattened
             containers, plus top-level tuple Tensor elements) whose tensors are offloaded to CPU during
             forward and restored in backward, saving device memory.
+            The key-value pair of offload_async is only meaningful together with offload_indices and
+            use_reentrant=True: when True, contiguous non-empty CUDA leaves on the current device are copied
+            to pinned memory on a side stream without blocking the host, and copied back on the current
+            stream in backward without blocking the host. The offloaded tensor keeps its GPU storage until
+            the copy completes, so reading it in between is safe. Other leaves use the synchronous path.
+            Not supported under CUDA graph capture. Its default value is False.
             The key-value pair of flatten_containers is only meaningful when use_reentrant=True: when True,
             recursively flattens every generic container (dict / list / tuple / namedtuple / dataclass) passed
             to the call so each reachable grad-requiring Tensor gets its own gradient slot; stop_gradient=True
@@ -1196,6 +1226,7 @@ def recompute(function, *args, **kwargs):
     # whether to use reentrant method to implement recompute
     use_reentrant = kwargs.pop('use_reentrant', True)
     offload_indices = kwargs.pop('offload_indices', [])
+    offload_async = kwargs.pop('offload_async', False)
     flatten_containers = kwargs.pop('flatten_containers', False)
 
     if custom_state_manager.custom_get_state_func is None:
@@ -1238,6 +1269,7 @@ def recompute(function, *args, **kwargs):
             preserve,
             preserve_external_rng_state,
             offload_indices,
+            offload_async,
             custom_get_state_func,
             custom_set_state_func,
             spec,
