@@ -571,6 +571,9 @@ _BIG = [8192, 4096]
 # Set by TestRecomputeAsyncOffloadAllocators for its child processes.
 _EXPECT_PREFETCH_ENV = "_RECOMPUTE_ASYNC_OFFLOAD_EXPECT_PREFETCH"
 
+# Each child takes ~15s; fail well inside the 120s ctest budget on a hang.
+_CHILD_TIMEOUT_S = 60
+
 
 def _has_cuda():
     return (
@@ -888,7 +891,9 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
         self.assertEqual(dev.prefetched, {})
         self.assertEqual([r() for r in dev.forward_states], [sc])
 
-    def test_prefetch_failure_warns_once(self):
+    def test_prefetch_failure_disables_for_process(self):
+        if not async_offload._stream_safe_allocator_enabled():
+            self.skipTest("prefetch needs the stream-safe allocator")
         sync = self._run_chain("sync")
         self._run_chain("async")  # creates the device offloader
         dev = _manager._devices[async_offload._current_gpu_id()]
@@ -898,14 +903,19 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
                 dev.prefetch_stream,
                 "wait_event",
                 side_effect=MemoryError("injected"),
-            ),
+            ) as failing,
             mock.patch.object(_manager, "reload", new=wrapped),
             self.assertLogs(logger, level="WARNING") as logs,
         ):
             runs = [self._run_chain("async") for _ in range(2)]
+        # One failed attempt, then no retries in later steps.
+        self.assertEqual(failing.call_count, 1)
         self.assertEqual(len(logs.records), 1)
-        self.assertIn("prefetch failed", logs.output[0])
-        self.assertEqual(hits, [False] * 8)
+        self.assertIn("rest of this process", logs.output[0])
+        # Still disabled once the failure cause is gone.
+        with mock.patch.object(_manager, "reload", new=wrapped):
+            runs.append(self._run_chain("async"))
+        self.assertEqual(hits, [False] * 12)
         for run in runs:
             for s, a in zip(sync, run):
                 np.testing.assert_array_equal(a, s)
@@ -1223,9 +1233,24 @@ class TestRecomputeAsyncOffloadAllocators(unittest.TestCase):
     def _run_child(self, flags, expect_prefetch, tests):
         env = dict(os.environ, **flags)
         env[_EXPECT_PREFETCH_ENV] = "1" if expect_prefetch else "0"
-        cmd = [sys.executable, os.path.abspath(__file__)]
+        cmd = [sys.executable, os.path.abspath(__file__), "-v"]
         cmd += [f"TestRecomputeAsyncOffload.{t}" for t in tests]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=_CHILD_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired as e:
+            # On POSIX the partial output is bytes even with text=True.
+            out = "".join(
+                s.decode(errors="replace") if isinstance(s, bytes) else s
+                for s in (e.stdout, e.stderr)
+                if s
+            )
+            self.fail(f"child timed out after {e.timeout}s:\n{out}")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_without_stream_safe_allocator(self):

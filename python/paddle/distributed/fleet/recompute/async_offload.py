@@ -72,7 +72,6 @@ class _DeviceOffloader:
         self.forward_states: list[weakref.ReferenceType] = []
         self.prefetched: dict[int, _Prefetched] = {}
         self.prefetch_failed = False
-        self.prefetch_warned = False
 
 
 _stream_safe_allocator_state: bool | None = None
@@ -251,8 +250,6 @@ class _AsyncOffloadManager:
                 )
             )
             state = _AsyncOffloadState(device_id, ev_done, pins, shapes, dtypes)
-            if not dev.forward_states:
-                dev.prefetch_failed = False
             dev.forward_states.append(weakref.ref(state))
         return state
 
@@ -309,13 +306,12 @@ class _AsyncOffloadManager:
                 ev.record(stream)
         except Exception as e:
             stream.synchronize()
+            # Retrying would hit the same OOM and its cache flush every step.
             dev.prefetch_failed = True
-            if not dev.prefetch_warned:
-                dev.prefetch_warned = True
-                logger.warning(
-                    f"[Recompute]: async offload H2D prefetch failed on GPU "
-                    f"{dev.device_id}, disabled for the rest of this step: {e!r}"
-                )
+            logger.warning(
+                f"[Recompute]: async offload H2D prefetch failed on GPU "
+                f"{dev.device_id}, disabled for the rest of this process: {e!r}"
+            )
             return
         except BaseException:
             stream.synchronize()
@@ -390,7 +386,6 @@ class _AsyncOffloadManager:
                 dev.prefetched.clear()
                 dev.forward_states.clear()
                 dev.prefetch_failed = False
-                dev.prefetch_warned = False
 
 
 _manager = _AsyncOffloadManager()
