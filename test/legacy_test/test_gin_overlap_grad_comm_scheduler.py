@@ -219,9 +219,7 @@ class SingleProcessTestCase(unittest.TestCase):
                 {
                     "PADDLE_LOCAL_SIZE": "2",
                     "FLAGS_pp_check_naninf": "0",
-                    "GIN_CONTEXTS": "",
                     "PADDLE_GIN_CONTEXTS": "",
-                    "GIN_CONNECTION_TYPE": "",
                     "PADDLE_GIN_CONNECTION_TYPE": "",
                 },
             ),
@@ -1552,69 +1550,63 @@ class TestGinContextsAndConnectionType(BuildTestCase):
     def test_gin_contexts_default_and_env_overrides(self):
         self.assertEqual(gcs.GIN_CONTEXTS, 2)
         self.assertEqual(gcs._gin_contexts(), 2)
-        for env_key in ("GIN_CONTEXTS", "PADDLE_GIN_CONTEXTS"):
-            for raw, expected in (("1", 1), ("4", 4), ("8", 8), (" 4 ", 4)):
-                with (
-                    self.subTest(env_key=env_key, raw=raw),
-                    mock.patch.dict(os.environ, {env_key: raw}),
-                ):
-                    self.assertEqual(gcs._gin_contexts(), expected)
-            for bad in ("0", "-1", "-8", "abc", "2.5"):
-                with (
-                    self.subTest(env_key=env_key, bad=bad),
-                    mock.patch.dict(os.environ, {env_key: bad}),
-                    self.assertRaisesRegex(ValueError, env_key),
-                ):
-                    gcs._gin_contexts()
-        # PADDLE_GIN_CONTEXTS takes precedence over GIN_CONTEXTS; blank falls back
-        with mock.patch.dict(
-            os.environ, {"PADDLE_GIN_CONTEXTS": "8", "GIN_CONTEXTS": "4"}
+        for raw, expected in (
+            (" ", 2),
+            ("1", 1),
+            ("4", 4),
+            ("8", 8),
+            (" 4 ", 4),
         ):
-            self.assertEqual(gcs._gin_contexts(), 8)
-        with mock.patch.dict(
-            os.environ, {"PADDLE_GIN_CONTEXTS": " ", "GIN_CONTEXTS": "4"}
-        ):
-            self.assertEqual(gcs._gin_contexts(), 4)
+            with (
+                self.subTest(raw=raw),
+                mock.patch.dict(os.environ, {"PADDLE_GIN_CONTEXTS": raw}),
+            ):
+                self.assertEqual(gcs._gin_contexts(), expected)
+        for bad in ("0", "-1", "-8", "abc", "2.5"):
+            with (
+                self.subTest(bad=bad),
+                mock.patch.dict(os.environ, {"PADDLE_GIN_CONTEXTS": bad}),
+                self.assertRaisesRegex(ValueError, "PADDLE_GIN_CONTEXTS"),
+            ):
+                gcs._gin_contexts()
+        # Unprefixed GIN_CONTEXTS is ignored.
+        with mock.patch.dict(os.environ, {"GIN_CONTEXTS": "4"}):
+            self.assertEqual(gcs._gin_contexts(), 2)
+        with mock.patch.dict(os.environ, {"GIN_CONTEXTS": "0"}):
+            self.assertEqual(gcs._gin_contexts(), 2)
 
     def test_gin_connection_type_default_and_env_overrides(self):
         self.assertIsNone(gcs._gin_connection_type())
-        for env_key in ("GIN_CONNECTION_TYPE", "PADDLE_GIN_CONNECTION_TYPE"):
-            for raw, expected in (
-                ("rail", "rail"),
-                ("RAIL", "rail"),
-                (" full ", "full"),
-                ("FULL", "full"),
+        for raw, expected in (
+            (" ", None),
+            ("rail", "rail"),
+            ("RAIL", "rail"),
+            (" full ", "full"),
+            ("FULL", "full"),
+        ):
+            with (
+                self.subTest(raw=raw),
+                mock.patch.dict(
+                    os.environ, {"PADDLE_GIN_CONNECTION_TYPE": raw}
+                ),
             ):
-                with (
-                    self.subTest(env_key=env_key, raw=raw),
-                    mock.patch.dict(os.environ, {env_key: raw}),
-                ):
-                    self.assertEqual(gcs._gin_connection_type(), expected)
-            for bad in ("custom", "none", "1"):
-                with (
-                    self.subTest(env_key=env_key, bad=bad),
-                    mock.patch.dict(os.environ, {env_key: bad}),
-                    self.assertRaisesRegex(ValueError, env_key),
-                ):
-                    gcs._gin_connection_type()
-        # PADDLE_GIN_CONNECTION_TYPE takes precedence over GIN_CONNECTION_TYPE;
-        # blank falls back to GIN_CONNECTION_TYPE.
-        with mock.patch.dict(
-            os.environ,
-            {
-                "PADDLE_GIN_CONNECTION_TYPE": "rail",
-                "GIN_CONNECTION_TYPE": "full",
-            },
-        ):
-            self.assertEqual(gcs._gin_connection_type(), "rail")
-        with mock.patch.dict(
-            os.environ,
-            {
-                "PADDLE_GIN_CONNECTION_TYPE": " ",
-                "GIN_CONNECTION_TYPE": "full",
-            },
-        ):
-            self.assertEqual(gcs._gin_connection_type(), "full")
+                self.assertEqual(gcs._gin_connection_type(), expected)
+        for bad in ("custom", "none", "1"):
+            with (
+                self.subTest(bad=bad),
+                mock.patch.dict(
+                    os.environ, {"PADDLE_GIN_CONNECTION_TYPE": bad}
+                ),
+                self.assertRaisesRegex(
+                    ValueError, "PADDLE_GIN_CONNECTION_TYPE"
+                ),
+            ):
+                gcs._gin_connection_type()
+        # Unprefixed GIN_CONNECTION_TYPE is ignored.
+        with mock.patch.dict(os.environ, {"GIN_CONNECTION_TYPE": "full"}):
+            self.assertIsNone(gcs._gin_connection_type())
+        with mock.patch.dict(os.environ, {"GIN_CONNECTION_TYPE": "bad"}):
+            self.assertIsNone(gcs._gin_connection_type())
 
         # Per-group resolution under unset (None), explicit 'rail', and 'full'.
         dense_rpn2 = gcs._GroupLayout(
@@ -1653,7 +1645,13 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 "RAIL",
                 12,
             ),
-            ("GIN_CONTEXTS=4", {"GIN_CONTEXTS": "4"}, (4, True), "RAIL", 24),
+            (
+                "PADDLE_GIN_CONTEXTS=4",
+                {"PADDLE_GIN_CONTEXTS": "4"},
+                (4, True),
+                "RAIL",
+                24,
+            ),
             (
                 "PADDLE_GIN_CONTEXTS=1 full",
                 {
@@ -1665,8 +1663,11 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 8,
             ),
             (
-                "GIN_CONTEXTS=8 GIN_CONNECTION_TYPE=full",
-                {"GIN_CONTEXTS": "8", "GIN_CONNECTION_TYPE": "full"},
+                "PADDLE_GIN_CONTEXTS=8 full",
+                {
+                    "PADDLE_GIN_CONTEXTS": "8",
+                    "PADDLE_GIN_CONNECTION_TYPE": "full",
+                },
                 (8, False),
                 "FULL",
                 64,
@@ -1736,71 +1737,53 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         self.assertEqual(win.est_gdaki_qps, 6)
 
         # Explicit rail forces rail on both groups and raises for moe rpn > 1.
-        for env_key in ("GIN_CONNECTION_TYPE", "PADDLE_GIN_CONNECTION_TYPE"):
-            with self.subTest(explicit_rail=env_key):
-                gcs.scheduler = None
-                self.world = FakeGroup(
-                    range(4), rank=1, group_id=1, ranks_per_node=2
-                )
-                self.moe_group = FakeGroup(
-                    [0, 1], rank=1, group_id=2, ranks_per_node=2
-                )
-                with (
-                    mock.patch.dict(os.environ, {env_key: "rail"}),
-                    self.assertRaisesRegex(
-                        RuntimeError,
-                        r"moe_sharding group has ranks_per_node=2.*"
-                        r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
-                        r"unset PADDLE_GIN_CONNECTION_TYPE.*"
-                        r"PADDLE_GIN_CONNECTION_TYPE=full",
-                    ),
-                ):
-                    gcs.build_grad_comm_scheduler(self.v2_opt())
-                self.assertEqual(self.world.process_group.dev_comm_calls, [])
-                self.assertEqual(
-                    self.moe_group.process_group.dev_comm_calls, []
-                )
-                self.assertIsNone(gcs.scheduler)
+        gcs.scheduler = None
+        self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "rail"}),
+            self.assertRaisesRegex(
+                RuntimeError,
+                r"moe_sharding group has ranks_per_node=2.*"
+                r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
+                r"unset PADDLE_GIN_CONNECTION_TYPE.*"
+                r"PADDLE_GIN_CONNECTION_TYPE=full",
+            ),
+        ):
+            gcs.build_grad_comm_scheduler(self.v2_opt())
+        self.assertEqual(self.world.process_group.dev_comm_calls, [])
+        self.assertEqual(self.moe_group.process_group.dev_comm_calls, [])
+        self.assertIsNone(gcs.scheduler)
 
-                bad_expert_layout = gcs._GroupLayout(
-                    self.moe_group, "moe_sharding"
-                )
-                with (
-                    mock.patch.dict(os.environ, {env_key: "rail"}),
-                    self.assertRaisesRegex(
-                        RuntimeError, "moe_sharding group has ranks_per_node=2"
-                    ),
-                ):
-                    gcs._GroupWindows(bad_expert_layout, 4096, 4096, 4096)
-                with self.assertRaisesRegex(
-                    RuntimeError, "moe_sharding group has ranks_per_node=2"
-                ):
-                    gcs._GroupWindows(
-                        bad_expert_layout, 4096, 4096, 4096, rail_only=True
-                    )
-                self.assertEqual(
-                    self.moe_group.process_group.dev_comm_calls, []
-                )
+        bad_expert_layout = gcs._GroupLayout(self.moe_group, "moe_sharding")
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "rail"}),
+            self.assertRaisesRegex(
+                RuntimeError, "moe_sharding group has ranks_per_node=2"
+            ),
+        ):
+            gcs._GroupWindows(bad_expert_layout, 4096, 4096, 4096)
+        with self.assertRaisesRegex(
+            RuntimeError, "moe_sharding group has ranks_per_node=2"
+        ):
+            gcs._GroupWindows(
+                bad_expert_layout, 4096, 4096, 4096, rail_only=True
+            )
+        self.assertEqual(self.moe_group.process_group.dev_comm_calls, [])
 
     def test_moe_sharding_ranks_per_node_gt_1_allowed_under_full(self):
-        for env_key in ("GIN_CONNECTION_TYPE", "PADDLE_GIN_CONNECTION_TYPE"):
-            with self.subTest(env_key=env_key):
-                gcs.scheduler = None
-                self.world = FakeGroup(
-                    range(4), rank=1, group_id=1, ranks_per_node=2
-                )
-                self.moe_group = FakeGroup(
-                    [0, 1], rank=1, group_id=2, ranks_per_node=2
-                )
-                with mock.patch.dict(os.environ, {env_key: "full"}):
-                    built = gcs.build_grad_comm_scheduler(self.v2_opt())
-                self.assertIsInstance(built, RecordingScheduler)
-                self.assertEqual(
-                    self.world.process_group.dev_comm_calls, [(2, False)]
-                )
-                self.assertEqual(
-                    self.moe_group.process_group.dev_comm_calls, [(2, False)]
-                )
+        gcs.scheduler = None
+        self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "full"}
+        ):
+            built = gcs.build_grad_comm_scheduler(self.v2_opt())
+        self.assertIsInstance(built, RecordingScheduler)
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, False)])
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls, [(2, False)]
+        )
 
     def test_rail_validation_uses_communicator_ranks_per_node_not_global_mod(
         self,
@@ -1903,10 +1886,11 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                     )
 
     def test_mismatched_gin_settings_across_ranks_raises_before_dev_comm(self):
-        # Verifies that differing GIN_CONTEXTS or GIN_CONNECTION_TYPE /
-        # per-group rail_only across ranks fails via _all_ranks_same BEFORE any
-        # get_or_create_dev_comm() call (preventing NCCL GDAKI allToAll
-        # deadlocks and mismatched barrier allocations).
+        # Verifies that differing PADDLE_GIN_CONTEXTS or
+        # PADDLE_GIN_CONNECTION_TYPE / per-group rail_only across ranks fails
+        # via _all_ranks_same BEFORE any get_or_create_dev_comm() call
+        # (preventing NCCL GDAKI allToAll deadlocks and mismatched barrier
+        # allocations).
         cases = (
             (
                 "mismatched gin_contexts on dense",
@@ -2042,7 +2026,10 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 )
 
     def test_invalid_env_raises_before_dev_comm(self):
-        for env in ({"GIN_CONTEXTS": "0"}, {"GIN_CONNECTION_TYPE": "bad"}):
+        for env in (
+            {"PADDLE_GIN_CONTEXTS": "0"},
+            {"PADDLE_GIN_CONNECTION_TYPE": "bad"},
+        ):
             with self.subTest(env=env):
                 with (
                     mock.patch.dict(os.environ, env),

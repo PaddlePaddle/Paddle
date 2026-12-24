@@ -162,6 +162,7 @@ TEST(GinRailValidationTest, ValidateGinGroupRailTopology) {
     EXPECT_NE(err.find("NCCL_GIN_CONNECTION_RAIL"), std::string::npos);
     EXPECT_NE(err.find("ranks_per_node == 1"), std::string::npos);
     EXPECT_NE(err.find("PADDLE_GIN_CONNECTION_TYPE=full"), std::string::npos);
+    EXPECT_EQ(err.find("(or GIN_CONNECTION_TYPE"), std::string::npos);
   }
 }
 

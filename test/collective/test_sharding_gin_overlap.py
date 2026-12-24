@@ -42,8 +42,6 @@ def _requested_gin_connection_type():
     or None when unset (default per-group selection)."""
     raw = os.getenv("PADDLE_GIN_CONNECTION_TYPE")
     if raw is None or raw.strip() == "":
-        raw = os.getenv("GIN_CONNECTION_TYPE")
-    if raw is None or raw.strip() == "":
         return None
     return raw.strip().lower()
 

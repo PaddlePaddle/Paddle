@@ -349,7 +349,7 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
           "ignore rankStride in GDAKI and silently fall back to "
           "NCCL_GIN_CONNECTION_FULL, but the loaded NCCL version code is %d. "
           "Please upgrade NCCL to 2.31.0 or newer, or explicitly set "
-          "PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full).",
+          "PADDLE_GIN_CONNECTION_TYPE=full.",
           kMinNcclVersionForGinRail,
           nccl_version));
     }
@@ -471,8 +471,8 @@ void* NCCLCommContext::LsaPointer(void* window, int lsa_index, size_t offset) {
 #else
   PADDLE_THROW(common::errors::Unavailable(
       "Paddle was not built with PADDLE_WITH_GIN_OVERLAP (the NCCL device "
-      "API: NCCL 2.30.7 or newer with nccl_device.h, runtime NCCL 2.31.0 or "
-      "newer for rail_only=true, CUDA 13.0 or newer, sm_90 or newer)."));
+      "API: NCCL 2.30.7 or newer with nccl_device.h, CUDA 13.0 or newer, "
+      "sm_90 or newer)."));
 #endif
 }
 
@@ -585,8 +585,8 @@ NCCLHostWindow NCCLCommContext::AllocHostWindow(size_t bytes) {
 #else
   PADDLE_THROW(common::errors::Unavailable(
       "Paddle was not built with PADDLE_WITH_GIN_OVERLAP (the NCCL device "
-      "API: NCCL 2.30.7 or newer with nccl_device.h, runtime NCCL 2.31.0 or "
-      "newer for rail_only=true, CUDA 13.0 or newer, sm_90 or newer)."));
+      "API: NCCL 2.30.7 or newer with nccl_device.h, CUDA 13.0 or newer, "
+      "sm_90 or newer)."));
 #endif
 }
 
