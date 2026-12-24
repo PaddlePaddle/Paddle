@@ -694,6 +694,7 @@ class _ReplayState:
             paddle.incubate.set_rng_state(previous, use_index=True)
 
     def _capture(self):
+        self.default_dtype = paddle.get_default_dtype()
         # suspend() uses a shallow copy. Replace snapshot fields so that a
         # failed early replay can still retry from the original forward.
         # NOTE recompute with restore RNG only support one scenario where one process for one cuda gpu.
@@ -736,6 +737,11 @@ class _ReplayState:
         self.amp_white_list, self.amp_black_list = tracer._get_amp_op_list()
 
     def _enter(self, grad_enabled):
+        # The replay body can change the dtype even if both start out equal.
+        caller_dtype = paddle.get_default_dtype()
+        self._stack.callback(paddle.set_default_dtype, caller_dtype)
+        if self.default_dtype != caller_dtype:
+            paddle.set_default_dtype(self.default_dtype)
         self._stack.enter_context(paddle.set_grad_enabled(grad_enabled))
         if self.preserve_rng_state:
             self._stack.enter_context(self._forward_rng_index())

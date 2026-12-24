@@ -133,6 +133,48 @@ class TestReplayRNGIndex(unittest.TestCase):
 
 
 class TestRecomputeEarlyReplay(unittest.TestCase):
+    def test_default_dtype_across_suspensions(self):
+        self.addCleanup(paddle.set_default_dtype, paddle.get_default_dtype())
+        for preserve in (False, True):
+            with self.subTest(preserve_rng_state=preserve):
+                paddle.set_default_dtype("float32")
+                state = _ReplayState(preserve_rng_state=preserve)
+                with state.restore():
+                    paddle.set_default_dtype("float64")
+                    with state.suspend():
+                        self.assertEqual(paddle.ones([1]).dtype, paddle.float32)
+                        paddle.set_default_dtype("float16")
+                    self.assertEqual(paddle.ones([1]).dtype, paddle.float64)
+                    paddle.set_default_dtype("float32")
+                    with state.suspend():
+                        self.assertEqual(paddle.ones([1]).dtype, paddle.float16)
+                        paddle.set_default_dtype("float64")
+                    self.assertEqual(paddle.ones([1]).dtype, paddle.float32)
+                self.assertEqual(paddle.get_default_dtype(), "float64")
+                with state.restore():
+                    self.assertEqual(paddle.get_default_dtype(), "float32")
+                self.assertEqual(paddle.get_default_dtype(), "float64")
+
+    def test_default_dtype_on_failed_resume(self):
+        self.addCleanup(paddle.set_default_dtype, paddle.get_default_dtype())
+        paddle.set_default_dtype("float32")
+        state = _ReplayState()
+        with (
+            self.assertRaisesRegex(RuntimeError, "resume failed"),
+            state.restore(),
+        ):
+            paddle.set_default_dtype("float64")
+            with (
+                patch.object(
+                    paddle.amp,
+                    "auto_cast",
+                    side_effect=RuntimeError("resume failed"),
+                ),
+                state.suspend(),
+            ):
+                paddle.set_default_dtype("float16")
+        self.assertEqual(paddle.get_default_dtype(), "float16")
+
     def test_greenlet_replay_consumed_by_parent(self):
         parent = getcurrent()
         hook = _Hook()
