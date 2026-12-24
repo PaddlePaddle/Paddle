@@ -91,7 +91,7 @@ inline std::string ValidateGinGroupRailTopology(bool is_expert_group,
      << "(rail_only=true) because expert puts and credits target all ranks in "
      << "moe_sharding including non-rail peers. Ensure the moe_sharding group "
      << "has at most 1 member per node (ranks_per_node == 1) or set "
-     << "PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full).";
+     << "PADDLE_GIN_CONNECTION_TYPE=full.";
   return os.str();
 }
 

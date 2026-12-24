@@ -35,17 +35,15 @@ Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets 
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
 
 Environment Variables
-  - ``PADDLE_GIN_CONNECTION_TYPE`` (compatibility alias ``GIN_CONNECTION_TYPE`` with lower precedence): GIN connection
-    topology for device communicators. When unset (default), ``sharding`` (dense) uses ``'rail'``
-    (``NCCL_GIN_CONNECTION_RAIL``) and ``moe_sharding`` (expert) uses ``'rail'`` when ``ranks_per_node == 1``
-    (identical QP count to ``'full'`` and compatible with rail-only fabrics) or automatically switches to ``'full'``
-    (``NCCL_GIN_CONNECTION_FULL``) when ``ranks_per_node > 1``. Explicitly setting ``'full'`` uses
-    ``NCCL_GIN_CONNECTION_FULL`` for all groups; explicitly setting ``'rail'`` requires ``NCCL_GIN_CONNECTION_RAIL``
-    for all groups (raising if ``moe_sharding`` has ``ranks_per_node > 1``). Rail-only mode requires runtime
-    NCCL >= 2.31.0.
-  - ``PADDLE_GIN_CONTEXTS`` (compatibility alias ``GIN_CONTEXTS`` with lower precedence): positive integer hint (>= 1)
-    for GIN contexts requested per device communicator; default ``2`` (reduced from ``8`` to lower per-GPU GDAKI QP
-    usage).
+  - ``PADDLE_GIN_CONNECTION_TYPE``: GIN connection topology for device communicators. When unset (default),
+    ``sharding`` (dense) uses ``'rail'`` (``NCCL_GIN_CONNECTION_RAIL``) and ``moe_sharding`` (expert) uses ``'rail'``
+    when ``ranks_per_node == 1`` (identical QP count to ``'full'`` and compatible with rail-only fabrics) or
+    automatically switches to ``'full'`` (``NCCL_GIN_CONNECTION_FULL``) when ``ranks_per_node > 1``. Explicitly
+    setting ``'full'`` uses ``NCCL_GIN_CONNECTION_FULL`` for all groups; explicitly setting ``'rail'`` requires
+    ``NCCL_GIN_CONNECTION_RAIL`` for all groups (raising if ``moe_sharding`` has ``ranks_per_node > 1``). Rail-only
+    mode requires runtime NCCL >= 2.31.0.
+  - ``PADDLE_GIN_CONTEXTS``: positive integer hint (>= 1) for GIN contexts requested per device communicator;
+    default ``2`` (reduced from ``8`` to lower per-GPU GDAKI QP usage).
   - ``PADDLE_GIN_INTER_ALGO`` (compatibility alias ``GIN_INTER_ALGO`` with lower precedence): inter-node strategy,
     ``'auto'`` (default), ``'direct'``, or ``'mesh2d'``. Under ``'auto'``, groups with more than
     ``PADDLE_GIN_MESH_THRESHOLD`` (alias ``GIN_MESH_THRESHOLD``, default ``64``) nodes switch to two-hop 2D mesh
@@ -82,7 +80,7 @@ _BUILD_HINT = (
 )
 
 # Default GIN contexts requested for each device communicator (a hint; reduced from 8 to 2).
-# Overridden by PADDLE_GIN_CONTEXTS (compatibility alias GIN_CONTEXTS).
+# Overridden by PADDLE_GIN_CONTEXTS.
 GIN_CONTEXTS = 2
 # Default node-count threshold above which inter_algo="auto" switches from
 # direct inter-node puts to two-hop 2D mesh (RxC). Overridden by
@@ -1037,9 +1035,10 @@ class _Layout:
             )  # fmt: skip
 
 
-def _gin_env(primary, alias):
-    """Reads primary env var, falling back to alias if unset/blank."""
-    for name in (primary, alias):
+def _gin_env(primary, alias=None):
+    """Reads primary env var, optionally falling back to alias if unset/blank."""
+    names = (primary, alias) if alias is not None else (primary,)
+    for name in names:
         raw = os.getenv(name)
         if raw is not None and raw.strip() != "":
             return raw.strip(), name
@@ -1081,10 +1080,10 @@ def _gin_choice_env(primary, alias, default, choices):
 
 def _gin_contexts():
     """GIN context count hint requested for each device communicator
-    (PADDLE_GIN_CONTEXTS / GIN_CONTEXTS, default GIN_CONTEXTS=2, >= 1)."""
+    (PADDLE_GIN_CONTEXTS, default GIN_CONTEXTS=2, >= 1)."""
     return _gin_int_env(
         "PADDLE_GIN_CONTEXTS",
-        "GIN_CONTEXTS",
+        None,
         GIN_CONTEXTS,
         1,
         "an integer >= 1",
@@ -1093,10 +1092,10 @@ def _gin_contexts():
 
 def _gin_connection_type():
     """Explicit GIN connection topology override for device communicators
-    (PADDLE_GIN_CONNECTION_TYPE / GIN_CONNECTION_TYPE): 'rail', 'full', or None."""
+    (PADDLE_GIN_CONNECTION_TYPE): 'rail', 'full', or None."""
     return _gin_choice_env(
         "PADDLE_GIN_CONNECTION_TYPE",
-        "GIN_CONNECTION_TYPE",
+        None,
         None,
         ("rail", "full"),
     )
@@ -1533,7 +1532,7 @@ def _validate_gin_connection_topology(layout, rail_only):
             "target all ranks in moe_sharding including non-rail peers. Ensure the "
             "moe_sharding group has at most 1 member per node (ranks_per_node == 1), "
             "unset PADDLE_GIN_CONNECTION_TYPE to use default per-group selection, "
-            "or set PADDLE_GIN_CONNECTION_TYPE=full (or GIN_CONNECTION_TYPE=full)."
+            "or set PADDLE_GIN_CONNECTION_TYPE=full."
         )
 
 
@@ -1615,8 +1614,8 @@ def _check_gin_config_consistent(
             f"mesh_threshold={mesh_threshold}, "
             f"mesh_shape={mesh_shape!r}) differ between ranks "
             "(dense must match over the sharding group, expert over the "
-            "moe_sharding group); ensure PADDLE_GIN_CONTEXTS / GIN_CONTEXTS, "
-            "PADDLE_GIN_CONNECTION_TYPE / GIN_CONNECTION_TYPE, "
+            "moe_sharding group); ensure PADDLE_GIN_CONTEXTS, "
+            "PADDLE_GIN_CONNECTION_TYPE, "
             "PADDLE_GIN_INTER_ALGO / GIN_INTER_ALGO, "
             "PADDLE_GIN_MESH_THRESHOLD / GIN_MESH_THRESHOLD, and "
             "PADDLE_GIN_MESH_SHAPE / GIN_MESH_SHAPE are set identically on "

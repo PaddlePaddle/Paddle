@@ -114,11 +114,12 @@ def assert_env_parser(
     default,
     valid_cases,
     bad_values,
-    precedence_pair,
+    precedence_pair=None,
     blank_fallback_pair=None,
 ):
     case.assertEqual(fn(), default)
-    for env_key in (alias, primary):
+    keys = (alias, primary) if alias is not None else (primary,)
+    for env_key in keys:
         for raw, expected in valid_cases:
             with (
                 case.subTest(env_key=env_key, raw=raw),
@@ -132,9 +133,10 @@ def assert_env_parser(
                 case.assertRaisesRegex(ValueError, env_key),
             ):
                 fn()
-    p_val, a_val, exp = precedence_pair
-    with mock.patch.dict(os.environ, {primary: p_val, alias: a_val}):
-        case.assertEqual(fn(), exp)
+    if precedence_pair is not None:
+        p_val, a_val, exp = precedence_pair
+        with mock.patch.dict(os.environ, {primary: p_val, alias: a_val}):
+            case.assertEqual(fn(), exp)
     if blank_fallback_pair is not None:
         a_val, exp = blank_fallback_pair
         with mock.patch.dict(os.environ, {primary: " ", alias: a_val}):
@@ -1736,20 +1738,20 @@ class TestGinContextsAndConnectionType(BuildTestCase):
             self,
             gcs._gin_contexts,
             "PADDLE_GIN_CONTEXTS",
-            "GIN_CONTEXTS",
+            None,
             2,
             (("1", 1), ("4", 4), ("8", 8), (" 4 ", 4)),
             ("0", "-1", "-8", "abc", "2.5"),
-            ("8", "4", 8),
-            ("4", 4),
         )
+        with mock.patch.dict(os.environ, {"GIN_CONTEXTS": "4"}):
+            self.assertEqual(gcs._gin_contexts(), 2)
 
     def test_gin_connection_type_default_and_env_overrides(self):
         assert_env_parser(
             self,
             gcs._gin_connection_type,
             "PADDLE_GIN_CONNECTION_TYPE",
-            "GIN_CONNECTION_TYPE",
+            None,
             None,
             (
                 ("rail", "rail"),
@@ -1758,9 +1760,9 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 ("FULL", "full"),
             ),
             ("custom", "none", "1"),
-            ("rail", "full", "rail"),
-            ("full", "full"),
         )
+        with mock.patch.dict(os.environ, {"GIN_CONNECTION_TYPE": "full"}):
+            self.assertIsNone(gcs._gin_connection_type())
         dense_rpn2 = gcs._GroupLayout(
             FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2),
             "sharding",
@@ -1797,11 +1799,11 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         cases = (
             ("default", {}, (2, True), "RAIL", 12),
             ("explicit rail", {p_conn: "rail"}, (2, True), "RAIL", 12),
-            ("ctx=4", {"GIN_CONTEXTS": "4"}, (4, True), "RAIL", 24),
+            ("ctx=4", {p_ctx: "4"}, (4, True), "RAIL", 24),
             ("ctx=1 full", {p_ctx: "1", p_conn: "full"}, (1, False), "FULL", 8),
             (
-                "alias full",
-                {"GIN_CONTEXTS": "8", "GIN_CONNECTION_TYPE": "full"},
+                "ctx=8 full",
+                {p_ctx: "8", p_conn: "full"},
                 (8, False),
                 "FULL",
                 64,
@@ -1855,53 +1857,47 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         )
 
         # Explicit rail forces rail on both groups and raises for moe rpn > 1.
-        for env_key in ("GIN_CONNECTION_TYPE", "PADDLE_GIN_CONNECTION_TYPE"):
-            with self.subTest(explicit_rail=env_key):
-                self._reset_groups(moe_ranks=(0, 1), moe_rpn=2)
-                with (
-                    mock.patch.dict(os.environ, {env_key: "rail"}),
-                    self.assertRaisesRegex(
-                        RuntimeError,
-                        r"moe_sharding group has ranks_per_node=2.*"
-                        r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
-                        r"unset PADDLE_GIN_CONNECTION_TYPE.*"
-                        r"PADDLE_GIN_CONNECTION_TYPE=full",
-                    ),
-                ):
-                    gcs.build_grad_comm_scheduler(self.v2_opt())
-                self._assert_no_dev_comm()
-                self.assertIsNone(gcs.scheduler)
+        self._reset_groups(moe_ranks=(0, 1), moe_rpn=2)
+        with (
+            mock.patch.dict(os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "rail"}),
+            self.assertRaisesRegex(
+                RuntimeError,
+                r"moe_sharding group has ranks_per_node=2.*"
+                r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
+                r"unset PADDLE_GIN_CONNECTION_TYPE.*"
+                r"PADDLE_GIN_CONNECTION_TYPE=full",
+            ),
+        ):
+            gcs.build_grad_comm_scheduler(self.v2_opt())
+        self._assert_no_dev_comm()
+        self.assertIsNone(gcs.scheduler)
 
-                bad_lay = gcs._GroupLayout(self.moe_group, "moe_sharding")
-                for kw, patch_env in (
-                    ({}, {env_key: "rail"}),
-                    ({"rail_only": True}, {}),
-                ):
-                    with (
-                        mock.patch.dict(os.environ, patch_env),
-                        self.assertRaisesRegex(
-                            RuntimeError,
-                            "moe_sharding group has ranks_per_node=2",
-                        ),
-                    ):
-                        gcs._GroupWindows(bad_lay, 4096, 4096, 4096, **kw)
-                self.assertEqual(
-                    self.moe_group.process_group.dev_comm_calls, []
-                )
+        bad_lay = gcs._GroupLayout(self.moe_group, "moe_sharding")
+        for kw, patch_env in (
+            ({}, {"PADDLE_GIN_CONNECTION_TYPE": "rail"}),
+            ({"rail_only": True}, {}),
+        ):
+            with (
+                mock.patch.dict(os.environ, patch_env),
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    "moe_sharding group has ranks_per_node=2",
+                ),
+            ):
+                gcs._GroupWindows(bad_lay, 4096, 4096, 4096, **kw)
+        self.assertEqual(self.moe_group.process_group.dev_comm_calls, [])
 
     def test_moe_sharding_ranks_per_node_gt_1_allowed_under_full(self):
-        for env_key in ("GIN_CONNECTION_TYPE", "PADDLE_GIN_CONNECTION_TYPE"):
-            with self.subTest(env_key=env_key):
-                self._reset_groups(moe_ranks=(0, 1), moe_rpn=2)
-                with mock.patch.dict(os.environ, {env_key: "full"}):
-                    built = gcs.build_grad_comm_scheduler(self.v2_opt())
-                self.assertIsInstance(built, RecordingScheduler)
-                self.assertEqual(
-                    self.world.process_group.dev_comm_calls, [(2, False)]
-                )
-                self.assertEqual(
-                    self.moe_group.process_group.dev_comm_calls, [(2, False)]
-                )
+        self._reset_groups(moe_ranks=(0, 1), moe_rpn=2)
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONNECTION_TYPE": "full"}
+        ):
+            built = gcs.build_grad_comm_scheduler(self.v2_opt())
+        self.assertIsInstance(built, RecordingScheduler)
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, False)])
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls, [(2, False)]
+        )
 
     def test_rail_validation_uses_communicator_ranks_per_node_not_global_mod(
         self,
@@ -2042,7 +2038,10 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 )
 
     def test_invalid_env_raises_before_dev_comm(self):
-        for env in ({"GIN_CONTEXTS": "0"}, {"GIN_CONNECTION_TYPE": "bad"}):
+        for env in (
+            {"PADDLE_GIN_CONTEXTS": "0"},
+            {"PADDLE_GIN_CONNECTION_TYPE": "bad"},
+        ):
             with self.subTest(env=env):
                 with (
                     mock.patch.dict(os.environ, env),
@@ -3571,7 +3570,7 @@ class TestMesh2DBuilder(BuildTestCase):
         opt = self.v2_opt([256, 128, 384], [64, 32], hcg=hcg)
         built, created = self._build_env(
             opt,
-            {**self.MESH_2X4_ENV, "GIN_CONTEXTS": "2"},
+            {**self.MESH_2X4_ENV, "PADDLE_GIN_CONTEXTS": "2"},
             my_rank=my_rank,
             get_rank=0,
         )
