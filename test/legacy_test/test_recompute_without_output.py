@@ -1,105 +1,121 @@
-# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
+# Copyright (c) 2021 PaddlePaddle Authors. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
+import contextlib
 import unittest
 
 import paddle
-
-try:
-    from paddle.distributed.fleet.recompute.recompute import (
-        RecomputeFunction,
-        _rc_flatten,
-    )
-except ImportError:
-    raise unittest.SkipTest("requires the Paddle early-replay primitive")
+from paddle.distributed.fleet.recompute.recompute import (
+    _recompute_with_replay,
+    recompute,
+)
 
 
-class _ReplayOwner:
-    ctx = None
-    outputs = None
+class _Hook:
+    def register_replay(self, run_recompute_now, suspend):
+        self.run_recompute_now = run_recompute_now
+        self.suspend = suspend
+
+    def backward(self):
+        return contextlib.nullcontext()
 
 
 class TestRecomputeEarlyReplay(unittest.TestCase):
-    def _run(self, early_replay):
-        paddle.seed(2026)
-        weight = paddle.randn([4, 4])
-        weight.stop_gradient = True
-        value = paddle.randn([2, 4])
-        value.stop_gradient = False
+    def test_early_and_fallback(self):
+        for early in (True, False):
+            with self.subTest(early=early):
+                hook = _Hook()
+                x = paddle.ones([4])
+                x.stop_gradient = False
+                w = paddle.full_like(x, 2)
+                w.stop_gradient = False
+                calls = []
+
+                def body(hidden, *, weight):
+                    calls.append(paddle.is_grad_enabled())
+                    return [hidden * weight, hidden * 3]
+
+                a, b = _recompute_with_replay(hook, body, x, weight=w)
+                with paddle.no_grad():
+                    a.add_(paddle.ones_like(a))
+                    if early:
+                        hook.run_recompute_now()
+                        hook.run_recompute_now()
+                    self.assertFalse(paddle.is_grad_enabled())
+                    self.assertEqual(calls, [False, True] if early else [False])
+                    self.assertEqual(a.mean().item(), 3)
+                (a + b).sum().backward()
+                hook.run_recompute_now()
+                self.assertEqual(calls, [False, True])
+                self.assertEqual(x.grad.mean().item(), 5)
+                self.assertEqual(w.grad.mean().item(), 1)
+
+    def test_public_kwargs_and_rng(self):
+        x = paddle.ones([4])
+        x.stop_gradient = False
         calls = []
-        owner = _ReplayOwner()
 
-        def body(hidden):
-            calls.append(paddle.is_grad_enabled())
-            return paddle.tanh(hidden @ weight)
+        def body(x, owner):
+            calls.append(owner)
+            return x * paddle.rand(x.shape)
 
-        leaves, spec = _rc_flatten((value,), {})
-        output = RecomputeFunction.apply(
-            body,
-            True,
-            True,
-            [],
-            lambda x=None: None,
-            lambda x=None: None,
-            owner,
-            spec,
-            *leaves,
-        )
-        owner.outputs = (output,)
-        self.assertEqual(calls, [False])
-        self.assertIsNotNone(owner.ctx)
-        if early_replay:
-            tracer = paddle.base.framework._dygraph_tracer()
-            with paddle.no_grad():
-                previous_has_grad = tracer._has_grad
-                RecomputeFunction._recompute_forward(owner.ctx)
-                self.assertEqual(tracer._has_grad, previous_has_grad)
-            self.assertEqual(calls, [False, True])
-        output.sum().backward()
-        self.assertEqual(calls, [False, True])
-        self.assertIsNotNone(value.grad)
-        return output.detach(), value.grad.detach()
+        y = recompute(body, x, owner=2)
+        y.sum().backward()
+        self.assertEqual(calls, [2, 2])
+        self.assertTrue(paddle.equal_all(x.grad, y).item())
 
-    def test_early_replay_is_consumed_by_backward(self):
-        early_output, early_grad = self._run(True)
-        fallback_output, fallback_grad = self._run(False)
-        self.assertTrue(paddle.equal_all(early_output, fallback_output).item())
-        self.assertTrue(paddle.equal_all(early_grad, fallback_grad).item())
+    def test_in_progress_replay_is_not_restarted(self):
+        hook = _Hook()
+        x = paddle.ones([4])
+        x.stop_gradient = False
 
-    def test_backward_fallback_replays_without_a_hook(self):
-        paddle.seed(2026)
-        value = paddle.randn([2, 4])
-        value.stop_gradient = False
-        calls = []
-        owner = _ReplayOwner()
+        def body(x):
+            if paddle.is_grad_enabled():
+                with (
+                    hook.suspend(),
+                    self.assertRaisesRegex(RuntimeError, "already running"),
+                ):
+                    hook.run_recompute_now()
+            return x * 2
 
-        def body(hidden, scale=2.0):
-            calls.append(paddle.is_grad_enabled())
-            return hidden * scale
+        y = _recompute_with_replay(hook, body, x)
+        hook.run_recompute_now()
+        y.sum().backward()
+        self.assertEqual(x.grad.mean().item(), 2)
 
-        leaves, spec = _rc_flatten((value,), {"scale": 3.0})
-        output = RecomputeFunction.apply(
-            body,
-            True,
-            True,
-            [],
-            lambda x=None: None,
-            lambda x=None: None,
-            owner,
-            spec,
-            *leaves,
-        )
-        owner.outputs = (output,)
-        output.sum().backward()
-        self.assertEqual(calls, [False, True])
-        self.assertTrue(
-            paddle.equal_all(value.grad, paddle.full_like(value, 3.0)).item()
-        )
+    def test_error_restores_state_and_releases_lock(self):
+        x = paddle.ones([4])
+        x.stop_gradient = False
+        hook = _Hook()
+        fail = True
+
+        def body(x):
+            value = x * paddle.rand(x.shape)
+            if fail and paddle.is_grad_enabled():
+                with hook.suspend():
+                    paddle.rand([5])
+                raise ValueError("replay failed")
+            return value
+
+        y = _recompute_with_replay(hook, body, x)
+        with paddle.no_grad():
+            with self.assertRaisesRegex(ValueError, "replay failed"):
+                hook.run_recompute_now()
+            self.assertFalse(paddle.is_grad_enabled())
+        fail = False
+        y.sum().backward()
+        self.assertTrue(paddle.equal_all(x.grad, y).item())
 
 
 if __name__ == "__main__":
