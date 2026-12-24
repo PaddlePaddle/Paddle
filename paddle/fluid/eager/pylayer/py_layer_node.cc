@@ -39,7 +39,7 @@ GradNodePyLayer::~GradNodePyLayer() {  // NOLINT
 paddle::small_vector<std::vector<paddle::Tensor>, kSlotSmallVectorSize>
 GradNodePyLayer::operator()(
     paddle::small_vector<std::vector<paddle::Tensor>,
-                         kSlotSmallVectorSize>& grads,  // NOLINT
+                         kSlotSmallVectorSize>& input_grads,  // NOLINT
     bool create_graph,
     bool is_new_grad) {
   if (FLAGS_check_cuda_error) [[unlikely]] {
@@ -57,8 +57,10 @@ GradNodePyLayer::operator()(
     VLOG(3) << "PyLayer forward call stack: " << this->GetForwardTrace();
   }
 
+  // The user's backward must see what the tensor hooks on the forward outputs
+  // returned, not the incoming grads.
   paddle::small_vector<std::vector<paddle::Tensor>, kSlotSmallVectorSize>
-      hooked_grads = GradNodePyLayer::ApplyGradientHooks(grads);
+      grads = GradNodePyLayer::ApplyGradientHooks(input_grads);
 
   paddle::pybind::PyLayerObject* ctx =
       reinterpret_cast<paddle::pybind::PyLayerObject*>(ctx_);
@@ -95,15 +97,15 @@ GradNodePyLayer::operator()(
                     ->unsafe_mutable_value()) =
                   *(static_cast<phi::DenseTensor*>(zero_tensor.impl().get()));
             }
-            PyTuple_SET_ITEM(pylist,
-                             static_cast<Py_ssize_t>(j),
-                             paddle::pybind::ToPyObject(dist_tensor));
+            PyList_SET_ITEM(pylist,
+                            static_cast<Py_ssize_t>(j),
+                            paddle::pybind::ToPyObject(dist_tensor));
           } else {
             paddle::Tensor tensor_tmp;
             auto dense_tensor = std::make_shared<phi::DenseTensor>();
             dense_tensor->set_meta(forward_outputs_meta_[i][j]);
             tensor_tmp.set_impl(dense_tensor);
-            PyTuple_SET_ITEM(
+            PyList_SET_ITEM(
                 pylist,
                 static_cast<Py_ssize_t>(j),
                 paddle::pybind::ToPyObject(paddle::experimental::zeros_like(
@@ -113,8 +115,8 @@ GradNodePyLayer::operator()(
           }
         } else {
           PyList_SET_ITEM(pylist,
-                          static_cast<Py_ssize_t>(0),
-                          paddle::pybind::ToPyObject(grads[i][0], true));
+                          static_cast<Py_ssize_t>(j),
+                          paddle::pybind::ToPyObject(grads[i][j], true));
         }
       }
       PyTuple_SET_ITEM(backward_args, i, pylist);
