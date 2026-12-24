@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace paddle {
@@ -24,38 +25,26 @@ namespace distributed {
 
 // Computes the tight byte span accessed by a 2D strided copy of `height` rows
 // of `width` bytes with row stride `pitch`: (height - 1) * pitch + width.
-// Returns false on invalid geometry (zero width/height or pitch < width) or
-// size_t overflow.
-inline bool ComputeCopy2DSpan(size_t width,
-                              size_t height,
-                              size_t pitch,
-                              size_t* span_out) {
-  if (span_out == nullptr || width == 0 || height == 0 || pitch < width) {
-    return false;
+// Returns std::nullopt on invalid geometry (width == 0, height == 0, or
+// pitch < width) or size_t overflow.
+inline std::optional<size_t> ComputeCopy2DSpan(size_t width,
+                                               size_t height,
+                                               size_t pitch) {
+  if (width == 0 || height == 0 || pitch < width) {
+    return std::nullopt;
   }
   const size_t rows_minus_one = height - 1;
   const size_t max_stride_bytes = std::numeric_limits<size_t>::max() - width;
   if (rows_minus_one > max_stride_bytes / pitch) {
-    return false;
+    return std::nullopt;
   }
-  *span_out = rows_minus_one * pitch + width;
-  return true;
+  return rows_minus_one * pitch + width;
 }
-
-// Returns true when intra-node copies should use per-peer 2D strided copies
-// (Copy2DToPeers) instead of a single batched 1D copy (CopyToPeers).
-// When num_nodes == 1, each peer only has one contiguous block, so a single
-// cudaMemcpyBatchAsync submits all (ranks_per_node - 1) copies in one API call.
-// When num_nodes > 1, 2D copies collapse (ranks_per_node - 1) * num_nodes
-// discrete blocks into (ranks_per_node - 1) strided 2D copies.
-inline bool UseGinIntraCopy2D(int num_nodes) { return num_nodes > 1; }
 
 // One peer's intra-node copy geometry for
 // GinGradCommScheduler::SubmitIntraCopy.
 struct GinIntraCopy2DSpec {
-  int local_rank{0};
   int peer{0};
-  int row{0};
   size_t src_offset{0};
   size_t src_pitch{0};
   size_t dst_offset{0};
@@ -68,7 +57,7 @@ struct GinIntraCopy2DSpec {
 // ring-rotated peer order: step = 1 .. ranks_per_node - 1 targets
 // local_rank = (rank_in_node + step) % ranks_per_node. Each descriptor packs
 // all `num_nodes` strided blocks of column `local_rank` from the local send
-// window into `num_nodes` contiguous blocks at row `row` of the peer's
+// window into `num_nodes` contiguous blocks at this rank's row of the peer's
 // intra-node recv segment.
 inline std::vector<GinIntraCopy2DSpec> BuildGinIntraCopy2DSpecs(
     int node_index,
@@ -93,9 +82,7 @@ inline std::vector<GinIntraCopy2DSpec> BuildGinIntraCopy2DSpecs(
     // This rank's row on receiver `local_rank`.
     const int row = local_rank > rank_in_node ? rank_in_node : rank_in_node - 1;
     GinIntraCopy2DSpec spec;
-    spec.local_rank = local_rank;
     spec.peer = peer;
-    spec.row = row;
     spec.src_offset = static_cast<size_t>(
         send_offset + static_cast<int64_t>(local_rank) * block_bytes);
     spec.src_pitch = src_pitch;

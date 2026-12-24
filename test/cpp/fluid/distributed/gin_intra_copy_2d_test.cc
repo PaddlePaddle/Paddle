@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -26,64 +27,42 @@ namespace distributed {
 namespace {
 
 TEST(GinIntraCopy2DTest, ComputeCopy2DSpanInvalidAndValid) {
-  size_t span = 123;
-  EXPECT_FALSE(ComputeCopy2DSpan(16, 1, 16, nullptr));
-  EXPECT_FALSE(ComputeCopy2DSpan(0, 1, 16, &span));
-  EXPECT_FALSE(ComputeCopy2DSpan(16, 0, 16, &span));
-  EXPECT_FALSE(ComputeCopy2DSpan(16, 2, 15, &span));
+  EXPECT_FALSE(ComputeCopy2DSpan(0, 1, 16).has_value());
+  EXPECT_FALSE(ComputeCopy2DSpan(16, 0, 16).has_value());
+  EXPECT_FALSE(ComputeCopy2DSpan(16, 2, 15).has_value());
 
-  EXPECT_TRUE(ComputeCopy2DSpan(16, 1, 16, &span));
-  EXPECT_EQ(span, static_cast<size_t>(16));
-
-  EXPECT_TRUE(ComputeCopy2DSpan(16, 1, 128, &span));
-  EXPECT_EQ(span, static_cast<size_t>(16));
-
-  EXPECT_TRUE(ComputeCopy2DSpan(64, 4, 64, &span));
-  EXPECT_EQ(span, static_cast<size_t>(256));
-
-  EXPECT_TRUE(ComputeCopy2DSpan(64, 4, 512, &span));
-  EXPECT_EQ(span, static_cast<size_t>(3 * 512 + 64));
+  EXPECT_EQ(ComputeCopy2DSpan(16, 1, 16), std::optional<size_t>(16));
+  EXPECT_EQ(ComputeCopy2DSpan(16, 1, 128), std::optional<size_t>(16));
+  EXPECT_EQ(ComputeCopy2DSpan(64, 4, 64), std::optional<size_t>(256));
+  EXPECT_EQ(ComputeCopy2DSpan(64, 4, 512), std::optional<size_t>(3 * 512 + 64));
 }
 
 TEST(GinIntraCopy2DTest, ComputeCopy2DSpanOverflowBoundaries) {
   constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  size_t span = 0;
 
   // height == 1 never overflows regardless of width / pitch (for pitch >=
   // width).
-  EXPECT_TRUE(ComputeCopy2DSpan(kMax, 1, kMax, &span));
-  EXPECT_EQ(span, kMax);
+  EXPECT_EQ(ComputeCopy2DSpan(kMax, 1, kMax), std::optional<size_t>(kMax));
 
   // Exact upper bound with height == 2: 1 * (kMax - 1) + 1 == kMax.
-  EXPECT_TRUE(ComputeCopy2DSpan(1, 2, kMax - 1, &span));
-  EXPECT_EQ(span, kMax);
+  EXPECT_EQ(ComputeCopy2DSpan(1, 2, kMax - 1), std::optional<size_t>(kMax));
 
   // Addition overflow: 1 * (kMax - 1) + 2 wraps past kMax.
-  EXPECT_FALSE(ComputeCopy2DSpan(2, 2, kMax - 1, &span));
-  EXPECT_FALSE(ComputeCopy2DSpan(1, 2, kMax, &span));
+  EXPECT_FALSE(ComputeCopy2DSpan(2, 2, kMax - 1).has_value());
+  EXPECT_FALSE(ComputeCopy2DSpan(1, 2, kMax).has_value());
 
   // Multiplication overflow: (height - 1) * pitch wraps.
-  EXPECT_FALSE(ComputeCopy2DSpan(1, (kMax / 2) + 2, 2, &span));
+  EXPECT_FALSE(ComputeCopy2DSpan(1, (kMax / 2) + 2, 2).has_value());
 
   // Non-overflowing product followed by addition overflow vs exact fit.
   constexpr size_t kPitch = 1024;
   constexpr size_t kRowsMinusOne = kMax / kPitch;
   constexpr size_t kRemainder = kMax - kRowsMinusOne * kPitch;
-  if (kRemainder > 0) {
-    EXPECT_TRUE(
-        ComputeCopy2DSpan(kRemainder, kRowsMinusOne + 1, kPitch, &span));
-    EXPECT_EQ(span, kMax);
-  }
+  static_assert(kRemainder > 0 && kRemainder < kPitch);
+  EXPECT_EQ(ComputeCopy2DSpan(kRemainder, kRowsMinusOne + 1, kPitch),
+            std::optional<size_t>(kMax));
   EXPECT_FALSE(
-      ComputeCopy2DSpan(kRemainder + 1, kRowsMinusOne + 1, kPitch, &span));
-}
-
-TEST(GinIntraCopy2DTest, PathSelectionSingleNodeVsMultiNode) {
-  EXPECT_FALSE(UseGinIntraCopy2D(0));
-  EXPECT_FALSE(UseGinIntraCopy2D(1));
-  EXPECT_TRUE(UseGinIntraCopy2D(2));
-  EXPECT_TRUE(UseGinIntraCopy2D(8));
-  EXPECT_TRUE(UseGinIntraCopy2D(256));
+      ComputeCopy2DSpan(kRemainder + 1, kRowsMinusOne + 1, kPitch).has_value());
 }
 
 TEST(GinIntraCopy2DTest, DegenerateTopologiesReturnEmpty) {
@@ -100,7 +79,6 @@ TEST(GinIntraCopy2DTest, SingleNodeBatched1DGeometryAndRingOrder) {
   constexpr int64_t kRecvOffset = 512;
   constexpr int64_t kBlockBytes = 64;
 
-  ASSERT_FALSE(UseGinIntraCopy2D(kNumNodes));
   for (int r = 0; r < kRanksPerNode; ++r) {
     const auto specs = BuildGinIntraCopy2DSpecs(/*node_index=*/0,
                                                 r,
@@ -114,9 +92,7 @@ TEST(GinIntraCopy2DTest, SingleNodeBatched1DGeometryAndRingOrder) {
       const GinIntraCopy2DSpec& spec = specs[step];
       const int expected_local = (r + step + 1) % kRanksPerNode;
       const int expected_row = expected_local > r ? r : r - 1;
-      EXPECT_EQ(spec.local_rank, expected_local);
       EXPECT_EQ(spec.peer, expected_local);
-      EXPECT_EQ(spec.row, expected_row);
       EXPECT_EQ(spec.height, static_cast<size_t>(1));
       EXPECT_EQ(spec.width, static_cast<size_t>(kBlockBytes));
       EXPECT_EQ(
@@ -136,7 +112,6 @@ TEST(GinIntraCopy2DTest, MultiNode2DGeometryAndPitch) {
   constexpr int64_t kRecvOffset = 1024;
   constexpr int64_t kBlockBytes = 96;
 
-  ASSERT_TRUE(UseGinIntraCopy2D(kNumNodes));
   for (int r = 0; r < kRanksPerNode; ++r) {
     const auto specs = BuildGinIntraCopy2DSpecs(kNodeIndex,
                                                 r,
@@ -150,9 +125,7 @@ TEST(GinIntraCopy2DTest, MultiNode2DGeometryAndPitch) {
       const GinIntraCopy2DSpec& spec = specs[step];
       const int expected_local = (r + step + 1) % kRanksPerNode;
       const int expected_row = expected_local > r ? r : r - 1;
-      EXPECT_EQ(spec.local_rank, expected_local);
       EXPECT_EQ(spec.peer, kNodeIndex * kRanksPerNode + expected_local);
-      EXPECT_EQ(spec.row, expected_row);
       EXPECT_EQ(spec.width, static_cast<size_t>(kBlockBytes));
       EXPECT_EQ(spec.height, static_cast<size_t>(kNumNodes));
       EXPECT_EQ(spec.src_pitch,
@@ -203,22 +176,22 @@ TEST(GinIntraCopy2DTest, RingRotationAndWindowBounds) {
         for (int r = 0; r < l; ++r) {
           const GinIntraCopy2DSpec& spec = per_rank[r][step];
           const int expected_local = (r + step + 1) % l;
-          EXPECT_EQ(spec.local_rank, expected_local);
-          EXPECT_NE(spec.local_rank, r);
           EXPECT_EQ(spec.peer, node_index * l + expected_local);
-          ++in_degree[spec.local_rank];
+          const int peer_local = spec.peer - node_index * l;
+          EXPECT_NE(peer_local, r);
+          ++in_degree[peer_local];
 
-          size_t src_span = 0;
-          size_t dst_span = 0;
-          ASSERT_TRUE(ComputeCopy2DSpan(
-              spec.width, spec.height, spec.src_pitch, &src_span));
-          ASSERT_TRUE(ComputeCopy2DSpan(
-              spec.width, spec.height, spec.dst_pitch, &dst_span));
+          const std::optional<size_t> src_span =
+              ComputeCopy2DSpan(spec.width, spec.height, spec.src_pitch);
+          const std::optional<size_t> dst_span =
+              ComputeCopy2DSpan(spec.width, spec.height, spec.dst_pitch);
+          ASSERT_TRUE(src_span.has_value());
+          ASSERT_TRUE(dst_span.has_value());
           EXPECT_GE(spec.src_offset, static_cast<size_t>(kSendOffset));
-          EXPECT_LE(spec.src_offset + src_span,
+          EXPECT_LE(spec.src_offset + *src_span,
                     static_cast<size_t>(kSendOffset) + bucket_send_bytes);
           EXPECT_GE(spec.dst_offset, static_cast<size_t>(kRecvOffset));
-          EXPECT_LE(spec.dst_offset + dst_span,
+          EXPECT_LE(spec.dst_offset + *dst_span,
                     static_cast<size_t>(kRecvOffset) + bucket_recv_bytes);
         }
         for (int r = 0; r < l; ++r) {
@@ -286,10 +259,10 @@ TEST(GinIntraCopy2DTest, Simulated2DCopyMatchesDiscreteReference) {
           kSendOffset,
           kRecvOffset,
           block_bytes);
-      if (UseGinIntraCopy2D(n)) {
+      if (n > 1) {
         for (const GinIntraCopy2DSpec& spec : specs) {
           for (size_t row_idx = 0; row_idx < spec.height; ++row_idx) {
-            std::memcpy(recv_2d[spec.local_rank].data() + spec.dst_offset +
+            std::memcpy(recv_2d[spec.peer].data() + spec.dst_offset +
                             row_idx * spec.dst_pitch,
                         send_bufs[sender].data() + spec.src_offset +
                             row_idx * spec.src_pitch,
@@ -299,7 +272,7 @@ TEST(GinIntraCopy2DTest, Simulated2DCopyMatchesDiscreteReference) {
       } else {
         for (const GinIntraCopy2DSpec& spec : specs) {
           ASSERT_EQ(spec.height, static_cast<size_t>(1));
-          std::memcpy(recv_2d[spec.local_rank].data() + spec.dst_offset,
+          std::memcpy(recv_2d[spec.peer].data() + spec.dst_offset,
                       send_bufs[sender].data() + spec.src_offset,
                       spec.width);
         }

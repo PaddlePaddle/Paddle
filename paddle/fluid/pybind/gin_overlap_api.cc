@@ -14,6 +14,7 @@
 
 #include "paddle/fluid/pybind/gin_overlap_api.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <tuple>

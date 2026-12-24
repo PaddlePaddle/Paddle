@@ -15,6 +15,7 @@
 #include "paddle/fluid/distributed/collective/process_group_nccl.h"
 
 #include <cstring>
+#include <optional>
 
 #include "glog/logging.h"
 #include "paddle/common/flags.h"
@@ -1831,9 +1832,6 @@ void ProcessGroupNCCL::CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
                                                   &attr_start_copy,
                                                   1,
                                                   stream));
-#else
-  static_cast<void>(copies);
-  static_cast<void>(stream);
 #endif
 }
 
@@ -1851,48 +1849,27 @@ void ProcessGroupNCCL::Copy2DToPeers(
   dsts.reserve(copies.size());
   srcs.reserve(copies.size());
   for (const auto& copy : copies) {
-    PADDLE_ENFORCE_GT(
-        copy.width,
-        static_cast<size_t>(0),
-        common::errors::InvalidArgument(
-            "Copy2DToPeers() width must be positive, but got %d.", copy.width));
-    PADDLE_ENFORCE_GT(
-        copy.height,
-        static_cast<size_t>(0),
-        common::errors::InvalidArgument(
-            "Copy2DToPeers() height must be positive, but got %d.",
-            copy.height));
-    PADDLE_ENFORCE_GE(
-        copy.src_pitch,
-        copy.width,
-        common::errors::InvalidArgument(
-            "Copy2DToPeers() src_pitch (%d) must be >= width (%d).",
-            copy.src_pitch,
-            copy.width));
-    PADDLE_ENFORCE_GE(
-        copy.dst_pitch,
-        copy.width,
-        common::errors::InvalidArgument(
-            "Copy2DToPeers() dst_pitch (%d) must be >= width (%d).",
-            copy.dst_pitch,
-            copy.width));
-    size_t src_span = 0;
+    const std::optional<size_t> src_span =
+        ComputeCopy2DSpan(copy.width, copy.height, copy.src_pitch);
     PADDLE_ENFORCE_EQ(
-        ComputeCopy2DSpan(copy.width, copy.height, copy.src_pitch, &src_span),
+        src_span.has_value(),
         true,
         common::errors::InvalidArgument(
-            "Copy2DToPeers() source span overflows size_t "
-            "(width=%d, height=%d, src_pitch=%d).",
+            "Copy2DToPeers() requires width > 0, height > 0, src_pitch >= "
+            "width, and non-overflowing source span (got width=%d, height=%d, "
+            "src_pitch=%d).",
             copy.width,
             copy.height,
             copy.src_pitch));
-    size_t dst_span = 0;
+    const std::optional<size_t> dst_span =
+        ComputeCopy2DSpan(copy.width, copy.height, copy.dst_pitch);
     PADDLE_ENFORCE_EQ(
-        ComputeCopy2DSpan(copy.width, copy.height, copy.dst_pitch, &dst_span),
+        dst_span.has_value(),
         true,
         common::errors::InvalidArgument(
-            "Copy2DToPeers() destination span overflows size_t "
-            "(width=%d, height=%d, dst_pitch=%d).",
+            "Copy2DToPeers() requires width > 0, height > 0, dst_pitch >= "
+            "width, and non-overflowing destination span (got width=%d, "
+            "height=%d, dst_pitch=%d).",
             copy.width,
             copy.height,
             copy.dst_pitch));
@@ -1901,10 +1878,10 @@ void ProcessGroupNCCL::Copy2DToPeers(
                                              copy.peer,
                                              copy.src_window,
                                              copy.src_offset,
-                                             src_span,
+                                             *src_span,
                                              copy.dst_window,
                                              copy.dst_offset,
-                                             dst_span,
+                                             *dst_span,
                                              "Copy2DToPeers");
     srcs.push_back(ptrs.first);
     dsts.push_back(ptrs.second);
@@ -1919,9 +1896,6 @@ void ProcessGroupNCCL::Copy2DToPeers(
                                                  cudaMemcpyDeviceToDevice,
                                                  stream));
   }
-#else
-  static_cast<void>(copies);
-  static_cast<void>(stream);
 #endif
 }
 

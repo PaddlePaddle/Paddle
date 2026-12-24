@@ -147,28 +147,28 @@ def main():
         # 3) Argument validation and out-of-bounds checks.
         _raises(
             ValueError,
-            "width must be positive",
+            "got width=0, height=4, src_pitch=64",
             core.gin_overlap._copy_2d_to_peers,
             pg,
             [(send_win, 0, 64, recv_win, 0, 64, 0, 4, peer)],
         )
         _raises(
             ValueError,
-            "height must be positive",
+            "got width=64, height=0, src_pitch=64",
             core.gin_overlap._copy_2d_to_peers,
             pg,
             [(send_win, 0, 64, recv_win, 0, 64, 64, 0, peer)],
         )
         _raises(
             ValueError,
-            "src_pitch (32) must be >= width (64)",
+            "got width=64, height=4, src_pitch=32",
             core.gin_overlap._copy_2d_to_peers,
             pg,
             [(send_win, 0, 32, recv_win, 0, 64, 64, 4, peer)],
         )
         _raises(
             ValueError,
-            "dst_pitch (32) must be >= width (64)",
+            "got width=64, height=4, dst_pitch=32",
             core.gin_overlap._copy_2d_to_peers,
             pg,
             [(send_win, 0, 64, recv_win, 0, 32, 64, 4, peer)],
@@ -176,14 +176,14 @@ def main():
         max_u64 = (1 << 64) - 1
         _raises(
             ValueError,
-            "source span overflows size_t",
+            "non-overflowing source span",
             core.gin_overlap._copy_2d_to_peers,
             pg,
             [(send_win, 0, max_u64, recv_win, 0, 64, 64, 2, peer)],
         )
         _raises(
             ValueError,
-            "destination span overflows size_t",
+            "non-overflowing destination span",
             core.gin_overlap._copy_2d_to_peers,
             pg,
             [(send_win, 0, 64, recv_win, 0, max_u64, 64, 2, peer)],
