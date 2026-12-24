@@ -13,10 +13,17 @@
 # limitations under the License.
 
 import contextlib
+import contextvars
+import random
 import unittest
 from unittest.mock import patch
 
-from greenlet import getcurrent, greenlet
+try:
+    from greenlet import getcurrent, greenlet
+except ImportError:
+    greenlet = None
+
+import numpy as np
 
 import paddle
 from paddle.distributed.fleet.layers.mpu.random import get_rng_state_tracker
@@ -73,6 +80,7 @@ class TestReplayRNGIndex(unittest.TestCase):
                 self.assertEqual(self.index(), self.home)
                 self.assertTrue(paddle.equal_all(x.grad, y).item())
 
+    @unittest.skipIf(greenlet is None, "requires greenlet")
     def test_resume_in_different_caller_scope(self):
         parent = getcurrent()
         state = _ReplayState()
@@ -133,6 +141,48 @@ class TestReplayRNGIndex(unittest.TestCase):
 
 
 class TestRecomputeEarlyReplay(unittest.TestCase):
+    def test_forward_context_for_early_and_fallback_replay(self):
+        factor = contextvars.ContextVar("factor", default=1)
+        for early in (False, True):
+            hook = _Hook()
+            x = paddle.ones([4])
+            x.stop_gradient = False
+            token = factor.set(3)
+            try:
+                y = _recompute_with_replay(hook, lambda t: t * factor.get(), x)
+            finally:
+                factor.reset(token)
+            if early:
+                hook.run_recompute_now()
+            y.sum().backward()
+            self.assertEqual(factor.get(), 1)
+            self.assertTrue(paddle.equal_all(x.grad, y).item())
+
+    def test_failed_custom_restore_keeps_caller_rng(self):
+        def draw():
+            return (
+                paddle.rand([4]).numpy().tolist(),
+                random.random(),
+                np.random.rand(),
+            )
+
+        def fail(value):
+            if value == "forward":
+                raise ValueError("custom restore failed")
+
+        value = "forward"
+        state = _ReplayState(True, True, lambda: value, fail)
+        value = "caller"
+        draw()
+        with _ReplayState().restore():
+            expected = draw()
+        with (
+            self.assertRaisesRegex(ValueError, "custom restore failed"),
+            state.restore(),
+        ):
+            self.fail("replay must not run")
+        self.assertEqual(draw(), expected)
+
     def test_default_dtype_across_suspensions(self):
         self.addCleanup(paddle.set_default_dtype, paddle.get_default_dtype())
         for preserve in (False, True):
@@ -175,6 +225,7 @@ class TestRecomputeEarlyReplay(unittest.TestCase):
                 paddle.set_default_dtype("float16")
         self.assertEqual(paddle.get_default_dtype(), "float16")
 
+    @unittest.skipIf(greenlet is None, "requires greenlet")
     def test_greenlet_replay_consumed_by_parent(self):
         parent = getcurrent()
         hook = _Hook()

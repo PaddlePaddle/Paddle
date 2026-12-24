@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import functools
@@ -331,21 +332,6 @@ def switch_rng_state_tracker(
     custom_get_state_func=None,
     custom_set_state_func=None,
 ):
-    orig_rng_state = paddle.get_rng_state()
-    orig_rng_tracker = get_rng_state_tracker().get_states_tracker()
-    paddle.set_rng_state(rng_state)
-    get_rng_state_tracker().set_states_tracker(tracker)
-
-    orig_numpy_state = None
-    orig_random_state = None
-
-    if numpy_state is not None:
-        orig_numpy_state = np.random.get_state()
-        np.random.set_state(numpy_state)
-    if random_state is not None:
-        orig_random_state = random.getstate()
-        random.setstate(random_state)
-
     if custom_state is not None:
         if custom_get_state_func is None:
             raise TypeError(
@@ -357,10 +343,29 @@ def switch_rng_state_tracker(
                 "custom_set_state_func must be provided when custom_state "
                 "is not None"
             )
-        orig_custom_state = custom_get_state_func()
-        custom_set_state_func(custom_state)
+
+    orig_rng_state = paddle.get_rng_state()
+    orig_rng_tracker = get_rng_state_tracker().get_states_tracker()
+    orig_numpy_state = (
+        np.random.get_state() if numpy_state is not None else None
+    )
+    orig_random_state = random.getstate() if random_state is not None else None
     try:
-        yield
+        paddle.set_rng_state(rng_state)
+        get_rng_state_tracker().set_states_tracker(tracker)
+        if numpy_state is not None:
+            np.random.set_state(numpy_state)
+        if random_state is not None:
+            random.setstate(random_state)
+        if custom_state is None:
+            yield
+        else:
+            orig_custom_state = custom_get_state_func()
+            try:
+                custom_set_state_func(custom_state)
+                yield
+            finally:
+                custom_set_state_func(orig_custom_state)
     finally:
         paddle.set_rng_state(orig_rng_state)
         get_rng_state_tracker().set_states_tracker(orig_rng_tracker)
@@ -368,9 +373,6 @@ def switch_rng_state_tracker(
             np.random.set_state(orig_numpy_state)
         if orig_random_state is not None:
             random.setstate(orig_random_state)
-
-        if custom_state is not None:
-            custom_set_state_func(orig_custom_state)
 
 
 class _RCSpec:
@@ -841,6 +843,8 @@ class RecomputeFunction(PyLayer):
                     f"list."
                 )
 
+        if spec.replay_hook is not None:
+            ctx.forward_context = contextvars.copy_context()
         with _recompute_segment(ctx), paddle.no_grad(), _recompute_context:
             outputs = run_function(*spec.args, **spec.kwargs)
 
@@ -913,7 +917,15 @@ class RecomputeFunction(PyLayer):
         detached = detach_variable(tuple(leaves))
         ctx.outer_is_leaf = is_autograd_leaf
         with _recompute_context, _recompute_segment(ctx):
-            ctx.state.replay(ctx, ctx.run_function, detached)
+            context = getattr(ctx, 'forward_context', None)
+            if context is None:
+                ctx.state.replay(ctx, ctx.run_function, detached)
+            else:
+                # A retry must see the original bindings, not a failed attempt's.
+                context.copy().run(
+                    ctx.state.replay, ctx, ctx.run_function, detached
+                )
+                ctx.forward_context = None
 
     @staticmethod
     def backward(ctx, *args):
