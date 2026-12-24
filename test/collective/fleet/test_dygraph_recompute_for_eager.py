@@ -13,14 +13,20 @@
 # limitations under the License.
 
 import copy
+import os
 import random
+import subprocess
+import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
 import paddle
-from paddle.base.framework import EagerParamBase
+from paddle.base.framework import EagerParamBase, _current_expected_place
+from paddle.distributed.fleet.recompute import async_offload
 from paddle.distributed.fleet.utils import recompute
+from paddle.distributed.fleet.utils.log_util import logger
 
 
 class Model(paddle.nn.Layer):
@@ -555,6 +561,695 @@ class TesRandomStatesInRecompute(unittest.TestCase):
 
         for loss1, loss2 in zip(loss_recompute, loss_ref):
             self.assertEqual(loss1, loss2)
+
+
+_manager = async_offload._manager
+
+# 128 MiB fp32, so the D2H is still in flight right after forward.
+_BIG = [8192, 4096]
+
+# Set by TestRecomputeAsyncOffloadAllocators for its child processes.
+_EXPECT_PREFETCH_ENV = "_RECOMPUTE_ASYNC_OFFLOAD_EXPECT_PREFETCH"
+
+
+def _has_cuda():
+    return (
+        paddle.is_compiled_with_cuda() and paddle.device.cuda.device_count() > 0
+    )
+
+
+def _seg(x, w):
+    return paddle.tanh(x) * w + paddle.sin(w)
+
+
+def _seg_one(x):
+    return paddle.tanh(x) * 2.0
+
+
+def _expected_seg_one_grad(x_np):
+    return 2.0 * (1.0 - np.tanh(x_np) ** 2)
+
+
+def _busy(n=16, size=4096):
+    a = paddle.randn([size, size])
+    b = paddle.randn([size, size])
+    with paddle.no_grad():
+        for _ in range(n):
+            c = paddle.matmul(a, b)
+    return c
+
+
+def _pending_d2h():
+    return [
+        p
+        for dev in _manager._devices.values()
+        for p in dev.pending
+        if p.kind == "d2h"
+    ]
+
+
+def _finish_d2h():
+    for dev in _manager._devices.values():
+        for p in dev.pending:
+            if p.kind == "d2h":
+                p.event.synchronize()
+    _manager.poll()
+
+
+def _pending_gpu_ptrs(dev):
+    ptrs = set()
+    stack = [p.resources for p in dev.pending]
+    while stack:
+        r = stack.pop()
+        if isinstance(r, (tuple, list)):
+            stack.extend(r)
+        elif r._is_initialized() and r.place.is_gpu_place():
+            ptrs.add(r.data_ptr())
+    return ptrs
+
+
+def _reload_hit_recorder():
+    hits = []
+    orig = _manager.reload
+
+    def wrapped(state, place):
+        dev = _manager._devices.get(state.device_id)
+        entry = dev.prefetched.get(id(state)) if dev is not None else None
+        hits.append(entry is not None and entry.state_ref() is state)
+        return orig(state, place)
+
+    return hits, wrapped
+
+
+class TestRecomputeAsyncOffload(unittest.TestCase):
+    def setUp(self):
+        if not _has_cuda():
+            self.skipTest("offload_async needs a CUDA device")
+
+    def tearDown(self):
+        _manager.drain()
+
+    def _expected_hits(self, n_seg):
+        enabled = async_offload._stream_safe_allocator_enabled()
+        expected = os.environ.get(_EXPECT_PREFETCH_ENV)
+        if expected is not None:
+            self.assertEqual(enabled, expected == "1")
+        # The first backward segment has nothing prefetched.
+        return [False] + [enabled] * (n_seg - 1)
+
+    def _run_chain(self, mode, dtype="float32", n_seg=4):
+        paddle.seed(1)
+        x0 = paddle.randn([64, 128]).astype(dtype)
+        x0.stop_gradient = False
+        w = paddle.randn([64, 128]).astype(dtype)
+        w.stop_gradient = False
+        h = x0 * 1.0
+        for _ in range(n_seg):
+            if mode == "none":
+                h = _seg(h, w)
+            else:
+                # Only offload h: it is consumed by this segment alone.
+                h = recompute(
+                    _seg,
+                    h,
+                    w,
+                    offload_indices=[0],
+                    offload_async=(mode == "async"),
+                )
+        h.astype("float32").sum().backward()
+        return [t.astype("float32").numpy() for t in (h, x0.grad, w.grad)]
+
+    def test_grad_matches_bfloat16(self):
+        sync = self._run_chain("sync", dtype="bfloat16", n_seg=2)
+        async_ = self._run_chain("async", dtype="bfloat16", n_seg=2)
+        for s, a in zip(sync, async_):
+            np.testing.assert_array_equal(a, s)
+
+    def test_flatten_containers(self):
+        def fn(x, pair):
+            return _seg(x, pair[0]) + pair[1] * 3.0
+
+        def run(offload_async):
+            paddle.seed(2)
+            x0, w, v = (paddle.randn([32, 64]) for _ in range(3))
+            for t in (x0, w, v):
+                t.stop_gradient = False
+            x = x0 * 1.0
+            vv = v * 1.0
+            out = recompute(
+                fn,
+                x,
+                [w, vv],
+                offload_indices=[0, 2],
+                offload_async=offload_async,
+                flatten_containers=True,
+            )
+            out.sum().backward()
+            return [t.numpy() for t in (out, x0.grad, w.grad, v.grad)]
+
+        for s, a in zip(run(False), run(True)):
+            np.testing.assert_array_equal(a, s)
+
+    def test_mixed_eligible_and_fallback(self):
+        # c is a CPU leaf: offloaded synchronously; x goes async.
+        def fn(x, c):
+            return paddle.tanh(x) * c.cuda()
+
+        def run(offload_async):
+            paddle.seed(3)
+            x0 = paddle.randn([16, 32])
+            x0.stop_gradient = False
+            c = paddle.randn([16, 32]).cpu()
+            x = x0 * 1.0
+            out = recompute(
+                fn, x, c, offload_indices=[0, 1], offload_async=offload_async
+            )
+            if offload_async:
+                swaps = _pending_d2h()[-1].swaps
+                self.assertEqual(len(swaps), 1)
+            out.sum().backward()
+            return out.numpy(), x0.grad.numpy()
+
+        for s, a in zip(run(False), run(True)):
+            np.testing.assert_array_equal(a, s)
+
+    def test_copy_is_async_and_leaf_stays_readable(self):
+        x0 = paddle.randn(_BIG)
+        x0.stop_gradient = False
+        x = x0 * 1.0
+        x_np = x.numpy()
+        keep = _busy()
+        out = recompute(_seg_one, x, offload_indices=[0], offload_async=True)
+        pending = _pending_d2h()
+        self.assertTrue(pending)
+        self.assertFalse(pending[-1].event.query())
+        self.assertTrue(x.place.is_gpu_place())
+        np.testing.assert_array_equal((x * 1.0).numpy(), x_np)
+        np.testing.assert_array_equal(x.numpy(), x_np)
+
+        _manager.drain()
+        self.assertTrue(x.place.is_cuda_pinned_place())
+        np.testing.assert_array_equal(x.numpy(), x_np)
+
+        out.sum().backward()
+        np.testing.assert_allclose(
+            x0.grad.numpy(), _expected_seg_one_grad(x_np), rtol=1e-5, atol=1e-6
+        )
+        del keep
+
+    def test_clear_inflight(self):
+        nbytes = _BIG[0] * _BIG[1] * 4
+        for clear in ("_clear_dataptr", "_clear_data"):
+            with self.subTest(clear=clear):
+                x0 = paddle.randn(_BIG)
+                x0.stop_gradient = False
+                x = x0 * 1.0
+                x_np = x0.numpy()
+                keep = _busy()
+                out = recompute(
+                    _seg_one, x, offload_indices=[0], offload_async=True
+                )
+                self.assertFalse(_pending_d2h()[-1].event.query())
+                # Models pipeline freeing the stage input while D2H runs.
+                getattr(x, clear)()
+                noise = paddle.full(_BIG, 9.0)
+                mem_before = paddle.device.cuda.memory_allocated()
+                _manager.drain()
+                # The source is freed even when PyLayer still holds the impl.
+                freed = mem_before - paddle.device.cuda.memory_allocated()
+                self.assertGreaterEqual(freed, nbytes)
+                self.assertFalse(x._is_initialized())
+
+                out.sum().backward()
+                np.testing.assert_allclose(
+                    x0.grad.numpy(),
+                    _expected_seg_one_grad(x_np),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+                del keep, noise, out, x, x0
+
+    def test_backward_target_block_reuse(self):
+        x0 = paddle.randn(_BIG)
+        x0.stop_gradient = False
+        x = x0 * 1.0
+        x_np = x0.numpy()
+        out = recompute(_seg_one, x, offload_indices=[0], offload_async=True)
+        _manager.drain()
+
+        paddle.device.cuda.empty_cache()
+        tmp = paddle.full(_BIG, 1.0)
+        keep = _busy()
+        reader = tmp + 0.5  # pending reader of tmp's block
+        del tmp  # the H2D target may now get this block
+        out.sum().backward()
+        np.testing.assert_array_equal(
+            reader.numpy(), np.full(_BIG, 1.5, dtype="float32")
+        )
+        np.testing.assert_allclose(
+            x0.grad.numpy(), _expected_seg_one_grad(x_np), rtol=1e-5, atol=1e-6
+        )
+        del keep
+
+    def test_prefetch_hits_and_grad(self):
+        eager = self._run_chain("none")
+        sync = self._run_chain("sync")
+        hits, wrapped = _reload_hit_recorder()
+        with mock.patch.object(_manager, "reload", new=wrapped):
+            async_ = self._run_chain("async")
+        self.assertEqual(hits, self._expected_hits(4))
+        for e, s, a in zip(eager, sync, async_):
+            np.testing.assert_array_equal(a, s)
+            np.testing.assert_allclose(a, e, rtol=1e-5, atol=1e-6)
+
+    def test_prefetch_disabled_fallback(self):
+        sync = self._run_chain("sync")
+        hits, wrapped = _reload_hit_recorder()
+        with (
+            mock.patch.object(async_offload, "_PREFETCH_ENABLED", False),
+            mock.patch.object(_manager, "reload", new=wrapped),
+        ):
+            async_ = self._run_chain("async")
+        self.assertEqual(hits, [False] * 4)
+        for s, a in zip(sync, async_):
+            np.testing.assert_array_equal(a, s)
+
+    def test_prefetch_non_lifo_fallback(self):
+        place = _current_expected_place()
+        a = paddle.randn([16, 32])
+        b = paddle.randn([16, 32])
+        a_np, b_np = a.numpy(), b.numpy()
+        sa = _manager.begin_offload({0: a})
+        sb = _manager.begin_offload({0: b})
+        sa.d2h_done.synchronize()
+        sb.d2h_done.synchronize()
+        dev = _manager._devices[sa.device_id]
+
+        ra = _manager.reload(sb, place)  # pops sb, prefetches sa
+        self.assertIn(id(sa), dev.prefetched)
+        self.assertIn("prefetch_h2d", [p.kind for p in dev.pending])
+        np.testing.assert_array_equal(ra[0].numpy(), b_np)
+
+        # Out-of-order reload must fall back and keep sa's prefetched entry.
+        rb2 = _manager.reload(sb, place)
+        self.assertIn(id(sa), dev.prefetched)
+        np.testing.assert_array_equal(rb2[0].numpy(), b_np)
+
+        ra2 = _manager.reload(sa, place)
+        self.assertNotIn(id(sa), dev.prefetched)
+        np.testing.assert_array_equal(ra2[0].numpy(), a_np)
+
+    def test_reload_other_place_cleans_state(self):
+        place = _current_expected_place()
+        a = paddle.randn([16, 32])
+        b = paddle.randn([16, 32])
+        a_np, b_np = a.numpy(), b.numpy()
+        sa = _manager.begin_offload({0: a})
+        sb = _manager.begin_offload({0: b})
+        dev = _manager._devices[sa.device_id]
+
+        rb = _manager.reload(sb, place)  # prefetches sa
+        self.assertIn(id(sa), dev.prefetched)
+        np.testing.assert_array_equal(rb[0].numpy(), b_np)
+
+        ra = _manager.reload(sa, paddle.CPUPlace())
+        self.assertTrue(ra[0].place.is_cpu_place())
+        np.testing.assert_array_equal(ra[0].numpy(), a_np)
+        self.assertNotIn(id(sa), dev.prefetched)
+        self.assertEqual(dev.forward_states, [])
+
+        # Reloading to another place must not prefetch the predecessor.
+        d = paddle.randn([16, 32])
+        d_np = d.numpy()
+        sc = _manager.begin_offload({0: paddle.randn([16, 32])})
+        sd = _manager.begin_offload({0: d})
+        rd = _manager.reload(sd, paddle.CPUPlace())
+        np.testing.assert_array_equal(rd[0].numpy(), d_np)
+        self.assertEqual(dev.prefetched, {})
+        self.assertEqual([r() for r in dev.forward_states], [sc])
+
+    def test_prefetch_failure_warns_once(self):
+        sync = self._run_chain("sync")
+        self._run_chain("async")  # creates the device offloader
+        dev = _manager._devices[async_offload._current_gpu_id()]
+        hits, wrapped = _reload_hit_recorder()
+        with (
+            mock.patch.object(
+                dev.prefetch_stream,
+                "wait_event",
+                side_effect=MemoryError("injected"),
+            ),
+            mock.patch.object(_manager, "reload", new=wrapped),
+            self.assertLogs(logger, level="WARNING") as logs,
+        ):
+            runs = [self._run_chain("async") for _ in range(2)]
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("prefetch failed", logs.output[0])
+        self.assertEqual(hits, [False] * 8)
+        for run in runs:
+            for s, a in zip(sync, run):
+                np.testing.assert_array_equal(a, s)
+
+    def test_prefetch_clear_dataptr(self):
+        def run(offload_async, clear):
+            paddle.seed(8)
+            x0 = paddle.randn([64, 128])
+            x0.stop_gradient = False
+            w = paddle.randn([64, 128])
+            w.stop_gradient = False
+            x = x0 * 1.0
+            h = recompute(
+                _seg, x, w, offload_indices=[0], offload_async=offload_async
+            )
+            h = recompute(
+                _seg, h, w, offload_indices=[0], offload_async=offload_async
+            )
+            if clear:
+                x._clear_dataptr()
+            h.sum().backward()
+            return [t.numpy() for t in (h, x0.grad, w.grad)]
+
+        sync = run(False, False)
+        async_clear = run(True, True)
+        for s, a in zip(sync, async_clear):
+            np.testing.assert_array_equal(a, s)
+
+    def test_prefetch_backward_target_block_reuse(self):
+        def run(offload_async, reuse):
+            paddle.seed(6)
+            x0 = paddle.randn(_BIG)
+            x0.stop_gradient = False
+            w = paddle.randn(_BIG)
+            w.stop_gradient = False
+            h = x0 * 1.0
+            for _ in range(4):
+                h = recompute(
+                    _seg,
+                    h,
+                    w,
+                    offload_indices=[0],
+                    offload_async=offload_async,
+                )
+            if offload_async:
+                _finish_d2h()
+            reader, keep = None, None
+            if reuse:
+                paddle.device.cuda.empty_cache()
+                tmp = paddle.full(_BIG, 1.0)
+                keep = _busy()
+                reader = tmp + 0.5  # pending reader of tmp's block
+                del tmp
+            h.sum().backward()
+            if reader is not None:
+                np.testing.assert_array_equal(
+                    reader.numpy(), np.full(_BIG, 1.5, dtype="float32")
+                )
+                del keep
+            return x0.grad.numpy(), w.grad.numpy()
+
+        sync_g = run(False, False)
+        async_g = run(True, True)
+        for s, a in zip(sync_g, async_g):
+            np.testing.assert_array_equal(a, s)
+
+    def test_prefetch_record_stream_protects_consumed_target(self):
+        place = _current_expected_place()
+        vals = [paddle.randn(_BIG) for _ in range(4)]
+        np_vals = [v.numpy() for v in vals]
+        states = [_manager.begin_offload({0: v}) for v in vals]
+        dev = _manager._devices[states[0].device_id]
+
+        def finish_prefetches():
+            for p in list(dev.pending):
+                p.event.synchronize()
+            _manager.poll()
+
+        r3 = _manager.reload(states[3], place)  # miss; prefetches states[2]
+        self.assertIn(id(states[2]), dev.prefetched)
+        finish_prefetches()
+        r2 = _manager.reload(states[2], place)  # consumes target A
+        ptr_a = r2[0].data_ptr()
+        np.testing.assert_array_equal(r2[0].numpy(), np_vals[2])
+        finish_prefetches()  # drop pending refs so A is held only by r2
+        keep = _busy(4, 8192)
+        reader = r2[0] + 0.5  # pending main-stream reader of A
+        _manager.record_used(states[2], [r2[0]])
+        del r2
+        # The prefetch for states[0] must not reuse A's block.
+        r1 = _manager.reload(states[1], place)
+        entry = dev.prefetched.get(id(states[0]))
+        self.assertIsNotNone(entry)
+        self.assertNotEqual(entry.targets[0].data_ptr(), ptr_a)
+        dev.prefetch_stream.synchronize()
+        np.testing.assert_array_equal(reader.numpy(), np_vals[2] + 0.5)
+        np.testing.assert_array_equal(r1[0].numpy(), np_vals[1])
+        del keep
+
+    def test_prefetch_nested_recompute(self):
+        def run(offload_async):
+            paddle.seed(9)
+            x0 = paddle.randn([64, 128])
+            x0.stop_gradient = False
+            w = paddle.randn([64, 128])
+            w.stop_gradient = False
+
+            def inner(z):
+                return _seg(z, w)
+
+            def outer(h):
+                z = h * 1.0
+                y = recompute(
+                    inner, z, offload_indices=[0], offload_async=offload_async
+                )
+                return paddle.tanh(y) * 2.0
+
+            out = recompute(
+                outer,
+                x0 * 1.0,
+                offload_indices=[0],
+                offload_async=offload_async,
+            )
+            out.sum().backward()
+            return [t.numpy() for t in (out, x0.grad, w.grad)]
+
+        sync = run(False)
+        hits, wrapped = _reload_hit_recorder()
+        with mock.patch.object(_manager, "reload", new=wrapped):
+            async_ = run(True)
+        # Only the replayed inner segment is reloaded and it has no predecessor.
+        self.assertEqual(hits, [False, False])
+        for s, a in zip(sync, async_):
+            np.testing.assert_array_equal(a, s)
+
+    def test_prefetch_interleaved_1f1b(self):
+        place = _current_expected_place()
+
+        def forward_batch(n=3):
+            vals = [paddle.randn([16, 32]) for _ in range(n)]
+            np_vals = [v.numpy() for v in vals]
+            states = [_manager.begin_offload({0: v}) for v in vals]
+            return states, np_vals
+
+        mb1 = forward_batch()
+        mb2 = forward_batch()
+        dev = _manager._devices[mb1[0][0].device_id]
+        hits, wrapped = _reload_hit_recorder()
+        got, want = [], []
+        keep = _busy(4, 8192)  # keeps main-stream H2Ds unfinished
+        with mock.patch.object(_manager, "reload", new=wrapped):
+            for states, np_vals in (mb1, mb2):
+                for state, val in zip(reversed(states), reversed(np_vals)):
+                    r = _manager.reload(state, place)
+                    _manager.record_used(state, r.values())
+                    got.append(r[0])
+                    want.append(val)
+                if states is mb1:
+                    self.assertEqual(len(dev.forward_states), 3)
+        # The last reload of all in-flight microbatches frees everything.
+        self.assertEqual(dev.pending, [])
+        self.assertEqual(dev.prefetched, {})
+        self.assertEqual(hits, [False, True, True, False, True, True])
+        for g, w in zip(got, want):
+            np.testing.assert_array_equal(g.numpy(), w)
+        del keep
+
+    def test_backward_releases_all_offload_buffers(self):
+        def step(offload_async):
+            paddle.seed(12)
+            x0 = paddle.randn(_BIG)
+            x0.stop_gradient = False
+            w = paddle.randn(_BIG)
+            w.stop_gradient = False
+            h = x0 * 1.0
+            for _ in range(4):
+                h = recompute(
+                    _seg,
+                    h,
+                    w,
+                    offload_indices=[0],
+                    offload_async=offload_async,
+                )
+            h.sum().backward()
+            if offload_async:
+                for dev in _manager._devices.values():
+                    self.assertEqual(dev.pending, [])
+                    self.assertEqual(dev.prefetched, {})
+                    self.assertEqual(dev.forward_states, [])
+            del h
+            paddle.device.synchronize()
+            paddle.empty([1])  # processes frees deferred by RecordStream
+            paddle.device.synchronize()
+            return paddle.device.cuda.memory_allocated()
+
+        sync_mem = step(False)
+        async_mem = step(True)
+        self.assertEqual(async_mem, sync_mem)
+
+    def test_prefetch_evicted_target_released(self):
+        place = _current_expected_place()
+        vals = [paddle.randn(_BIG) for _ in range(4)]
+        np_vals = [v.numpy() for v in vals]
+        a1, a2, b1, b2 = (_manager.begin_offload({0: v}) for v in vals)
+        dev = _manager._devices[a1.device_id]
+        _finish_d2h()
+
+        _manager.reload(b2, place)  # prefetches b1
+        r = _manager.reload(a2, place)  # prefetches a1, evicting b1
+        np.testing.assert_array_equal(r[0].numpy(), np_vals[1])
+        self.assertNotIn(id(b1), dev.prefetched)
+        live_targets = {
+            t.data_ptr()
+            for entry in dev.prefetched.values()
+            for t in entry.targets.values()
+        }
+        self.assertTrue(_pending_gpu_ptrs(dev) <= live_targets)
+        for state, val in ((b1, np_vals[2]), (a1, np_vals[0])):
+            r = _manager.reload(state, place)
+            np.testing.assert_array_equal(r[0].numpy(), val)
+
+    def test_prefetch_allocator_flag_conditions(self):
+        good = {
+            "FLAGS_allocator_strategy": "auto_growth",
+            "FLAGS_use_system_allocator": False,
+            "FLAGS_use_stream_safe_cuda_allocator": True,
+            "FLAGS_use_cuda_malloc_async_allocator": False,
+        }
+        cases = [
+            (good, True),
+            ({**good, "FLAGS_allocator_strategy": "naive_best_fit"}, False),
+            ({**good, "FLAGS_use_system_allocator": True}, False),
+            ({**good, "FLAGS_use_stream_safe_cuda_allocator": False}, False),
+            ({**good, "FLAGS_use_cuda_malloc_async_allocator": True}, False),
+        ]
+        for flags, expected in cases:
+            with (
+                mock.patch.object(
+                    async_offload, "_stream_safe_allocator_state", None
+                ),
+                mock.patch.object(paddle, "get_flags", return_value=flags),
+            ):
+                self.assertEqual(
+                    async_offload._stream_safe_allocator_enabled(), expected
+                )
+        # Leave the cache unset so later tests query the real flags.
+        async_offload._stream_safe_allocator_state = None
+
+    def test_training_steps_match_sync(self):
+        def train(offload_async):
+            paddle.seed(11)
+            x0 = paddle.randn([128, 128])
+            x0.stop_gradient = True
+            w = paddle.randn([128, 128])
+            w.stop_gradient = False
+            opt = paddle.optimizer.SGD(learning_rate=0.1, parameters=[w])
+            losses, w_vals = [], []
+            for _ in range(3):
+                h = x0 * 1.0
+                for _ in range(3):
+                    h = recompute(
+                        _seg,
+                        h,
+                        w,
+                        offload_indices=[0],
+                        offload_async=offload_async,
+                    )
+                loss = (h * h).sum()
+                loss.backward()
+                opt.step()
+                opt.clear_grad()
+                losses.append(float(loss.numpy()))
+                w_vals.append(w.numpy().copy())
+            return losses, w_vals
+
+        sync_losses, sync_w = train(False)
+        hits, wrapped = _reload_hit_recorder()
+        with mock.patch.object(_manager, "reload", new=wrapped):
+            async_losses, async_w = train(True)
+        self.assertEqual(hits, self._expected_hits(3) * 3)
+        self.assertEqual(async_losses, sync_losses)
+        for s, a in zip(sync_w, async_w):
+            np.testing.assert_array_equal(a, s)
+
+    def test_eligible(self):
+        self.assertTrue(_manager.eligible(paddle.randn([4, 4])))
+        self.assertFalse(_manager.eligible(paddle.randn([4, 4]).cpu()))
+        self.assertFalse(_manager.eligible(paddle.zeros([0, 4])))
+        strided = paddle.as_strided(paddle.randn([16]), [4, 4], [1, 4])
+        if strided.is_contiguous():
+            self.skipTest("stride kernels disabled")
+        self.assertFalse(_manager.eligible(strided))
+
+    def test_cuda_graph_capture_rejected(self):
+        x0 = paddle.randn([8, 8])
+        x0.stop_gradient = False
+        with (
+            mock.patch.object(
+                paddle.device, "is_current_stream_capturing", return_value=True
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            recompute(
+                _seg_one, x0 * 1.0, offload_indices=[0], offload_async=True
+            )
+
+
+class TestRecomputeAsyncOffloadAllocators(unittest.TestCase):
+    """Allocator flags are read at startup, so these run in child processes."""
+
+    def setUp(self):
+        if not _has_cuda():
+            self.skipTest("offload_async needs a CUDA device")
+
+    def _run_child(self, flags, expect_prefetch, tests):
+        env = dict(os.environ, **flags)
+        env[_EXPECT_PREFETCH_ENV] = "1" if expect_prefetch else "0"
+        cmd = [sys.executable, os.path.abspath(__file__)]
+        cmd += [f"TestRecomputeAsyncOffload.{t}" for t in tests]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_without_stream_safe_allocator(self):
+        self._run_child(
+            {"FLAGS_use_stream_safe_cuda_allocator": "0"},
+            expect_prefetch=False,
+            tests=[
+                "test_clear_inflight",
+                "test_backward_target_block_reuse",
+                "test_prefetch_hits_and_grad",
+            ],
+        )
+
+    def test_with_vmm_v2_allocator(self):
+        if sys.platform == "win32":
+            self.skipTest("VMM v2 allocator is not built on Windows")
+        self._run_child(
+            {"FLAGS_use_vmm_auto_growth_best_fit_allocator_v2": "1"},
+            expect_prefetch=True,
+            tests=[
+                "test_training_steps_match_sync",
+                "test_prefetch_record_stream_protects_consumed_target",
+            ],
+        )
 
 
 if __name__ == '__main__':

@@ -36,7 +36,7 @@ from paddle.distributed.fleet.meta_parallel.parallel_layers.random import (
 from paddle.framework import core, in_dynamic_mode
 
 from ..utils.log_util import logger
-from ._async_offload import _manager as _async_offload_manager
+from .async_offload import _manager as _async_offload_manager
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -746,8 +746,6 @@ class RecomputeFunction(PyLayer):
                 if _async_offload_manager.eligible(leaves[i])
             }
         if async_indices:
-            # D2H on a side stream; the leaf switches to the pinned copy once
-            # the copy completes. Ineligible leaves use the sync path below.
             ctx._async_offload_state = _async_offload_manager.begin_offload(
                 {i: leaves[i] for i in sorted(async_indices)}
             )
@@ -870,6 +868,10 @@ class RecomputeFunction(PyLayer):
             with paddle.amp.auto_cast(enable=False):
                 paddle.autograd.backward(
                     forward_outputs_with_grad, backward_inputs_with_grad
+                )
+            if async_state is not None:
+                _async_offload_manager.record_used(
+                    async_state, async_restored.values()
                 )
 
             # One gradient slot per flattened leaf, in the same order. A "no
@@ -1110,11 +1112,8 @@ def recompute(function, *args, **kwargs):
             containers, plus top-level tuple Tensor elements) whose tensors are offloaded to CPU during
             forward and restored in backward, saving device memory.
             The key-value pair of offload_async is only meaningful together with offload_indices and
-            use_reentrant=True: when True, contiguous non-empty CUDA leaves on the current device are copied
-            to pinned memory on a side stream without blocking the host, and copied back on the current
-            stream in backward without blocking the host. The offloaded tensor keeps its GPU storage until
-            the copy completes, so reading it in between is safe. Other leaves use the synchronous path.
-            Not supported under CUDA graph capture. Its default value is False.
+            use_reentrant=True: when True, the offload copies do not block the host (not supported under
+            CUDA graph capture). Its default value is False.
             The key-value pair of flatten_containers is only meaningful when use_reentrant=True: when True,
             recursively flattens every generic container (dict / list / tuple / namedtuple / dataclass) passed
             to the call so each reachable grad-requiring Tensor gets its own gradient slot; stop_gradient=True
