@@ -14,12 +14,15 @@
 
 import contextlib
 import unittest
+from unittest.mock import patch
 
 from greenlet import getcurrent, greenlet
 
 import paddle
+from paddle.distributed.fleet.layers.mpu.random import get_rng_state_tracker
 from paddle.distributed.fleet.recompute.recompute import (
     _recompute_with_replay,
+    _ReplayState,
     recompute,
 )
 
@@ -31,6 +34,102 @@ class _Hook:
 
     def backward(self):
         return contextlib.nullcontext()
+
+
+class TestReplayRNGIndex(unittest.TestCase):
+    def setUp(self):
+        self.tracker = get_rng_state_tracker()
+        self.home = self.index()
+        self.addCleanup(paddle.set_rng_state, paddle.get_rng_state())
+        self.addCleanup(
+            paddle.incubate.set_rng_state, self.home, use_index=True
+        )
+        self.addCleanup(self.tracker.states_.pop, "replay", None)
+        self.addCleanup(self.tracker.seeds_.discard, 10137)
+        self.tracker.add("replay", 10137)
+        self.named = self.tracker.states_["replay"]
+
+    @staticmethod
+    def index():
+        return paddle.incubate.get_rng_state(use_index=True)
+
+    def test_named_entry_and_nested_replay(self):
+        for early in (False, True):
+            with self.subTest(early=early):
+                hook = _Hook()
+                x = paddle.ones([16])
+                x.stop_gradient = False
+
+                def body(x):
+                    y = x * paddle.rand(x.shape)
+                    with self.tracker.rng_state("replay"):
+                        return y * paddle.rand(x.shape)
+
+                with self.tracker.rng_state("replay"):
+                    y = _recompute_with_replay(hook if early else None, body, x)
+                if early:
+                    hook.run_recompute_now()
+                y.sum().backward()
+                self.assertEqual(self.index(), self.home)
+                self.assertTrue(paddle.equal_all(x.grad, y).item())
+
+    def test_resume_in_different_caller_scope(self):
+        parent = getcurrent()
+        state = _ReplayState()
+        draws = []
+
+        def replay():
+            with state.restore(), self.tracker.rng_state("replay"):
+                for _ in range(2):
+                    draws.append(paddle.rand([16]))
+                    with state.suspend():
+                        parent.switch()
+                    self.assertEqual(self.index(), self.named)
+
+        task = greenlet(replay)
+        task.switch()
+        self.assertEqual(self.index(), self.home)
+        with self.tracker.rng_state("replay"):
+            first = paddle.rand([16])
+            task.switch()
+            self.assertEqual(self.index(), self.named)
+            second = paddle.rand([16])
+        task.switch()
+        self.assertTrue(task.dead)
+        self.assertEqual(self.index(), self.home)
+        self.assertEqual(self.tracker.states_["replay"], self.named)
+        for a, b in zip(draws, (first, second)):
+            self.assertTrue(paddle.equal_all(a, b).item())
+
+    def test_failed_resume_restores_caller_and_can_retry(self):
+        state = _ReplayState()
+        with (
+            self.assertRaisesRegex(RuntimeError, "resume failed"),
+            state.restore(),
+            self.tracker.rng_state("replay"),
+            patch.object(
+                paddle.amp,
+                "auto_cast",
+                side_effect=RuntimeError("resume failed"),
+            ),
+            state.suspend(),
+        ):
+            self.assertEqual(self.index(), self.home)
+        self.assertEqual(self.index(), self.home)
+        self.assertEqual(self.tracker.states_["replay"], self.named)
+        with self.tracker.rng_state("replay"):
+            with state.restore():
+                self.assertEqual(self.index(), self.home)
+            self.assertEqual(self.index(), self.named)
+
+    def test_no_preservation_leaves_caller_index_alone(self):
+        with self.tracker.rng_state("replay"):
+            state = _ReplayState(preserve_rng_state=False)
+        with state.restore():
+            self.assertEqual(self.index(), self.home)
+            with state.suspend():
+                self.assertEqual(self.index(), self.home)
+        self.assertEqual(self.index(), self.home)
 
 
 class TestRecomputeEarlyReplay(unittest.TestCase):

@@ -659,6 +659,8 @@ def _rc_flatten(args, kwargs, flatten_containers=False):
 class _ReplayState:
     """RNG, AMP and grad state shared by ordinary and early replay."""
 
+    supports_rng_index = True
+
     def __init__(
         self,
         preserve_rng_state=True,
@@ -670,7 +672,26 @@ class _ReplayState:
         self.preserve_external_rng_state = preserve_external_rng_state
         self.custom_get_state_func = custom_get_state_func
         self.custom_set_state_func = custom_set_state_func
+        if preserve_rng_state:
+            self._forward_index = paddle.incubate.get_rng_state(use_index=True)
         self._capture()
+
+    @contextlib.contextmanager
+    def _forward_rng_index(self):
+        # The unnamed snapshot always belongs to the forward entry index.
+        # The caller can be in a different rng_state() on every resume.
+        if not self.preserve_rng_state:
+            yield
+            return
+        previous = paddle.incubate.get_rng_state(use_index=True)
+        if previous == self._forward_index:
+            yield
+            return
+        paddle.incubate.set_rng_state(self._forward_index, use_index=True)
+        try:
+            yield
+        finally:
+            paddle.incubate.set_rng_state(previous, use_index=True)
 
     def _capture(self):
         # suspend() uses a shallow copy. Replace snapshot fields so that a
@@ -717,6 +738,7 @@ class _ReplayState:
     def _enter(self, grad_enabled):
         self._stack.enter_context(paddle.set_grad_enabled(grad_enabled))
         if self.preserve_rng_state:
+            self._stack.enter_context(self._forward_rng_index())
             self._stack.enter_context(
                 switch_rng_state_tracker(
                     self.fw_rng_state,
@@ -763,12 +785,15 @@ class _ReplayState:
         grad_enabled = paddle.is_grad_enabled()
         # Keep the original forward snapshot intact for a retry on failure.
         paused = copy.copy(self)
-        paused._capture()
-        self._stack.close()
-        try:
-            yield
-        finally:
-            paused._enter(grad_enabled)
+        # Capture the entry stream even inside a nested named RNG scope.
+        # Re-enter replay before restoring the scope's active index.
+        with self._forward_rng_index():
+            paused._capture()
+            self._stack.close()
+            try:
+                yield
+            finally:
+                paused._enter(grad_enabled)
 
 
 class RecomputeFunction(PyLayer):
