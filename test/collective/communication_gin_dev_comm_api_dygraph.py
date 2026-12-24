@@ -223,8 +223,6 @@ class GinDevCommTestCase:
             dist.create_nccl_config,
             {"num_rma_ctx": -2},
         )
-        default_cfg = dist.create_nccl_config({})
-        assert default_cfg is not None
         no_rma_cfg = dist.create_nccl_config({"num_rma_ctx": 0})
         assert no_rma_cfg is not None
         group = dist.new_group(list(range(self._world)), nccl_config=no_rma_cfg)

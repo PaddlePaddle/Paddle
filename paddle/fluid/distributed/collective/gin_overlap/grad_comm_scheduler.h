@@ -150,9 +150,9 @@ struct GinBucketDesc {
   int64_t depth[2]{-1, -1};
   // Mesh2D-only fields (ignored when mesh2d is inactive for this bucket's
   // kind):
-  //   row_send_offset: [C][R][shard_numel] slot in dense row_group recv window
-  //     (0 with row_send_depth <= 0 for expert mesh2d, which is column-major
-  //     and reads directly from send_window).
+  //   row_send_offset: [C][R][shard_numel] slot in row_group recv window when
+  //     row_send_depth >= 1; 0 with row_send_depth == -1 when absent (e.g.
+  //     column-major mesh2d reading directly from send_window).
   //   col_work_offset: [R][shard_numel] slot in col_group recv window.
   //   col_recv_offset: [R - 1][shard_numel] slot in col_group recv window.
   //   col_signal_offset: u64 signal counter in col_group host window.
@@ -170,15 +170,15 @@ struct GinGatherDesc {
   int bucket{0};
   // Owner, a group rank of the bucket's full group (0..R*C*L-1 in mesh2d).
   int owner{0};
-  // Owner's inter-node arrival counter in the host window (each gather put
-  // from another node adds 1; in mesh2d, each same-row Hop-1 put on row_group
-  // adds 1 on the target column relay or owner).
+  // Inter-node arrival counter in the group / row_group host window (direct:
+  // each gather put from another node adds 1 on owner; mesh2d: each put along
+  // row_group adds 1 — Hop-1 in row-major or Hop-2 in column-major).
   int64_t arrive_offset{0};
-  // Start of the owner's 16 same-node arrival counters of the bucket in the
-  // host window (node-local sender l adds 1 to counter l per gather).
+  // Start of the 16 same-node arrival counters of the bucket in the host
+  // window (node-local sender l adds 1 to counter l per gather).
   int64_t intra_arrive_offset{0};
-  // Mesh2D-only: owner's Hop-2 column-relay arrival counter in col_group host
-  // window (each column relay in rows r != owner_r adds 1).
+  // Mesh2D-only: arrival counter in col_group host window (each put along
+  // col_group adds 1 — Hop-2 in row-major or Hop-1 in column-major).
   int64_t col_arrive_offset{0};
 };
 
@@ -190,6 +190,7 @@ struct GinMeshGroupConfig {
   bool enabled{false};
   int mesh_rows{1};
   int mesh_cols{1};
+  bool col_major{false};
   ProcessGroupNCCL* col_group{nullptr};
   GinGroupWindows col_windows;
   int64_t credit_col_offset{0};
@@ -420,11 +421,41 @@ class GinGradCommScheduler {
     GinGatherRoute route;
   };
 
+  enum class RecvRowLayout {
+    // Receiver has one row per rank in the ring (direct mode).
+    kAllRanks,
+    // Receiver omits its own row (mesh2d mode, compact C - 1 or R - 1 rows).
+    kSkipSelf,
+  };
+
+  struct RingPutLayout {
+    void* src_window{nullptr};
+    int64_t src_base{0};
+    int64_t src_stride{0};
+    int64_t dst_base{0};
+    RecvRowLayout dst_row_layout{RecvRowLayout::kAllRanks};
+    int64_t bytes{0};
+  };
+
+  enum class OpStage : int {
+    kIntraCopy = 0,
+    kIntraSum = 1,
+    kPut = 2,
+    kRowSum = 3,
+    kColPut = 4,
+    kFinalSum = 5,
+  };
+
+  struct OpQueue {
+    OpStage stage;
+    int kind;
+  };
+
   PeerRing IntraPeerRing() const;
-  PeerRing InterPeerRing(int kind) const;
+  PeerRing PutPeerRing(int kind) const;
   PeerRing ColPeerRing(int kind) const;
 
-  void LookupGroupWindows(Group* group, const GinGroupWindows& windows);
+  void LookupGroupWindows(Group* group);
   void InitGroup(int kind,
                  ProcessGroupNCCL* pg,
                  const GinGroupWindows& windows);
@@ -434,12 +465,12 @@ class GinGradCommScheduler {
   void CreateStreamsAndEvents(int num_window_marks, int num_tail_marks);
   void DestroyStreamsAndEvents();
 
-  const Group& GroupOf(int bucket) const;
   int TotalSize(int kind) const;
   int TotalNumNodes(int kind) const;
   int GlobalRank(int kind) const;
   uint64_t HostCounter(const Group& group, int64_t byte_offset) const;
   uint64_t CreditTarget(int num_buckets, int position, int64_t depth) const;
+  const int* UpstreamPosition(OpStage stage, int kind) const;
 
   static bool BlockedByCounter(uint64_t value,
                                uint64_t target,
@@ -465,16 +496,11 @@ class GinGradCommScheduler {
                         int bucket,
                         int64_t depth,
                         cudaStream_t stream,
-                        const std::vector<cudaEvent_t>& ev1,
-                        const std::vector<cudaEvent_t>& ev2) const;
+                        const std::vector<cudaEvent_t>& prev_put_events,
+                        const std::vector<cudaEvent_t>& prev_sum_events) const;
   int SubmitRingPuts(int bucket,
                      const PeerRing& ring,
-                     void* src_window,
-                     int64_t src_base,
-                     int64_t src_stride,
-                     int64_t dst_base,
-                     bool compact_dst,
-                     int64_t bytes,
+                     const RingPutLayout& layout,
                      int64_t signal_offset,
                      cudaStream_t stream,
                      cudaEvent_t prev_event,
@@ -494,11 +520,11 @@ class GinGradCommScheduler {
   template <typename BlockedFn, typename SubmitFn>
   bool ReleaseQueue(const std::vector<int>& order,
                     int* pos,
-                    int prev_pos,
+                    const int* upstream_pos,
                     BlockedFn&& blocked_fn,
                     SubmitFn&& submit_fn);
-  // The per-op release functions; the only place the release rules live.
-  // Each returns whether it released anything.
+  // The per-op release functions; upstream dependencies come from
+  // UpstreamPosition(). Each returns whether it released anything.
   bool ReleaseIntraCopy();
   bool ReleaseIntraSum();
   bool ReleasePut();
@@ -521,18 +547,6 @@ class GinGradCommScheduler {
   void ResetStep();
   void Fail(int op, int bucket, const std::string& what);
   std::string ErrorText() const;
-  enum class OpQueue : int {
-    kIntraCopy = 0,
-    kIntraSum = 1,
-    kDensePut = 2,
-    kDenseFinalSum = 3,
-    kExpertPut = 4,
-    kExpertFinalSum = 5,
-    kDenseRowSum = 6,
-    kDenseColPut = 7,
-    kExpertRowSum = 8,
-    kExpertColPut = 9,
-  };
 
   bool CheckOpQueueBlocker(OpQueue queue, int bucket, Blocker* blocker) const;
   std::string StuckReportLocked() const;
@@ -554,11 +568,10 @@ class GinGradCommScheduler {
   Group groups_[2];
   Group col_groups_[2];
   bool mesh_enabled_[2]{false, false};
-  int mesh_rows_[2]{1, 1};
-  int mesh_cols_[2]{1, 1};
+  GinMeshLayout mesh_layout_[2];
   int64_t credit_col_offset_[2]{0, 0};
   int64_t credit_intra_offset_{0};
-  int64_t credit_inter_offset_[2]{0, 0};
+  int64_t put_credit_offset_[2]{0, 0};
 
   std::vector<GinBucketDesc> buckets_;
   std::vector<int> orders_[2];

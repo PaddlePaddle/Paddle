@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstdint>
 #include <vector>
 
@@ -35,25 +36,57 @@ enum class GinGatherRole {
   // Direct hierarchical node relay (waits intra-node, puts node chunk to
   // owner).
   kRelay = 2,
-  // Mesh2D row_group transfer:
-  //   - Row-major (col_major == false, dense): Hop-1 relay (l == owner_l,
-  //     c != owner_c); optionally waits intra-node (when ranks_per_node > 1),
-  //     then puts its contiguous node chunk (L * shard) via row_group to
-  //     (r, owner_c, owner_l).
-  //   - Column-major (col_major == true, expert L == 1): Hop-2 relay
-  //     (r == owner_r, c != owner_c); waits for R - 1 same-col Hop-1 puts on
-  //     col_group, then puts its contiguous column chunk (R * shard) via
-  //     row_group to owner (owner_r, owner_c).
-  kMeshRowRelay = 3,
-  // Mesh2D col_group transfer:
-  //   - Row-major (col_major == false, dense): Hop-2 relay (l == owner_l,
-  //     c == owner_c, r != owner_r); waits intra-node (when ranks_per_node > 1)
-  //     and C - 1 same-row Hop-1 puts, then puts its contiguous row chunk
-  //     (C * L * shard) via col_group to owner.
-  //   - Column-major (col_major == true, expert L == 1): Hop-1 sender
-  //     (r != owner_r); immediately puts its own shard via col_group to
-  //     (owner_r, c) (owner when c == owner_c, else Hop-2 kMeshRowRelay).
-  kMeshColRelay = 4,
+  // Mesh2D Hop-1 sender along the fast axis (row_group in row-major, col_group
+  // in column-major): optionally waits intra-node when ranks_per_node > 1,
+  // then puts its contiguous node chunk (ranks_per_node * shard) to the
+  // same-slow-axis relay or owner.
+  kMeshFirstHopSender = 3,
+  // Mesh2D Hop-2 relay along the slow axis (col_group in row-major, row_group
+  // in column-major): waits intra-node when ranks_per_node > 1 and waits for
+  // FastSize - 1 Hop-1 puts, then puts its contiguous slow-axis block
+  // (SlowStride * shard) to the owner.
+  kMeshSecondHopRelay = 4,
+};
+
+// Strided coordinate layout of a 2D node mesh (rows x cols nodes, each with
+// ranks_per_node local ranks):
+//   rank = row * row_stride + col * col_stride + local_rank.
+// Row-major:    row_stride = cols * ranks_per_node, col_stride = ranks_per_node
+// Column-major: row_stride = 1, col_stride = rows (requires ranks_per_node ==
+// 1).
+struct GinMeshLayout {
+  int rows{1};
+  int cols{1};
+  int ranks_per_node{1};
+  int row_stride{1};
+  int col_stride{1};
+
+  static GinMeshLayout RowMajor(int rows, int cols, int ranks_per_node) {
+    return GinMeshLayout{
+        rows, cols, ranks_per_node, cols * ranks_per_node, ranks_per_node};
+  }
+
+  static GinMeshLayout ColMajor(int rows, int cols, int ranks_per_node = 1) {
+    assert(ranks_per_node == 1);
+    return GinMeshLayout{rows, cols, 1, 1, rows};
+  }
+
+  bool IsColMajor() const { return col_stride > row_stride; }
+  int TotalNodes() const { return rows * cols; }
+  int TotalSize() const { return rows * cols * ranks_per_node; }
+  int Rank(int row, int col, int local_rank = 0) const {
+    return row * row_stride + col * col_stride + local_rank;
+  }
+  int Local(int rank) const { return rank % ranks_per_node; }
+  int Row(int rank) const { return (rank / row_stride) % rows; }
+  int Col(int rank) const { return (rank / col_stride) % cols; }
+  // Fast axis (contiguous in send_window, traversed in Hop 1 of gather):
+  // col in row-major, row in column-major.
+  int FastSize() const { return IsColMajor() ? rows : cols; }
+  int SlowSize() const { return IsColMajor() ? cols : rows; }
+  int SlowStride() const { return IsColMajor() ? col_stride : row_stride; }
+  int FastCoord(int rank) const { return IsColMajor() ? Row(rank) : Col(rank); }
+  int SlowCoord(int rank) const { return IsColMajor() ? Col(rank) : Row(rank); }
 };
 
 // Per-rank routing table entry for one 2D gather bucket.
@@ -61,33 +94,29 @@ struct GinGatherRoute {
   GinGatherAlgo algo{GinGatherAlgo::kFlat};
   GinGatherRole role{GinGatherRole::kSender};
   bool is_owner{false};
-  // True when this rank must wait for remote arrival(s) before issuing its
-  // gather Put (direct hierarchical relay, row-major mesh2d row relay with
-  // ranks_per_node > 1, row-major mesh2d col relay, or col-major mesh2d row
-  // relay).
+  // True when this rank must wait for arrival(s) before issuing its gather Put
+  // (direct hierarchical relay, mesh2d Hop-1 sender with ranks_per_node > 1,
+  // or mesh2d Hop-2 relay).
   bool is_relay{false};
   // True when this rank's outgoing Put targets col_group instead of
-  // group/row_group (mesh2d kMeshColRelay only).
+  // group/row_group.
   bool use_col_group{false};
-  // True when this mesh2d route uses column-major rank indexing (L == 1,
-  // rank = col * mesh_rows + row), where columns are contiguous in send_window.
-  bool col_major{false};
   // Target rank in the communicator of this rank's outgoing transfer:
   //   - kFlat / kHierarchical: group rank in [0, num_nodes * ranks_per_node)
   //     (-1 for owner and relays).
   //   - kMesh2D:
-  //       kSender / kMeshRowRelay: row_group rank in [0, mesh_cols * L)
-  //       kMeshColRelay:           col_group rank in [0, mesh_rows)
-  //       kOwner:                  -1
+  //       use_col_group == false: row_group rank in [0, cols * ranks_per_node)
+  //       use_col_group == true:  col_group rank in [0, rows)
+  //       kOwner:                 -1
   int send_target{-1};
   // Owner only (direct flat/hierarchical): number of inter-node senders
   // (num_nodes - 1 when hierarchical, else (num_nodes - 1) * ranks_per_node).
   int num_inter_senders{0};
-  // Mesh2D owner or row-major kMeshColRelay: number of puts (mesh_cols - 1)
-  // arriving on row_group host window.
+  // Mesh2D: number of puts (cols - 1) arriving on row_group host window
+  // (owner, or Hop-2 relay when Hop 1 ran along row_group).
   int num_row_senders{0};
-  // Mesh2D owner or col-major kMeshRowRelay: number of puts (mesh_rows - 1)
-  // arriving on col_group host window.
+  // Mesh2D: number of puts (rows - 1) arriving on col_group host window
+  // (owner, or Hop-2 relay when Hop 1 ran along col_group).
   int num_col_senders{0};
   // Owner or relay: node-local indices in [0, ranks_per_node) of same-node
   // peers that copy their shards to this rank.
@@ -168,86 +197,58 @@ inline GinGatherRoute BuildGinGatherRoute(
 }
 
 inline GinGatherRoute BuildGinMesh2DGatherRoute(int rank,
-                                                int mesh_rows,
-                                                int mesh_cols,
-                                                int ranks_per_node,
-                                                int owner,
-                                                bool col_major = false) {
+                                                const GinMeshLayout& layout,
+                                                int owner) {
   GinGatherRoute route;
   route.algo = GinGatherAlgo::kMesh2D;
-  route.col_major = col_major;
-  if (col_major) {
-    // Column-major (L == 1): rank = col * mesh_rows + row.
-    const int row = rank % mesh_rows;
-    const int owner_col = owner / mesh_rows;
-    const int owner_row = owner % mesh_rows;
-    if (rank == owner) {
-      route.role = GinGatherRole::kOwner;
-      route.is_owner = true;
-      route.is_relay = false;
-      route.num_row_senders = mesh_cols - 1;
-      route.num_col_senders = mesh_rows - 1;
-    } else if (row != owner_row) {
-      // Hop 1 along col_group: send own shard directly to (owner_row, col).
-      route.role = GinGatherRole::kMeshColRelay;
-      route.is_owner = false;
-      route.is_relay = false;
-      route.use_col_group = true;
-      route.send_target = owner_row;
-    } else {
-      // row == owner_row && col != owner_col: Hop 2 relay along row_group.
-      route.role = GinGatherRole::kMeshRowRelay;
-      route.is_owner = false;
-      route.is_relay = true;
-      route.use_col_group = false;
-      route.send_target = owner_col;
-      route.num_col_senders = mesh_rows - 1;
-    }
-    return route;
-  }
-
-  const int node_index = rank / ranks_per_node;
-  const int rank_in_node = rank % ranks_per_node;
-  const int col = node_index % mesh_cols;
-
-  const int owner_node = owner / ranks_per_node;
-  const int owner_local = owner % ranks_per_node;
-  const int owner_row = owner_node / mesh_cols;
-  const int owner_col = owner_node % mesh_cols;
+  const bool first_hop_uses_col = layout.IsColMajor();
+  const int local = layout.Local(rank);
+  const int fast = layout.FastCoord(rank);
+  const int owner_local = layout.Local(owner);
+  const int owner_fast = layout.FastCoord(owner);
+  const int owner_slow = layout.SlowCoord(owner);
 
   if (rank == owner) {
     route.role = GinGatherRole::kOwner;
     route.is_owner = true;
     route.is_relay = false;
-    route.num_row_senders = mesh_cols - 1;
-    route.num_col_senders = mesh_rows - 1;
-  } else if (rank_in_node != owner_local) {
+    route.num_row_senders = layout.cols - 1;
+    route.num_col_senders = layout.rows - 1;
+  } else if (local != owner_local) {
     route.role = GinGatherRole::kSender;
     route.is_owner = false;
     route.is_relay = false;
-    route.send_target = col * ranks_per_node + owner_local;
-  } else if (col != owner_col) {
-    route.role = GinGatherRole::kMeshRowRelay;
-    route.is_owner = false;
-    // Only needs to wait as a relay when same-node peers copy into this rank.
-    route.is_relay = ranks_per_node > 1;
     route.use_col_group = false;
-    route.send_target = owner_col * ranks_per_node + owner_local;
+    route.send_target = layout.Col(rank) * layout.ranks_per_node + owner_local;
+  } else if (fast != owner_fast) {
+    route.role = GinGatherRole::kMeshFirstHopSender;
+    route.is_owner = false;
+    // Needs to wait as a relay only when same-node peers copy into this rank.
+    route.is_relay = layout.ranks_per_node > 1;
+    route.use_col_group = first_hop_uses_col;
+    route.send_target =
+        route.use_col_group
+            ? owner_fast
+            : (owner_fast * layout.ranks_per_node + owner_local);
   } else {
-    // rank_in_node == owner_local && col == owner_col && row != owner_row
-    route.role = GinGatherRole::kMeshColRelay;
+    route.role = GinGatherRole::kMeshSecondHopRelay;
     route.is_owner = false;
     route.is_relay = true;
-    route.use_col_group = true;
-    route.send_target = owner_row;
-    route.num_row_senders = mesh_cols - 1;
+    route.use_col_group = !first_hop_uses_col;
+    route.send_target =
+        route.use_col_group
+            ? owner_slow
+            : (owner_slow * layout.ranks_per_node + owner_local);
+    if (first_hop_uses_col) {
+      route.num_col_senders = layout.FastSize() - 1;
+    } else {
+      route.num_row_senders = layout.FastSize() - 1;
+    }
   }
 
-  if (route.role == GinGatherRole::kOwner ||
-      route.role == GinGatherRole::kMeshRowRelay ||
-      route.role == GinGatherRole::kMeshColRelay) {
-    for (int local_rank = 0; local_rank < ranks_per_node; ++local_rank) {
-      if (local_rank != rank_in_node) {
+  if (route.role != GinGatherRole::kSender) {
+    for (int local_rank = 0; local_rank < layout.ranks_per_node; ++local_rank) {
+      if (local_rank != local) {
         route.intra_senders.push_back(local_rank);
       }
     }
@@ -292,9 +293,7 @@ inline GinGatherTransfer BuildGinGatherTransfer(const GinGatherRoute& route,
 inline GinGatherTransfer BuildGinMesh2DGatherTransfer(
     const GinGatherRoute& route,
     int rank,
-    int mesh_rows,
-    int mesh_cols,
-    int ranks_per_node,
+    const GinMeshLayout& layout,
     int64_t send_offset,
     int64_t shard_bytes,
     int64_t row_arrive_offset,
@@ -304,57 +303,32 @@ inline GinGatherTransfer BuildGinMesh2DGatherTransfer(
   GinGatherTransfer xfer;
   if (route.role == GinGatherRole::kOwner) return xfer;
   xfer.valid = true;
-  if (route.col_major) {
-    xfer.is_intra = false;
-    xfer.use_col_group = route.use_col_group;
-    xfer.peer = route.send_target;
-    if (route.role == GinGatherRole::kMeshColRelay) {
-      // Hop 1 along col_group: 1 shard.
-      xfer.offset = send_offset + static_cast<int64_t>(rank) * shard_bytes;
-      xfer.bytes = shard_bytes;
-      xfer.counter_offset = col_arrive_offset;
-      return xfer;
-    }
-    // kMeshRowRelay (Hop 2 along row_group): contiguous column of R shards.
-    const int col = rank / mesh_rows;
-    const int64_t col_bytes = static_cast<int64_t>(mesh_rows) * shard_bytes;
-    xfer.offset = send_offset + static_cast<int64_t>(col) * col_bytes;
-    xfer.bytes = col_bytes;
-    xfer.counter_offset = row_arrive_offset;
-    return xfer;
-  }
-  const int node_index = rank / ranks_per_node;
-  const int rank_in_node = rank % ranks_per_node;
-  const int row = node_index / mesh_cols;
+  xfer.peer = route.send_target;
+  xfer.use_col_group = route.use_col_group;
   if (route.role == GinGatherRole::kSender) {
     xfer.is_intra = true;
-    xfer.use_col_group = false;
-    xfer.peer = route.send_target;
     xfer.offset = send_offset + static_cast<int64_t>(rank) * shard_bytes;
     xfer.bytes = shard_bytes;
-    xfer.counter_offset = intra_arrive_offset + counter_bytes * rank_in_node;
+    xfer.counter_offset =
+        intra_arrive_offset + counter_bytes * layout.Local(rank);
     return xfer;
   }
-  if (route.role == GinGatherRole::kMeshRowRelay) {
-    const int64_t node_bytes =
-        static_cast<int64_t>(ranks_per_node) * shard_bytes;
-    xfer.is_intra = false;
-    xfer.use_col_group = false;
-    xfer.peer = route.send_target;
-    xfer.offset = send_offset + static_cast<int64_t>(node_index) * node_bytes;
-    xfer.bytes = node_bytes;
-    xfer.counter_offset = row_arrive_offset;
-    return xfer;
-  }
-  // kMeshColRelay
-  const int64_t row_bytes =
-      static_cast<int64_t>(mesh_cols) * ranks_per_node * shard_bytes;
   xfer.is_intra = false;
-  xfer.use_col_group = true;
-  xfer.peer = route.send_target;
-  xfer.offset = send_offset + static_cast<int64_t>(row) * row_bytes;
-  xfer.bytes = row_bytes;
-  xfer.counter_offset = col_arrive_offset;
+  xfer.counter_offset =
+      xfer.use_col_group ? col_arrive_offset : row_arrive_offset;
+  if (route.role == GinGatherRole::kMeshFirstHopSender) {
+    const int node_base_rank = rank - layout.Local(rank);
+    xfer.offset =
+        send_offset + static_cast<int64_t>(node_base_rank) * shard_bytes;
+    xfer.bytes = static_cast<int64_t>(layout.ranks_per_node) * shard_bytes;
+    return xfer;
+  }
+  // kMeshSecondHopRelay: contiguous slow-axis block of SlowStride shards.
+  const int slow_index = layout.SlowCoord(rank);
+  const int64_t block_bytes =
+      static_cast<int64_t>(layout.SlowStride()) * shard_bytes;
+  xfer.offset = send_offset + static_cast<int64_t>(slow_index) * block_bytes;
+  xfer.bytes = block_bytes;
   return xfer;
 }
 

@@ -14,38 +14,12 @@
 
 #include "paddle/phi/core/distributed/nccl_config.h"
 
-#include <type_traits>
-#include <utility>
-
 #include "glog/logging.h"
 
 #include "paddle/phi/core/distributed/nccl_tools.h"
 #include "paddle/phi/core/enforce.h"
 
 namespace phi::distributed {
-
-namespace {
-
-#if defined(PADDLE_WITH_NCCL) && NCCL_VERSION_CODE >= 23007
-template <typename T, typename = void>
-struct HasNumRmaCtx : std::false_type {};
-
-template <typename T>
-struct HasNumRmaCtx<T, std::void_t<decltype(std::declval<T&>().numRmaCtx)>>
-    : std::true_type {};
-
-template <typename ConfigT>
-void SetNumRmaCtx(ConfigT* config, int num_rma_ctx) {
-  if constexpr (HasNumRmaCtx<ConfigT>::value) {
-    config->numRmaCtx = num_rma_ctx;
-  } else {
-    (void)config;
-    (void)num_rma_ctx;
-  }
-}
-#endif
-
-}  // namespace
 
 std::shared_ptr<NCCLConfig> NCCLConfig::CreateNCCLConfig(
     const std::string& commName,
@@ -126,25 +100,18 @@ NCCLConfig::NCCLConfig(const std::string& commName,
             << cta_policy_;
   }
   if (num_rma_ctx_ >= 0) {
-    if constexpr (HasNumRmaCtx<ncclConfig_t>::value) {
-      int runtime_version = 0;
-      NCCL_CHECK(phi::dynload::ncclGetVersion(&runtime_version));
-      PADDLE_ENFORCE_GE(runtime_version,
-                        22900,
-                        common::errors::Unavailable(
-                            "num_rma_ctx needs NCCL 2.29.0 or newer, but the "
-                            "loaded library reports version %d.",
-                            runtime_version));
-      SetNumRmaCtx(&nccl_config_, num_rma_ctx_);
-      has_origin_config_ = true;
-      VLOG(3) << "NCCLConfig " << commName_ << " requests numRmaCtx "
-              << num_rma_ctx_;
-    } else {
-      PADDLE_THROW(common::errors::Unavailable(
-          "num_rma_ctx needs ncclConfig_t.numRmaCtx in the compiled NCCL "
-          "header, but NCCL_VERSION_CODE %d does not define it.",
-          NCCL_VERSION_CODE));
-    }
+    int runtime_version = 0;
+    NCCL_CHECK(phi::dynload::ncclGetVersion(&runtime_version));
+    PADDLE_ENFORCE_GE(runtime_version,
+                      23007,
+                      common::errors::Unavailable(
+                          "num_rma_ctx needs NCCL 2.30.7 or newer, but the "
+                          "loaded library reports version %d.",
+                          runtime_version));
+    nccl_config_.numRmaCtx = num_rma_ctx_;
+    has_origin_config_ = true;
+    VLOG(3) << "NCCLConfig " << commName_ << " requests numRmaCtx "
+            << num_rma_ctx_;
   }
 #else
   PADDLE_ENFORCE_LT(cta_policy_,

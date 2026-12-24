@@ -90,8 +90,8 @@ def create_nccl_config(
             buffers silently fall back to the SM-based path. num_rma_ctx (int): number of
             Host RMA proxy contexts (``ncclConfig_t.numRmaCtx``); ``0`` disables the Host
             RMA proxy thread and RMA QP setup for this communicator while leaving other
-            communicators unaffected (requires NCCL 2.30.7+ headers and NCCL 2.29.0+
-            runtime).
+            communicators unaffected, and the default ``-1`` leaves it to NCCL (needs
+            NCCL 2.30.7 or newer).
 
     Returns:
         NCCLConfig (NCCLConfig | None): an object containing the information,

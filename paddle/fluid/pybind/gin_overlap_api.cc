@@ -232,7 +232,9 @@ std::unique_ptr<GinGradCommScheduler> CreateScheduler(
     int expert_mesh_cols,
     ProcessGroupNCCL* expert_col_group,
     const WindowsTuple& expert_col_windows,
-    int64_t credit_expert_col_offset) {
+    int64_t credit_expert_col_offset,
+    bool dense_mesh_col_major,
+    bool expert_mesh_col_major) {
   GinGradCommSchedulerConfig config;
   config.dense_group = dense_group;
   config.expert_group = expert_group;
@@ -252,6 +254,7 @@ std::unique_ptr<GinGradCommScheduler> CreateScheduler(
     config.dense_mesh.enabled = true;
     config.dense_mesh.mesh_rows = dense_mesh_rows;
     config.dense_mesh.mesh_cols = dense_mesh_cols;
+    config.dense_mesh.col_major = dense_mesh_col_major;
     config.dense_mesh.col_group = dense_col_group;
     config.dense_mesh.col_windows = ToWindows(dense_col_windows);
     config.dense_mesh.credit_col_offset = credit_dense_col_offset;
@@ -261,6 +264,7 @@ std::unique_ptr<GinGradCommScheduler> CreateScheduler(
     config.expert_mesh.enabled = true;
     config.expert_mesh.mesh_rows = expert_mesh_rows;
     config.expert_mesh.mesh_cols = expert_mesh_cols;
+    config.expert_mesh.col_major = expert_mesh_col_major;
     config.expert_mesh.col_group = expert_col_group;
     config.expert_mesh.col_windows = ToWindows(expert_col_windows);
     config.expert_mesh.credit_col_offset = credit_expert_col_offset;
@@ -320,6 +324,8 @@ void BindGinOverlapApi(py::module* m) {
            py::arg("expert_col_group") = nullptr,
            py::arg("expert_col_windows") = WindowsTuple{0, 0, 0},
            py::arg("credit_expert_col_offset") = 0,
+           py::arg("dense_mesh_col_major") = false,
+           py::arg("expert_mesh_col_major") = false,
            py::keep_alive<1, 2>(),
            py::keep_alive<1, 3>(),
            py::keep_alive<1, 17>(),
