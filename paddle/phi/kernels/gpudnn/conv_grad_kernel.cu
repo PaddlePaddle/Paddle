@@ -657,14 +657,23 @@ void ConvCudnnGradKernel(const Context& dev_ctx,
     layout = compute_format == DataLayout::NHWC ? DataLayout::NDHWC
                                                 : DataLayout::NCDHW;
   }
-  CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_input);
-  CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_filter_channel);
-  CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_output_grad_channel);
 
+#ifdef PADDLE_WITH_CUDNN_FRONTEND
+  const bool use_cudnn_frontend = dynload::IsCudnnFrontendEnabled();
+  const bool cudnn_supports_large_tensor =
+      use_cudnn_frontend && phi::backends::gpu::DnnVersion() >= 90300;
+#else
+  const bool cudnn_supports_large_tensor = false;
+#endif
+  if (!cudnn_supports_large_tensor) {
+    CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_input);
+    CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_filter_channel);
+    CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_output_grad_channel);
+  }
 #ifdef PADDLE_WITH_CUDNN_FRONTEND
   // groups > 1 needs no extra handling here, see the note in conv_kernel.cu:
   // G is implied by the channel dims of the x / w descriptors.
-  if (dynload ::IsCudnnFrontendEnabled())
+  if (use_cudnn_frontend)
     ConvCudnnGradKernelImplV8<T>(&transformed_input,
                                  &transformed_filter_channel,
                                  &transformed_output_grad_channel,
