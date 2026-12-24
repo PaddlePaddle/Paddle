@@ -39,6 +39,7 @@ limitations under the License. */
 #include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/backends/gpu/gpu_types.h"
 #include "paddle/phi/core/cuda_stream.h"
+#include "paddle/phi/core/memory/allocation/allocator_facade.h"
 #endif
 #include "paddle/phi/common/data_type.h"
 #include "paddle/phi/common/memory_utils.h"
@@ -363,9 +364,18 @@ void Copy(const Context& dev_ctx,
         // On a non-blocking stream, enqueue the same-GPU D2D copy directly on
         // the active stream instead of legacy stream 0 so it orders naturally
         // with prior/subsequent kernels without blocking the CPU or stalling
-        // legacy stream 0.
+        // legacy stream 0. Record cur_stream after enqueueing so cross-stream
+        // freeing cannot reclaim src/dst before the asynchronous copy finishes.
         memory_utils::Copy(
             dst_gpu_place, dst_ptr, src_gpu_place, src_ptr, size, cur_stream);
+        backends::gpu::GPUDeviceGuard dev_guard(src_gpu_place.GetDeviceId());
+        auto& facade = paddle::memory::allocation::AllocatorFacade::Instance();
+        if (const auto& src_holder = DenseTensorUtils::GetHolder(src)) {
+          facade.RecordStream(src_holder, cur_stream);
+        }
+        if (const auto& dst_holder = DenseTensorUtils::GetHolder(*dst)) {
+          facade.RecordStream(dst_holder, cur_stream);
+        }
       } else {
         memory_utils::Copy(
             dst_gpu_place, dst_ptr, src_gpu_place, src_ptr, size, stream);

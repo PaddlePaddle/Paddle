@@ -151,7 +151,51 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
     ASSERT_FLOAT_EQ(h_out.data<float>()[i], 14.5f);
   }
 
-  // 4. Default blocking stream must NOT be CPU-synchronized by the helpers or
+  // 4. Cross-stream src free safety on non-blocking same-GPU D2D:
+  // src is allocated on main_stream and freed immediately after phi::Copy
+  // returns on nb_stream; RecordStream must prevent main_stream from reusing
+  // and clobbering src's memory while nb_stream's async D2D is still queued.
+  constexpr int kCrossNumel = 512;
+  ctx->SetCUDAStream(main_stream, /*clear=*/false);
+  phi::DenseTensor d_cross_src;
+  d_cross_src.Resize({kCrossNumel});
+  float* d_cross_src_ptr = ctx->Alloc<float>(&d_cross_src);
+  LaunchDelayedFill(
+      d_cross_src_ptr, kCrossNumel, 33.25f, 0, main_stream->raw_stream());
+  phi::backends::gpu::GpuStreamSync(main_stream->raw_stream());
+
+  ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
+  LaunchDelayedFill(
+      d_src_ptr, kNumel, 1.0f, kSpinCycles * 2, nb_stream.raw_stream());
+  phi::DenseTensor d_cross_dst;
+  phi::Copy(*ctx, d_cross_src, gpu0, /*blocking=*/true, &d_cross_dst);
+  const bool nb_busy_after_d2d = IsStreamBusy(nb_stream.raw_stream());
+  EXPECT_TRUE(nb_busy_after_d2d);
+
+  // Free main_stream's tensor immediately while nb_stream D2D is still pending,
+  // then allocate the same size on main_stream and overwrite it.
+  d_cross_src.clear();
+  ctx->SetCUDAStream(main_stream, /*clear=*/false);
+  phi::DenseTensor d_clobber;
+  d_clobber.Resize({kCrossNumel});
+  float* d_clobber_ptr = ctx->Alloc<float>(&d_clobber);
+  if (nb_busy_after_d2d && IsStreamBusy(nb_stream.raw_stream())) {
+    EXPECT_NE(d_clobber_ptr, d_cross_src_ptr);
+  }
+  LaunchDelayedFill(
+      d_clobber_ptr, kCrossNumel, -999.0f, 0, main_stream->raw_stream());
+  phi::backends::gpu::GpuStreamSync(main_stream->raw_stream());
+
+  ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
+  phi::DenseTensor h_cross_out;
+  phi::Copy(
+      *ctx, d_cross_dst, phi::CPUPlace(), /*blocking=*/true, &h_cross_out);
+  ASSERT_EQ(h_cross_out.numel(), kCrossNumel);
+  for (int i = 0; i < kCrossNumel; ++i) {
+    ASSERT_FLOAT_EQ(h_cross_out.data<float>()[i], 33.25f);
+  }
+
+  // 5. Default blocking stream must NOT be CPU-synchronized by the helpers or
   // same-GPU D2D blocking copy.
   ctx->SetCUDAStream(main_stream, /*clear=*/false);
   unsigned int main_flags = 0;
@@ -174,7 +218,7 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
     phi::backends::gpu::GpuStreamSync(main_stream->raw_stream());
   }
 
-  // 5. Direct helper APIs & streamless GPUContext safety.
+  // 6. Direct helper APIs & streamless GPUContext safety.
   phi::SyncCurrentGPUStreamBeforeBlockingCopy(phi::CPUPlace());
   phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(phi::CPUPlace());
 
