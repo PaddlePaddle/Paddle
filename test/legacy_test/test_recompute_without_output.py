@@ -15,6 +15,8 @@
 import contextlib
 import unittest
 
+from greenlet import getcurrent, greenlet
+
 import paddle
 from paddle.distributed.fleet.recompute.recompute import (
     _recompute_with_replay,
@@ -32,6 +34,57 @@ class _Hook:
 
 
 class TestRecomputeEarlyReplay(unittest.TestCase):
+    def test_greenlet_replay_consumed_by_parent(self):
+        parent = getcurrent()
+        hook = _Hook()
+
+        class Window(paddle.autograd.PyLayer):
+            @staticmethod
+            def forward(ctx, x, early):
+                ctx.early = early
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                if ctx.early:
+                    replay = greenlet(hook.run_recompute_now)
+                    replay.switch()
+                    self.assertFalse(replay.dead)
+                    self.assertFalse(paddle.is_grad_enabled())
+                paddle.rand([23])
+                if ctx.early:
+                    replay.switch()
+                    self.assertTrue(replay.dead)
+                    self.assertFalse(paddle.is_grad_enabled())
+                return grad * 2
+
+        def run(early):
+            paddle.seed(2026)
+            x = paddle.randn([16])
+            w = paddle.randn([16])
+            x.stop_gradient = w.stop_gradient = False
+            calls, grad_hooks = [], []
+            w.register_hook(
+                lambda grad: grad_hooks.append(getcurrent() is parent)
+            )
+
+            def body(x):
+                calls.append(paddle.is_grad_enabled())
+                out = x * w * paddle.rand(x.shape)
+                if early and paddle.is_grad_enabled():
+                    with hook.suspend():
+                        parent.switch()
+                return out * paddle.rand(x.shape)
+
+            y = _recompute_with_replay(hook if early else None, body, x)
+            Window.apply(y, early).sum().backward()
+            self.assertEqual(calls, [False, True])
+            self.assertEqual(grad_hooks, [True])
+            return y, x.grad, w.grad, paddle.rand([16])
+
+        for expected, actual in zip(run(False), run(True)):
+            self.assertTrue(paddle.equal_all(expected, actual).item())
+
     def test_early_and_fallback(self):
         for early in (True, False):
             with self.subTest(early=early):
