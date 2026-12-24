@@ -475,12 +475,13 @@ jobs:
 
       # The collect job only needs the ci/tools scripts, not the whole build
       # tree, so check out the repository instead of unpacking the multi-GB
-      # Paddle.tar.gz. The PR head sha keeps the scripts identical to what the
-      # shards ran.
+      # Paddle.tar.gz. refs/pull/N/merge is the same develop+PR content the
+      # shards tested; the PR head alone may miss scripts added to develop by
+      # other PRs (e.g. ci/coverage_collect.sh itself).
       - name: Checkout Paddle repo for collect scripts
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
           fetch-depth: 1
           persist-credentials: false
 
