@@ -21,7 +21,6 @@ TestShardingGinOverlap needs a build with gin_overlap (WITH_GIN_OVERLAP) and
 two GPUs of compute capability 9.0 or newer, and is skipped otherwise.
 """
 
-import os
 import unittest
 
 import sharding_gin_overlap_dygraph as sharding_case
@@ -31,28 +30,17 @@ import paddle
 from paddle.base import core
 
 _SCRIPT = "sharding_gin_overlap_dygraph.py"
-# Minimum runtime NCCL version for the GIN device (LSA/GIN) API:
-# full-mesh mode needs NCCL >= 2.30.7; default rail-only mode needs NCCL >= 2.31.0.
-_MIN_NCCL_VERSION_FULL = 23007
-_MIN_NCCL_VERSION_RAIL = 23100
-
-
-def _requested_gin_connection_type():
-    """Returns the explicitly configured GIN connection type ('rail' or 'full'),
-    or None when unset (default per-group selection)."""
-    raw = os.getenv("PADDLE_GIN_CONNECTION_TYPE")
-    if raw is None or raw.strip() == "":
-        return None
-    return raw.strip().lower()
+# The NCCL device (LSA/GIN) API that gin_overlap is built on:
+# full-mesh mode needs NCCL >= 2.30.7; default rail mode needs NCCL >= 2.31.0.
+_MIN_NCCL_VERSION = 23007
 
 
 def _gin_overlap_skip_reason():
     """Why this build or machine cannot run gin_overlap, or None: the
     conditions of the WITH_GIN_OVERLAP gate in cmake/configure.cmake that
-    Python can see (CUDA >= 13.0, sm_90+, NCCL >= 2.30.7), the runtime
-    NCCL >= 2.31.0 requirement when rail mode is explicitly requested
-    (NCCL 2.30.7-2.30.x runs end-to-end tests with PADDLE_GIN_CONNECTION_TYPE=full
-    when unset), the gin_overlap bindings, and the GPUs."""
+    Python can see (CUDA >= 13.0, sm_90+, NCCL >= 2.30.7; on NCCL 2.30.7-2.30.x
+    sharding_gin_overlap_dygraph.py selects sharding_configs.gin_overlap_connection_type='full'),
+    the gin_overlap bindings, and the GPUs."""
     if not paddle.is_compiled_with_cuda() or paddle.is_compiled_with_rocm():
         return "gin_overlap needs a CUDA build"
     cuda_major = int(str(paddle.version.cuda()).split(".")[0])
@@ -60,16 +48,8 @@ def _gin_overlap_skip_reason():
         return "gin_overlap needs Paddle built with CUDA 13.0 or newer"
     if not any(arch >= 90 for arch in paddle.version.cuda_archs()):
         return "gin_overlap needs Paddle built for sm_90 or newer"
-    nccl_ver = core.nccl_version()
-    if nccl_ver < _MIN_NCCL_VERSION_FULL:
+    if core.nccl_version() < _MIN_NCCL_VERSION:
         return "gin_overlap needs NCCL 2.30.7 or newer"
-    conn_type = _requested_gin_connection_type()
-    if conn_type == "rail" and nccl_ver < _MIN_NCCL_VERSION_RAIL:
-        return (
-            "gin_overlap explicit rail mode needs runtime NCCL 2.31.0 or newer "
-            "(unset PADDLE_GIN_CONNECTION_TYPE or set "
-            "PADDLE_GIN_CONNECTION_TYPE=full for NCCL 2.30.7+)"
-        )
     if not hasattr(core, "gin_overlap"):
         return "this Paddle was built without gin_overlap (WITH_GIN_OVERLAP)"
     if paddle.device.cuda.device_count() < 2:
@@ -108,16 +88,9 @@ class TestShardingGinOverlap(test_base.CommunicationTestDistBase):
         super().setUp(num_of_devices=2)
 
     def _run_case(self, case):
-        envs = {sharding_case.CASE_ENV: case}
-        # On NCCL 2.30.7-2.30.x (< 2.31.0), rail-only GIN is unsupported; keep
-        # full end-to-end coverage by selecting full mode automatically when
-        # the caller did not explicitly specify a connection type.
-        if (
-            _requested_gin_connection_type() is None
-            and core.nccl_version() < _MIN_NCCL_VERSION_RAIL
-        ):
-            envs["PADDLE_GIN_CONNECTION_TYPE"] = "full"
-        self.run_test_case(_SCRIPT, user_defined_envs=envs)
+        self.run_test_case(
+            _SCRIPT, user_defined_envs={sharding_case.CASE_ENV: case}
+        )
 
     def test_adamw_default_config(self):
         self._run_case(sharding_case.GIN_ADAMW_CASE)
