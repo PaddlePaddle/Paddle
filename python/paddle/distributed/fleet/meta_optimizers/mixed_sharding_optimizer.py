@@ -958,6 +958,8 @@ class MixedShardingOptimizer:
         ranks_in_machine = defaultdict(list)
         for r, m in rank_to_machine.items():
             ranks_in_machine[m].append(r)
+        # Index sorted per-machine ranks instead of rank % gpus_per_node so
+        # non-contiguous ranks or heterogeneous node sizes remain supported.
         rank_to_rail = {}
         for mranks in ranks_in_machine.values():
             for rail_idx, r in enumerate(sorted(mranks)):
@@ -1007,9 +1009,11 @@ class MixedShardingOptimizer:
         for bucket in buckets:
             group_ranks = bucket["group_ranks"]
 
-            # Step 4: owner count, unchanged from the original partition. The
-            # numel * 4 is the fp32 main_grad width that actually gets
-            # reduced, so comm buffer sizes stay as they are.
+            # Step 4: owner count, capped by group size and parameter count so
+            # few-param large buckets do not pick unused owners that skew
+            # crowding and rail counts. The numel * 4 is the fp32 main_grad
+            # width that actually gets reduced, so comm buffer sizes stay as
+            # they are.
             total_size_mb = bucket["numel"] * 4 / (1024**2)
             # muon_owner_partition_mb when it is set
             buffer_size_mb = self._owner_partition_mb or (
@@ -1022,7 +1026,11 @@ class MixedShardingOptimizer:
                 min_active_ranks = max(
                     1, int(total_size_mb / buffer_size_mb) + 1
                 )
-            active_ranks = min(min_active_ranks, len(group_ranks))
+            active_ranks = min(
+                min_active_ranks,
+                len(group_ranks),
+                len(bucket["params_info"]),
+            )
 
             # Step 5: pick owners -- least loaded machine, then least crowded,
             # then the least loaded free rank on it, spreading ties across
@@ -1062,14 +1070,14 @@ class MixedShardingOptimizer:
                     machine_free_ranks,
                     key=lambda r: (
                         rank_load[r],
-                        rail_owner_count[rank_to_rail.get(r, 0)],
-                        rail_load[rank_to_rail.get(r, 0)],
+                        rail_owner_count[rank_to_rail[r]],
+                        rail_load[rank_to_rail[r]],
                         r,
                     ),
                 )
                 machine_free_ranks.remove(owner)
                 owners.append(owner)
-                rail_owner_count[rank_to_rail.get(owner, 0)] += 1
+                rail_owner_count[rank_to_rail[owner]] += 1
 
                 # Crowding spreads the owners apart: the machine that just
                 # took one is penalised the most, and its neighbours by
@@ -1105,7 +1113,7 @@ class MixedShardingOptimizer:
                 nbytes = numel * itemsize
                 rank_load[owner] += nbytes
                 machine_load[rank_to_machine[owner]] += nbytes
-                rail_load[rank_to_rail.get(owner, 0)] += nbytes
+                rail_load[rank_to_rail[owner]] += nbytes
 
         # Step 7: report the distribution. adjacent_pair_max tracks the backup
         # cost of the heaviest neighbouring pair.
@@ -1125,7 +1133,7 @@ class MixedShardingOptimizer:
                 sum(
                     1
                     for r, v in rank_load.items()
-                    if v > 0 and rank_to_rail.get(r, 0) == rail
+                    if v > 0 and rank_to_rail[r] == rail
                 )
                 for rail in range(num_rails)
             ]

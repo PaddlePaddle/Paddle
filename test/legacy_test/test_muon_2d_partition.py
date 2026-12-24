@@ -448,7 +448,7 @@ class TestHybridParallelPartition(unittest.TestCase):
         )._partition_2d_parameters_machine_balanced(
             {
                 group_key: [
-                    ("weight", 1024 * 1024, "float32", 4),
+                    (f"weight_{i}", 1024 * 1024, "float32", 4) for i in range(3)
                 ]
             },
             {
@@ -459,6 +459,13 @@ class TestHybridParallelPartition(unittest.TestCase):
         )
 
         self.assertEqual(set(result[group_key]), {0, 1, 2})
+        placed = sorted(
+            n for names in result[group_key].values() for n in names
+        )
+        self.assertEqual(placed, ["weight_0", "weight_1", "weight_2"])
+        self.assertTrue(
+            all(len(names) == 1 for names in result[group_key].values())
+        )
 
 
 class TestRailBalancedPartition(unittest.TestCase):
@@ -621,6 +628,35 @@ class TestRailBalancedPartition(unittest.TestCase):
         )
         self.assertEqual(list(machine_owners.values()), [1] * num_machines)
         self.assertEqual(rail_owners, [1] * gpus_per_machine)
+
+    def test_single_param_large_buckets_balance_across_rails(self):
+        """Large single-param buckets must not reserve unused owners that skew rails."""
+        num_machines, gpus_per_machine = 4, 8
+        world_size = num_machines * gpus_per_machine
+        rank_to_machine = self._cluster_rank_to_machine(
+            num_machines, gpus_per_machine
+        )
+        all_ranks = tuple(range(world_size))
+        # Each bucket has 1 param with 600 MiB fp32 grad (>> 64 MiB buffer).
+        numel = 150 * 1024 * 1024
+        info = {
+            (f"color_{i}", all_ranks): [(f"w{i}", numel, "bfloat16", 2)]
+            for i in range(6)
+        }
+        result = _StubPartitioner(
+            comm_buffer_size_MB=64, global_rank=1
+        )._partition_2d_parameters_machine_balanced(info, rank_to_machine)
+
+        owner_of, machine_owners, rail_owners, _ = self._rail_and_machine_stats(
+            result, info, rank_to_machine, gpus_per_machine
+        )
+        self.assertEqual(len(owner_of), 6)
+        self.assertLessEqual(
+            max(machine_owners.values()) - min(machine_owners.values()), 1
+        )
+        self.assertEqual(sum(rail_owners), 6)
+        self.assertEqual(sum(1 for c in rail_owners if c > 0), 6)
+        self.assertEqual(max(rail_owners), 1)
 
 
 if __name__ == "__main__":
