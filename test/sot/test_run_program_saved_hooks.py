@@ -182,6 +182,135 @@ class TestRunProgramSavedHooks(unittest.TestCase):
         ):
             np.testing.assert_array_equal(actual, want)
 
+    @unittest.skipUnless(GPU_AVAILABLE, "requires GPU")
+    def test_native_segment_saved_hooks_retain_graph(self):
+        with (
+            min_graph_size_guard(0),
+            strict_mode_guard(False),
+            EnvironmentVariableGuard(ENV_SOT_ENABLE_COMPILE_TIME_LIMIT, False),
+        ):
+            self.check_native_segment_saved_hooks_retain_graph()
+
+    def check_native_segment_saved_hooks_retain_graph(self):
+        depth = 4
+        arrays = [
+            np.arange(32 * 16, dtype="float32").reshape(32, 16) / 512,
+            np.eye(16, dtype="float32") * 0.9,
+        ]
+        expected = eager_reference("cpu", arrays, depth)
+        compiled = paddle.jit.to_static(
+            segment, full_graph=False, backend=Backend.PHI
+        )
+        packs, unpacks, native_counts = [], [], []
+
+        def pack(tensor):
+            packs.append(tuple(tensor.shape))
+            return tensor.numpy().copy()
+
+        def unpack(array):
+            unpacks.append(tuple(array.shape))
+            return paddle.to_tensor(array)
+
+        def observe(run_impl, inputs, parameters, attrs):
+            before = len(packs)
+            result = run_impl(inputs, parameters, attrs)
+            native_counts.append(len(packs) - before)
+            return result
+
+        tensors = [
+            paddle.to_tensor(array, stop_gradient=False) for array in arrays
+        ]
+        with replace_run_impl_guard(observe):
+            with paddle.autograd.saved_tensors_hooks(pack, unpack):
+                y = compiled(*tensors, depth)
+        loss = y.sum()
+        loss.backward(retain_graph=True)
+        dx1 = tensors[0].grad.numpy().copy()
+        dw1 = tensors[1].grad.numpy().copy()
+        tensors[0].clear_gradient()
+        tensors[1].clear_gradient()
+        loss.backward()
+        dx2 = tensors[0].grad.numpy().copy()
+        dw2 = tensors[1].grad.numpy().copy()
+
+        self.assertTrue(native_counts and native_counts[0] > 0, native_counts)
+        for actual, want in zip(
+            (dx1, dw1, dx2, dw2),
+            (
+                expected[1],
+                expected[2],
+                expected[1],
+                expected[2],
+            ),
+        ):
+            np.testing.assert_allclose(actual, want, rtol=1e-5, atol=1e-6)
+
+    def check_recompute_retain_graph(self, depth):
+        arrays = [
+            np.arange(32 * 16, dtype="float32").reshape(32, 16) / 512,
+            np.eye(16, dtype="float32") * 0.9,
+        ]
+        expected = eager_reference("cpu", arrays, depth)
+        compiled = paddle.jit.to_static(
+            segment, full_graph=False, backend=Backend.PHI
+        )
+
+        def run():
+            tensors = [
+                paddle.to_tensor(array, stop_gradient=False)
+                for array in arrays
+            ]
+            y = recompute(compiled, *tensors, depth, use_reentrant=False)
+            loss = y.sum()
+            loss.backward(retain_graph=True)
+            first = [t.grad.numpy().copy() for t in tensors]
+            for t in tensors:
+                t.clear_gradient()
+            loss.backward()
+            second = [t.grad.numpy().copy() for t in tensors]
+            return first, second
+
+        first, second = run()
+        for actual, want in zip(
+            first + second,
+            (expected[1], expected[2], expected[1], expected[2]),
+        ):
+            np.testing.assert_allclose(actual, want, rtol=1e-5, atol=1e-6)
+
+    @unittest.skipUnless(GPU_AVAILABLE, "requires GPU")
+    def test_recompute_saved_hooks_retain_graph(self):
+        with (
+            min_graph_size_guard(0),
+            strict_mode_guard(False),
+            EnvironmentVariableGuard(ENV_SOT_ENABLE_COMPILE_TIME_LIMIT, False),
+        ):
+            self.check_recompute_retain_graph(4)
+
+    @unittest.skipUnless(GPU_AVAILABLE, "requires GPU")
+    def test_eager_retain_graph_is_unchanged(self):
+        depth = 4
+        arrays = [
+            np.arange(32 * 16, dtype="float32").reshape(32, 16) / 512,
+            np.eye(16, dtype="float32") * 0.9,
+        ]
+        expected = eager_reference("cpu", arrays, depth)
+        tensors = [
+            paddle.to_tensor(array, stop_gradient=False) for array in arrays
+        ]
+        y = segment(*tensors, depth)
+        loss = y.sum()
+        loss.backward(retain_graph=True)
+        first = [t.grad.numpy().copy() for t in tensors]
+        for t in tensors:
+            t.clear_gradient()
+        loss.backward()
+        second = [t.grad.numpy().copy() for t in tensors]
+        for actual, want in zip(
+            first + second,
+            (expected[1], expected[2], expected[1], expected[2]),
+        ):
+            np.testing.assert_allclose(actual, want, rtol=1e-5, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
