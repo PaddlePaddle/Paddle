@@ -371,7 +371,8 @@ void GinGradCommScheduler::InitGroup(int kind,
                                        group.ranks_per_node,
                                        dev_comm_info.gin_rail_only);
       !rail_err.empty()) {
-    PADDLE_THROW(common::errors::InvalidArgument("%s", rail_err));
+    PADDLE_THROW(common::errors::InvalidArgument(
+        "Rail-only GIN group topology validation failed: %s", rail_err));
   }
 }
 
