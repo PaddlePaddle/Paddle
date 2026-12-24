@@ -34,15 +34,14 @@ Layout
 Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets nd..nd+ne-1
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
 
-Environment Variables
-  - ``PADDLE_GIN_CONNECTION_TYPE``: GIN connection topology for device communicators. When unset (default),
-    ``sharding`` (dense) uses ``'rail'`` (``NCCL_GIN_CONNECTION_RAIL``) and ``moe_sharding`` (expert) uses ``'rail'``
-    when ``ranks_per_node == 1`` (identical QP count to ``'full'`` and compatible with rail-only fabrics) or
-    automatically switches to ``'full'`` (``NCCL_GIN_CONNECTION_FULL``) when ``ranks_per_node > 1``. Explicitly
-    setting ``'full'`` uses ``NCCL_GIN_CONNECTION_FULL`` for all groups; explicitly setting ``'rail'`` requires
-    ``NCCL_GIN_CONNECTION_RAIL`` for all groups (raising if ``moe_sharding`` has ``ranks_per_node > 1``). Rail-only
-    mode requires runtime NCCL >= 2.31.0.
-  - ``PADDLE_GIN_CONTEXTS``: positive integer hint (>= 1) for GIN contexts requested per device communicator;
+Configuration (``strategy.hybrid_configs["sharding_configs"]``)
+  - ``gin_overlap_connection_type``: GIN connection topology for device communicators, ``'rail'`` (default) or
+    ``'full'``. Under ``'rail'``, ``sharding`` (dense) uses ``NCCL_GIN_CONNECTION_RAIL`` and ``moe_sharding``
+    (expert) uses ``NCCL_GIN_CONNECTION_RAIL`` when ``ranks_per_node == 1`` (identical QP count to ``'full'`` and
+    compatible with rail-only fabrics) or automatically switches to ``NCCL_GIN_CONNECTION_FULL`` when
+    ``ranks_per_node > 1``. Under ``'full'``, all groups use ``NCCL_GIN_CONNECTION_FULL``. Rail mode requires
+    runtime NCCL >= 2.31.0.
+  - ``gin_overlap_contexts``: positive integer hint (>= 1) for GIN contexts requested per device communicator;
     default ``2`` (reduced from ``8`` to lower per-GPU GDAKI QP usage).
 """
 
@@ -74,7 +73,7 @@ _BUILD_HINT = (
 )
 
 # Default GIN contexts requested for each device communicator (a hint; reduced from 8 to 2).
-# Overridden by PADDLE_GIN_CONTEXTS.
+# Configured by sharding_configs.gin_overlap_contexts.
 GIN_CONTEXTS = 2
 # Size of the mark ring of release().
 NUM_WINDOW_MARKS = 1024
@@ -729,40 +728,49 @@ class _Layout:
             )  # fmt: skip
 
 
-def _gin_contexts():
+def _gin_contexts(cfg=None):
     """GIN context count hint requested for each device communicator
-    (controlled by PADDLE_GIN_CONTEXTS, default GIN_CONTEXTS=2).
-    Must be an integer >= 1."""
-    raw = os.getenv("PADDLE_GIN_CONTEXTS")
-    if raw is None or raw.strip() == "":
-        return GIN_CONTEXTS
-    try:
-        value = int(raw.strip())
-    except ValueError as e:
+    (configured by sharding_configs.gin_overlap_contexts, default
+    GIN_CONTEXTS=2). Must be an integer >= 1."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_contexts
+    if isinstance(raw, bool) or not isinstance(raw, int):
         raise ValueError(
-            f"gin_overlap: PADDLE_GIN_CONTEXTS must be an integer >= 1, got {raw!r}"
-        ) from e
-    if value < 1:
-        raise ValueError(
-            f"gin_overlap: PADDLE_GIN_CONTEXTS must be >= 1, got {value}"
+            "gin_overlap: sharding_configs.gin_overlap_contexts must be an "
+            f"integer >= 1, got {raw!r}"
         )
-    return value
+    if raw < 1:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_contexts must be >= 1, "
+            f"got {raw}"
+        )
+    return raw
 
 
-def _gin_connection_type():
-    """Explicit GIN connection topology override for device communicators
-    (controlled by PADDLE_GIN_CONNECTION_TYPE). Returns 'rail'
-    (NCCL_GIN_CONNECTION_RAIL), 'full' (NCCL_GIN_CONNECTION_FULL), or None
-    when unset (default per-group selection: dense uses 'rail'; expert uses
-    'rail' when ranks_per_node == 1 and automatically switches to 'full' when
-    ranks_per_node > 1)."""
-    raw = os.getenv("PADDLE_GIN_CONNECTION_TYPE")
-    if raw is None or raw.strip() == "":
-        return None
+def _gin_connection_type(cfg=None):
+    """GIN connection topology for device communicators (configured by
+    sharding_configs.gin_overlap_connection_type, default 'rail'). Returns
+    'rail' or 'full'. Empty or whitespace-only strings fall back to 'rail'.
+    Under 'rail', dense uses NCCL_GIN_CONNECTION_RAIL and expert uses
+    NCCL_GIN_CONNECTION_RAIL when ranks_per_node == 1 or automatically switches
+    to NCCL_GIN_CONNECTION_FULL when ranks_per_node > 1. Under 'full', all
+    groups use NCCL_GIN_CONNECTION_FULL."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_connection_type
+    if not isinstance(raw, str):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_connection_type must be "
+            f"'rail' or 'full', got {raw!r}"
+        )
     value = raw.strip().lower()
+    if value == "":
+        return "rail"
     if value not in ("rail", "full"):
         raise ValueError(
-            f"gin_overlap: PADDLE_GIN_CONNECTION_TYPE must be 'rail' or 'full', got {raw!r}"
+            "gin_overlap: sharding_configs.gin_overlap_connection_type must be "
+            f"'rail' or 'full', got {raw!r}"
         )
     return value
 
@@ -783,9 +791,8 @@ def _validate_gin_connection_topology(layout, rail_only):
             f"(> 1, GPUs per node={layout.local_size}), which is unsupported under "
             "NCCL_GIN_CONNECTION_RAIL (rail_only=True) because expert puts and credits "
             "target all ranks in moe_sharding including non-rail peers. Ensure the "
-            "moe_sharding group has at most 1 member per node (ranks_per_node == 1), "
-            "unset PADDLE_GIN_CONNECTION_TYPE to use default per-group selection, "
-            "or set PADDLE_GIN_CONNECTION_TYPE=full."
+            "moe_sharding group has at most 1 member per node (ranks_per_node == 1) "
+            "or set sharding_configs.gin_overlap_connection_type='full'."
         )
 
 
@@ -797,8 +804,6 @@ def _resolve_group_rail_only(layout, connection_type, validate=True):
     if connection_type == "full":
         rail_only = False
     elif connection_type == "rail":
-        rail_only = True
-    elif connection_type is None:
         rail_only = not (
             layout.what == "moe_sharding" and layout.ranks_per_node > 1
         )
@@ -844,8 +849,9 @@ def _check_gin_config_consistent(
             f"dense_rail_only={dense_rail_only}, "
             f"expert_rail_only={expert_rail_only}) differ between ranks "
             "(dense must match over the sharding group, expert over the "
-            "moe_sharding group); ensure PADDLE_GIN_CONTEXTS and "
-            "PADDLE_GIN_CONNECTION_TYPE are set identically on every rank"
+            "moe_sharding group); ensure sharding_configs.gin_overlap_contexts "
+            "and sharding_configs.gin_overlap_connection_type are set "
+            "identically on every rank"
         )
 
 
@@ -1163,8 +1169,8 @@ def build_grad_comm_scheduler(opt):
         raise ValueError(
             f"sharding_configs.gin_overlap_timeout must be positive, got {cfg.gin_overlap_timeout}"
         )
-    gin_contexts = _gin_contexts()
-    connection_type = _gin_connection_type()
+    gin_contexts = _gin_contexts(cfg)
+    connection_type = _gin_connection_type(cfg)
     hcg = opt._hcg
     pp_degree = hcg.get_pipe_parallel_world_size()
     if pp_degree > 1:

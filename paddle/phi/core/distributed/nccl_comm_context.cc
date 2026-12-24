@@ -349,7 +349,7 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
           "ignore rankStride in GDAKI and silently fall back to "
           "NCCL_GIN_CONNECTION_FULL, but the loaded NCCL version code is %d. "
           "Please upgrade NCCL to 2.31.0 or newer, or explicitly set "
-          "PADDLE_GIN_CONNECTION_TYPE=full.",
+          "sharding_configs.gin_overlap_connection_type='full'.",
           kMinNcclVersionForGinRail,
           nccl_version));
     }
