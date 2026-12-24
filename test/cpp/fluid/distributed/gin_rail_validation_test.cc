@@ -17,6 +17,14 @@
 #include "gtest/gtest.h"
 #include "paddle/fluid/distributed/collective/gin_overlap/rail_validation.h"
 
+#if defined(PADDLE_WITH_NCCL) && !defined(PADDLE_WITH_HIP) && \
+    !defined(PADDLE_WITH_GIN_OVERLAP)
+#include "paddle/common/enforce.h"
+#include "paddle/phi/backends/dynload/nccl.h"
+#include "paddle/phi/backends/gpu/gpu_info.h"
+#include "paddle/phi/core/distributed/nccl_comm_context.h"
+#endif
+
 namespace paddle {
 namespace distributed {
 namespace {
@@ -166,6 +174,30 @@ TEST(GinRailValidationTest, ValidateGinGroupRailTopology) {
     EXPECT_EQ(err.find("PADDLE_GIN_CONNECTION_TYPE"), std::string::npos);
   }
 }
+
+#if defined(PADDLE_WITH_NCCL) && !defined(PADDLE_WITH_HIP) && \
+    !defined(PADDLE_WITH_GIN_OVERLAP)
+TEST(GinRailValidationTest, GetOrCreateDevCommUnavailableWithoutGinOverlap) {
+  if (phi::backends::gpu::GetGPUDeviceCount() < 1) {
+    return;
+  }
+  phi::backends::gpu::SetDeviceId(0);
+  ncclUniqueId nccl_id{};
+  ASSERT_EQ(phi::dynload::ncclGetUniqueId(&nccl_id), ncclSuccess);
+  phi::distributed::NCCLCommContext comm_ctx(/*rank=*/0, /*size=*/1, nccl_id);
+  bool threw = false;
+  std::string err_msg;
+  try {
+    comm_ctx.GetOrCreateDevComm(/*gin_context_count=*/2, /*rail_only=*/true);
+  } catch (const common::enforce::EnforceNotMet& err) {
+    threw = true;
+    err_msg = err.what();
+  }
+  comm_ctx.DestroyNCCLComm();
+  EXPECT_TRUE(threw);
+  EXPECT_NE(err_msg.find("PADDLE_WITH_GIN_OVERLAP"), std::string::npos);
+}
+#endif
 
 }  // namespace
 }  // namespace distributed

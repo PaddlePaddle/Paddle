@@ -106,6 +106,15 @@ class PADDLE_API GPUContext : public DeviceContext,
   /*! \brief  Return gpu stream in the device context. */
   gpuStream_t stream() const;
 
+  /*! \brief  Return raw gpu stream without throwing (nullptr if unset). */
+  gpuStream_t raw_stream_noexcept() const noexcept;
+
+  /*! \brief  Release per-stream library handles and workspaces for `stream`.
+   *  When `destroy_stream` is true and an entry is released, `stream` is
+   *  destroyed once the last concurrent reference drops, and true is returned.
+   */
+  bool ReleaseStreamResources(gpuStream_t stream, bool destroy_stream = false);
+
   /*! \brief  Return CUDAStream in the device context. */
   CUDAStream* cuda_stream() const;
 

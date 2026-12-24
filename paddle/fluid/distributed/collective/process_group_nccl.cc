@@ -1656,7 +1656,8 @@ void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
                                      dev_comm_info.lsa_rank,
                                      dev_comm_info.lsa_size);
         !rail_err.empty()) {
-      PADDLE_THROW(common::errors::InvalidArgument("%s", rail_err));
+      PADDLE_THROW(common::errors::InvalidArgument(
+          "Rail-only GIN Put validation failed: %s", rail_err));
     }
     PADDLE_ENFORCE_GT(
         put.bytes,
@@ -1730,7 +1731,9 @@ void ProcessGroupNCCL::IncrementPeerCounter(
             dev_comm_info.lsa_rank,
             dev_comm_info.lsa_size);
         !rail_err.empty()) {
-      PADDLE_THROW(common::errors::InvalidArgument("%s", rail_err));
+      PADDLE_THROW(common::errors::InvalidArgument(
+          "Rail-only GIN IncrementPeerCounter validation failed: %s",
+          rail_err));
     }
     CheckWindowRange(comm_context,
                      increment.counter_window,

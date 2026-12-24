@@ -17,17 +17,20 @@ limitations under the License. */
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "glog/logging.h"
 #include "paddle/common/exception.h"
 #include "paddle/phi/backends/gpu/gpu_decls.h"
 #include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/backends/gpu/gpu_resources.h"
+#include "paddle/phi/backends/gpu/no_throw_gpu_device_guard.h"
 #include "paddle/phi/common/place.h"
 #include "paddle/phi/core/allocator.h"
 #include "paddle/phi/core/cuda_stream.h"
@@ -37,6 +40,7 @@ limitations under the License. */
 #include "paddle/phi/backends/dynload/cudnn.h"
 #include "paddle/phi/backends/dynload/cusolver.h"
 #include "paddle/phi/backends/dynload/cusparse.h"
+#include "paddle/phi/backends/gpu/cuda/cuda_graph.h"
 #if !defined(__APPLE__) && defined(PADDLE_WITH_NCCL)
 #include "paddle/phi/backends/dynload/nccl.h"
 #endif  // !defined(__APPLE__) && defined(PADDLE_WITH_NCCL)
@@ -45,6 +49,8 @@ limitations under the License. */
 #ifdef PADDLE_WITH_HIP
 #include "paddle/phi/backends/dynload/miopen.h"
 #include "paddle/phi/backends/dynload/rocblas.h"
+#include "paddle/phi/backends/dynload/rocsparse.h"
+#include "paddle/phi/backends/gpu/rocm/hip_graph.h"
 #if !defined(__APPLE__) && defined(PADDLE_WITH_RCCL)
 #include "paddle/phi/backends/dynload/rccl.h"
 #endif  // !defined(__APPLE__) && defined(PADDLE_WITH_RCCL)
@@ -206,6 +212,174 @@ void DnnWorkspaceHandle::ReallocWorkspace(size_t required_workspace_bytes) {
 }
 
 struct GPUContext::Impl {
+  static bool IsStreamCapturing(gpuStream_t s) noexcept {
+    if (backends::gpu::CUDAGraph::IsThisThreadCapturing()) return true;
+#ifdef PADDLE_WITH_HIP
+    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+    return hipStreamIsCapturing(s, &st) == hipSuccess &&
+           st != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(s, &st) == cudaSuccess &&
+           st != cudaStreamCaptureStatusNone;
+#endif
+  }
+
+  struct StreamResources {
+    StreamResources() = default;
+    StreamResources(gpuStream_t s,
+                    int dev_id,
+                    bool is_owned,
+                    bool use_creators = false)
+        : stream(s),
+          device_id_(dev_id),
+          owned_(is_owned),
+          use_custom_creators_(use_creators) {}
+    ~StreamResources() { Release(); }
+
+    gpuStream_t stream{nullptr};
+    int device_id_{-1};
+    bool owned_{false};
+    bool destroy_stream_on_release_{false};
+    std::atomic<bool> use_custom_creators_{false};
+    Eigen::GpuDevice* eigen_device_{nullptr};
+    std::unique_ptr<internal::EigenGpuStreamDevice> eigen_stream_{nullptr};
+    blasHandle_t blas_handle_{nullptr};
+    blasHandle_t blas_tensor_core_handle_{nullptr};
+    blasHandle_t blas_tf32_tensor_core_handle_{nullptr};
+    void* cublas_workspace_{nullptr};
+    size_t cublas_workspace_size_{0};
+    void* cublaslt_workspace_{nullptr};
+    size_t cublaslt_workspace_size_{0};
+    std::vector<void*> retired_cublaslt_workspaces_;
+    dnnHandle_t dnn_handle_{nullptr};
+    solverHandle_t solver_handle_{nullptr};
+    sparseHandle_t sparse_handle_{nullptr};
+
+    std::once_flag flag_blas_;
+    std::once_flag flag_cublas_workspace_;
+    std::once_flag flag_dnn_;
+    std::once_flag flag_solver_;
+    std::once_flag flag_sparse_;
+    std::once_flag flag_eigen_device_;
+
+    mutable std::mutex blas_mtx_;
+    mutable std::mutex blas_tensor_core_mtx_;
+    mutable std::mutex blas_tf32_mtx_;
+    mutable std::mutex sparse_mtx_;
+    mutable std::mutex cublaslt_workspace_mtx_;
+
+    std::atomic<bool> any_handle_initialized_{false};
+
+    bool UseCreators() const noexcept {
+      return use_custom_creators_.load(std::memory_order_acquire);
+    }
+
+    void Release() noexcept {
+      if (!owned_ || device_id_ < 0) return;
+      backends::gpu::NoThrowGPUDeviceGuard guard(device_id_);
+      if (!guard.ok()) return;
+      if (destroy_stream_on_release_ && stream != nullptr &&
+          !IsStreamCapturing(stream)) {
+#ifdef PADDLE_WITH_HIP
+        (void)hipStreamSynchronize(stream);
+#else
+        (void)cudaStreamSynchronize(stream);
+#endif
+      }
+      delete eigen_device_;
+      eigen_device_ = nullptr;
+      eigen_stream_.reset();
+      auto free_dev = [](void*& ptr, size_t& sz) noexcept {
+        if (ptr != nullptr) {
+#ifdef PADDLE_WITH_HIP
+          (void)hipFree(ptr);
+#else
+          (void)cudaFree(ptr);
+#endif
+          ptr = nullptr;
+          sz = 0;
+        }
+      };
+#ifndef PADDLE_WITH_HIP
+      free_dev(cublas_workspace_, cublas_workspace_size_);
+#endif
+      free_dev(cublaslt_workspace_, cublaslt_workspace_size_);
+      for (void* ws : retired_cublaslt_workspaces_) {
+        size_t dummy = 0;
+        free_dev(ws, dummy);
+      }
+      retired_cublaslt_workspaces_.clear();
+      auto destroy_h = [](auto& h, auto fn) noexcept {
+        if (h) {
+          (void)fn(h);
+          h = nullptr;
+        }
+      };
+#ifdef PADDLE_WITH_HIP
+      destroy_h(sparse_handle_, phi::dynload::rocsparse_destroy_handle);
+      destroy_h(solver_handle_, phi::dynload::rocblas_destroy_handle);
+      destroy_h(dnn_handle_, phi::dynload::miopenDestroy);
+      destroy_h(blas_handle_, phi::dynload::rocblas_destroy_handle);
+      destroy_h(blas_tensor_core_handle_, phi::dynload::rocblas_destroy_handle);
+      destroy_h(blas_tf32_tensor_core_handle_,
+                phi::dynload::rocblas_destroy_handle);
+#else
+      destroy_h(sparse_handle_, phi::dynload::cusparseDestroy);
+      destroy_h(solver_handle_, phi::dynload::cusolverDnDestroy);
+      destroy_h(dnn_handle_, phi::dynload::cudnnDestroy);
+      destroy_h(blas_handle_, phi::dynload::cublasDestroy);
+      destroy_h(blas_tensor_core_handle_, phi::dynload::cublasDestroy);
+      destroy_h(blas_tf32_tensor_core_handle_, phi::dynload::cublasDestroy);
+#endif
+      if (destroy_stream_on_release_ && stream != nullptr) {
+#ifdef PADDLE_WITH_HIP
+        (void)hipStreamDestroy(stream);
+#else
+        (void)cudaStreamDestroy(stream);
+#endif
+        stream = nullptr;
+        destroy_stream_on_release_ = false;
+      }
+    }
+  };
+
+  using ResPtr = std::shared_ptr<StreamResources>;
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+  using AtomicResPtr = std::atomic<ResPtr>;
+  static ResPtr AtomicLoad(const AtomicResPtr& p) {
+    return p.load(std::memory_order_acquire);
+  }
+  static void AtomicStore(AtomicResPtr* p, ResPtr v) {
+    p->store(std::move(v), std::memory_order_release);
+  }
+#else
+  using AtomicResPtr = ResPtr;
+  static ResPtr AtomicLoad(const AtomicResPtr& p) {
+    return std::atomic_load_explicit(&p, std::memory_order_acquire);
+  }
+  static void AtomicStore(AtomicResPtr* p, ResPtr v) {
+    std::atomic_store_explicit(p, std::move(v), std::memory_order_release);
+  }
+#endif
+
+  ResPtr LoadActive() const { return AtomicLoad(active_); }
+  void StoreActive(ResPtr res) { AtomicStore(&active_, std::move(res)); }
+  ResPtr LoadPrimary() const { return AtomicLoad(primary_); }
+  void StorePrimary(ResPtr res) { AtomicStore(&primary_, std::move(res)); }
+
+  ResPtr BindPrimaryStream(gpuStream_t s) {
+    std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+    auto pri = LoadPrimary();
+    primary_stream_ = s;
+    primary_stream_set_ = true;
+    pri->stream = s;
+    pri->owned_ = true;
+    StoreActive(pri);
+    return pri;
+  }
+
   void Init() {
     owned_ = true;
     backends::gpu::GPUDeviceGuard guard(place_.device);
@@ -218,7 +392,11 @@ struct GPUContext::Impl {
                            &max_threads_per_block_,
                            &max_grid_dim_size_);
     stream_ = new CUDAStream(place_);
-    InitEigenDevice();
+    auto pri = BindPrimaryStream(stream_->raw_stream());
+    std::call_once(pri->flag_eigen_device_, [&]() {
+      gpuStream_t target_stream = ClaimStreamForHandleInit(pri.get());
+      InitEigenDeviceFor(pri.get(), target_stream);
+    });
     InitDnnWorkspace();
   }
 
@@ -235,39 +413,42 @@ struct GPUContext::Impl {
                            &max_threads_per_block_,
                            &max_grid_dim_size_);
     stream_ = new CUDAStream(place_, stream_priority);
+    BindPrimaryStream(stream_->raw_stream());
   }
 
   void PartialInitWithAllocator() {
     owned_ = true;
     stream_owned_ = true;
+    {
+      std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+      LoadPrimary()->owned_ = true;
+    }
     backends::gpu::GPUDeviceGuard guard(place_.device);
     InitDnnWorkspace();
   }
 
-  explicit Impl(const GPUPlace& place) : place_(place) {}
+  explicit Impl(const GPUPlace& place) : place_(place) {
+    auto init_pri = std::make_shared<StreamResources>(nullptr,
+                                                      place_.GetDeviceId(),
+                                                      /*is_owned=*/false,
+                                                      /*use_creators=*/true);
+    StorePrimary(init_pri);
+    StoreActive(std::move(init_pri));
+  }
 
   ~Impl() {
-    backends::gpu::GPUDeviceGuard guard(place_.device);
+    destroying_.store(true, std::memory_order_release);
+    auto pri = LoadPrimary();
+    StoreActive(pri);
     if (owned_) {
-#ifdef PADDLE_WITH_CUDA
-      if (cublas_workspace_) {
-        cudaFree(cublas_workspace_);
-        cublas_workspace_ = nullptr;
+      std::unordered_map<gpuStream_t, ResPtr> secondary;
+      {
+        std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+        secondary.swap(stream_resources_);
       }
-#endif
-      if (cublaslt_workspace_) {
-#ifdef PADDLE_WITH_HIP
-        hipFree(cublaslt_workspace_);
-#else
-        cudaFree(cublaslt_workspace_);
-#endif
-        cublaslt_workspace_ = nullptr;
-      }
+      secondary.clear();
       DestroyInternalWorkspace();
-      DestroyInternalEigenDevice();
-      phi::DestroySparseHandle(sparse_handle_);
-      phi::DestroySolverHandle(solver_handle_);
-      phi::DestroyDnnHandle(dnn_handle_);
+      pri->Release();
 #if defined(PADDLE_WITH_NCCL) || defined(PADDLE_WITH_RCCL)
       if (nccl_comm_) {
         // NOTE(liyurui): It is not recommend calling CUDA runtime API
@@ -279,20 +460,27 @@ struct GPUContext::Impl {
         // try to get the nccl_comm out and use ncclCommDestroy outside.
       }
 #endif
-      phi::DestroyBlasHandle(blas_handle_);
-      phi::DestroyBlasHandle(blas_tensor_core_handle_);
-      phi::DestroyBlasHandle(blas_tf32_tensor_core_handle_);
-      phi::DestroyBlasLtHandle(blaslt_handle_);
+      if (blaslt_handle_) {
+        backends::gpu::NoThrowGPUDeviceGuard guard(place_.GetDeviceId());
+        if (guard.ok()) {
+          phi::DestroyBlasLtHandle(blaslt_handle_);
+          blaslt_handle_ = nullptr;
+        }
+      }
     }
     if (stream_owned_ && stream_) {
       delete stream_;
+      stream_ = nullptr;
     }
   }
 
   const Place& GetPlace() const { return place_; }
 
   bool IsTensorCoreAvailable() const {
-    return blas_tensor_core_handle_ != nullptr;
+    auto res = LoadActive();
+    auto pri = LoadPrimary();
+    return (res != nullptr && res->blas_tensor_core_handle_ != nullptr) ||
+           (pri != nullptr && pri->blas_tensor_core_handle_ != nullptr);
   }
 
   // Returns the cublas workspace size matching PyTorch's behavior
@@ -306,31 +494,49 @@ struct GPUContext::Impl {
     return 4096 * 1024 * 2 + 16 * 1024 * 8;  // ~8.125 MiB
   }
 
-  void InitCublasWorkspace() {
+  gpuStream_t TargetStreamFor(const StreamResources* res) const {
+    if (!owned_ && res == LoadPrimary().get()) {
+      return stream();
+    }
+    return res->stream;
+  }
+
+  gpuStream_t ClaimStreamForHandleInit(StreamResources* res) {
+    std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+    res->any_handle_initialized_.store(true, std::memory_order_release);
+    return TargetStreamFor(res);
+  }
+
+  void InitCublasWorkspace(StreamResources* res) {
 #if defined(PADDLE_WITH_CUDA) && !defined(_WIN32)
-    std::call_once(flag_cublas_workspace_, [&]() {
+    std::call_once(res->flag_cublas_workspace_, [&]() {
+      backends::gpu::GPUDeviceGuard guard(place_.device);
       size_t workspace_size = GetCublasWorkspaceSize(compute_capability_);
       PADDLE_ENFORCE_GPU_SUCCESS(
-          cudaMalloc(&cublas_workspace_, workspace_size));
-      cublas_workspace_size_ = workspace_size;
+          cudaMalloc(&res->cublas_workspace_, workspace_size));
+      res->cublas_workspace_size_ = workspace_size;
     });
+#else
+    (void)res;
 #endif
   }
 
-  void SetCublasWorkspace(blasHandle_t handle) {
+  void SetCublasWorkspace(StreamResources* res, blasHandle_t handle) {
 #if defined(PADDLE_WITH_CUDA) && !defined(_WIN32)
     // cublasSetWorkspace requires cuBLAS >= 11.4 (CUDA >= 11.4).
     // The dynload wrapper does not check for null, so we must verify
     // the symbol exists before calling to avoid a null-function-pointer
     // segfault on older CUDA versions.
-    InitCublasWorkspace();
+    InitCublasWorkspace(res);
     PADDLE_RETRY_CUDA_SUCCESS(phi::dynload::cublasSetWorkspace(
-        handle, cublas_workspace_, cublas_workspace_size_));
+        handle, res->cublas_workspace_, res->cublas_workspace_size_));
+#else
+    (void)res;
+    (void)handle;
 #endif
   }
 
-  // Persistent cublasLt workspace: grow-only, freed in destructor.
-  // Returns {ptr, size}. Thread-safe via mutex for grow path.
+  // Persistent per-stream cublasLt workspace: grow-only, freed in Release().
   std::pair<void*, size_t> GetCublasLtWorkspace(size_t required_size) {
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 #ifdef PADDLE_WITH_CUDA
@@ -339,28 +545,38 @@ struct GPUContext::Impl {
           std::max(required_size, GetCublasWorkspaceSize(compute_capability_));
     }
 #endif
-    if (cublaslt_workspace_size_ >= required_size && cublaslt_workspace_) {
-      return {cublaslt_workspace_, cublaslt_workspace_size_};
+    auto res = LoadActive();
+    std::lock_guard<std::mutex> guard(res->cublaslt_workspace_mtx_);
+    if (res->cublaslt_workspace_size_ >= required_size &&
+        res->cublaslt_workspace_) {
+      return {res->cublaslt_workspace_, res->cublaslt_workspace_size_};
     }
-    std::lock_guard<std::mutex> guard(cublaslt_workspace_mtx_);
-    // Double-check after acquiring lock
-    if (cublaslt_workspace_size_ >= required_size && cublaslt_workspace_) {
-      return {cublaslt_workspace_, cublaslt_workspace_size_};
-    }
-    if (cublaslt_workspace_) {
+    backends::gpu::GPUDeviceGuard dev_guard(place_.device);
+    gpuStream_t sync_stream = ClaimStreamForHandleInit(res.get());
+    if (res->cublaslt_workspace_) {
+      if (IsStreamCapturing(sync_stream)) {
+        res->retired_cublaslt_workspaces_.push_back(res->cublaslt_workspace_);
+      } else {
 #ifdef PADDLE_WITH_HIP
-      hipFree(cublaslt_workspace_);
+        PADDLE_ENFORCE_GPU_SUCCESS(hipStreamSynchronize(sync_stream));
+        hipFree(res->cublaslt_workspace_);
 #else
-      cudaFree(cublaslt_workspace_);
+        PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamSynchronize(sync_stream));
+        cudaFree(res->cublaslt_workspace_);
 #endif
+      }
+      res->cublaslt_workspace_ = nullptr;
+      res->cublaslt_workspace_size_ = 0;
     }
 #ifdef PADDLE_WITH_HIP
-    PADDLE_ENFORCE_GPU_SUCCESS(hipMalloc(&cublaslt_workspace_, required_size));
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        hipMalloc(&res->cublaslt_workspace_, required_size));
 #else
-    PADDLE_ENFORCE_GPU_SUCCESS(cudaMalloc(&cublaslt_workspace_, required_size));
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaMalloc(&res->cublaslt_workspace_, required_size));
 #endif
-    cublaslt_workspace_size_ = required_size;
-    return {cublaslt_workspace_, cublaslt_workspace_size_};
+    res->cublaslt_workspace_size_ = required_size;
+    return {res->cublaslt_workspace_, res->cublaslt_workspace_size_};
 #else
     return {nullptr, 0};
 #endif
@@ -394,22 +610,134 @@ struct GPUContext::Impl {
     return DnnWorkspaceHandle(allocator_, stream());
   }
 
-  void SetStream(gpuStream_t stream) {
-    if (stream_ == nullptr) {
-      auto s = Stream(reinterpret_cast<StreamId>(stream));
-      stream_ = new CUDAStream(place_, s);
-      stream_owned_ = true;
+  void SwitchActiveStreamResources(gpuStream_t s) {
+    std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+    if (primary_stream_set_ && s == primary_stream_) {
+      StoreActive(LoadPrimary());
+      return;
     }
-    stream_->set_raw_stream(stream);
+    auto& entry = stream_resources_[s];
+    if (!entry) {
+      entry = std::make_shared<StreamResources>(
+          s, place_.GetDeviceId(), /*is_owned=*/true);
+    }
+    StoreActive(entry);
   }
 
-  void SetCUDAStream(CUDAStream* stream, bool clear = true) {
-    if (clear && stream_owned_ && stream_) {
-      delete stream_;
+  bool ReleaseStreamResources(gpuStream_t s, bool destroy_stream = false) {
+    if (destroying_.load(std::memory_order_acquire) || !owned_) return false;
+    ResPtr to_release;
+    {
+      std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+      if (primary_stream_set_ && s == primary_stream_) return false;
+      auto it = stream_resources_.find(s);
+      if (it == stream_resources_.end()) return false;
+      to_release = std::move(it->second);
+      stream_resources_.erase(it);
+      if (LoadActive() == to_release) StoreActive(LoadPrimary());
+      if (destroy_stream) to_release->destroy_stream_on_release_ = true;
+    }
+    return true;
+  }
+
+  void SetStream(gpuStream_t s) {
+    if (stream_ == nullptr) {
+      auto st = Stream(reinterpret_cast<StreamId>(s));
+      stream_ = new CUDAStream(place_, st);
+      stream_owned_ = true;
+    }
+    stream_->set_raw_stream(s);
+    if (!owned_) {
+      std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+      auto pri = LoadPrimary();
+      pri->stream = s;
+      StoreActive(std::move(pri));
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+      auto pri = LoadPrimary();
+      if (!primary_stream_set_ ||
+          (!pri->any_handle_initialized_.load(std::memory_order_acquire) &&
+           stream_resources_.empty())) {
+        primary_stream_ = s;
+        primary_stream_set_ = true;
+        pri->stream = s;
+        StoreActive(std::move(pri));
+        return;
+      }
+    }
+    SwitchActiveStreamResources(s);
+  }
+
+  void SetCUDAStream(CUDAStream* s, bool clear = true) {
+    PADDLE_ENFORCE_NOT_NULL(
+        s,
+        common::errors::InvalidArgument(
+            "The CUDAStream passed to SetCUDAStream must not be null."));
+    if (s == stream_) return;
+    CUDAStream* old_stream = nullptr;
+    const bool replaced_owned = (clear && stream_owned_ && stream_);
+    if (replaced_owned) {
+      PADDLE_ENFORCE_NE(
+          stream_->raw_stream(),
+          s->raw_stream(),
+          common::errors::InvalidArgument(
+              "Cannot clear owned CUDAStream aliasing the same raw stream."));
+      old_stream = stream_;
     }
     stream_owned_ = false;
-    stream_ = stream;
-    // TODO(phi): reset related handles?
+    stream_ = s;
+    const gpuStream_t raw = s->raw_stream();
+    if (!owned_) {
+      {
+        std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+        auto pri = LoadPrimary();
+        pri->stream = raw;
+        StoreActive(std::move(pri));
+      }
+      delete old_stream;
+      return;
+    }
+    bool handled = false;
+    {
+      std::lock_guard<std::mutex> lock(stream_resources_mtx_);
+      auto pri = LoadPrimary();
+      const gpuStream_t old_raw =
+          old_stream ? old_stream->raw_stream() : nullptr;
+      if (!primary_stream_set_ ||
+          (replaced_owned &&
+           !pri->any_handle_initialized_.load(std::memory_order_acquire) &&
+           stream_resources_.empty())) {
+        primary_stream_ = raw;
+        primary_stream_set_ = true;
+        pri->stream = raw;
+        StoreActive(std::move(pri));
+        handled = true;
+      } else if (replaced_owned && old_raw == primary_stream_) {
+        ResPtr new_pri;
+        auto it = stream_resources_.find(raw);
+        if (it != stream_resources_.end()) {
+          new_pri = std::move(it->second);
+          stream_resources_.erase(it);
+        } else {
+          new_pri = std::make_shared<StreamResources>(
+              raw, place_.GetDeviceId(), /*is_owned=*/true);
+        }
+        pri->use_custom_creators_.store(false, std::memory_order_release);
+        stream_resources_[old_raw] = std::move(pri);
+        primary_stream_ = raw;
+        StorePrimary(new_pri);
+        StoreActive(std::move(new_pri));
+        handled = true;
+      }
+    }
+    if (!handled) SwitchActiveStreamResources(raw);
+    if (old_stream != nullptr) {
+      const gpuStream_t old_raw = old_stream->raw_stream();
+      delete old_stream;
+      ReleaseStreamResources(old_raw, /*destroy_stream=*/false);
+    }
   }
 
   gpuStream_t stream() const {
@@ -423,6 +751,10 @@ struct GPUContext::Impl {
     return s;
   }
 
+  gpuStream_t raw_stream_noexcept() const noexcept {
+    return stream_ ? stream_->raw_stream() : nullptr;
+  }
+
   CUDAStream* cuda_stream() const {
     PADDLE_ENFORCE_NOT_NULL(
         stream_,
@@ -431,103 +763,109 @@ struct GPUContext::Impl {
     return stream_;
   }
 
-  void InitEigenDevice() {
+  void InitEigenDeviceFor(StreamResources* res, gpuStream_t target_stream) {
     PADDLE_ENFORCE_NOT_NULL(
         allocator_,
         common::errors::InvalidArgument(
             "The allocator for eigen device is nullptr. It must not be null."));
-    eigen_stream_ = std::make_unique<internal::EigenGpuStreamDevice>();
-    eigen_stream_->Reinitialize(stream(), allocator_, place_);
-    eigen_device_ = new Eigen::GpuDevice(eigen_stream_.get());
+    res->eigen_stream_ = std::make_unique<internal::EigenGpuStreamDevice>();
+    res->eigen_stream_->Reinitialize(target_stream, allocator_, place_);
+    res->eigen_device_ = new Eigen::GpuDevice(res->eigen_stream_.get());
   }
 
-  void DestroyInternalEigenDevice() {
-    if (owned_ && eigen_device_ != nullptr) {
-      delete eigen_device_;
-      eigen_device_ = nullptr;
-    }
+  void SetEigenDevice(Eigen::GpuDevice* device) {
+    LoadPrimary()->eigen_device_ = device;
   }
-
-  void SetEigenDevice(Eigen::GpuDevice* device) { eigen_device_ = device; }
 
   void SetEigenDevice(std::function<Eigen::GpuDevice*()>&& creator) {
     eigen_device_creator_ = std::move(creator);
   }
 
   Eigen::GpuDevice* eigen_device() {
-    std::call_once(flag_eigen_device_, [&]() {
-      if (!eigen_device_) {
-        if (!eigen_device_creator_)
-          InitEigenDevice();
+    auto res = LoadActive();
+    std::call_once(res->flag_eigen_device_, [&]() {
+      gpuStream_t target_stream = ClaimStreamForHandleInit(res.get());
+      if (!res->eigen_device_) {
+        if (!res->UseCreators() || !eigen_device_creator_)
+          InitEigenDeviceFor(res.get(), target_stream);
         else
-          eigen_device_ = eigen_device_creator_();
+          res->eigen_device_ = eigen_device_creator_();
       }
     });
     PADDLE_ENFORCE_NOT_NULL(
-        eigen_device_,
+        res->eigen_device_,
         common::errors::InvalidArgument(
             "The GPU eigen_device is nullptr. It must not be null."));
-    return eigen_device_;
+    return res->eigen_device_;
   }
 
-  blasHandle_t GetBlasHandle() {
-    std::call_once(flag_blas_, [&]() {
-      if (!blas_handle_) {
-        if (!blas_handle_creator_) {
-          phi::InitBlasHandle(&blas_handle_, stream());
+  void EnsureBlasHandles(StreamResources* res) {
+    std::call_once(res->flag_blas_, [&]() {
+      backends::gpu::GPUDeviceGuard guard(place_.device);
+      gpuStream_t target_stream = ClaimStreamForHandleInit(res);
+      const bool use_creators = res->UseCreators();
+      if (!res->blas_handle_) {
+        if (!use_creators || !blas_handle_creator_) {
+          phi::InitBlasHandle(&res->blas_handle_, target_stream);
         } else {
-          blas_handle_ = blas_handle_creator_();
+          res->blas_handle_ = blas_handle_creator_();
         }
       }
 #ifdef PADDLE_WITH_CUDA
-      if (!blas_tensor_core_handle_) {
-        if (!blas_tensor_core_handle_creator_) {
-          phi::InitBlasHandle(&blas_tensor_core_handle_, stream());
+      if (!res->blas_tensor_core_handle_) {
+        if (!use_creators || !blas_tensor_core_handle_creator_) {
+          phi::InitBlasHandle(&res->blas_tensor_core_handle_, target_stream);
         } else {
-          blas_tensor_core_handle_ = blas_tensor_core_handle_creator_();
+          res->blas_tensor_core_handle_ = blas_tensor_core_handle_creator_();
         }
         PADDLE_RETRY_CUDA_SUCCESS(phi::dynload::cublasSetMathMode(
-            blas_tensor_core_handle_, CUBLAS_TENSOR_OP_MATH));
+            res->blas_tensor_core_handle_, CUBLAS_TENSOR_OP_MATH));
       }
-      if (!blas_tf32_tensor_core_handle_) {
-        if (!blas_tf32_tensor_core_handle_creator_) {
-          phi::InitBlasHandle(&blas_tf32_tensor_core_handle_, stream());
+      if (!res->blas_tf32_tensor_core_handle_) {
+        if (!use_creators || !blas_tf32_tensor_core_handle_creator_) {
+          phi::InitBlasHandle(&res->blas_tf32_tensor_core_handle_,
+                              target_stream);
         } else {
-          blas_tf32_tensor_core_handle_ =
+          res->blas_tf32_tensor_core_handle_ =
               blas_tf32_tensor_core_handle_creator_();
         }
         cublasMath_t tf32_mode = FLAGS_cublas_allow_tf32
                                      ? CUBLAS_TF32_TENSOR_OP_MATH
                                      : CUBLAS_DEFAULT_MATH;
         PADDLE_RETRY_CUDA_SUCCESS(phi::dynload::cublasSetMathMode(
-            blas_tf32_tensor_core_handle_, tf32_mode));
+            res->blas_tf32_tensor_core_handle_, tf32_mode));
       }
 #endif
 #if defined(PADDLE_WITH_CUDA) && !defined(_WIN32)
       if (!FLAGS_use_legacy_gemm) {
-        if (blas_handle_) SetCublasWorkspace(blas_handle_);
-        if (blas_tensor_core_handle_)
-          SetCublasWorkspace(blas_tensor_core_handle_);
-        if (blas_tf32_tensor_core_handle_)
-          SetCublasWorkspace(blas_tf32_tensor_core_handle_);
+        if (res->blas_handle_) SetCublasWorkspace(res, res->blas_handle_);
+        if (res->blas_tensor_core_handle_)
+          SetCublasWorkspace(res, res->blas_tensor_core_handle_);
+        if (res->blas_tf32_tensor_core_handle_)
+          SetCublasWorkspace(res, res->blas_tf32_tensor_core_handle_);
       }
 #endif
     });
-    PADDLE_ENFORCE_NOT_NULL(
-        blas_handle_,
-        common::errors::InvalidArgument(
-            "The GPU blas handle is nullptr. It must not be null."));
-    return blas_handle_;
   }
 
-  void SetBlasHandle(blasHandle_t blas) { blas_handle_ = blas; }
+  blasHandle_t GetBlasHandle() {
+    auto res = LoadActive();
+    EnsureBlasHandles(res.get());
+    PADDLE_ENFORCE_NOT_NULL(
+        res->blas_handle_,
+        common::errors::InvalidArgument(
+            "The GPU blas handle is nullptr. It must not be null."));
+    return res->blas_handle_;
+  }
+
+  void SetBlasHandle(blasHandle_t blas) { LoadPrimary()->blas_handle_ = blas; }
 
   void SetBlasHandle(std::function<blasHandle_t()>&& handle_creator) {
     blas_handle_creator_ = std::move(handle_creator);
   }
 
   void SetBlasTensorCoreHandle(blasHandle_t handle) {
-    blas_tensor_core_handle_ = handle;
+    LoadPrimary()->blas_tensor_core_handle_ = handle;
   }
 
   void SetBlasTensorCoreHandle(std::function<blasHandle_t()>&& handle_creator) {
@@ -535,7 +873,7 @@ struct GPUContext::Impl {
   }
 
   void SetBlasTF32Handle(blasHandle_t handle) {
-    blas_tf32_tensor_core_handle_ = handle;
+    LoadPrimary()->blas_tf32_tensor_core_handle_ = handle;
   }
 
   void SetBlasTF32Handle(std::function<blasHandle_t()>&& handle_creator) {
@@ -565,83 +903,86 @@ struct GPUContext::Impl {
   }
 
   dnnHandle_t GetDnnHandle() {
-    std::call_once(flag_dnn_, [&]() {
-      if (!dnn_handle_) {
-        if (!dnn_handle_creator_) {
-          phi::InitDnnHandle(&dnn_handle_, stream(), place_);
+    auto res = LoadActive();
+    std::call_once(res->flag_dnn_, [&]() {
+      backends::gpu::GPUDeviceGuard guard(place_.device);
+      gpuStream_t target_stream = ClaimStreamForHandleInit(res.get());
+      if (!res->dnn_handle_) {
+        if (!res->UseCreators() || !dnn_handle_creator_) {
+          phi::InitDnnHandle(&res->dnn_handle_, target_stream, place_);
         } else {
-          dnn_handle_ = dnn_handle_creator_();
+          res->dnn_handle_ = dnn_handle_creator_();
         }
       }
     });
     PADDLE_ENFORCE_NOT_NULL(
-        dnn_handle_,
+        res->dnn_handle_,
         common::errors::InvalidArgument(
             "The GPU dnn handle is nullptr. It must not be null."));
-    return dnn_handle_;
+    return res->dnn_handle_;
   }
 
-  void DestroyInternalDnnHandle() {
-#ifdef PADDLE_WITH_HIP
-    if (owned_ && dnn_handle_ != nullptr) {
-      PADDLE_ENFORCE_GPU_SUCCESS(phi::dynload::miopenDestroy(dnn_handle_));
-      dnn_handle_ = nullptr;
-    }
-#else
-    if (owned_ && dnn_handle_ != nullptr) {
-      PADDLE_ENFORCE_GPU_SUCCESS(phi::dynload::cudnnDestroy(dnn_handle_));
-      dnn_handle_ = nullptr;
-    }
-#endif  // PADDLE_WITH_HIP
-  }
-
-  void SetDnnHandle(dnnHandle_t handle) { dnn_handle_ = handle; }
+  void SetDnnHandle(dnnHandle_t handle) { LoadPrimary()->dnn_handle_ = handle; }
 
   void SetDnnHandle(std::function<dnnHandle_t()>&& handle_creator) {
     dnn_handle_creator_ = std::move(handle_creator);
   }
 
   solverHandle_t GetSolverHandle() {
-    std::call_once(flag_solver_, [&]() {
-      if (!solver_handle_) {
-        if (!solver_handle_creator_) {
-          phi::InitSolverHandle(&solver_handle_, stream());
+    auto res = LoadActive();
+    std::call_once(res->flag_solver_, [&]() {
+      backends::gpu::GPUDeviceGuard guard(place_.device);
+      gpuStream_t target_stream = ClaimStreamForHandleInit(res.get());
+      if (!res->solver_handle_) {
+        if (!res->UseCreators() || !solver_handle_creator_) {
+          phi::InitSolverHandle(&res->solver_handle_, target_stream);
         } else {
-          solver_handle_ = solver_handle_creator_();
+          res->solver_handle_ = solver_handle_creator_();
         }
       }
     });
     PADDLE_ENFORCE_NOT_NULL(
-        solver_handle_,
+        res->solver_handle_,
         common::errors::InvalidArgument(
             "The GPU solver handle is nullptr. It must not be null."));
-    return solver_handle_;
+    return res->solver_handle_;
   }
 
-  void SetSolverHandle(solverHandle_t handle) { solver_handle_ = handle; }
+  void SetSolverHandle(solverHandle_t handle) {
+    LoadPrimary()->solver_handle_ = handle;
+  }
 
   void SetSolverHandle(std::function<solverHandle_t()>&& handle_creator) {
     solver_handle_creator_ = std::move(handle_creator);
   }
 
-  sparseHandle_t GetSparseHandle() {
-    std::call_once(flag_sparse_, [&]() {
-      if (!sparse_handle_) {
-        if (!sparse_handle_creator_) {
-          phi::InitSparseHandle(&sparse_handle_, stream());
+  void EnsureSparseHandle(StreamResources* res) {
+    std::call_once(res->flag_sparse_, [&]() {
+      backends::gpu::GPUDeviceGuard guard(place_.device);
+      gpuStream_t target_stream = ClaimStreamForHandleInit(res);
+      if (!res->sparse_handle_) {
+        if (!res->UseCreators() || !sparse_handle_creator_) {
+          phi::InitSparseHandle(&res->sparse_handle_, target_stream);
         } else {
-          sparse_handle_ = sparse_handle_creator_();
+          res->sparse_handle_ = sparse_handle_creator_();
         }
       }
     });
     PADDLE_ENFORCE_NOT_NULL(
-        sparse_handle_,
+        res->sparse_handle_,
         common::errors::InvalidArgument(
             "The GPU sparse handle is nullptr. It must not be null."));
-    return sparse_handle_;
   }
 
-  void SetSparseHandle(sparseHandle_t handle) { sparse_handle_ = handle; }
+  sparseHandle_t GetSparseHandle() {
+    auto res = LoadActive();
+    EnsureSparseHandle(res.get());
+    return res->sparse_handle_;
+  }
+
+  void SetSparseHandle(sparseHandle_t handle) {
+    LoadPrimary()->sparse_handle_ = handle;
+  }
 
   void SetSparseHandle(std::function<sparseHandle_t()>&& handle_creator) {
     sparse_handle_creator_ = std::move(handle_creator);
@@ -696,123 +1037,36 @@ struct GPUContext::Impl {
   }
 
   inline void CublasCall(const std::function<void(blasHandle_t)>& callback) {
-    std::call_once(flag_cublas_, [&]() {
-      if (!blas_handle_) {
-        if (!blas_handle_creator_) {
-          phi::InitBlasHandle(&blas_handle_, stream());
-        } else {
-          blas_handle_ = blas_handle_creator_();
-        }
-      }
-#ifdef PADDLE_WITH_CUDA
-      if (!blas_tensor_core_handle_) {
-        if (!blas_tensor_core_handle_creator_) {
-          phi::InitBlasHandle(&blas_tensor_core_handle_, stream());
-        } else {
-          blas_tensor_core_handle_ = blas_tensor_core_handle_creator_();
-        }
-        PADDLE_RETRY_CUDA_SUCCESS(phi::dynload::cublasSetMathMode(
-            blas_tensor_core_handle_, CUBLAS_TENSOR_OP_MATH));
-      }
-      if (!blas_tf32_tensor_core_handle_) {
-        if (!blas_tf32_tensor_core_handle_creator_) {
-          phi::InitBlasHandle(&blas_tf32_tensor_core_handle_, stream());
-        } else {
-          blas_tf32_tensor_core_handle_ =
-              blas_tf32_tensor_core_handle_creator_();
-        }
-        cublasMath_t tf32_mode = FLAGS_cublas_allow_tf32
-                                     ? CUBLAS_TF32_TENSOR_OP_MATH
-                                     : CUBLAS_DEFAULT_MATH;
-        PADDLE_RETRY_CUDA_SUCCESS(phi::dynload::cublasSetMathMode(
-            blas_tf32_tensor_core_handle_, tf32_mode));
-      }
-#endif
-#if defined(PADDLE_WITH_CUDA) && !defined(_WIN32)
-      if (!FLAGS_use_legacy_gemm) {
-        if (blas_handle_) SetCublasWorkspace(blas_handle_);
-        if (blas_tensor_core_handle_)
-          SetCublasWorkspace(blas_tensor_core_handle_);
-        if (blas_tf32_tensor_core_handle_)
-          SetCublasWorkspace(blas_tf32_tensor_core_handle_);
-      }
-#endif
-    });
-    if (blas_tf32_tensor_core_handle_ && FLAGS_cublas_allow_tf32) {
-      std::lock_guard<std::mutex> guard(blas_tf32_mtx_);
-      callback(blas_tf32_tensor_core_handle_);
+    auto res = LoadActive();
+    EnsureBlasHandles(res.get());
+    if (res->blas_tf32_tensor_core_handle_ && FLAGS_cublas_allow_tf32) {
+      std::lock_guard<std::mutex> guard(res->blas_tf32_mtx_);
+      callback(res->blas_tf32_tensor_core_handle_);
     } else {
-      std::lock_guard<std::mutex> guard(blas_mtx_);
-      callback(blas_handle_);
+      std::lock_guard<std::mutex> guard(res->blas_mtx_);
+      callback(res->blas_handle_);
     }
   }
 
   inline void TensorCoreCublasCallIfAvailable(
       const std::function<void(blasHandle_t)>& callback) {
-    std::call_once(flag_tensorcore_cublas_, [&]() {
-      if (!blas_handle_) {
-        if (!blas_handle_creator_) {
-          phi::InitBlasHandle(&blas_handle_, stream());
-        } else {
-          blas_handle_ = blas_handle_creator_();
-        }
-      }
-#ifdef PADDLE_WITH_CUDA
-      if (!blas_tensor_core_handle_) {
-        if (!blas_tensor_core_handle_creator_) {
-          phi::InitBlasHandle(&blas_tensor_core_handle_, stream());
-        } else {
-          blas_tensor_core_handle_ = blas_tensor_core_handle_creator_();
-        }
-        PADDLE_RETRY_CUDA_SUCCESS(phi::dynload::cublasSetMathMode(
-            blas_tensor_core_handle_, CUBLAS_TENSOR_OP_MATH));
-      }
-      if (!blas_tf32_tensor_core_handle_) {
-        if (!blas_tf32_tensor_core_handle_creator_) {
-          phi::InitBlasHandle(&blas_tf32_tensor_core_handle_, stream());
-        } else {
-          blas_tf32_tensor_core_handle_ =
-              blas_tf32_tensor_core_handle_creator_();
-        }
-        cublasMath_t tf32_mode = FLAGS_cublas_allow_tf32
-                                     ? CUBLAS_TF32_TENSOR_OP_MATH
-                                     : CUBLAS_DEFAULT_MATH;
-        PADDLE_RETRY_CUDA_SUCCESS(phi::dynload::cublasSetMathMode(
-            blas_tf32_tensor_core_handle_, tf32_mode));
-      }
-#endif
-#if defined(PADDLE_WITH_CUDA) && !defined(_WIN32)
-      if (!FLAGS_use_legacy_gemm) {
-        if (blas_handle_) SetCublasWorkspace(blas_handle_);
-        if (blas_tensor_core_handle_)
-          SetCublasWorkspace(blas_tensor_core_handle_);
-        if (blas_tf32_tensor_core_handle_)
-          SetCublasWorkspace(blas_tf32_tensor_core_handle_);
-      }
-#endif
-    });
-    if (blas_tensor_core_handle_ != nullptr) {
-      std::lock_guard<std::mutex> guard(blas_tensor_core_mtx_);
-      callback(blas_tensor_core_handle_);
+    auto res = LoadActive();
+    EnsureBlasHandles(res.get());
+    if (res->blas_tensor_core_handle_ != nullptr) {
+      std::lock_guard<std::mutex> guard(res->blas_tensor_core_mtx_);
+      callback(res->blas_tensor_core_handle_);
     } else {
-      std::lock_guard<std::mutex> guard(blas_mtx_);
-      callback(blas_handle_);
+      std::lock_guard<std::mutex> guard(res->blas_mtx_);
+      callback(res->blas_handle_);
     }
   }
 
   inline void CusparseCall(
       const std::function<void(sparseHandle_t)>& callback) {
-    std::call_once(flag_sparse_, [&]() {
-      if (!sparse_handle_) {
-        if (!sparse_handle_creator_) {
-          phi::InitSparseHandle(&sparse_handle_, stream());
-        } else {
-          sparse_handle_ = sparse_handle_creator_();
-        }
-      }
-    });
-    std::lock_guard<std::mutex> guard(sparse_mtx_);
-    callback(sparse_handle_);
+    auto res = LoadActive();
+    EnsureSparseHandle(res.get());
+    std::lock_guard<std::mutex> guard(res->sparse_mtx_);
+    callback(res->sparse_handle_);
   }
 
   void RecordEvent(gpuEvent_t ev, const std::function<void()>& callback) const {
@@ -897,38 +1151,27 @@ struct GPUContext::Impl {
   std::array<unsigned int, 3> max_grid_dim_size_;
 
   CUDAStream* stream_{nullptr};
-  Eigen::GpuDevice* eigen_device_{nullptr};
+  gpuStream_t primary_stream_{nullptr};
+  bool primary_stream_set_{false};
+  std::atomic<bool> destroying_{false};
+
+  AtomicResPtr primary_;
+  AtomicResPtr active_;
+  mutable std::mutex stream_resources_mtx_;
+  std::unordered_map<gpuStream_t, ResPtr> stream_resources_;
+
   std::function<Eigen::GpuDevice*()> eigen_device_creator_{nullptr};
-  blasHandle_t blas_handle_{nullptr};
   std::function<blasHandle_t()> blas_handle_creator_{nullptr};
-  blasHandle_t blas_tensor_core_handle_{nullptr};
   std::function<blasHandle_t()> blas_tensor_core_handle_creator_{nullptr};
-  blasHandle_t blas_tf32_tensor_core_handle_{nullptr};
   std::function<blasHandle_t()> blas_tf32_tensor_core_handle_creator_{nullptr};
   blasLtHandle_t blaslt_handle_{nullptr};
   std::function<blasLtHandle_t()> blaslt_handle_creator_{nullptr};
-  void* cublas_workspace_{nullptr};
-  size_t cublas_workspace_size_{0};
-  void* cublaslt_workspace_{nullptr};
-  size_t cublaslt_workspace_size_{0};
-  mutable std::mutex cublaslt_workspace_mtx_;
-  dnnHandle_t dnn_handle_{nullptr};
   std::function<dnnHandle_t()> dnn_handle_creator_{nullptr};
-  solverHandle_t solver_handle_{nullptr};
   std::function<solverHandle_t()> solver_handle_creator_{nullptr};
-  sparseHandle_t sparse_handle_{nullptr};
   std::function<sparseHandle_t()> sparse_handle_creator_{nullptr};
   DnnWorkspaceHandle* workspace_{nullptr};
 
-  std::once_flag flag_sparse_;
-  std::once_flag flag_blas_;
   std::once_flag flag_blaslt_;
-  std::once_flag flag_dnn_;
-  std::once_flag flag_solver_;
-  std::once_flag flag_cublas_;
-  std::once_flag flag_tensorcore_cublas_;
-  std::once_flag flag_eigen_device_;
-  std::once_flag flag_cublas_workspace_;
 
 #if defined(PADDLE_WITH_NCCL) || defined(PADDLE_WITH_RCCL)
   // NCCL communicator (single process version) for NCCL collective operations.
@@ -942,16 +1185,10 @@ struct GPUContext::Impl {
   ncclComm_t nccl_comm_{nullptr};
 #endif
 
-  mutable std::mutex blas_mtx_;
-  mutable std::mutex blas_tensor_core_mtx_;
-  mutable std::mutex blas_tf32_mtx_;
-  mutable std::mutex sparse_mtx_;
   mutable std::mutex stream_call_back_mtx_;
   mutable std::future<void> last_future_;
 
   Allocator* allocator_{nullptr};  // external resource.
-  // A internal resource to initinalize eigen_device.
-  std::unique_ptr<internal::EigenGpuStreamDevice> eigen_stream_{nullptr};
 
   // Holds some attributes only used by the gpudnn kernel calculation
   // Because DeviceContext is a global singleton, you need to ensure thread
@@ -977,6 +1214,15 @@ GPUContext::~GPUContext() = default;
 const Place& GPUContext::GetPlace() const { return impl_->GetPlace(); }
 
 gpuStream_t GPUContext::stream() const { return impl_->stream(); }
+
+gpuStream_t GPUContext::raw_stream_noexcept() const noexcept {
+  return impl_ ? impl_->raw_stream_noexcept() : nullptr;
+}
+
+bool GPUContext::ReleaseStreamResources(gpuStream_t stream,
+                                        bool destroy_stream) {
+  return impl_ ? impl_->ReleaseStreamResources(stream, destroy_stream) : false;
+}
 
 CUDAStream* GPUContext::cuda_stream() const { return impl_->cuda_stream(); }
 
@@ -1086,6 +1332,10 @@ void GPUContext::SetStream(gpuStream_t stream) {
 }
 
 void GPUContext::SetCUDAStream(CUDAStream* stream, bool clear) {
+  PADDLE_ENFORCE_NOT_NULL(
+      stream,
+      common::errors::InvalidArgument(
+          "The CUDAStream passed to SetCUDAStream must not be null."));
 #if !defined(_WIN32)
   this->SetAllocator(paddle::memory::allocation::AllocatorFacade::Instance()
                          .GetAllocator(stream->place(), stream->raw_stream())
