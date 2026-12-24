@@ -262,38 +262,17 @@ void ConvCudnnKernelImplV8(const DenseTensor* input_tensor,
   auto feature_vector = helper::GetConvFeatureVector(
       op_graph, input_tensor, output_tensor, filter_channel_tensor);
 
-  helper::WorkspaceFallbackState fallback_state;
-  if (helper::TryExecuteCachedPlan(handle,
-                                   &workspace_handle,
-                                   input_data,
-                                   output_data,
-                                   filter_data,
-                                   feature_vector,
-                                   &plan_cache,
-                                   &fallback_state)) {
-    return;
-  }
-
-  auto plans = helper::FindExecutionPlans(&op_graph,
-                                          exhaustive_search,
-                                          deterministic,
-                                          input_data,
-                                          output_data,
-                                          filter_data,
-                                          handle,
-                                          &workspace_handle,
-                                          input_tensor->dtype());
-
-  helper::ExecutePlansAndCache(handle,
+  helper::QueryCacheAndExecute(handle,
                                &workspace_handle,
+                               &op_graph,
                                input_data,
                                output_data,
                                filter_data,
-                               &plans,
                                exhaustive_search,
+                               deterministic,
                                feature_vector,
                                &plan_cache,
-                               &fallback_state);
+                               input_tensor->dtype());
 }
 #endif
 

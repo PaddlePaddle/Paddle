@@ -473,26 +473,6 @@ class CudnnFrontendConvHelper {
     return false;
   }
 
-  static bool TryExecuteCachedPlan(
-      cudnnHandle_t handle_,
-      phi::DnnWorkspaceHandle* workspace_handle,
-      void* x_data,
-      void* y_data,
-      void* w_data,
-      const cudnn_frontend::feature_vector_t& feature_vector,
-      phi::autotune::CudnnFrontendPlanCache* plan_cache,
-      WorkspaceFallbackState* fallback_state = nullptr) {
-    std::vector<void*> data_ptrs({x_data, y_data, w_data});
-    std::vector<int64_t> uids({'x', 'y', 'w'});
-    return TryExecuteCachedPlan(handle_,
-                                workspace_handle,
-                                &data_ptrs,
-                                &uids,
-                                feature_vector,
-                                plan_cache,
-                                fallback_state);
-  }
-
   static void ExecutePlan(cudnnHandle_t handle_,
                           phi::DnnWorkspaceHandle* workspace_handle,
                           std::vector<void*>* data_ptrs,
@@ -682,7 +662,8 @@ class CudnnFrontendConvHelper {
       bool exhaustive_search,
       bool deterministic,
       const cudnn_frontend::feature_vector_t& feature_vector,
-      phi::autotune::CudnnFrontendPlanCache* plan_cache) {
+      phi::autotune::CudnnFrontendPlanCache* plan_cache,
+      DataType data_type = DataType::UNDEFINED) {
     WorkspaceFallbackState fallback_state;
     if (TryExecuteCachedPlan(handle,
                              workspace_handle,
@@ -700,7 +681,8 @@ class CudnnFrontendConvHelper {
                                     data_ptrs,
                                     uids,
                                     handle,
-                                    workspace_handle);
+                                    workspace_handle,
+                                    data_type);
 
     ExecutePlansAndCache(handle,
                          workspace_handle,
@@ -711,6 +693,32 @@ class CudnnFrontendConvHelper {
                          feature_vector,
                          plan_cache,
                          &fallback_state);
+  }
+
+  static void QueryCacheAndExecute(
+      cudnnHandle_t handle,
+      phi::DnnWorkspaceHandle* workspace_handle,
+      cudnn_frontend::OperationGraph* op_graph_pointer,
+      void* x_data,
+      void* y_data,
+      void* w_data,
+      bool exhaustive_search,
+      bool deterministic,
+      const cudnn_frontend::feature_vector_t& feature_vector,
+      phi::autotune::CudnnFrontendPlanCache* plan_cache,
+      DataType data_type = DataType::UNDEFINED) {
+    std::vector<void*> data_ptrs({x_data, y_data, w_data});
+    std::vector<int64_t> uids({'x', 'y', 'w'});
+    QueryCacheAndExecute(handle,
+                         workspace_handle,
+                         op_graph_pointer,
+                         &data_ptrs,
+                         &uids,
+                         exhaustive_search,
+                         deterministic,
+                         feature_vector,
+                         plan_cache,
+                         data_type);
   }
 
   static cudnn_frontend::Operation MakePointwiseOp(
@@ -780,38 +788,17 @@ void CudnnConvBwdDataV8(const DenseTensor* dy_tensor,
   auto feature_vector =
       helper::GetConvFeatureVector(op_graph, dx_tensor, dy_tensor, w_tensor);
 
-  helper::WorkspaceFallbackState fallback_state;
-  if (helper::TryExecuteCachedPlan(handle,
-                                   workspace_handle,
-                                   dx_tensor_data,
-                                   dy_tensor_data,
-                                   w_tensor_data,
-                                   feature_vector,
-                                   &plan_cache_bwd_data,
-                                   &fallback_state)) {
-    return;
-  }
-
-  auto plans = helper::FindExecutionPlans(&op_graph,
-                                          exhaustive_search,
-                                          deterministic,
-                                          dx_tensor_data,
-                                          dy_tensor_data,
-                                          w_tensor_data,
-                                          handle,
-                                          workspace_handle,
-                                          dy_tensor->dtype());
-
-  helper::ExecutePlansAndCache(handle,
+  helper::QueryCacheAndExecute(handle,
                                workspace_handle,
+                               &op_graph,
                                dx_tensor_data,
                                dy_tensor_data,
                                w_tensor_data,
-                               &plans,
                                exhaustive_search,
+                               deterministic,
                                feature_vector,
                                &plan_cache_bwd_data,
-                               &fallback_state);
+                               dy_tensor->dtype());
 }
 
 template <typename T>
@@ -855,38 +842,17 @@ void CudnnConvBwdFilterV8(const DenseTensor* x_tensor,
   auto feature_vector =
       helper::GetConvFeatureVector(op_graph, x_tensor, dy_tensor, dw_tensor);
 
-  helper::WorkspaceFallbackState fallback_state;
-  if (helper::TryExecuteCachedPlan(handle,
-                                   workspace_handle,
-                                   x_tensor_data,
-                                   dy_tensor_data,
-                                   dw_tensor_data,
-                                   feature_vector,
-                                   &plan_cache_bwd_filter,
-                                   &fallback_state)) {
-    return;
-  }
-
-  auto plans = helper::FindExecutionPlans(&op_graph,
-                                          exhaustive_search,
-                                          deterministic,
-                                          x_tensor_data,
-                                          dy_tensor_data,
-                                          dw_tensor_data,
-                                          handle,
-                                          workspace_handle,
-                                          x_tensor->dtype());
-
-  helper::ExecutePlansAndCache(handle,
+  helper::QueryCacheAndExecute(handle,
                                workspace_handle,
+                               &op_graph,
                                x_tensor_data,
                                dy_tensor_data,
                                dw_tensor_data,
-                               &plans,
                                exhaustive_search,
+                               deterministic,
                                feature_vector,
                                &plan_cache_bwd_filter,
-                               &fallback_state);
+                               x_tensor->dtype());
 }
 
 }  // namespace phi

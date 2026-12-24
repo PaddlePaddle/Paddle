@@ -210,38 +210,17 @@ void ConvTransposeCudnnKernelImplV8(const DenseTensor* transformed_x,
       beta);
   auto feature_vector = helper::GetConvFeatureVector(
       op_graph, transformed_out, transformed_x, filter);
-  helper::WorkspaceFallbackState fallback_state;
-  if (helper::TryExecuteCachedPlan(handle,
-                                   &workspace_handle,
-                                   output_data,
-                                   input_data,
-                                   filter_data,
-                                   feature_vector,
-                                   &plan_cache,
-                                   &fallback_state)) {
-    return;
-  }
-
-  auto plans = helper::FindExecutionPlans(&op_graph,
-                                          exhaustive_search,
-                                          deterministic,
-                                          output_data,
-                                          input_data,
-                                          filter_data,
-                                          handle,
-                                          &workspace_handle,
-                                          transformed_x->dtype());
-
-  helper::ExecutePlansAndCache(handle,
+  helper::QueryCacheAndExecute(handle,
                                &workspace_handle,
+                               &op_graph,
                                output_data,
                                input_data,
                                filter_data,
-                               &plans,
                                exhaustive_search,
+                               deterministic,
                                feature_vector,
                                &plan_cache,
-                               &fallback_state);
+                               transformed_x->dtype());
 }
 #endif
 
