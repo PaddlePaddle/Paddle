@@ -19,9 +19,10 @@
 //
 // Conventions
 //   - Element counts and strides are in floats, not bytes.
-//   - Every launch function returns cudaGetLastError() after the launch, or
+//   - Every launch function returns cudaGetLastError() after the launch,
 //     cudaErrorInvalidValue without launching when the layout is out of range
-//     (see SumLayout).
+//     (see SumLayout), or cudaErrorInvalidConfiguration when num_blocks < 1 or
+//     num_threads < 1.
 //   - Block and thread counts do not change any result bit: they only decide
 //     which elements a thread handles.
 #pragma once

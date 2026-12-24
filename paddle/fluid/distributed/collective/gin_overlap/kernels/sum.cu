@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace paddle {
 namespace distributed {
@@ -94,17 +95,16 @@ struct RowOffsets7 {
   size_t off[7];
 };
 
-template <bool kSkipSelf>
+// Precomputes the 7 recv row offsets in ring order for the 8-source kSkipSelf
+// specialization (LaunchIntraNodeSum with 8 ranks per node).
 __device__ __forceinline__ RowOffsets7 MakeRowOffsets7(int self_index,
                                                        size_t recv_row_stride) {
   RowOffsets7 res;
-  const int row_mod = kSkipSelf ? 7 : 8;
-  int row = kSkipSelf ? (self_index == 7 ? 0 : self_index)
-                      : (self_index + 1 == 8 ? 0 : self_index + 1);
+  int row = self_index == 7 ? 0 : self_index;
 #pragma unroll
   for (int k = 0; k < 7; ++k) {
     res.off[k] = static_cast<size_t>(row) * recv_row_stride;
-    if (++row == row_mod) row = 0;
+    if (++row == 7) row = 0;
   }
   return res;
 }
@@ -138,229 +138,179 @@ __device__ __forceinline__ void Accumulate8(Float8* sum,
   Accumulate4<kScale>(&sum->b, value.b, scale);
 }
 
-// Ring-order sum of one float4 element without inner-loop modulo or self
+template <typename VecT>
+__device__ __forceinline__ VecT ZeroVec() {
+  if constexpr (std::is_same_v<VecT, Float8>) {
+    return Float8{make_float4(0.f, 0.f, 0.f, 0.f),
+                  make_float4(0.f, 0.f, 0.f, 0.f)};
+  } else if constexpr (std::is_same_v<VecT, float4>) {
+    return make_float4(0.f, 0.f, 0.f, 0.f);
+  } else {
+    return 0.f;
+  }
+}
+
+template <bool kScale>
+__device__ __forceinline__ void AccumulateVec(float* sum,
+                                              float value,
+                                              float scale) {
+  Accumulate<kScale>(sum, value, scale);
+}
+
+template <bool kScale>
+__device__ __forceinline__ void AccumulateVec(float4* sum,
+                                              const float4& value,
+                                              float scale) {
+  Accumulate4<kScale>(sum, value, scale);
+}
+
+template <bool kScale>
+__device__ __forceinline__ void AccumulateVec(Float8* sum,
+                                              const Float8& value,
+                                              float scale) {
+  Accumulate8<kScale>(sum, value, scale);
+}
+
+// Specialized 8-source ring-order sum (LaunchIntraNodeSum with 8 ranks per
+// node). Float8 splits loads into two 4-source groups to bound register
+// pressure while keeping exact ring summation order.
+template <typename VecT, bool kScale>
+__device__ __forceinline__ VecT RingSumFixed8(const VecT* self_element,
+                                              const VecT* recv_element,
+                                              float scale,
+                                              const RowOffsets7& row_off) {
+  VecT sum = ZeroVec<VecT>();
+  if constexpr (std::is_same_v<VecT, Float8>) {
+    const VecT v0 = *(recv_element + row_off.off[0]);
+    const VecT v1 = *(recv_element + row_off.off[1]);
+    const VecT v2 = *(recv_element + row_off.off[2]);
+    const VecT v3 = *(recv_element + row_off.off[3]);
+    AccumulateVec<kScale>(&sum, v0, scale);
+    AccumulateVec<kScale>(&sum, v1, scale);
+    AccumulateVec<kScale>(&sum, v2, scale);
+    AccumulateVec<kScale>(&sum, v3, scale);
+    const VecT v4 = *(recv_element + row_off.off[4]);
+    const VecT v5 = *(recv_element + row_off.off[5]);
+    const VecT v6 = *(recv_element + row_off.off[6]);
+    const VecT v7 = *self_element;
+    AccumulateVec<kScale>(&sum, v4, scale);
+    AccumulateVec<kScale>(&sum, v5, scale);
+    AccumulateVec<kScale>(&sum, v6, scale);
+    AccumulateVec<kScale>(&sum, v7, scale);
+  } else {
+    const VecT v0 = *(recv_element + row_off.off[0]);
+    const VecT v1 = *(recv_element + row_off.off[1]);
+    const VecT v2 = *(recv_element + row_off.off[2]);
+    const VecT v3 = *(recv_element + row_off.off[3]);
+    const VecT v4 = *(recv_element + row_off.off[4]);
+    const VecT v5 = *(recv_element + row_off.off[5]);
+    const VecT v6 = *(recv_element + row_off.off[6]);
+    const VecT v7 = *self_element;
+    AccumulateVec<kScale>(&sum, v0, scale);
+    AccumulateVec<kScale>(&sum, v1, scale);
+    AccumulateVec<kScale>(&sum, v2, scale);
+    AccumulateVec<kScale>(&sum, v3, scale);
+    AccumulateVec<kScale>(&sum, v4, scale);
+    AccumulateVec<kScale>(&sum, v5, scale);
+    AccumulateVec<kScale>(&sum, v6, scale);
+    AccumulateVec<kScale>(&sum, v7, scale);
+  }
+  return sum;
+}
+
+// Ring-order sum of one vectorized element without inner-loop modulo or self
 // branch. In ring order starting at (self_index + 1) % num_sources, the first
 // num_sources - 1 sources are always recv rows and the final source is always
 // self_element.
-template <bool kScale, bool kSkipSelf, int kFixedSources>
-__device__ __forceinline__ float4 RingSumFloat4(const float4* self_element,
-                                                const float4* recv_element,
-                                                size_t recv_row_stride4,
-                                                int num_sources,
-                                                int self_index,
-                                                float scale,
-                                                const RowOffsets7& row_off) {
-  float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
-  if constexpr (kFixedSources == 8) {
-    const float4 v0 = *(recv_element + row_off.off[0]);
-    const float4 v1 = *(recv_element + row_off.off[1]);
-    const float4 v2 = *(recv_element + row_off.off[2]);
-    const float4 v3 = *(recv_element + row_off.off[3]);
-    const float4 v4 = *(recv_element + row_off.off[4]);
-    const float4 v5 = *(recv_element + row_off.off[5]);
-    const float4 v6 = *(recv_element + row_off.off[6]);
-    const float4 v7 = *self_element;
-    Accumulate4<kScale>(&sum, v0, scale);
-    Accumulate4<kScale>(&sum, v1, scale);
-    Accumulate4<kScale>(&sum, v2, scale);
-    Accumulate4<kScale>(&sum, v3, scale);
-    Accumulate4<kScale>(&sum, v4, scale);
-    Accumulate4<kScale>(&sum, v5, scale);
-    Accumulate4<kScale>(&sum, v6, scale);
-    Accumulate4<kScale>(&sum, v7, scale);
-    return sum;
-  } else {
-    const int num_recv = num_sources - 1;
-    if (num_recv == 0) {
-      const float4 self_val = *self_element;
-      Accumulate4<kScale>(&sum, self_val, scale);
-      return sum;
-    }
-    const int row_mod = kSkipSelf ? num_recv : num_sources;
-    int row = kSkipSelf ? (self_index == num_recv ? 0 : self_index)
-                        : (self_index + 1 == num_sources ? 0 : self_index + 1);
-    const float4* ptr =
-        recv_element + static_cast<size_t>(row) * recv_row_stride4;
-
-    int step = 0;
-    for (; step + kSourcesPerBatch4 <= num_recv; step += kSourcesPerBatch4) {
-      float4 batch_values[kSourcesPerBatch4];
-#pragma unroll
-      for (int i = 0; i < kSourcesPerBatch4; ++i) {
-        batch_values[i] = *ptr;
-        if (++row == row_mod) {
-          row = 0;
-          ptr = recv_element;
-        } else {
-          ptr += recv_row_stride4;
-        }
-      }
-#pragma unroll
-      for (int i = 0; i < kSourcesPerBatch4; ++i) {
-        Accumulate4<kScale>(&sum, batch_values[i], scale);
-      }
-    }
-    const int rem = num_recv - step;
-    float4 tail_values[kSourcesPerBatch4 - 1];
-#pragma unroll
-    for (int i = 0; i < kSourcesPerBatch4 - 1; ++i) {
-      if (i < rem) {
-        tail_values[i] = *ptr;
-        if (++row == row_mod) {
-          row = 0;
-          ptr = recv_element;
-        } else {
-          ptr += recv_row_stride4;
-        }
-      }
-    }
-    const float4 self_val = *self_element;
-#pragma unroll
-    for (int i = 0; i < kSourcesPerBatch4 - 1; ++i) {
-      if (i < rem) {
-        Accumulate4<kScale>(&sum, tail_values[i], scale);
-      }
-    }
-    Accumulate4<kScale>(&sum, self_val, scale);
+template <typename VecT, bool kScale, bool kSkipSelf, int kSourcesPerBatch>
+__device__ __forceinline__ VecT RingSumBatched(const VecT* self_element,
+                                               const VecT* recv_element,
+                                               size_t recv_row_stride_v,
+                                               int num_sources,
+                                               int self_index,
+                                               float scale) {
+  VecT sum = ZeroVec<VecT>();
+  const int num_recv = num_sources - 1;
+  if (num_recv == 0) {
+    const VecT self_val = *self_element;
+    AccumulateVec<kScale>(&sum, self_val, scale);
     return sum;
   }
-}
+  const int row_mod = kSkipSelf ? num_recv : num_sources;
+  int row = kSkipSelf ? (self_index == num_recv ? 0 : self_index)
+                      : (self_index + 1 == num_sources ? 0 : self_index + 1);
+  const VecT* ptr = recv_element + static_cast<size_t>(row) * recv_row_stride_v;
 
-template <bool kScale, bool kSkipSelf, int kFixedSources>
-__device__ __forceinline__ Float8 RingSumFloat8(const Float8* self_element,
-                                                const Float8* recv_element,
-                                                size_t recv_row_stride8,
-                                                int num_sources,
-                                                int self_index,
-                                                float scale,
-                                                const RowOffsets7& row_off) {
-  Float8 sum;
-  sum.a = make_float4(0.f, 0.f, 0.f, 0.f);
-  sum.b = make_float4(0.f, 0.f, 0.f, 0.f);
-  if constexpr (kFixedSources == 8) {
-    const Float8 v0 = *(recv_element + row_off.off[0]);
-    const Float8 v1 = *(recv_element + row_off.off[1]);
-    const Float8 v2 = *(recv_element + row_off.off[2]);
-    const Float8 v3 = *(recv_element + row_off.off[3]);
-    Accumulate8<kScale>(&sum, v0, scale);
-    Accumulate8<kScale>(&sum, v1, scale);
-    Accumulate8<kScale>(&sum, v2, scale);
-    Accumulate8<kScale>(&sum, v3, scale);
-    const Float8 v4 = *(recv_element + row_off.off[4]);
-    const Float8 v5 = *(recv_element + row_off.off[5]);
-    const Float8 v6 = *(recv_element + row_off.off[6]);
-    const Float8 v7 = *self_element;
-    Accumulate8<kScale>(&sum, v4, scale);
-    Accumulate8<kScale>(&sum, v5, scale);
-    Accumulate8<kScale>(&sum, v6, scale);
-    Accumulate8<kScale>(&sum, v7, scale);
-    return sum;
-  } else {
-    const int num_recv = num_sources - 1;
-    if (num_recv == 0) {
-      const Float8 self_val = *self_element;
-      Accumulate8<kScale>(&sum, self_val, scale);
-      return sum;
-    }
-    const int row_mod = kSkipSelf ? num_recv : num_sources;
-    int row = kSkipSelf ? (self_index == num_recv ? 0 : self_index)
-                        : (self_index + 1 == num_sources ? 0 : self_index + 1);
-    const Float8* ptr =
-        recv_element + static_cast<size_t>(row) * recv_row_stride8;
-
-    int step = 0;
-    for (; step + kSourcesPerBatch8 <= num_recv; step += kSourcesPerBatch8) {
-      Float8 batch_values[kSourcesPerBatch8];
+  int step = 0;
+  for (; step + kSourcesPerBatch <= num_recv; step += kSourcesPerBatch) {
+    VecT batch_values[kSourcesPerBatch];
 #pragma unroll
-      for (int i = 0; i < kSourcesPerBatch8; ++i) {
-        batch_values[i] = *ptr;
-        if (++row == row_mod) {
-          row = 0;
-          ptr = recv_element;
-        } else {
-          ptr += recv_row_stride8;
-        }
-      }
-#pragma unroll
-      for (int i = 0; i < kSourcesPerBatch8; ++i) {
-        Accumulate8<kScale>(&sum, batch_values[i], scale);
+    for (int i = 0; i < kSourcesPerBatch; ++i) {
+      batch_values[i] = *ptr;
+      if (++row == row_mod) {
+        row = 0;
+        ptr = recv_element;
+      } else {
+        ptr += recv_row_stride_v;
       }
     }
-    const int rem = num_recv - step;
-    Float8 tail_values[kSourcesPerBatch8 - 1];
 #pragma unroll
-    for (int i = 0; i < kSourcesPerBatch8 - 1; ++i) {
-      if (i < rem) {
-        tail_values[i] = *ptr;
-        if (++row == row_mod) {
-          row = 0;
-          ptr = recv_element;
-        } else {
-          ptr += recv_row_stride8;
-        }
-      }
+    for (int i = 0; i < kSourcesPerBatch; ++i) {
+      AccumulateVec<kScale>(&sum, batch_values[i], scale);
     }
-    const Float8 self_val = *self_element;
-#pragma unroll
-    for (int i = 0; i < kSourcesPerBatch8 - 1; ++i) {
-      if (i < rem) {
-        Accumulate8<kScale>(&sum, tail_values[i], scale);
-      }
-    }
-    Accumulate8<kScale>(&sum, self_val, scale);
-    return sum;
   }
+  const int rem = num_recv - step;
+  VecT tail_values[kSourcesPerBatch - 1];
+#pragma unroll
+  for (int i = 0; i < kSourcesPerBatch - 1; ++i) {
+    if (i < rem) {
+      tail_values[i] = *ptr;
+      if (++row == row_mod) {
+        row = 0;
+        ptr = recv_element;
+      } else {
+        ptr += recv_row_stride_v;
+      }
+    }
+  }
+  const VecT self_val = *self_element;
+#pragma unroll
+  for (int i = 0; i < kSourcesPerBatch - 1; ++i) {
+    if (i < rem) {
+      AccumulateVec<kScale>(&sum, tail_values[i], scale);
+    }
+  }
+  AccumulateVec<kScale>(&sum, self_val, scale);
+  return sum;
 }
 
-template <bool kScale, bool kSkipSelf, int kFixedSources>
+template <bool kScale, bool kSkipSelf>
 __device__ __forceinline__ float RingSumScalar(const float* self_element,
                                                const float* recv_element,
                                                size_t recv_row_stride,
                                                int num_sources,
                                                int self_index,
-                                               float scale,
-                                               const RowOffsets7& row_off) {
+                                               float scale) {
   float sum = 0.f;
-  if constexpr (kFixedSources == 8) {
-    const float v0 = *(recv_element + row_off.off[0]);
-    const float v1 = *(recv_element + row_off.off[1]);
-    const float v2 = *(recv_element + row_off.off[2]);
-    const float v3 = *(recv_element + row_off.off[3]);
-    const float v4 = *(recv_element + row_off.off[4]);
-    const float v5 = *(recv_element + row_off.off[5]);
-    const float v6 = *(recv_element + row_off.off[6]);
-    const float v7 = *self_element;
-    Accumulate<kScale>(&sum, v0, scale);
-    Accumulate<kScale>(&sum, v1, scale);
-    Accumulate<kScale>(&sum, v2, scale);
-    Accumulate<kScale>(&sum, v3, scale);
-    Accumulate<kScale>(&sum, v4, scale);
-    Accumulate<kScale>(&sum, v5, scale);
-    Accumulate<kScale>(&sum, v6, scale);
-    Accumulate<kScale>(&sum, v7, scale);
-    return sum;
-  } else {
-    const int num_recv = num_sources - 1;
-    if (num_recv > 0) {
-      const int row_mod = kSkipSelf ? num_recv : num_sources;
-      int row = kSkipSelf
-                    ? (self_index == num_recv ? 0 : self_index)
-                    : (self_index + 1 == num_sources ? 0 : self_index + 1);
-      const float* ptr =
-          recv_element + static_cast<size_t>(row) * recv_row_stride;
-      for (int step = 0; step < num_recv; ++step) {
-        Accumulate<kScale>(&sum, *ptr, scale);
-        if (++row == row_mod) {
-          row = 0;
-          ptr = recv_element;
-        } else {
-          ptr += recv_row_stride;
-        }
+  const int num_recv = num_sources - 1;
+  if (num_recv > 0) {
+    const int row_mod = kSkipSelf ? num_recv : num_sources;
+    int row = kSkipSelf ? (self_index == num_recv ? 0 : self_index)
+                        : (self_index + 1 == num_sources ? 0 : self_index + 1);
+    const float* ptr =
+        recv_element + static_cast<size_t>(row) * recv_row_stride;
+    for (int step = 0; step < num_recv; ++step) {
+      Accumulate<kScale>(&sum, *ptr, scale);
+      if (++row == row_mod) {
+        row = 0;
+        ptr = recv_element;
+      } else {
+        ptr += recv_row_stride;
       }
     }
-    Accumulate<kScale>(&sum, *self_element, scale);
-    return sum;
   }
+  Accumulate<kScale>(&sum, *self_element, scale);
+  return sum;
 }
 
 template <typename VecT, bool kScale, bool kSkipSelf, int kFixedSources>
@@ -371,38 +321,38 @@ __device__ __forceinline__ VecT RingSumVec(const VecT* self_element,
                                            int self_index,
                                            float scale,
                                            const RowOffsets7& row_off) {
-  constexpr size_t kVecWidth = sizeof(VecT) / sizeof(float);
-  if constexpr (kVecWidth == 8) {
-    return RingSumFloat8<kScale, kSkipSelf, kFixedSources>(self_element,
-                                                           recv_element,
-                                                           recv_row_stride_v,
-                                                           num_sources,
-                                                           self_index,
-                                                           scale,
-                                                           row_off);
-  } else if constexpr (kVecWidth == 4) {
-    return RingSumFloat4<kScale, kSkipSelf, kFixedSources>(self_element,
-                                                           recv_element,
-                                                           recv_row_stride_v,
-                                                           num_sources,
-                                                           self_index,
-                                                           scale,
-                                                           row_off);
+  if constexpr (kFixedSources == 8) {
+    return RingSumFixed8<VecT, kScale>(
+        self_element, recv_element, scale, row_off);
+  } else if constexpr (std::is_same_v<VecT, Float8>) {
+    return RingSumBatched<Float8, kScale, kSkipSelf, kSourcesPerBatch8>(
+        self_element,
+        recv_element,
+        recv_row_stride_v,
+        num_sources,
+        self_index,
+        scale);
+  } else if constexpr (std::is_same_v<VecT, float4>) {
+    return RingSumBatched<float4, kScale, kSkipSelf, kSourcesPerBatch4>(
+        self_element,
+        recv_element,
+        recv_row_stride_v,
+        num_sources,
+        self_index,
+        scale);
   } else {
-    return RingSumScalar<kScale, kSkipSelf, kFixedSources>(self_element,
-                                                           recv_element,
-                                                           recv_row_stride_v,
-                                                           num_sources,
-                                                           self_index,
-                                                           scale,
-                                                           row_off);
+    return RingSumScalar<kScale, kSkipSelf>(self_element,
+                                            recv_element,
+                                            recv_row_stride_v,
+                                            num_sources,
+                                            self_index,
+                                            scale);
   }
 }
 
 inline int ClampedGridBlocks(size_t work_units,
                              int num_blocks,
                              int num_threads) {
-  if (work_units == 0) return 0;
   const size_t threads = static_cast<size_t>(num_threads);
   const size_t needed = (work_units - 1) / threads + 1;
   const size_t cap = static_cast<size_t>(num_blocks);
@@ -450,7 +400,8 @@ __global__ void SumKernel(float* self_values_raw,
 
   RowOffsets7 row_off = {};
   if constexpr (kFixed == 8) {
-    row_off = MakeRowOffsets7<kSkip>(self_index, recv_row_stride_v);
+    static_assert(kSkip, "kFixed == 8 specialization requires kSkip == true");
+    row_off = MakeRowOffsets7(self_index, recv_row_stride_v);
   }
 
   auto reduce_at = [&](size_t shard, size_t element) {
@@ -525,7 +476,6 @@ cudaError_t LaunchSum(float* self_values,
     const size_t total_v = num_shards * numel_v;
     const int effective_blocks =
         ClampedGridBlocks(total_v, num_blocks, num_threads);
-    if (effective_blocks == 0) return cudaSuccess;
     const bool use_fast_div =
         kMultiShard && (total_v <= std::numeric_limits<uint32_t>::max());
     const FastDivMod32 numel_div =

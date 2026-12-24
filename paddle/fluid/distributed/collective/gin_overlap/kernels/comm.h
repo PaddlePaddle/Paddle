@@ -50,13 +50,11 @@ struct IncrementPeerCounterBatch {
   int count;
 };
 
-// GIN puts, <<<grid_blocks, kMaxOpsPerLaunch>>> (grid_blocks = num_blocks > 0
-// ? num_blocks : 1), one thread per put (ncclCoopThread). Put i uses GIN
-// context (batch.context_offset + i) % num_gin_contexts.
+// GIN puts, <<<1, kMaxOpsPerLaunch>>>, one thread per put (ncclCoopThread).
+// Put i uses GIN context (batch.context_offset + i) % num_gin_contexts.
 cudaError_t LaunchPut(const void* dev_comm,
                       const PutBatch& batch,
                       int num_gin_contexts,
-                      int num_blocks,
                       cudaStream_t stream);
 
 // Counter increments, <<<1, kMaxOpsPerLaunch>>>, one thread per increment.

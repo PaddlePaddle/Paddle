@@ -44,27 +44,24 @@ __global__ void PutKernel(ncclDevComm dev_comm,
                           PutBatch batch,
                           int num_gin_contexts) {
 #if GIN_OVERLAP_COMM_DEVICE_CODE
-  const int put_index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  const int stride = static_cast<int>(gridDim.x * blockDim.x);
-  const ncclTeam team = ncclTeamWorld(dev_comm);
-  for (int i = put_index; i < batch.count; i += stride) {
-    ncclGin gin(dev_comm,
-                static_cast<int>((static_cast<unsigned>(batch.context_offset) +
-                                  static_cast<unsigned>(i)) %
-                                 static_cast<unsigned>(num_gin_contexts)));
-    const PutArgs& put = batch.puts[i];
-    gin.put(team,
-            put.peer,
-            static_cast<ncclWindow_t>(put.dst_window),
-            put.dst_offset,
-            static_cast<ncclWindow_t>(put.src_window),
-            put.src_offset,
-            put.bytes,
-            ncclGin_VASignalInc{static_cast<ncclWindow_t>(put.counter_window),
-                                put.counter_offset},
-            ncclGin_None{},
-            ncclCoopThread());
-  }
+  const int put_index = static_cast<int>(threadIdx.x);
+  if (put_index >= batch.count) return;
+  ncclGin gin(dev_comm,
+              static_cast<int>((static_cast<unsigned>(batch.context_offset) +
+                                static_cast<unsigned>(put_index)) %
+                               static_cast<unsigned>(num_gin_contexts)));
+  const PutArgs& put = batch.puts[put_index];
+  gin.put(ncclTeamWorld(dev_comm),
+          put.peer,
+          static_cast<ncclWindow_t>(put.dst_window),
+          put.dst_offset,
+          static_cast<ncclWindow_t>(put.src_window),
+          put.src_offset,
+          put.bytes,
+          ncclGin_VASignalInc{static_cast<ncclWindow_t>(put.counter_window),
+                              put.counter_offset},
+          ncclGin_None{},
+          ncclCoopThread());
 #else
   __trap();
 #endif
@@ -109,10 +106,8 @@ __global__ void FlushKernel(ncclDevComm dev_comm, int num_gin_contexts) {
 cudaError_t LaunchPut(const void* dev_comm,
                       const PutBatch& batch,
                       int num_gin_contexts,
-                      int num_blocks,
                       cudaStream_t stream) {
-  const int grid_blocks = num_blocks > 0 ? num_blocks : 1;
-  PutKernel<<<grid_blocks, kMaxOpsPerLaunch, 0, stream>>>(
+  PutKernel<<<1, kMaxOpsPerLaunch, 0, stream>>>(
       *static_cast<const ncclDevComm*>(dev_comm), batch, num_gin_contexts);
   return cudaGetLastError();
 }
