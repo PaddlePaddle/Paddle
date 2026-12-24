@@ -183,10 +183,8 @@ struct GinGradCommSchedulerConfig {
   int64_t credit_expert_offset{0};
   // Muon 2D buckets; empty without Muon.
   std::vector<GinGatherDesc> gather;
-  // Size of the mark ring of Release() and of the per-step tail mark ring of
-  // the proxy thread.
+  // Size of the mark ring of Release().
   int num_window_marks{1024};
-  int num_tail_marks{1024};
 };
 
 // Op index ordering across profiling arrays returned by GetStepProfile().
@@ -277,9 +275,10 @@ class GinGradCommScheduler {
 
   // Bucket `bucket` is complete. `scale` is the factor of the reduce op (1/N
   // for AVG, 1 for SUM), applied in its FINAL_SUM. Raises on a second report
-  // of the same bucket in this step. While idle it only records the bucket;
-  // while the proxy thread runs it also records a mark on the compute stream
-  // that the bucket's ops wait on, and wakes the proxy thread.
+  // of the same bucket in this step. Records `ready_event_[bucket]` on the
+  // compute stream in both idle and running states so every op of the bucket
+  // waits on its own ready event; while the proxy thread runs it also
+  // publishes the bucket and wakes the proxy thread.
   void BucketReady(int bucket, float scale);
 
   // Records a mark on the compute stream and tries the selected ops once each
@@ -290,23 +289,26 @@ class GinGradCommScheduler {
   // Raises with the op and bucket when a submission fails.
   void Release(int ops, int intra_sum_blocks, int final_sum_blocks);
 
-  // Hands release over to the proxy thread, which loops over the ops until
-  // the step is released; its INTRA_SUM / FINAL_SUM kernels use
-  // intra_sum_blocks / final_sum_blocks blocks. Called again while the proxy
-  // thread runs, it gives the proxy thread a new mark and leaves the block
-  // counts unchanged.
+  // Hands release over to the proxy thread under a fixed handover mark
+  // recorded on the compute stream; the proxy thread loops over the ops until
+  // the step is released, using intra_sum_blocks / final_sum_blocks for
+  // INTRA_SUM / FINAL_SUM until FinishStep() signals that GPU backward has
+  // completed. Does nothing unless idle.
   void ReleaseAsync(int intra_sum_blocks, int final_sum_blocks);
 
-  // Ends the step: checks that every bucket was reported, hands over to the
-  // proxy thread if that has not happened (its sums then use 16 / 64 blocks,
-  // the counts of the pre window), and waits for the step to be
-  // released (raises with a per-op report after timeout_s seconds). Then the
-  // owner waits for its 2D buckets, the compute stream waits on the final
-  // events of every bucket and on this step's gathers, the GIN contexts of
-  // both groups are flushed on the compute stream, and the next step begins.
-  // When FinishStep() raises, the per-step state is not reset and the
-  // scheduler cannot be used again: the caller must stop training instead of
-  // calling BucketReady() / FinishStep() for another step.
+  // Ends the step: checks that every bucket was reported, records
+  // `bwd_end_event_` on the compute stream so the proxy thread can upgrade
+  // tail sum kernels to full-SM block counts once GPU backward completes,
+  // hands over to the proxy thread if that has not happened (its sums start
+  // at 16 / 64 blocks before upgrading once `bwd_end_event_` completes), and
+  // waits for the step to be released (raises with a per-op report after
+  // timeout_s seconds). Then the owner waits for its 2D buckets, the compute
+  // stream waits on the final events of every bucket and on this step's
+  // gathers, the GIN contexts of both groups are flushed on the compute
+  // stream, and the next step begins. When FinishStep() raises, the per-step
+  // state is not reset and the scheduler cannot be used again: the caller
+  // must stop training instead of calling BucketReady() / FinishStep() for
+  // another step.
   void FinishStep(double timeout_s);
 
   // Number of steps finished by FinishStep().
@@ -368,7 +370,7 @@ class GinGradCommScheduler {
                  const GinGroupWindows& windows);
   void CheckTables(const std::vector<GinBucketDesc>& buckets,
                    const std::vector<int>& expert_order) const;
-  void CreateStreamsAndEvents(int num_window_marks, int num_tail_marks);
+  void CreateStreamsAndEvents(int num_window_marks);
   void DestroyStreamsAndEvents();
 
   const Group& GroupOf(int bucket) const;
@@ -396,17 +398,17 @@ class GinGradCommScheduler {
   // The per-op release functions; the only place the release rules live.
   // Each returns whether it released anything.
   bool ReleaseIntraCopy();
-  bool ReleaseIntraSum();
+  bool ReleaseIntraSum(bool in_proxy);
   bool ReleasePut();
   bool ReleaseFinalSum(bool in_proxy);
   bool ReleaseGather(cudaEvent_t mark);
   bool BlockedRelayGather(int entry, Blocker* blocker) const;
   bool ReleaseRelayGathers();
   void AfterFinalSum(int bucket, bool in_proxy);
+  void MaybeUpgradeTailSumBlocks();
 
   bool IsStepDone() const;
-  int RecordTailMark();
-  void StartProxy(int slot, int intra_sum_blocks, int final_sum_blocks);
+  void StartProxy(int intra_sum_blocks, int final_sum_blocks);
   bool ConsumePublished();
   int RunStep();
   void ProxyMain();
@@ -441,6 +443,9 @@ class GinGradCommScheduler {
                              double finish_total_cpu_ms);
 
   int device_id_{0};
+  int sm_count_{0};
+  int full_intra_sum_blocks_{0};
+  int full_final_sum_blocks_{0};
   Group groups_[2];
   int64_t credit_intra_offset_{0};
   int64_t credit_inter_offset_{0};
@@ -466,13 +471,19 @@ class GinGradCommScheduler {
   std::vector<cudaEvent_t> event_intra_sum_;
   std::vector<cudaEvent_t> event_put_;
   std::vector<cudaEvent_t> event_final_sum_;
+  // Per bucket, recorded on the compute stream by BucketReady().
+  std::vector<cudaEvent_t> ready_event_;
   // Per gather entry.
   std::vector<cudaEvent_t> event_gather_source_;
   std::vector<cudaEvent_t> event_gather_put_;
   std::vector<cudaEvent_t> window_marks_;
   int window_mark_index_{0};
-  std::vector<cudaEvent_t> tail_marks_;
-  int tail_mark_index_{0};
+  // Recorded once on the compute stream at StartProxy() and kept fixed for the
+  // entire kRun tail.
+  cudaEvent_t handover_mark_{nullptr};
+  // Recorded on the compute stream at FinishStep() entry; once completed on
+  // the GPU, the proxy thread upgrades tail sum kernels to full-SM blocks.
+  cudaEvent_t bwd_end_event_{nullptr};
 
   // ---- accumulate across steps
   int64_t step_{0};
@@ -497,7 +508,7 @@ class GinGradCommScheduler {
   cudaEvent_t current_mark_{nullptr};
   int intra_sum_blocks_{0};
   int final_sum_blocks_{0};
-  int consumed_slot_{-1};
+  bool bwd_end_reached_{false};
   std::vector<int> gather_pending_;
   std::vector<int> gather_put_entries_;
   int next_gather_put_ctx_offset_{0};
@@ -516,12 +527,17 @@ class GinGradCommScheduler {
   bool stop_{false};
   bool proxy_started_{false};
   int proxy_device_status_{0};
-  // Per tail mark slot of this step: the bucket BucketReady() reported with
-  // it, kSlotMarkOnly for the hand-over and ReleaseAsync() marks, or
-  // kSlotUnused. The proxy thread takes the slots in order.
-  std::vector<int> slot_bucket_;
+  // Fixed-size publish queue (length == buckets_.size()) for buckets reported
+  // while the proxy thread runs. Main thread writes at publish_tail_; proxy
+  // reads from publish_head_.
+  std::vector<int> published_buckets_;
+  int publish_head_{0};
+  int publish_tail_{0};
   // Scale of a bucket reported while the proxy thread runs.
   std::vector<float> published_scale_;
+  // Set with release semantics after FinishStep() records bwd_end_event_;
+  // read with acquire semantics by the proxy thread before querying it.
+  std::atomic<bool> bwd_end_recorded_{false};
   // Failure recorded by a release function.
   int err_op_{0};
   int err_bucket_{-1};

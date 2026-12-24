@@ -67,9 +67,6 @@ constexpr int kFallbackIntraSumBlocks = 16;
 constexpr int kFallbackFinalSumBlocks = 64;
 // activity_ = op * kActivityScale + bucket + 1.
 constexpr int kActivityScale = 1000000;
-// slot_bucket_ entries that are not a bucket id.
-constexpr int kSlotUnused = -2;
-constexpr int kSlotMarkOnly = -1;
 // Intra-node arrival counters per dense bucket (ranks_per_node <= 16).
 constexpr int kMaxRanksPerNode = 16;
 // Buckets listed per op in StuckReportLocked().
@@ -155,6 +152,22 @@ GinGradCommScheduler::GinGradCommScheduler(
           "GinGradCommScheduler needs the process group of the dense buckets "
           "(the sharding group)."));
   PADDLE_ENFORCE_GPU_SUCCESS(cudaGetDevice(&device_id_));
+  int sm_count = 0;
+  const cudaError_t attr_err = cudaDeviceGetAttribute(
+      &sm_count, cudaDevAttrMultiProcessorCount, device_id_);
+  if (attr_err == cudaSuccess && sm_count > 0) {
+    sm_count_ = sm_count;
+  } else {
+    if (attr_err != cudaSuccess) {
+      LOG(WARNING) << "[gin_overlap] Failed to query multiprocessor count on "
+                   << "device " << device_id_ << ": "
+                   << cudaGetErrorString(attr_err)
+                   << "; falling back to default tail sum block counts.";
+    }
+    sm_count_ = 0;
+  }
+  full_intra_sum_blocks_ = std::max(kFallbackIntraSumBlocks, 2 * sm_count_);
+  full_final_sum_blocks_ = std::max(kFallbackFinalSumBlocks, 4 * sm_count_);
   const int num_buckets = static_cast<int>(config.buckets.size());
   int num_dense = 0;
   int num_expert = 0;
@@ -260,14 +273,14 @@ GinGradCommScheduler::GinGradCommScheduler(
   reported_.assign(num_buckets, 0);
   copy_seq_.assign(num_buckets, 0);
   targets_.assign(num_buckets, 0);
+  published_buckets_.assign(num_buckets, -1);
   published_scale_.assign(num_buckets, 1.f);
   gather_owner_step_.assign(gather_.size(), 0);
   relay_wait_event_.assign(gather_.size(), nullptr);
   // The destructor does not run when the constructor raises, so the streams
   // and events are destroyed here on that path.
   try {
-    CreateStreamsAndEvents(config.num_window_marks, config.num_tail_marks);
-    slot_bucket_.assign(tail_marks_.size(), kSlotUnused);
+    CreateStreamsAndEvents(config.num_window_marks);
 
     proxy_ = std::thread([this] { ProxyMain(); });
     std::unique_lock<std::mutex> lock(mutex_);
@@ -312,13 +325,21 @@ void GinGradCommScheduler::DestroyStreamsAndEvents() {
                                            &event_intra_sum_,
                                            &event_put_,
                                            &event_final_sum_,
+                                           &ready_event_,
                                            &event_gather_source_,
                                            &event_gather_put_,
-                                           &window_marks_,
-                                           &tail_marks_}) {
+                                           &window_marks_}) {
     for (cudaEvent_t event : *events) {
       if (event) cudaEventDestroy(event);
     }
+  }
+  if (handover_mark_) {
+    cudaEventDestroy(handover_mark_);
+    handover_mark_ = nullptr;
+  }
+  if (bwd_end_event_) {
+    cudaEventDestroy(bwd_end_event_);
+    bwd_end_event_ = nullptr;
   }
   DestroyProfileEvents();
 }
@@ -459,8 +480,7 @@ void GinGradCommScheduler::CheckTables(
           "%s lies outside its window or is misaligned.", bad_range.str()));
 }
 
-void GinGradCommScheduler::CreateStreamsAndEvents(int num_window_marks,
-                                                  int num_tail_marks) {
+void GinGradCommScheduler::CreateStreamsAndEvents(int num_window_marks) {
   stream_intra_copy_ = CreateStream();
   stream_intra_sum_ = CreateStream();
   stream_put_ = CreateStream();
@@ -473,10 +493,14 @@ void GinGradCommScheduler::CreateStreamsAndEvents(int num_window_marks,
   CreateEvents(num_buckets, &event_intra_sum_);
   CreateEvents(num_buckets, &event_put_);
   CreateEvents(num_buckets, &event_final_sum_);
+  CreateEvents(num_buckets, &ready_event_);
   CreateEvents(gather_.size(), &event_gather_source_);
   CreateEvents(gather_.size(), &event_gather_put_);
   CreateEvents(num_window_marks, &window_marks_);
-  CreateEvents(num_tail_marks, &tail_marks_);
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventCreateWithFlags(&handover_mark_, cudaEventDisableTiming));
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventCreateWithFlags(&bwd_end_event_, cudaEventDisableTiming));
 }
 
 const GinGradCommScheduler::Group& GinGradCommScheduler::GroupOf(
@@ -654,6 +678,8 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
   if (ranks_per_node < 2) return;
   const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_intra_copy_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_intra_copy_, current_mark_, 0));
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfIntraCopy, bucket, stream_intra_copy_);
@@ -707,6 +733,8 @@ void GinGradCommScheduler::SubmitIntraSum(int bucket) {
   const int ranks_per_node = group.ranks_per_node;
   const int rank_in_node = group.rank_in_node;
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_intra_sum_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_intra_sum_, current_mark_, 0));
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfIntraSum, bucket, stream_intra_sum_);
@@ -756,6 +784,8 @@ int GinGradCommScheduler::SubmitDensePut(int bucket) {
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_put_, event_intra_sum_[bucket], 0));
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_put_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_put_, current_mark_, 0));
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfPut, bucket, stream_put_);
@@ -801,6 +831,8 @@ int GinGradCommScheduler::SubmitExpertPut(int bucket) {
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_put_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_put_, current_mark_, 0));
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfPut, bucket, stream_put_);
@@ -844,6 +876,8 @@ void GinGradCommScheduler::SubmitDenseFinalSum(int bucket) {
   const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_final_sum_, event_intra_sum_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_final_sum_, ready_event_[bucket], 0));
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_final_sum_, current_mark_, 0));
   if (step_prof_active_) {
@@ -891,6 +925,8 @@ void GinGradCommScheduler::SubmitExpertFinalSum(int bucket) {
   const Group& group = groups_[kGinExpertBucket];
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_final_sum_, ready_event_[bucket], 0));
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_final_sum_, current_mark_, 0));
   if (step_prof_active_) {
@@ -952,6 +988,8 @@ void GinGradCommScheduler::SubmitGatherPut(int entry, cudaEvent_t wait_event) {
                              kCounterBytes);
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_gather_put_, wait_event, 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_gather_put_, ready_event_[bucket], 0));
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfGather, bucket, stream_gather_put_);
   }
@@ -1062,7 +1100,21 @@ bool GinGradCommScheduler::ReleaseIntraCopy() {
   return released;
 }
 
-bool GinGradCommScheduler::ReleaseIntraSum() {
+void GinGradCommScheduler::MaybeUpgradeTailSumBlocks() {
+  if (bwd_end_reached_ || !bwd_end_recorded_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const cudaError_t status = cudaEventQuery(bwd_end_event_);
+  if (status == cudaSuccess) {
+    bwd_end_reached_ = true;
+    intra_sum_blocks_ = std::max(intra_sum_blocks_, full_intra_sum_blocks_);
+    final_sum_blocks_ = std::max(final_sum_blocks_, full_final_sum_blocks_);
+  } else if (status != cudaErrorNotReady) {
+    PADDLE_ENFORCE_GPU_SUCCESS(status);
+  }
+}
+
+bool GinGradCommScheduler::ReleaseIntraSum(bool in_proxy) {
   bool released = false;
   const int num_dense = static_cast<int>(dense_order_.size());
   while (pos_intra_sum_ < num_dense) {
@@ -1072,7 +1124,10 @@ bool GinGradCommScheduler::ReleaseIntraSum() {
     if (pos_intra_sum_ >= pos_intra_copy_ || BlockedIntraSum(bucket, nullptr)) {
       break;
     }
-    Submit(kGinOpIntraSum, bucket, [&] { SubmitIntraSum(bucket); });
+    Submit(kGinOpIntraSum, bucket, [&] {
+      if (in_proxy) MaybeUpgradeTailSumBlocks();
+      SubmitIntraSum(bucket);
+    });
     ++pos_intra_sum_;
     released = true;
   }
@@ -1121,7 +1176,10 @@ bool GinGradCommScheduler::ReleaseFinalSum(bool in_proxy) {
         BlockedDenseFinalSum(bucket, nullptr)) {
       break;
     }
-    Submit(kGinOpFinalSum, bucket, [&] { SubmitDenseFinalSum(bucket); });
+    Submit(kGinOpFinalSum, bucket, [&] {
+      if (in_proxy) MaybeUpgradeTailSumBlocks();
+      SubmitDenseFinalSum(bucket);
+    });
     ++pos_dense_final_sum_;
     AfterFinalSum(bucket, in_proxy);
     released = true;
@@ -1133,7 +1191,10 @@ bool GinGradCommScheduler::ReleaseFinalSum(bool in_proxy) {
         BlockedExpertFinalSum(bucket, nullptr)) {
       break;
     }
-    Submit(kGinOpFinalSum, bucket, [&] { SubmitExpertFinalSum(bucket); });
+    Submit(kGinOpFinalSum, bucket, [&] {
+      if (in_proxy) MaybeUpgradeTailSumBlocks();
+      SubmitExpertFinalSum(bucket);
+    });
     ++pos_expert_final_sum_;
     AfterFinalSum(bucket, in_proxy);
     released = true;
@@ -1250,32 +1311,12 @@ bool GinGradCommScheduler::IsStepDone() const {
          gather_pending_.empty() && relay_gather_pending_.empty();
 }
 
-// Records the next tail mark of this step on the compute stream and returns
-// its slot. The slots of a step are used in order from 0, each once.
-int GinGradCommScheduler::RecordTailMark() {
-  PADDLE_ENFORCE_LT(
-      tail_mark_index_,
-      static_cast<int>(tail_marks_.size()),
-      common::errors::ResourceExhausted(
-          "Step %d used all %d tail marks (one per hand-over, per bucket "
-          "reported after it and per ReleaseAsync() after it). Raise "
-          "num_tail_marks.",
-          step_ + 1,
-          static_cast<int>(tail_marks_.size())));
-  const int slot = tail_mark_index_;
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaEventRecord(tail_marks_[slot], ComputeStream(device_id_)));
-  ++tail_mark_index_;
-  return slot;
-}
-
 // Hands release over to the proxy thread (mutex_ held, state idle).
-void GinGradCommScheduler::StartProxy(int slot,
-                                      int intra_sum_blocks,
+void GinGradCommScheduler::StartProxy(int intra_sum_blocks,
                                       int final_sum_blocks) {
-  current_mark_ = tail_marks_[slot];
-  slot_bucket_[slot] = kSlotMarkOnly;
-  consumed_slot_ = slot;
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(handover_mark_, ComputeStream(device_id_)));
+  current_mark_ = handover_mark_;
   intra_sum_blocks_ = intra_sum_blocks;
   final_sum_blocks_ = final_sum_blocks;
   prof_in_proxy_ = true;
@@ -1302,24 +1343,7 @@ void GinGradCommScheduler::BucketReady(int bucket, float scale) {
       true,
       common::errors::PreconditionNotMet(
           "Bucket %d was reported twice in step %d.", bucket, step_ + 1));
-  if (profile_enabled_ && state_ == kIdle && !step_prof_active_) {
-    ActivateStepProfileLocked(ComputeStream(device_id_));
-  }
-  if (step_prof_active_) {
-    const cudaStream_t compute_stream = ComputeStream(device_id_);
-    PADDLE_ENFORCE_GPU_SUCCESS(
-        cudaEventRecord(prof_ready_events_[bucket], compute_stream));
-    prof_ready_recorded_[bucket] = 1;
-  }
-  if (state_ == kIdle) {
-    // The caller releases: record the bucket for a later Release().
-    reported_[bucket] = 1;
-    ++num_reported_;
-    ready_[bucket] = 1;
-    scale_[bucket] = scale;
-    return;
-  }
-  PADDLE_ENFORCE_EQ(state_ == kRun,
+  PADDLE_ENFORCE_EQ(state_ == kIdle || state_ == kRun,
                     true,
                     common::errors::PreconditionNotMet(
                         "Bucket %d was reported in step %d after the whole "
@@ -1327,13 +1351,40 @@ void GinGradCommScheduler::BucketReady(int bucket, float scale) {
                         bucket,
                         step_ + 1,
                         state_));
-  // The proxy thread releases: publish the bucket under a tail mark recorded
-  // now; the slot entry, which makes the bucket ready, is written last.
-  const int slot = RecordTailMark();
+  const cudaStream_t compute_stream = ComputeStream(device_id_);
+  if (profile_enabled_ && state_ == kIdle && !step_prof_active_) {
+    ActivateStepProfileLocked(compute_stream);
+  }
+  if (step_prof_active_) {
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaEventRecord(prof_ready_events_[bucket], compute_stream));
+    prof_ready_recorded_[bucket] = 1;
+  }
+  // Record the per-bucket ready event before exposing the bucket to Release()
+  // or the proxy thread so every subsequent stage waits on this exact point.
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(ready_event_[bucket], compute_stream));
   reported_[bucket] = 1;
   ++num_reported_;
+  if (state_ == kIdle) {
+    // The caller releases: record the bucket for a later Release().
+    ready_[bucket] = 1;
+    scale_[bucket] = scale;
+    return;
+  }
+  // The proxy thread releases: publish the bucket into the fixed-size queue
+  // after ready_event_[bucket] has been recorded.
+  PADDLE_ENFORCE_LT(
+      publish_tail_,
+      static_cast<int>(published_buckets_.size()),
+      common::errors::PreconditionNotMet(
+          "Publish queue overflow in GinGradCommScheduler::BucketReady: "
+          "tail %d reached capacity %d in step %d.",
+          publish_tail_,
+          static_cast<int>(published_buckets_.size()),
+          step_ + 1));
   published_scale_[bucket] = scale;
-  slot_bucket_[slot] = bucket;
+  published_buckets_[publish_tail_++] = bucket;
   cv_proxy_.notify_all();
 }
 
@@ -1397,7 +1448,7 @@ void GinGradCommScheduler::Release(int ops,
   }
   // pipeline order
   if (ops & kGinOpIntraCopy) ReleaseIntraCopy();
-  if (ops & kGinOpIntraSum) ReleaseIntraSum();
+  if (ops & kGinOpIntraSum) ReleaseIntraSum(/*in_proxy=*/false);
   if (ops & kGinOpPut) ReleasePut();
   if (ops & kGinOpFinalSum) ReleaseFinalSum(/*in_proxy=*/false);
   if (ops & kGinOpGather) {
@@ -1478,67 +1529,58 @@ void GinGradCommScheduler::ReleaseAsync(int intra_sum_blocks,
                         intra_sum_blocks,
                         final_sum_blocks));
   std::lock_guard<std::mutex> lock(mutex_);
-  if (state_ == kIdle) {
-    if (profile_enabled_ && !step_prof_active_) {
-      ActivateStepProfileLocked(ComputeStream(device_id_));
-    }
-    StartProxy(RecordTailMark(), intra_sum_blocks, final_sum_blocks);
-  } else if (state_ == kRun) {
-    // a later point of the compute stream for the proxy thread's next
-    // submissions
-    slot_bucket_[RecordTailMark()] = kSlotMarkOnly;
-    cv_proxy_.notify_all();
+  if (state_ != kIdle) return;
+  if (profile_enabled_ && !step_prof_active_) {
+    ActivateStepProfileLocked(ComputeStream(device_id_));
   }
+  StartProxy(intra_sum_blocks, final_sum_blocks);
 }
 
-// Proxy thread, mutex_ held: takes the next tail mark slot after the last
-// one taken, in the order the slots were recorded. A slot of BucketReady()
-// makes its bucket ready with its scale; every slot becomes the mark of the
-// following submissions. Returns whether it took one.
+// Proxy thread, mutex_ held: drains all buckets published by BucketReady()
+// since the last check. current_mark_ stays fixed at handover_mark_, while
+// each bucket waits on its own ready_event_[bucket].
 bool GinGradCommScheduler::ConsumePublished() {
-  const int next_slot = consumed_slot_ + 1;
-  if (next_slot >= tail_mark_index_) return false;
-  const int bucket = slot_bucket_[next_slot];
-  if (bucket >= 0) {
+  bool consumed = false;
+  while (publish_head_ < publish_tail_) {
+    const int bucket = published_buckets_[publish_head_++];
     ready_[bucket] = 1;
     scale_[bucket] = published_scale_[bucket];
+    consumed = true;
   }
-  current_mark_ = tail_marks_[next_slot];
-  consumed_slot_ = next_slot;
-  return true;
+  return consumed;
 }
 
 // One step of the proxy thread (in kRun only this thread changes the release
-// state): take one report -> run passes until none makes progress -> return
-// kDone once everything is released. With neither a report nor progress, wait
-// on the condition variable for at most kPollIntervalUs. A pass tries
-// FINAL_SUM first, since it frees recv pool slots. CUDA calls are made outside
-// the lock.
+// state): drain published reports -> run passes until none makes progress ->
+// return kDone once everything is released. With neither a report nor
+// progress, wait on the condition variable for at most kPollIntervalUs. A pass
+// tries FINAL_SUM first, since it frees recv pool slots. CUDA calls are made
+// outside the lock.
 int GinGradCommScheduler::RunStep() {
   // Drain any 2D gathers queued during Release() before hand-over so
   // hierarchical relay peers do not wait until FinishStep().
   ReleaseGather(current_mark_);
   for (;;) {
-    bool took_mark = false;
+    bool took_published = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (abort_) return kAborted;
-      took_mark = ConsumePublished();
+      took_published = ConsumePublished();
     }
     bool released = false;
     for (;;) {
       bool released_in_pass = ReleaseFinalSum(/*in_proxy=*/true);
       released_in_pass |= ReleaseRelayGathers();
       released_in_pass |= ReleaseIntraCopy();
-      released_in_pass |= ReleaseIntraSum();
+      released_in_pass |= ReleaseIntraSum(/*in_proxy=*/true);
       released_in_pass |= ReleasePut();
       if (!released_in_pass) break;
       released = true;
     }
     if (IsStepDone()) return kDone;
-    if (took_mark || released) continue;
+    if (took_published || released) continue;
     std::unique_lock<std::mutex> lock(mutex_);
-    if (consumed_slot_ + 1 >= tail_mark_index_ && !abort_) {
+    if (publish_head_ >= publish_tail_ && !abort_) {
       cv_proxy_.wait_for(lock, std::chrono::microseconds(kPollIntervalUs));
     }
   }
@@ -1601,11 +1643,18 @@ void GinGradCommScheduler::FinishStep(double timeout_s) {
         step_ + 1,
         missing.str()));
   }
+  // Record bwd_end_event_ on the compute stream before waking/waiting on the
+  // proxy thread so tail sum kernels can upgrade to full-SM block counts once
+  // GPU backward finishes.
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(bwd_end_event_, ComputeStream(device_id_)));
+  bwd_end_recorded_.store(true, std::memory_order_release);
   // Hand over here when the step never called ReleaseAsync() and the caller
   // has not released everything.
   if (state_ == kIdle && !IsStepDone()) {
-    StartProxy(
-        RecordTailMark(), kFallbackIntraSumBlocks, kFallbackFinalSumBlocks);
+    StartProxy(kFallbackIntraSumBlocks, kFallbackFinalSumBlocks);
+  } else if (state_ == kRun) {
+    cv_proxy_.notify_all();
   }
   if (state_ == kRun) {
     const auto left_run = [this] { return state_ != kRun; };
@@ -1818,15 +1867,17 @@ void GinGradCommScheduler::ResetStep() {
   pos_expert_final_sum_ = 0;
   std::fill(ready_.begin(), ready_.end(), 0);
   std::fill(reported_.begin(), reported_.end(), 0);
-  std::fill(slot_bucket_.begin(), slot_bucket_.end(), kSlotUnused);
+  std::fill(published_buckets_.begin(), published_buckets_.end(), -1);
   gather_pending_.clear();
   gather_put_entries_.clear();
   relay_gather_pending_.clear();
   std::fill(relay_wait_event_.begin(), relay_wait_event_.end(), nullptr);
   next_gather_put_ctx_offset_ = 0;
   num_reported_ = 0;
-  consumed_slot_ = -1;
-  tail_mark_index_ = 0;
+  publish_head_ = 0;
+  publish_tail_ = 0;
+  bwd_end_recorded_.store(false, std::memory_order_relaxed);
+  bwd_end_reached_ = false;
   current_mark_ = nullptr;
   err_op_ = 0;
   err_bucket_ = -1;

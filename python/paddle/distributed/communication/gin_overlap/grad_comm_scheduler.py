@@ -65,9 +65,6 @@ _BUILD_HINT = (
 GIN_CONTEXTS = 8
 # Size of the mark ring of release().
 NUM_WINDOW_MARKS = 1024
-# Tail marks per step = number of buckets + TAIL_EXTRA_MARKS: one for the hand-over, one per bucket reported after
-# it, one per release_async() after it.
-TAIL_EXTRA_MARKS = 1024
 # Intra-node arrival counters per dense bucket (ranks per node <= 16).
 _MAX_RANKS_PER_NODE = 16
 
@@ -1102,7 +1099,6 @@ def build_grad_comm_scheduler(opt):
         credit_expert_offset=credit_expert,
         gather=gather,
         num_window_marks=NUM_WINDOW_MARKS,
-        num_tail_marks=num_dense + len(expert) + TAIL_EXTRA_MARKS,
     )
     # keep the windows alive as long as the scheduler
     scheduler_state = (layout, dense_windows, expert_windows)

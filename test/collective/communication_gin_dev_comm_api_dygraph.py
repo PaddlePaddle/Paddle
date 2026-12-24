@@ -14,6 +14,9 @@
 
 import ctypes
 import os
+import time
+
+import numpy as np
 
 import paddle
 import paddle.distributed as dist
@@ -163,6 +166,249 @@ class GinDevCommTestCase:
         pg.deregister_comm_buffer(buf)
         dist.barrier(group=group)
 
+    def test_scheduler_tail_ready_event_and_full_sm_upgrade(self):
+        # Exercises GinGradCommScheduler directly on 2 GPUs of one node:
+        # 1. Verifies num_tail_marks was removed from the constructor.
+        # 2. Verifies repeated release_async() calls while kRun are safe
+        #    no-ops (no tail-mark overflow, block counts stay unchanged).
+        # 3. Across 3 consecutive steps, verifies a bucket processed before
+        #    FinishStep() keeps the release_async() block counts (32 / 32),
+        #    while a bucket released after FinishStep() records bwd_end_event_
+        #    on an idle compute stream upgrades to full-SM block counts
+        #    (>= 2 * sm_count / >= 4 * sm_count), with bitwise-exact results
+        #    and clean ResetStep() state across steps.
+        # 4. Verifies FinishStep() direct handover upgrades all buckets to
+        #    full-SM block counts on both ranks.
+        gin_core = getattr(paddle.base.core, "gin_overlap", None)
+        if gin_core is None:
+            return
+
+        group = dist.new_group(list(range(self._world)))
+        pg = group.process_group
+        pg.get_or_create_dev_comm(_GIN_CONTEXT_COUNT)
+
+        shard_numel = 1024
+        bucket_numel = self._world * shard_numel
+        shard_bytes = shard_numel * 4
+        bucket_bytes = bucket_numel * 4
+        num_buckets = 2
+
+        send_buf = _nccl_symmetric_empty(
+            [num_buckets * bucket_numel], paddle.float32
+        )
+        send_buf.zero_()
+        send_win = pg.register_comm_buffer(send_buf)
+        recv_buf = _nccl_symmetric_empty(
+            [num_buckets * shard_numel], paddle.float32
+        )
+        recv_buf.zero_()
+        recv_win = pg.register_comm_buffer(recv_buf)
+        paddle.device.synchronize()
+        host_win, host_cpu_ptr, _ = pg.alloc_host_window(4096)
+
+        credit_intra_offset = 256
+        credit_inter_offset = 512
+        arrive_offsets = (768, 1024)
+        buckets = [
+            (
+                gin_core.DENSE_BUCKET,
+                b * bucket_bytes,
+                8 * b,
+                shard_numel,
+                arrive_offsets[b],
+                b * shard_bytes,
+                0,
+                num_buckets,
+                -1,
+            )
+            for b in range(num_buckets)
+        ]
+        common_kwargs = {
+            "dense_group": pg,
+            "expert_group": None,
+            "dense_windows": (send_win, recv_win, host_win),
+            "expert_windows": (0, 0, 0),
+            "buckets": buckets,
+            "dense_order": [0, 1],
+            "expert_order": [],
+            "credit_intra_offset": credit_intra_offset,
+            "credit_inter_offset": credit_inter_offset,
+            "credit_expert_offset": 0,
+            "gather": [],
+            "num_window_marks": 64,
+        }
+        _raises(
+            TypeError,
+            "num_tail_marks",
+            gin_core.GinGradCommScheduler,
+            **common_kwargs,
+            num_tail_marks=16,
+        )
+
+        sched = gin_core.GinGradCommScheduler(**common_kwargs)
+        sm_count = (
+            paddle.device.cuda.get_device_properties().multi_processor_count
+        )
+        expected_full_intra = max(16, 2 * sm_count)
+        expected_full_final = max(64, 4 * sm_count)
+        expected_full_intra_from_32 = max(32, expected_full_intra)
+        expected_full_final_from_32 = max(32, expected_full_final)
+        peer = 1 - self._rank
+        peer_credit_addr = host_cpu_ptr + credit_intra_offset + 8 * peer
+        scale = 0.5
+        shard_slice = slice(
+            self._rank * shard_numel, (self._rank + 1) * shard_numel
+        )
+
+        def _make_step_data(step_idx):
+            data = []
+            for r in range(self._world):
+                rng = np.random.RandomState(1000 + step_idx * 10 + r)
+                data.append(
+                    rng.normal(0.0, 1.0, (num_buckets, bucket_numel)).astype(
+                        np.float32
+                    )
+                )
+            return data
+
+        def _assert_shards_exact(step_data, step_idx):
+            paddle.device.synchronize()
+            actual = send_buf.numpy().reshape(num_buckets, bucket_numel)
+            zero = np.float32(0.0)
+            for b in range(num_buckets):
+                peer_part = step_data[peer][b, shard_slice]
+                self_part = step_data[self._rank][b, shard_slice]
+                expected = zero + ((zero + peer_part) + self_part) * np.float32(
+                    scale
+                )
+                got = actual[b, shard_slice]
+                assert got.tobytes() == expected.tobytes(), (
+                    self._rank,
+                    step_idx,
+                    b,
+                    np.max(np.abs(got - expected)),
+                )
+
+        # 3 consecutive steps: bucket 0 finishes in kRun before FinishStep()
+        # (stays 32 / 32), bucket 1 finishes after FinishStep() records
+        # bwd_end_event_ on fast_rank (upgrades to full SM).
+        for step_idx in range(3):
+            step_data = _make_step_data(step_idx)
+            send_buf.copy_(
+                paddle.to_tensor(step_data[self._rank].reshape(-1)), False
+            )
+            paddle.device.synchronize()
+            dist.barrier(group=group)
+
+            sched.set_profiling(True)
+            sched.record_profile_anchor()
+            sched.release_async(32, 32)
+            # Repeated release_async() during kRun must be a safe no-op.
+            for _ in range(1500):
+                sched.release_async(8, 8)
+
+            sched.bucket_ready(0, scale)
+            target_credit = step_idx * num_buckets + 1
+            deadline = time.monotonic() + 5.0
+            while (
+                ctypes.c_uint64.from_address(peer_credit_addr).value
+                < target_credit
+            ):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"rank {self._rank} step {step_idx}: timed out "
+                        f"waiting for bucket 0 intra_sum credit {target_credit}"
+                    )
+                time.sleep(0.001)
+            dist.barrier(group=group)
+            # Allow proxy to submit bucket 0's FINAL_SUM before FinishStep().
+            time.sleep(0.01)
+
+            fast_rank = step_idx % self._world
+            if self._rank != fast_rank:
+                time.sleep(0.05)
+            paddle.device.synchronize()
+            sched.bucket_ready(1, scale)
+            sched.finish_step(10.0)
+            _assert_shards_exact(step_data, step_idx)
+
+            prof = sched.get_step_profile()
+            assert prof is not None and prof["step"] == step_idx + 1, prof
+            b0_ops = prof["buckets"][0]["ops"]
+            b1_ops = prof["buckets"][1]["ops"]
+            assert b0_ops["intra_sum"][4] == 32, (step_idx, b0_ops)
+            assert b0_ops["final_sum"][4] == 32, (step_idx, b0_ops)
+            if self._rank == fast_rank:
+                assert b1_ops["intra_sum"][4] == expected_full_intra_from_32, (
+                    step_idx,
+                    sm_count,
+                    b1_ops,
+                )
+                assert b1_ops["final_sum"][4] == expected_full_final_from_32, (
+                    step_idx,
+                    sm_count,
+                    b1_ops,
+                )
+                assert b1_ops["intra_sum"][4] >= 2 * sm_count, b1_ops
+                assert b1_ops["final_sum"][4] >= 4 * sm_count, b1_ops
+            else:
+                assert b1_ops["intra_sum"][4] in (
+                    32,
+                    expected_full_intra_from_32,
+                ), b1_ops
+                assert b1_ops["final_sum"][4] in (
+                    32,
+                    expected_full_final_from_32,
+                ), b1_ops
+
+        # Step 4: direct FinishStep() handover with pre-synced compute stream
+        # upgrades every bucket on both ranks to full-SM block counts.
+        step_data = _make_step_data(3)
+        send_buf.copy_(
+            paddle.to_tensor(step_data[self._rank].reshape(-1)), False
+        )
+        paddle.device.synchronize()
+        dist.barrier(group=group)
+
+        sched.set_profiling(True)
+        sched.record_profile_anchor()
+        sched.bucket_ready(0, scale)
+        sched.bucket_ready(1, scale)
+        paddle.device.synchronize()
+        sched.finish_step(10.0)
+        _assert_shards_exact(step_data, 3)
+
+        prof = sched.get_step_profile()
+        assert prof is not None and prof["step"] == 4, prof
+        for b in range(num_buckets):
+            ops = prof["buckets"][b]["ops"]
+            assert ops["intra_sum"][4] == expected_full_intra, (
+                b,
+                sm_count,
+                ops,
+            )
+            assert ops["final_sum"][4] == expected_full_final, (
+                b,
+                sm_count,
+                ops,
+            )
+            assert ops["intra_sum"][4] >= 2 * sm_count, ops
+            assert ops["final_sum"][4] >= 4 * sm_count, ops
+
+        if self._rank == 0:
+            print(
+                f"[gin_dev_comm] tail ready_event + full-SM upgrade verified: "
+                f"sm_count={sm_count}, full_intra={expected_full_intra}, "
+                f"full_final={expected_full_final}",
+                flush=True,
+            )
+
+        del sched
+        pg.deregister_comm_buffer(send_buf)
+        pg.deregister_comm_buffer(recv_buf)
+        paddle.device.synchronize()
+        dist.barrier(group=group)
+
     def test_shutdown_and_restart(self):
         # Shutting the group down destroys the device communicator and frees
         # the host windows; after a restart another hint is accepted.
@@ -195,6 +441,7 @@ class GinDevCommTestCase:
             "test_alloc_host_window",
             "test_host_window_before_dev_comm",
             "test_nccl_config_num_rma_ctx",
+            "test_scheduler_tail_ready_event_and_full_sm_upgrade",
             "test_shutdown_and_restart",
             "test_new_group_after_destroy",
         ):
