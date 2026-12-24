@@ -208,7 +208,6 @@ class TestCppExtensionPyImportWrapInjection(unittest.TestCase):
             def __init__(self):
                 self.name = "dummy_ext"
                 self.sources = ("dummy.cc",)
-                self.extra_link_args = None
 
         with tempfile.TemporaryDirectory() as tmpdir:
             ext = _DummyExt()
@@ -257,7 +256,7 @@ class TestCppExtensionPyImportWrapInjection(unittest.TestCase):
                     )
                 )
                 self.assertEqual(len(ext_disabled.sources), 1)
-                self.assertIsNone(ext_disabled.extra_link_args)
+                self.assertFalse(hasattr(ext_disabled, "extra_link_args"))
 
             # Skipped on non-Linux platforms.
             for platform_name in ("darwin", "win32"):

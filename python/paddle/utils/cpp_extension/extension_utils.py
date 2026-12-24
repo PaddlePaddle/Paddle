@@ -2036,7 +2036,7 @@ def _inject_compat_pyimport_wrap(
         sources.append(wrap_src)
         extension.sources = sources
 
-    link_args = list(extension.extra_link_args or [])
+    link_args = list(getattr(extension, 'extra_link_args', None) or [])
     for flag in _get_compat_pyimport_wrap_link_args():
         if flag not in link_args:
             link_args.append(flag)
