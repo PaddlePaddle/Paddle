@@ -87,7 +87,7 @@ def gin_cfg_pair(
     d_conn="rail",
     d_rail=True,
     d_algo="auto",
-    d_thr=64,
+    d_thr=32,
     d_shape=None,
     e_ctx=None,
     e_conn=None,
@@ -105,36 +105,6 @@ def gin_cfg_pair(
             d_thr if e_thr is None else e_thr,
         ),
     ]
-
-
-def assert_env_parser(
-    case,
-    parser_fn,
-    env_name,
-    default,
-    valid_cases,
-    bad_values,
-    *,
-    ignored_alias=None,
-):
-    case.assertEqual(parser_fn(), default)
-    for raw, expected in valid_cases:
-        with (
-            case.subTest(env_name=env_name, raw=raw),
-            mock.patch.dict(os.environ, {env_name: raw}),
-        ):
-            case.assertEqual(parser_fn(), expected)
-    for bad in bad_values:
-        with (
-            case.subTest(env_name=env_name, bad=bad),
-            mock.patch.dict(os.environ, {env_name: bad}),
-            case.assertRaisesRegex(ValueError, env_name),
-        ):
-            parser_fn()
-    if ignored_alias is not None:
-        alias_name, alias_value = ignored_alias
-        with mock.patch.dict(os.environ, {alias_name: alias_value}):
-            case.assertEqual(parser_fn(), default)
 
 
 class FakeProcessGroup:
@@ -279,12 +249,6 @@ class SingleProcessTestCase(unittest.TestCase):
                 {
                     "PADDLE_LOCAL_SIZE": "2",
                     "FLAGS_pp_check_naninf": "0",
-                    "PADDLE_GIN_INTER_ALGO": "",
-                    "GIN_INTER_ALGO": "",
-                    "PADDLE_GIN_MESH_THRESHOLD": "",
-                    "GIN_MESH_THRESHOLD": "",
-                    "PADDLE_GIN_MESH_SHAPE": "",
-                    "GIN_MESH_SHAPE": "",
                 },
             ),
         ):  # fmt: skip
@@ -1436,6 +1400,9 @@ def sharding_config(**overrides):
         "gin_overlap_expert_recv_pool_gb": POOL_CONFIG.gin_overlap_expert_recv_pool_gb,
         "gin_overlap_contexts": 2,
         "gin_overlap_connection_type": "rail",
+        "gin_overlap_inter_algo": "auto",
+        "gin_overlap_mesh_threshold": 32,
+        "gin_overlap_mesh_shape": "",
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -1818,12 +1785,24 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         cfg = strategy.hybrid_configs["sharding_configs"]
         self.assertEqual(cfg.gin_overlap_contexts, 2)
         self.assertEqual(cfg.gin_overlap_connection_type, "rail")
+        self.assertEqual(cfg.gin_overlap_inter_algo, "auto")
+        self.assertEqual(cfg.gin_overlap_mesh_threshold, 32)
+        self.assertEqual(cfg.gin_overlap_mesh_shape, "")
         self.assertEqual(gcs._gin_contexts(cfg), 2)
         self.assertEqual(gcs._gin_connection_type(cfg), "rail")
+        self.assertEqual(gcs._gin_inter_algo(cfg), "auto")
+        self.assertEqual(gcs._gin_mesh_threshold(cfg), 32)
+        self.assertIsNone(gcs._gin_mesh_shape(cfg))
         cfg.gin_overlap_contexts = 8
         cfg.gin_overlap_connection_type = "full"
+        cfg.gin_overlap_inter_algo = "mesh2d"
+        cfg.gin_overlap_mesh_threshold = 16
+        cfg.gin_overlap_mesh_shape = "2x4"
         self.assertEqual(gcs._gin_contexts(cfg), 8)
         self.assertEqual(gcs._gin_connection_type(cfg), "full")
+        self.assertEqual(gcs._gin_inter_algo(cfg), "mesh2d")
+        self.assertEqual(gcs._gin_mesh_threshold(cfg), 16)
+        self.assertEqual(gcs._gin_mesh_shape(cfg), (2, 4))
 
     def test_gin_contexts_default_and_config_overrides(self):
         self.assertEqual(gcs.GIN_CONTEXTS, 2)
@@ -2225,6 +2204,10 @@ class TestGinContextsAndConnectionType(BuildTestCase):
             {"gin_overlap_contexts": 0},
             {"gin_overlap_contexts": -1},
             {"gin_overlap_connection_type": "invalid"},
+            {"gin_overlap_inter_algo": "ring"},
+            {"gin_overlap_mesh_threshold": 0},
+            {"gin_overlap_mesh_threshold": -1},
+            {"gin_overlap_mesh_shape": "1x8"},
         ):
             with self.subTest(overrides=overrides):
                 self.config = sharding_config(**overrides)
@@ -3413,7 +3396,16 @@ class _StrategyCase(NamedTuple):
     warning_tokens: tuple
 
 
-class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
+class TestMesh2DFactorizationAndConfig(SingleProcessTestCase):
+    def setUp(self):
+        super().setUp()
+        self.config = sharding_config()
+        patcher = mock.patch.object(
+            gcs, "_sharding_configs", lambda: self.config
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_factor_mesh2d(self):
         expected = {
             **dict.fromkeys((1, 2, 3, 5, 7, 13, 67, 127), None),
@@ -3423,6 +3415,7 @@ class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
             12: (3, 4),
             16: (4, 4),
             32: (4, 8),
+            36: (6, 6),
             64: (8, 8),
             96: (8, 12),
             128: (8, 16),
@@ -3445,45 +3438,170 @@ class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
                     self.assertGreaterEqual(got[1], 2)
                     self.assertEqual(got[0] * got[1], num_nodes)
 
-    def test_env_parsing_and_ignored_short_aliases(self):
-        assert_env_parser(
-            self,
-            gcs._gin_inter_algo,
-            "PADDLE_GIN_INTER_ALGO",
-            "auto",
-            (("auto", "auto"), ("DIRECT", "direct"), (" mesh2d ", "mesh2d")),
-            ("ring",),
-            ignored_alias=("GIN_INTER_ALGO", "mesh2d"),
-        )
-        assert_env_parser(
-            self,
-            gcs._gin_mesh_threshold,
-            "PADDLE_GIN_MESH_THRESHOLD",
-            64,
-            (("0", 0), ("4", 4), (" 128 ", 128)),
-            ("-1", "abc", "16.5"),
-            ignored_alias=("GIN_MESH_THRESHOLD", "16"),
-        )
-        assert_env_parser(
-            self,
-            gcs._gin_mesh_shape,
-            "PADDLE_GIN_MESH_SHAPE",
-            None,
-            (("2x4", (2, 4)), (" 3X4 ", (3, 4)), ("32x36", (32, 36))),
-            ("8", "2x4x2", "1x8", "8x1", "axb", "-2x4"),
-            ignored_alias=("GIN_MESH_SHAPE", "2x4"),
-        )
+    def test_config_parsing_and_ignored_env_vars(self):
+        # gin_overlap_inter_algo
+        self.assertEqual(gcs._gin_inter_algo(), "auto")
+        for raw, expected in (
+            ("", "auto"),
+            (" ", "auto"),
+            ("auto", "auto"),
+            ("DIRECT", "direct"),
+            (" mesh2d ", "mesh2d"),
+        ):
+            with self.subTest(field="inter_algo", raw=raw):
+                cfg = sharding_config(gin_overlap_inter_algo=raw)
+                self.assertEqual(gcs._gin_inter_algo(cfg), expected)
+        for bad in ("ring", "invalid", None, 1):
+            with (
+                self.subTest(field="inter_algo", bad=bad),
+                self.assertRaisesRegex(
+                    ValueError, r"sharding_configs\.gin_overlap_inter_algo"
+                ),
+            ):
+                gcs._gin_inter_algo(sharding_config(gin_overlap_inter_algo=bad))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                "GIN_INTER_ALGO": "direct",
+            },
+        ):
+            self.assertEqual(gcs._gin_inter_algo(), "auto")
+        with mock.patch.dict(
+            os.environ,
+            {"PADDLE_GIN_INTER_ALGO": "bad", "GIN_INTER_ALGO": "bad"},
+        ):
+            self.assertEqual(gcs._gin_inter_algo(), "auto")
+
+        # gin_overlap_mesh_threshold
+        self.assertEqual(gcs.GIN_MESH_THRESHOLD, 32)
+        self.assertEqual(gcs._gin_mesh_threshold(), 32)
+        for value in (1, 4, 32, 64, 128):
+            with self.subTest(field="mesh_threshold", value=value):
+                cfg = sharding_config(gin_overlap_mesh_threshold=value)
+                self.assertEqual(gcs._gin_mesh_threshold(cfg), value)
+        for bad in (0, -1, -8, True, False, 16.5, "32", None):
+            with (
+                self.subTest(field="mesh_threshold", bad=bad),
+                self.assertRaisesRegex(
+                    ValueError,
+                    r"sharding_configs\.gin_overlap_mesh_threshold",
+                ),
+            ):
+                gcs._gin_mesh_threshold(
+                    sharding_config(gin_overlap_mesh_threshold=bad)
+                )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_MESH_THRESHOLD": "4",
+                "GIN_MESH_THRESHOLD": "16",
+            },
+        ):
+            self.assertEqual(gcs._gin_mesh_threshold(), 32)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_MESH_THRESHOLD": "0",
+                "GIN_MESH_THRESHOLD": "-1",
+            },
+        ):
+            self.assertEqual(gcs._gin_mesh_threshold(), 32)
+
+        # gin_overlap_mesh_shape
+        self.assertIsNone(gcs._gin_mesh_shape())
+        for raw, expected in (
+            (None, None),
+            ("", None),
+            (" ", None),
+            ("2x4", (2, 4)),
+            (" 3X4 ", (3, 4)),
+            ("32x36", (32, 36)),
+        ):
+            with self.subTest(field="mesh_shape", raw=raw):
+                cfg = sharding_config(gin_overlap_mesh_shape=raw)
+                self.assertEqual(gcs._gin_mesh_shape(cfg), expected)
+        for bad in ("8", "2x4x2", "1x8", "8x1", "axb", "-2x4", 8, (2, 4)):
+            with (
+                self.subTest(field="mesh_shape", bad=bad),
+                self.assertRaisesRegex(
+                    ValueError, r"sharding_configs\.gin_overlap_mesh_shape"
+                ),
+            ):
+                gcs._gin_mesh_shape(sharding_config(gin_overlap_mesh_shape=bad))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_MESH_SHAPE": "2x4",
+                "GIN_MESH_SHAPE": "4x4",
+            },
+        ):
+            self.assertIsNone(gcs._gin_mesh_shape())
+        with mock.patch.dict(
+            os.environ,
+            {"PADDLE_GIN_MESH_SHAPE": "bad", "GIN_MESH_SHAPE": "bad"},
+        ):
+            self.assertIsNone(gcs._gin_mesh_shape())
 
     def test_resolve_inter_strategy(self):
         prime_warns = ("2D mesh", "O(N)", "composite")
+        default_thr = gcs.GIN_MESH_THRESHOLD
+        self.assertEqual(default_thr, 32)
         cases = (
-            _StrategyCase(64, 8, "auto", 64, None, False, ("direct", None), ()),
+            # Default threshold boundary: 32 <= 32 -> direct, 36 > 32 -> 6x6, 64 > 32 -> 8x8.
             _StrategyCase(
-                256, 8, "auto", 64, None, False, ("mesh2d", (16, 16)), ()
+                32, 8, "auto", default_thr, None, False, ("direct", None), ()
+            ),
+            _StrategyCase(
+                36,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("mesh2d", (6, 6)),
+                (),
+            ),
+            _StrategyCase(
+                64,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("mesh2d", (8, 8)),
+                (),
+            ),
+            _StrategyCase(
+                256,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("mesh2d", (16, 16)),
+                (),
             ),
             # Prime node count under auto warns clearly and falls back to direct.
             _StrategyCase(
-                67, 8, "auto", 64, None, False, ("direct", None), prime_warns
+                37,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("direct", None),
+                prime_warns,
+            ),
+            _StrategyCase(
+                67,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("direct", None),
+                prime_warns,
             ),
             # Explicit direct keeps direct even above threshold or with mesh_shape
             # (warning that mesh_shape is ignored under direct).
@@ -3491,21 +3609,36 @@ class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
                 256,
                 8,
                 "direct",
-                64,
+                default_thr,
                 (16, 16),
                 False,
                 ("direct", None),
-                ("PADDLE_GIN_MESH_SHAPE=16x16", "ignored"),
+                ("sharding_configs.gin_overlap_mesh_shape=16x16", "ignored"),
             ),
             # Explicit mesh_shape under auto / mesh2d works for 8-node testing.
             _StrategyCase(
-                8, 8, "auto", 64, (2, 4), False, ("mesh2d", (2, 4)), ()
+                8, 8, "auto", default_thr, (2, 4), False, ("mesh2d", (2, 4)), ()
             ),
             _StrategyCase(
-                8, 8, "mesh2d", 64, (2, 4), False, ("mesh2d", (2, 4)), ()
+                8,
+                8,
+                "mesh2d",
+                default_thr,
+                (2, 4),
+                False,
+                ("mesh2d", (2, 4)),
+                (),
             ),
             # Expert under auto respects threshold and ranks_per_node == 1.
-            _StrategyCase(8, 1, "auto", 64, None, True, ("direct", None), ()),
+            _StrategyCase(
+                32, 1, "auto", default_thr, None, True, ("direct", None), ()
+            ),
+            _StrategyCase(
+                36, 1, "auto", default_thr, None, True, ("mesh2d", (6, 6)), ()
+            ),
+            _StrategyCase(
+                64, 1, "auto", default_thr, None, True, ("mesh2d", (8, 8)), ()
+            ),
             _StrategyCase(8, 1, "auto", 4, None, True, ("mesh2d", (2, 4)), ()),
             _StrategyCase(
                 8,
@@ -3523,14 +3656,14 @@ class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
             # Expert under forced mesh2d skips threshold when factorable and rpn == 1;
             # otherwise warns and falls back to direct.
             _StrategyCase(
-                8, 1, "mesh2d", 64, None, True, ("mesh2d", (2, 4)), ()
+                8, 1, "mesh2d", default_thr, None, True, ("mesh2d", (2, 4)), ()
             ),
             *(
                 _StrategyCase(
                     num_nodes,
                     rpn,
                     "mesh2d",
-                    64,
+                    default_thr,
                     None,
                     True,
                     ("direct", None),
@@ -3562,12 +3695,17 @@ class TestMesh2DFactorizationAndEnv(SingleProcessTestCase):
                     else:
                         self.assertFalse(gcs.logger.warning.called)
             # Mismatched mesh_shape and prime dense node count under forced mesh2d raise ValueError.
-            with self.assertRaisesRegex(ValueError, "expects 8 nodes"):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"sharding_configs\.gin_overlap_mesh_shape=2x4 expects 8 nodes",
+            ):
                 gcs._resolve_inter_strategy(
-                    16, 8, "sharding", "auto", 64, mesh_shape=(2, 4)
+                    16, 8, "sharding", "auto", default_thr, mesh_shape=(2, 4)
                 )
             with self.assertRaisesRegex(ValueError, "cannot factor"):
-                gcs._resolve_inter_strategy(67, 8, "sharding", "mesh2d", 64)
+                gcs._resolve_inter_strategy(
+                    67, 8, "sharding", "mesh2d", default_thr
+                )
 
     def test_mesh2d_subgroup_rank_tuples_matches_global_rank_formula(self):
         # Binds Python subgroup rank-tuple construction (after dist.new_group's
@@ -3635,10 +3773,10 @@ class TestMesh2DBuilder(BuildTestCase):
     shared send registration across row_group & col_group, 16-tuple bucket
     table, 5-tuple gather table, and init logs."""
 
-    MESH_2X4_ENV = {
-        "PADDLE_GIN_INTER_ALGO": "mesh2d",
-        "PADDLE_GIN_MESH_SHAPE": "2x4",
-        "PADDLE_GIN_MESH_THRESHOLD": "4",
+    MESH_2X4_CONFIG = {
+        "gin_overlap_inter_algo": "mesh2d",
+        "gin_overlap_mesh_shape": "2x4",
+        "gin_overlap_mesh_threshold": 4,
     }
 
     @staticmethod
@@ -3783,8 +3921,9 @@ class TestMesh2DBuilder(BuildTestCase):
     @contextlib.contextmanager
     def _mesh_env(
         self,
-        env=None,
+        cfg_overrides=None,
         *,
+        env=None,
         local_size=2,
         my_rank=0,
         world_size=None,
@@ -3798,44 +3937,56 @@ class TestMesh2DBuilder(BuildTestCase):
         created = []
         if new_group is None:
             created, new_group = self._make_fake_new_group(my_rank, local_size)
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(
-                mock.patch.dict(
-                    os.environ,
-                    {"PADDLE_LOCAL_SIZE": str(local_size), **(env or {})},
-                )
-            )
-            for attr, val in (
-                ("new_group", new_group),
-                (
-                    "get_world_size",
-                    (lambda: world_size) if world_size is not None else None,
-                ),
-                (
-                    "get_rank",
-                    (lambda: get_rank) if get_rank is not None else None,
-                ),
-                ("all_reduce", all_reduce),
-                ("all_gather_object", all_gather_object),
-                ("create_nccl_config", create_nccl_config),
-            ):
-                if val is not None:
-                    stack.enter_context(mock.patch.object(gcs.dist, attr, val))
-            if pp_accum is not None:
+        prev_config = self.config
+        if cfg_overrides:
+            merged = dict(vars(self.config))
+            merged.update(cfg_overrides)
+            self.config = SimpleNamespace(**merged)
+        try:
+            with contextlib.ExitStack() as stack:
                 stack.enter_context(
-                    mock.patch.object(
-                        paddle.distributed.fleet.fleet,
-                        "_user_defined_strategy",
-                        SimpleNamespace(
-                            pipeline_configs={"accumulate_steps": pp_accum}
-                        ),
-                        create=True,
+                    mock.patch.dict(
+                        os.environ,
+                        {"PADDLE_LOCAL_SIZE": str(local_size), **(env or {})},
                     )
                 )
-            yield created
+                for attr, val in (
+                    ("new_group", new_group),
+                    (
+                        "get_world_size",
+                        (lambda: world_size)
+                        if world_size is not None
+                        else None,
+                    ),
+                    (
+                        "get_rank",
+                        (lambda: get_rank) if get_rank is not None else None,
+                    ),
+                    ("all_reduce", all_reduce),
+                    ("all_gather_object", all_gather_object),
+                    ("create_nccl_config", create_nccl_config),
+                ):
+                    if val is not None:
+                        stack.enter_context(
+                            mock.patch.object(gcs.dist, attr, val)
+                        )
+                if pp_accum is not None:
+                    stack.enter_context(
+                        mock.patch.object(
+                            paddle.distributed.fleet.fleet,
+                            "_user_defined_strategy",
+                            SimpleNamespace(
+                                pipeline_configs={"accumulate_steps": pp_accum}
+                            ),
+                            create=True,
+                        )
+                    )
+                yield created
+        finally:
+            self.config = prev_config
 
-    def _build_env(self, opt, env=None, **kw):
-        with self._mesh_env(env, **kw) as created:
+    def _build_env(self, opt, cfg_overrides=None, **kw):
+        with self._mesh_env(cfg_overrides, **kw) as created:
             return gcs.build_grad_comm_scheduler(opt), created
 
     def test_build_mesh2d_dense_and_expert_no_full_dev_comm(self):
@@ -3850,7 +4001,7 @@ class TestMesh2DBuilder(BuildTestCase):
         opt = self.v2_opt([256, 128, 384], [64, 32], hcg=hcg)
         built, created = self._build_env(
             opt,
-            {**self.MESH_2X4_ENV, "PADDLE_GIN_CONTEXTS": "2"},
+            {**self.MESH_2X4_CONFIG, "gin_overlap_contexts": 2},
             my_rank=my_rank,
             get_rank=0,
         )
@@ -3930,7 +4081,7 @@ class TestMesh2DBuilder(BuildTestCase):
             "additional to gin_overlap_expert_recv_pool_gb",
             "not deducted from gin_overlap_dense_recv_pool_gb",
             "not deducted from gin_overlap_expert_recv_pool_gb",
-            "PADDLE_GIN_MESH_SHAPE=2x4 applies only to the sharding (dense) group",
+            "sharding_configs.gin_overlap_mesh_shape=2x4 applies only to the sharding (dense) group",
         ):
             self.assertIn(snippet, info)
 
@@ -4000,7 +4151,7 @@ class TestMesh2DBuilder(BuildTestCase):
         )
 
         with self._mesh_env(
-            {"NCCL_COMM_SPLIT_SHARE_RESOURCES": "1"},
+            env={"NCCL_COMM_SPLIT_SHARE_RESOURCES": "1"},
             my_rank=11,
             world_size=16,
             all_gather_object=self._forbid_all_gather,
@@ -4160,18 +4311,18 @@ class TestMesh2DBuilder(BuildTestCase):
     ):
         sibling0, sibling1 = list(range(0, 16)), list(range(16, 32))
         mesh_2x4 = {
-            "PADDLE_GIN_INTER_ALGO": "mesh2d",
-            "PADDLE_GIN_MESH_SHAPE": "2x4",
+            "gin_overlap_inter_algo": "mesh2d",
+            "gin_overlap_mesh_shape": "2x4",
         }
         # 1) No-overhead paths NEVER call dist.all_gather_object().
-        for label, world_size, env, lists in (
+        for label, world_size, cfg_ov, lists in (
             (
                 "std_hcg",
                 32,
                 mesh_2x4,
                 lambda is_expert=False: [sibling0, sibling1],
             ),
-            ("direct", 32, {"PADDLE_GIN_INTER_ALGO": "direct"}, None),
+            ("direct", 32, {"gin_overlap_inter_algo": "direct"}, None),
             ("single_group", 16, mesh_2x4, None),
         ):
             with self.subTest(no_gather=label):
@@ -4180,7 +4331,7 @@ class TestMesh2DBuilder(BuildTestCase):
                 )
                 self._build_env(
                     self.v2_opt([256, 128], [], hcg=hcg),
-                    env,
+                    cfg_ov,
                     my_rank=11,
                     world_size=world_size,
                     all_gather_object=self._forbid_all_gather,
@@ -4216,7 +4367,7 @@ class TestMesh2DBuilder(BuildTestCase):
 
                 built, created = self._build_env(
                     opt,
-                    self.MESH_2X4_ENV,
+                    self.MESH_2X4_CONFIG,
                     my_rank=my_rank,
                     world_size=32,
                     all_gather_object=fake_world_gather,
@@ -4276,7 +4427,7 @@ class TestMesh2DBuilder(BuildTestCase):
 
         built_s0, created_s0 = self._build_env(
             opt_s0,
-            self.MESH_2X4_ENV,
+            self.MESH_2X4_CONFIG,
             my_rank=3,
             world_size=32,
             pp_accum=1,
@@ -4340,8 +4491,8 @@ class TestMesh2DBuilder(BuildTestCase):
                 self._build_env(
                     opt,
                     {
-                        "PADDLE_GIN_INTER_ALGO": algo,
-                        "PADDLE_GIN_MESH_SHAPE": "2x4",
+                        "gin_overlap_inter_algo": algo,
+                        "gin_overlap_mesh_shape": "2x4",
                     },
                     my_rank=rank,
                     get_rank=rank,
@@ -4350,18 +4501,22 @@ class TestMesh2DBuilder(BuildTestCase):
                 infos = log_text(gcs.logger.info)
                 if expect_warn:
                     self.assertIn(
-                        "PADDLE_GIN_MESH_SHAPE=2x4 is ignored when inter_algo='direct'",
+                        "sharding_configs.gin_overlap_mesh_shape=2x4 is ignored when inter_algo='direct'",
                         warns,
                     )
                 else:
-                    self.assertNotIn("PADDLE_GIN_MESH_SHAPE", warns)
+                    self.assertNotIn(
+                        "sharding_configs.gin_overlap_mesh_shape", warns
+                    )
                 if expect_info:
                     self.assertIn(
-                        "PADDLE_GIN_MESH_SHAPE=2x4 applies only to the sharding (dense) group; moe_sharding uses automatic 2D mesh factorization",
+                        "sharding_configs.gin_overlap_mesh_shape=2x4 applies only to the sharding (dense) group; moe_sharding uses automatic 2D mesh factorization",
                         infos,
                     )
                 else:
-                    self.assertNotIn("PADDLE_GIN_MESH_SHAPE", infos)
+                    self.assertNotIn(
+                        "sharding_configs.gin_overlap_mesh_shape", infos
+                    )
 
     def test_layout_log_reports_separate_col_recv_pool(self):
         cfg = sharding_config(
@@ -4387,7 +4542,9 @@ class TestMesh2DBuilder(BuildTestCase):
     def test_build_mesh2d_forced_dense_with_small_expert_fallback(self):
         world, moe, hcg = self._setup_mesh_groups(range(16), 2, [0, 2], 1)
         opt = self.v2_opt([256], [64], hcg=hcg)
-        self._build_env(opt, {"PADDLE_GIN_INTER_ALGO": "mesh2d"}, world_size=16)
+        self._build_env(
+            opt, {"gin_overlap_inter_algo": "mesh2d"}, world_size=16
+        )
         layout = opt._gin_scheduler_state[0]
         self.assertEqual(
             (layout.dense_mesh, layout.expert_mesh), ((2, 4), None)
@@ -4531,7 +4688,7 @@ class TestMesh2DBuilder(BuildTestCase):
         opt._parameter_list = [p2d, dense_1d._params[0], e2d_p]
         opt._create_backward_hook = lambda b, p: ("hook", b, p.name)
 
-        with self._mesh_env({"PADDLE_GIN_MESH_SHAPE": "2x4"}, world_size=16):
+        with self._mesh_env({"gin_overlap_mesh_shape": "2x4"}, world_size=16):
             built = gcs.build_grad_comm_scheduler(opt)
         self.assertEqual(world.process_group.dev_comm_calls, [])
         self.assertEqual(moe.process_group.dev_comm_calls, [(2, True)])
@@ -4563,7 +4720,7 @@ class TestMesh2DBuilder(BuildTestCase):
         gcs.scheduler = None
         opt = self.v2_opt([256, 128], [64, 32], hcg=hcg)
         with self._mesh_env(
-            self.MESH_2X4_ENV,
+            self.MESH_2X4_CONFIG,
             my_rank=my_rank,
             get_rank=0,
             all_reduce=record_mesh_ar,
@@ -4597,7 +4754,7 @@ class TestMesh2DBuilder(BuildTestCase):
         gcs.scheduler = None
         opt_direct = self.v2_opt([256, 128], [64, 32], hcg=hcg)
         with self._mesh_env(
-            {"PADDLE_GIN_INTER_ALGO": "direct"},
+            {"gin_overlap_inter_algo": "direct"},
             my_rank=my_rank,
             get_rank=0,
             new_group=forbid_new_group,
@@ -4646,7 +4803,7 @@ class TestMesh2DBuilder(BuildTestCase):
                 opt_fail = self.v2_opt([256, 128], [64, 32], hcg=hcg)
                 with (
                     self._mesh_env(
-                        self.MESH_2X4_ENV,
+                        self.MESH_2X4_CONFIG,
                         my_rank=my_rank,
                         get_rank=0,
                         new_group=track_new_group,
@@ -4674,7 +4831,7 @@ class TestMesh2DBuilder(BuildTestCase):
         )
         opt = self.v2_opt([256, 1024, 512], [128, 512, 256], hcg=hcg)
         opt._parameter_list.append(opt._comm_buffer_list[-1]._params[0])
-        with self._mesh_env(self.MESH_2X4_ENV, world_size=16) as created:
+        with self._mesh_env(self.MESH_2X4_CONFIG, world_size=16) as created:
             built = gcs.build_grad_comm_scheduler(opt)
         old_table = built.kwargs["buckets"]
         self.assertEqual(len(old_table), 6)
@@ -4751,9 +4908,9 @@ class TestMesh2DBuilder(BuildTestCase):
                 self.assertLessEqual(offset + span, seg.base + seg.size)
 
     def test_mesh2d_per_group_rail_and_config_consistency(self):
-        base_env = {
-            "PADDLE_GIN_INTER_ALGO": "mesh2d",
-            "PADDLE_GIN_MESH_SHAPE": "2x2",
+        base_cfg = {
+            "gin_overlap_inter_algo": "mesh2d",
+            "gin_overlap_mesh_shape": "2x2",
         }
 
         def fsdp(is_expert=False):
@@ -4763,14 +4920,14 @@ class TestMesh2DBuilder(BuildTestCase):
                 else [list(range(8))]
             )
 
-        # 1) Default unset env: dense mesh2d uses RAIL, moe rpn=2 falls back to direct FULL.
+        # 1) Default 'rail': dense mesh2d uses RAIL, moe rpn=2 falls back to direct FULL.
         _, _, hcg = self._setup_mesh_groups(
             range(8), 2, [0, 1], 2, fsdp_lists=fsdp
         )
         opt = self.v2_opt(
             dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
         )
-        with self._mesh_env(base_env):
+        with self._mesh_env(base_cfg):
             built = gcs.build_grad_comm_scheduler(opt)
         self.assertIsInstance(built, RecordingScheduler)
         _, dense_win, expert_win = opt._gin_scheduler_state
@@ -4787,11 +4944,12 @@ class TestMesh2DBuilder(BuildTestCase):
 
         # 2) Full mode uses FULL on both groups; mismatched settings reject before new_group.
         gcs.scheduler = None
-        self.config = sharding_config(gin_overlap_connection_type="full")
         opt_full = self.v2_opt(
             dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
         )
-        with self._mesh_env(base_env):
+        with self._mesh_env(
+            {**base_cfg, "gin_overlap_connection_type": "full"}
+        ):
             built_full = gcs.build_grad_comm_scheduler(opt_full)
         self.assertIsInstance(built_full, RecordingScheduler)
         _, d_win_f, e_win_f = opt_full._gin_scheduler_state
@@ -4818,16 +4976,15 @@ class TestMesh2DBuilder(BuildTestCase):
             gcs._validate_gin_connection_topology(bad_moe_row, True)
 
         gcs.scheduler = None
-        self.config = sharding_config()
         ng_calls = []
         with (
             self._mesh_env(
-                base_env,
+                base_cfg,
                 new_group=lambda r, **kw: ng_calls.append(list(r)),
                 all_reduce=two_rank_max_all_reduce(
                     [
-                        (4, "rail", True, "mesh2d", 64, (2, 2)),
-                        (2, "rail", False, "mesh2d", 64),
+                        (4, "rail", True, "mesh2d", 32, (2, 2)),
+                        (2, "rail", False, "mesh2d", 32),
                     ]
                 ),
             ),
@@ -4845,13 +5002,13 @@ class TestMesh2DBuilder(BuildTestCase):
             )
         self.assertEqual(ng_calls, [])
 
-    def test_mismatched_mesh2d_env_raises_before_strategy_layout_and_dev_comm(
+    def test_mismatched_mesh2d_config_raises_before_strategy_layout_and_dev_comm(
         self,
     ):
         a, t, sh = (
-            "PADDLE_GIN_INTER_ALGO",
-            "PADDLE_GIN_MESH_THRESHOLD",
-            "PADDLE_GIN_MESH_SHAPE",
+            "gin_overlap_inter_algo",
+            "gin_overlap_mesh_threshold",
+            "gin_overlap_mesh_shape",
         )
         cases = (
             (
@@ -4868,7 +5025,7 @@ class TestMesh2DBuilder(BuildTestCase):
                 gin_cfg_pair(d_algo="auto"),
                 a,
             ),
-            ("thr 1 vs 64", 8, {t: "1"}, gin_cfg_pair(d_thr=64), t),
+            ("thr 1 vs 32", 8, {t: 1}, gin_cfg_pair(d_thr=32), t),
             (
                 "shape 2x2 vs None",
                 8,
@@ -4893,12 +5050,12 @@ class TestMesh2DBuilder(BuildTestCase):
             (
                 "exp thr mismatch",
                 8,
-                {t: "1"},
-                gin_cfg_pair(d_thr=1, e_thr=64),
+                {t: 1},
+                gin_cfg_pair(d_thr=1, e_thr=32),
                 t,
             ),
         )
-        for case, ws, env, peer_cfgs, env_name in cases:
+        for case, ws, cfg_ov, peer_cfgs, cfg_field in cases:
             with self.subTest(case):
                 world, moe, hcg = self._setup_mesh_groups(
                     range(ws), 2, list(range(0, ws, 2)), 1
@@ -4906,7 +5063,7 @@ class TestMesh2DBuilder(BuildTestCase):
                 ng_calls = []
                 with (
                     self._mesh_env(
-                        env,
+                        cfg_ov,
                         new_group=lambda r, **kw: ng_calls.append(list(r)),
                         all_reduce=two_rank_max_all_reduce(peer_cfgs),
                     ),
@@ -4914,7 +5071,7 @@ class TestMesh2DBuilder(BuildTestCase):
                     mock.patch.object(gcs, "_Layout") as m_lay,
                     self.assertRaisesRegex(
                         RuntimeError,
-                        rf"GIN communicator settings .* differ between ranks.*{env_name}",
+                        rf"GIN communicator settings .* differ between ranks.*sharding_configs\.{cfg_field}",
                     ),
                 ):
                     gcs.build_grad_comm_scheduler(
@@ -4955,7 +5112,7 @@ class TestMesh2DBuilder(BuildTestCase):
             return sentinel_cfg
 
         with self._mesh_env(
-            self.MESH_2X4_ENV,
+            self.MESH_2X4_CONFIG,
             my_rank=my_rank,
             get_rank=0,
             new_group=recording_ng,

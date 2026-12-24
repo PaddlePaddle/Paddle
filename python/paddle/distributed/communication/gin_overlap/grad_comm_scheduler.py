@@ -43,10 +43,13 @@ Configuration (``strategy.hybrid_configs["sharding_configs"]``)
     runtime NCCL >= 2.31.0.
   - ``gin_overlap_contexts``: positive integer hint (>= 1) for GIN contexts requested per device communicator;
     default ``2`` (reduced from ``8`` to lower per-GPU GDAKI QP usage).
-  - ``PADDLE_GIN_INTER_ALGO``: inter-node strategy, ``'auto'`` (default), ``'direct'``, or ``'mesh2d'``. Under
-    ``'auto'``, groups with more than ``PADDLE_GIN_MESH_THRESHOLD`` (default ``64``) nodes switch to two-hop 2D mesh
-    (``R x C``). ``PADDLE_GIN_MESH_SHAPE`` (format ``'RxC'``) optionally overrides the ``sharding`` (dense) group
-    mesh shape when ``inter_algo != 'direct'``.
+  - ``gin_overlap_inter_algo``: inter-node reduce_scatter / gather strategy, ``'auto'`` (default), ``'direct'``,
+    or ``'mesh2d'``. Under ``'auto'``, groups with more than ``gin_overlap_mesh_threshold`` (default ``32``) nodes
+    switch to two-hop 2D mesh (``R x C``).
+  - ``gin_overlap_mesh_threshold``: positive integer (>= 1) node-count threshold above which
+    ``gin_overlap_inter_algo='auto'`` activates 2D mesh; default ``32``.
+  - ``gin_overlap_mesh_shape``: optional ``'RxC'`` (``R >= 2, C >= 2``) override for the ``sharding`` (dense)
+    group mesh shape when ``gin_overlap_inter_algo != 'direct'`` (empty string = automatic factorization).
 """
 
 from __future__ import annotations
@@ -84,9 +87,9 @@ _BUILD_HINT = (
 # Configured by sharding_configs.gin_overlap_contexts.
 GIN_CONTEXTS = 2
 # Default node-count threshold above which inter_algo="auto" switches from
-# direct inter-node puts to two-hop 2D mesh (RxC). Overridden by
-# PADDLE_GIN_MESH_THRESHOLD.
-GIN_MESH_THRESHOLD = 64
+# direct inter-node puts to two-hop 2D mesh (RxC). Configured by
+# sharding_configs.gin_overlap_mesh_threshold.
+GIN_MESH_THRESHOLD = 32
 # Size of the mark ring of release().
 NUM_WINDOW_MARKS = 1024
 # Tail marks per step = number of buckets + TAIL_EXTRA_MARKS: one for the hand-over, one per bucket reported after
@@ -1297,52 +1300,6 @@ class _Layout:
             )  # fmt: skip
 
 
-def _gin_env(name):
-    """Reads an environment variable, returning its stripped value or None."""
-    raw = os.getenv(name)
-    if raw is not None and raw.strip() != "":
-        return raw.strip()
-    return None
-
-
-def _gin_int_env(name, default, min_value):
-    raw = _gin_env(name)
-    if raw is None:
-        return default
-    try:
-        value = int(raw)
-    except ValueError as e:
-        constraint = (
-            "a non-negative integer"
-            if min_value == 0
-            else f"an integer >= {min_value}"
-        )
-        raise ValueError(
-            f"gin_overlap: {name} must be {constraint}, got {raw!r}"
-        ) from e
-    if value < min_value:
-        raise ValueError(
-            f"gin_overlap: {name} must be >= {min_value}, got {value}"
-        )
-    return value
-
-
-def _gin_choice_env(name, default, choices):
-    raw = _gin_env(name)
-    if raw is None:
-        return default
-    value = raw.lower()
-    if value not in choices:
-        quoted = ", ".join(repr(c) for c in choices[:-1])
-        opts = (
-            f"{quoted}, or {choices[-1]!r}"
-            if len(choices) > 2
-            else f"{choices[0]!r} or {choices[1]!r}"
-        )
-        raise ValueError(f"gin_overlap: {name} must be {opts}, got {raw!r}")
-    return value
-
-
 def _gin_contexts(cfg=None):
     """GIN context count hint requested for each device communicator
     (configured by sharding_configs.gin_overlap_contexts, default
@@ -1390,45 +1347,86 @@ def _gin_connection_type(cfg=None):
     return value
 
 
-def _gin_inter_algo():
-    """Inter-node reduce_scatter / gather strategy: 'auto' (default), 'direct',
-    or 'mesh2d' (PADDLE_GIN_INTER_ALGO)."""
-    return _gin_choice_env(
-        "PADDLE_GIN_INTER_ALGO", "auto", ("auto", "direct", "mesh2d")
-    )
+def _gin_inter_algo(cfg=None):
+    """Inter-node reduce_scatter / gather strategy (configured by
+    sharding_configs.gin_overlap_inter_algo, default 'auto'): 'auto',
+    'direct', or 'mesh2d'. Empty or whitespace-only strings fall back to
+    'auto'."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_inter_algo
+    if not isinstance(raw, str):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_inter_algo must be "
+            f"'auto', 'direct', or 'mesh2d', got {raw!r}"
+        )
+    value = raw.strip().lower()
+    if value == "":
+        return "auto"
+    if value not in ("auto", "direct", "mesh2d"):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_inter_algo must be "
+            f"'auto', 'direct', or 'mesh2d', got {raw!r}"
+        )
+    return value
 
 
-def _gin_mesh_threshold():
+def _gin_mesh_threshold(cfg=None):
     """Node-count threshold above which inter_algo='auto' activates mesh2d
-    (PADDLE_GIN_MESH_THRESHOLD, default 64)."""
-    return _gin_int_env("PADDLE_GIN_MESH_THRESHOLD", GIN_MESH_THRESHOLD, 0)
+    (configured by sharding_configs.gin_overlap_mesh_threshold, default
+    GIN_MESH_THRESHOLD=32). Must be an integer >= 1."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_mesh_threshold
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_threshold must be "
+            f"an integer >= 1, got {raw!r}"
+        )
+    if raw < 1:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_threshold must be "
+            f">= 1, got {raw}"
+        )
+    return raw
 
 
-def _gin_mesh_shape():
+def _gin_mesh_shape(cfg=None):
     """Optional explicit RxC 2D-mesh shape override for the sharding (dense)
-    group (PADDLE_GIN_MESH_SHAPE, default None). Applies only to sharding
+    group (configured by sharding_configs.gin_overlap_mesh_shape, default '').
+    Returns (R, C) or None (automatic factorization). Applies only to sharding
     (dense) when inter_algo != 'direct'; moe_sharding always uses automatic
     factorization."""
-    raw = _gin_env("PADDLE_GIN_MESH_SHAPE")
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_mesh_shape
     if raw is None:
         return None
-    parts = raw.lower().split("x")
+    if not isinstance(raw, str):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape must be in "
+            f"'RxC' format (e.g. '2x4'), got {raw!r}"
+        )
+    stripped = raw.strip()
+    if stripped == "":
+        return None
+    parts = stripped.lower().split("x")
     if len(parts) != 2:
         raise ValueError(
-            f"gin_overlap: PADDLE_GIN_MESH_SHAPE must be in 'RxC' format "
-            f"(e.g. '2x4'), got {raw!r}"
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape must be in "
+            f"'RxC' format (e.g. '2x4'), got {raw!r}"
         )
     try:
         rows, cols = int(parts[0].strip()), int(parts[1].strip())
     except ValueError as e:
         raise ValueError(
-            f"gin_overlap: PADDLE_GIN_MESH_SHAPE must contain integer "
-            f"dimensions 'RxC', got {raw!r}"
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape must contain "
+            f"integer dimensions 'RxC', got {raw!r}"
         ) from e
     if rows < 2 or cols < 2:
         raise ValueError(
-            f"gin_overlap: PADDLE_GIN_MESH_SHAPE requires R >= 2 and C >= 2, "
-            f"got {rows}x{cols}"
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape requires "
+            f"R >= 2 and C >= 2, got {rows}x{cols}"
         )
     return (rows, cols)
 
@@ -1475,7 +1473,7 @@ def _resolve_inter_strategy(
     if inter_algo == "direct":
         if mesh_shape is not None and not is_expert and dist.get_rank() == 0:
             logger.warning(
-                f"[gin_overlap] PADDLE_GIN_MESH_SHAPE={mesh_shape[0]}x{mesh_shape[1]} "
+                f"[gin_overlap] sharding_configs.gin_overlap_mesh_shape={mesh_shape[0]}x{mesh_shape[1]} "
                 "is ignored when inter_algo='direct'"
             )
         return "direct", None
@@ -1484,7 +1482,7 @@ def _resolve_inter_strategy(
         r, c = mesh_shape
         if r * c != num_nodes:
             raise ValueError(
-                f"gin_overlap: PADDLE_GIN_MESH_SHAPE={r}x{c} expects "
+                f"gin_overlap: sharding_configs.gin_overlap_mesh_shape={r}x{c} expects "
                 f"{r * c} nodes, but {what} group has {num_nodes} nodes"
             )
         return "mesh2d", (r, c)
@@ -1830,9 +1828,10 @@ def _check_gin_config_consistent(
             "(dense must match over the sharding group, expert over the "
             "moe_sharding group); ensure sharding_configs.gin_overlap_contexts, "
             "sharding_configs.gin_overlap_connection_type, "
-            "PADDLE_GIN_INTER_ALGO, PADDLE_GIN_MESH_THRESHOLD, and "
-            "PADDLE_GIN_MESH_SHAPE are set "
-            "identically on every rank"
+            "sharding_configs.gin_overlap_inter_algo, "
+            "sharding_configs.gin_overlap_mesh_threshold, and "
+            "sharding_configs.gin_overlap_mesh_shape are set identically on "
+            "every rank"
         )
 
 
@@ -2384,9 +2383,9 @@ def build_grad_comm_scheduler(opt):
         )
     gin_contexts = _gin_contexts(cfg)
     connection_type = _gin_connection_type(cfg)
-    inter_algo = _gin_inter_algo()
-    mesh_threshold = _gin_mesh_threshold()
-    mesh_shape = _gin_mesh_shape()
+    inter_algo = _gin_inter_algo(cfg)
+    mesh_threshold = _gin_mesh_threshold(cfg)
+    mesh_shape = _gin_mesh_shape(cfg)
     hcg = opt._hcg
     pp_degree = hcg.get_pipe_parallel_world_size()
     if pp_degree > 1:
@@ -2469,7 +2468,7 @@ def build_grad_comm_scheduler(opt):
         and dist.get_rank() == 0
     ):
         logger.info(
-            f"[gin_overlap] PADDLE_GIN_MESH_SHAPE={mesh_shape[0]}x{mesh_shape[1]} "
+            f"[gin_overlap] sharding_configs.gin_overlap_mesh_shape={mesh_shape[0]}x{mesh_shape[1]} "
             "applies only to the sharding (dense) group; moe_sharding uses "
             "automatic 2D mesh factorization"
         )

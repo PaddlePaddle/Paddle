@@ -146,6 +146,12 @@ message DygraphShardingConfig {
   optional int32 gin_overlap_contexts = 23 [ default = 2 ];
   // GIN connection topology for device communicators: "rail" or "full".
   optional string gin_overlap_connection_type = 24 [ default = "rail" ];
+  // Inter-node reduce_scatter / gather strategy: "auto", "direct", or "mesh2d".
+  optional string gin_overlap_inter_algo = 25 [ default = "auto" ];
+  // Node-count threshold above which inter_algo="auto" switches to "mesh2d".
+  optional int32 gin_overlap_mesh_threshold = 26 [ default = 32 ];
+  // Optional "RxC" mesh shape override for the sharding (dense) group (empty = auto).
+  optional string gin_overlap_mesh_shape = 27 [ default = "" ];
 }
 
 message HybridConfig {
