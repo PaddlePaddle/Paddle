@@ -172,16 +172,18 @@ std::vector<T> GetVectorFromTensor(const DenseTensor* x);
 
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 /*! \brief Synchronize the active GPU stream for `place` before a blocking
- *  legacy-stream copy so producers on non-blocking streams finish before the
- *  copy accesses device memory. No-op for non-GPU places, during CUDA/HIP Graph
- *  capture, or when the device context has not been initialized.
+ *  legacy-stream copy when the active stream is non-blocking, so producers on
+ *  non-blocking streams finish before the copy accesses device memory. No-op
+ *  for blocking streams, non-GPU places, during CUDA/HIP Graph capture, or
+ *  when the device context has not been initialized.
  *  \param place Target device place whose active GPU stream to synchronize. */
 PADDLE_API void SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place);
 
 /*! \brief Synchronize the legacy default GPU stream on `place` after a
- *  blocking host-to-device or device-to-device write so subsequent consumers
- *  on non-blocking streams observe the written data. No-op for non-GPU places
- *  or during CUDA/HIP Graph capture.
+ *  blocking host-to-device or device-to-device write when the active stream is
+ *  non-blocking, so subsequent consumers on non-blocking streams observe the
+ *  written data. No-op for blocking streams, non-GPU places, or during
+ *  CUDA/HIP Graph capture.
  *  \param place Target GPU device place whose legacy stream to synchronize. */
 PADDLE_API void SyncLegacyGPUStreamAfterBlockingDeviceWrite(const Place& place);
 #endif

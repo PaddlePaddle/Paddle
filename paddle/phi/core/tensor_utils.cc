@@ -65,34 +65,48 @@ gpuStream_t GetRawStreamSafe(const phi::GPUContext& ctx) {
   }
 }
 
-void SyncGPUStreamBeforeBlockingCopyWithStream(const Place& place,
-                                               gpuStream_t cur_stream) {
-  if (!is_gpu_place(place) || cur_stream == nullptr ||
-      backends::gpu::CUDAGraph::IsThisThreadCapturing()) {
-    return;
+bool IsNonBlockingGPUStream(const Place& place, gpuStream_t stream) {
+  if (!is_gpu_place(place) || stream == nullptr) {
+    return false;
   }
   backends::gpu::GPUDeviceGuard dev_guard(place.GetDeviceId());
-  backends::gpu::GpuStreamSync(cur_stream);
+  unsigned int flags = 0;
+#ifdef PADDLE_WITH_CUDA
+  const gpuError_t err = cudaStreamGetFlags(stream, &flags);
+  if (err != cudaSuccess) {
+    LOG(WARNING) << "Skip non-blocking stream sync on " << place
+                 << ": cudaStreamGetFlags failed (" << cudaGetErrorString(err)
+                 << ").";
+    return false;
+  }
+  return (flags & cudaStreamNonBlocking) != 0;
+#else
+  const gpuError_t err = hipStreamGetFlags(stream, &flags);
+  if (err != hipSuccess) {
+    LOG(WARNING) << "Skip non-blocking stream sync on " << place
+                 << ": hipStreamGetFlags failed (" << hipGetErrorString(err)
+                 << ").";
+    return false;
+  }
+  return (flags & hipStreamNonBlocking) != 0;
+#endif
 }
 
-}  // namespace
-
-void SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place) {
-  if (!is_gpu_place(place) ||
-      backends::gpu::CUDAGraph::IsThisThreadCapturing()) {
-    return;
+gpuStream_t TryGetActiveGPUStream(const Place& place) {
+  if (!is_gpu_place(place)) {
+    return nullptr;
   }
   if (!DeviceContextPool::IsInitialized()) {
     VLOG(4) << "Skip blocking-copy stream sync on " << place
             << ": DeviceContextPool is not initialized.";
-    return;
+    return nullptr;
   }
   const auto& ctx_map = DeviceContextPool::Instance().device_contexts();
   auto it = ctx_map.find(place);
   if (it == ctx_map.end() || !it->second.valid()) {
     VLOG(4) << "Skip blocking-copy stream sync on " << place
             << ": no DeviceContext entry in DeviceContextPool.";
-    return;
+    return nullptr;
   }
   const auto status = it->second.wait_for(std::chrono::seconds(0));
   if (status != std::future_status::ready) {
@@ -103,21 +117,53 @@ void SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place) {
       LOG(WARNING) << "Skip blocking-copy stream sync on " << place
                    << ": DeviceContext initialization is still in progress.";
     }
-    return;
+    return nullptr;
   }
   const auto& ctx_ptr = it->second.get();
   if (!ctx_ptr) {
     VLOG(4) << "Skip blocking-copy stream sync on " << place
             << ": DeviceContext pointer is null.";
-    return;
+    return nullptr;
   }
   if (auto* gpu_ctx = dynamic_cast<GPUContext*>(ctx_ptr.get())) {
-    SyncGPUStreamBeforeBlockingCopyWithStream(place,
-                                              GetRawStreamSafe(*gpu_ctx));
-  } else {
-    VLOG(4) << "Skip blocking-copy stream sync on " << place
-            << ": DeviceContext is not a GPUContext.";
+    return GetRawStreamSafe(*gpu_ctx);
   }
+  VLOG(4) << "Skip blocking-copy stream sync on " << place
+          << ": DeviceContext is not a GPUContext.";
+  return nullptr;
+}
+
+void SyncGPUStreamBeforeBlockingCopyWithStream(const Place& place,
+                                               gpuStream_t cur_stream) {
+  if (!is_gpu_place(place) ||
+      backends::gpu::CUDAGraph::IsThisThreadCapturing() ||
+      !IsNonBlockingGPUStream(place, cur_stream)) {
+    return;
+  }
+  backends::gpu::GPUDeviceGuard dev_guard(place.GetDeviceId());
+  backends::gpu::GpuStreamSync(cur_stream);
+}
+
+void SyncLegacyGPUStreamAfterBlockingDeviceWriteWithStream(
+    const Place& place, gpuStream_t cur_stream) {
+  if (!is_gpu_place(place) ||
+      backends::gpu::CUDAGraph::IsThisThreadCapturing() ||
+      !IsNonBlockingGPUStream(place, cur_stream)) {
+    return;
+  }
+  backends::gpu::GPUDeviceGuard dev_guard(place.GetDeviceId());
+  backends::gpu::GpuStreamSync(nullptr);
+}
+
+}  // namespace
+
+void SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place) {
+  if (!is_gpu_place(place) ||
+      backends::gpu::CUDAGraph::IsThisThreadCapturing()) {
+    return;
+  }
+  SyncGPUStreamBeforeBlockingCopyWithStream(place,
+                                            TryGetActiveGPUStream(place));
 }
 
 void SyncLegacyGPUStreamAfterBlockingDeviceWrite(const Place& place) {
@@ -125,8 +171,8 @@ void SyncLegacyGPUStreamAfterBlockingDeviceWrite(const Place& place) {
       backends::gpu::CUDAGraph::IsThisThreadCapturing()) {
     return;
   }
-  backends::gpu::GPUDeviceGuard dev_guard(place.GetDeviceId());
-  backends::gpu::GpuStreamSync(nullptr);
+  SyncLegacyGPUStreamAfterBlockingDeviceWriteWithStream(
+      place, TryGetActiveGPUStream(place));
 }
 #endif
 
@@ -282,14 +328,16 @@ void Copy(const Context& dev_ctx,
             const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(src_ptr)),
             size);
     if (blocking) {
-      SyncGPUStreamBeforeBlockingCopyWithStream(
-          dst_gpu_place,
-          GetRawStreamSafe(reinterpret_cast<const phi::GPUContext&>(dev_ctx)));
-    }
-    memory_utils::Copy(
-        dst_gpu_place, dst_ptr, src_cpu_place, stable_src_ptr, size, stream);
-    if (blocking) {
-      SyncLegacyGPUStreamAfterBlockingDeviceWrite(dst_gpu_place);
+      const gpuStream_t cur_stream =
+          GetRawStreamSafe(reinterpret_cast<const phi::GPUContext&>(dev_ctx));
+      SyncGPUStreamBeforeBlockingCopyWithStream(dst_gpu_place, cur_stream);
+      memory_utils::Copy(
+          dst_gpu_place, dst_ptr, src_cpu_place, stable_src_ptr, size, stream);
+      SyncLegacyGPUStreamAfterBlockingDeviceWriteWithStream(dst_gpu_place,
+                                                            cur_stream);
+    } else {
+      memory_utils::Copy(
+          dst_gpu_place, dst_ptr, src_cpu_place, stable_src_ptr, size, stream);
     }
   } else if (src_place.GetType() == AllocationType::GPU &&  // NOLINT
              dst_place.GetType() == AllocationType::GPU) {
@@ -307,16 +355,20 @@ void Copy(const Context& dev_ctx,
         blocking ? nullptr
                  : reinterpret_cast<const phi::GPUContext&>(dev_ctx).stream();
     if (src_place.GetDeviceId() == dst_place.GetDeviceId()) {
-      if (blocking) {
-        SyncGPUStreamBeforeBlockingCopyWithStream(
-            src_gpu_place,
-            GetRawStreamSafe(
-                reinterpret_cast<const phi::GPUContext&>(dev_ctx)));
-      }
-      memory_utils::Copy(
-          dst_gpu_place, dst_ptr, src_gpu_place, src_ptr, size, stream);
-      if (blocking) {
-        SyncLegacyGPUStreamAfterBlockingDeviceWrite(dst_gpu_place);
+      const gpuStream_t cur_stream =
+          blocking ? GetRawStreamSafe(
+                         reinterpret_cast<const phi::GPUContext&>(dev_ctx))
+                   : nullptr;
+      if (blocking && IsNonBlockingGPUStream(src_gpu_place, cur_stream)) {
+        // On a non-blocking stream, enqueue the same-GPU D2D copy directly on
+        // the active stream instead of legacy stream 0 so it orders naturally
+        // with prior/subsequent kernels without blocking the CPU or stalling
+        // legacy stream 0.
+        memory_utils::Copy(
+            dst_gpu_place, dst_ptr, src_gpu_place, src_ptr, size, cur_stream);
+      } else {
+        memory_utils::Copy(
+            dst_gpu_place, dst_ptr, src_gpu_place, src_ptr, size, stream);
       }
     } else {
       if (ctx_place.GetDeviceId() == src_place.GetDeviceId()) {
@@ -335,17 +387,19 @@ void Copy(const Context& dev_ctx,
         }
       } else if (ctx_place.GetDeviceId() == dst_place.GetDeviceId()) {
         phi::DeviceContextPool::Instance().Get(src.place())->Wait();
+        const gpuStream_t cur_stream =
+            blocking ? GetRawStreamSafe(
+                           reinterpret_cast<const phi::GPUContext&>(dev_ctx))
+                     : nullptr;
         if (blocking) {
-          SyncGPUStreamBeforeBlockingCopyWithStream(
-              dst_gpu_place,
-              GetRawStreamSafe(
-                  reinterpret_cast<const phi::GPUContext&>(dev_ctx)));
+          SyncGPUStreamBeforeBlockingCopyWithStream(dst_gpu_place, cur_stream);
         }
         memory_utils::Copy(
             dst_gpu_place, dst_ptr, src_gpu_place, src_ptr, size, stream);
         phi::DeviceContextPool::Instance().Get(dst_place)->Wait();
         if (blocking) {
-          SyncLegacyGPUStreamAfterBlockingDeviceWrite(dst_gpu_place);
+          SyncLegacyGPUStreamAfterBlockingDeviceWriteWithStream(dst_gpu_place,
+                                                                cur_stream);
         }
       } else {
         PADDLE_THROW(errors::Unavailable(

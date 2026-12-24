@@ -72,6 +72,14 @@ void LaunchCopyPlusOne(const float* src,
 #endif
 }
 
+bool IsStreamBusy(gpuStream_t stream) {
+#ifdef PADDLE_WITH_HIP
+  return hipStreamQuery(stream) == hipErrorNotReady;
+#else
+  return cudaStreamQuery(stream) == cudaErrorNotReady;
+#endif
+}
+
 }  // namespace
 
 TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
@@ -128,24 +136,47 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
     ASSERT_FLOAT_EQ(h_out.data<float>()[i], 8.25f);
   }
 
-  // 3. Non-blocking producer -> blocking same-GPU D2D -> non-blocking consumer.
+  // 3. Non-blocking producer -> same-GPU D2D -> non-blocking consumer.
+  // Same-GPU D2D enqueues directly on nb_stream without blocking CPU.
   phi::DenseTensor d_mid;
   d_mid.Resize({kNumel});
   float* d_mid_ptr = ctx->Alloc<float>(&d_mid);
   LaunchDelayedFill(
-      d_src_ptr, kNumel, 13.5f, kSpinCycles, nb_stream.raw_stream());
+      d_src_ptr, kNumel, 13.5f, kSpinCycles * 2, nb_stream.raw_stream());
   phi::Copy(*ctx, d_src, gpu0, /*blocking=*/true, &d_mid);
+  EXPECT_TRUE(IsStreamBusy(nb_stream.raw_stream()));
   LaunchCopyPlusOne(d_mid_ptr, d_out_ptr, kNumel, nb_stream.raw_stream());
   phi::Copy(*ctx, d_out, phi::CPUPlace(), /*blocking=*/true, &h_out);
   for (int i = 0; i < kNumel; ++i) {
     ASSERT_FLOAT_EQ(h_out.data<float>()[i], 14.5f);
   }
 
-  // 4. Direct helper APIs & streamless GPUContext safety.
+  // 4. Default blocking stream must NOT be CPU-synchronized by the helpers or
+  // same-GPU D2D blocking copy.
+  ctx->SetCUDAStream(main_stream, /*clear=*/false);
+  unsigned int main_flags = 0;
+#ifdef PADDLE_WITH_HIP
+  ASSERT_EQ(hipStreamGetFlags(main_stream->raw_stream(), &main_flags),
+            hipSuccess);
+  const bool main_is_blocking = (main_flags & hipStreamNonBlocking) == 0;
+#else
+  ASSERT_EQ(cudaStreamGetFlags(main_stream->raw_stream(), &main_flags),
+            cudaSuccess);
+  const bool main_is_blocking = (main_flags & cudaStreamNonBlocking) == 0;
+#endif
+  if (main_is_blocking) {
+    LaunchDelayedFill(
+        d_src_ptr, kNumel, 21.5f, kSpinCycles * 2, main_stream->raw_stream());
+    phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0);
+    phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(gpu0);
+    phi::Copy(*ctx, d_src, gpu0, /*blocking=*/true, &d_mid);
+    EXPECT_TRUE(IsStreamBusy(main_stream->raw_stream()));
+    phi::backends::gpu::GpuStreamSync(main_stream->raw_stream());
+  }
+
+  // 5. Direct helper APIs & streamless GPUContext safety.
   phi::SyncCurrentGPUStreamBeforeBlockingCopy(phi::CPUPlace());
   phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(phi::CPUPlace());
-  phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0);
-  phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(gpu0);
 
   phi::GPUContext streamless_ctx(gpu0, /*init=*/false);
   streamless_ctx.SetHostAllocator(&ctx->GetHostAllocator());
@@ -153,8 +184,6 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
   EXPECT_NO_THROW(phi::Copy(
       streamless_ctx, d_mid, phi::CPUPlace(), /*blocking=*/true, &h_uninit));
   ASSERT_EQ(h_uninit.numel(), kNumel);
-  EXPECT_FLOAT_EQ(h_uninit.data<float>()[0], 13.5f);
-
-  ctx->SetCUDAStream(main_stream, /*clear=*/false);
+  EXPECT_FLOAT_EQ(h_uninit.data<float>()[0], main_is_blocking ? 21.5f : 13.5f);
 }
 #endif  // defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
