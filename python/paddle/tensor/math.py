@@ -537,6 +537,9 @@ def scale_(
     """
     Inplace version of ``scale`` API, the output Tensor will be inplaced with input ``x``.
     Please refer to :ref:`api_paddle_scale`.
+
+    ``act`` is accepted for compatibility and has no effect. Call the desired
+    activation separately after ``scale_``.
     """
     if in_dynamic_mode():
         return _C_ops.scale_(x, scale, float(bias), bias_after_scale)
