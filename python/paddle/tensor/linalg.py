@@ -1812,11 +1812,9 @@ def cov(
             raise ValueError("The sum of weights is zero, can't be normalized.")
 
     if w is not None:
-        nx_w = nx * w
-        avg = (nx_w).sum(axis=1) / w_sum
+        avg = (nx * w).sum(axis=1) / w_sum
     else:
         avg = nx.sum(axis=1) / w_sum
-        nx_w = nx
 
     if w is not None and aweights is not None and ddof:
         norm_factor = w_sum - (w * aweights.astype(w.dtype)).sum() / w_sum
@@ -1824,6 +1822,7 @@ def cov(
         norm_factor = w_sum - ddof
     norm_factor = paddle.clip(norm_factor, min=0)
     nx = nx - avg.unsqueeze(1)
+    nx_w = nx if w is None else nx * w
     xxt = paddle.mm(nx, nx_w.t().conj())
     cov = paddle.divide(xxt, norm_factor).squeeze()
     return cov
