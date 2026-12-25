@@ -16,12 +16,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
+#include <optional>
 #include <thread>
 
 #include "glog/logging.h"
 
 #include "paddle/common/flags.h"
 #include "paddle/phi/api/profiler/event_tracing.h"
+#include "paddle/phi/backends/context_pool.h"
+#include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/core/memory/allocation/memory_history_recorder.h"
 #include "paddle/phi/core/memory/allocation/retry_allocator.h"
@@ -254,6 +258,26 @@ bool UnderlyingRecordsMemHistory(
   return false;
 }
 
+std::optional<gpuStream_t> TryGetCurrentGPUStream(const Place& place) noexcept {
+  if (!phi::is_gpu_place(place) || !phi::DeviceContextPool::IsInitialized()) {
+    return std::nullopt;
+  }
+  try {
+    const auto& ctx_map = phi::DeviceContextPool::Instance().device_contexts();
+    auto it = ctx_map.find(place);
+    if (it == ctx_map.end() || !it->second.valid() ||
+        it->second.wait_for(std::chrono::seconds(0)) !=
+            std::future_status::ready) {
+      return std::nullopt;
+    }
+    auto* gpu_ctx = dynamic_cast<phi::GPUContext*>(it->second.get().get());
+    return gpu_ctx ? std::optional<gpuStream_t>(gpu_ctx->stream())
+                   : std::nullopt;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
 }  // namespace
 
 StreamSafeCUDAAllocation::StreamSafeCUDAAllocation(
@@ -285,6 +309,7 @@ bool StreamSafeCUDAAllocation::RecordStream(gpuStream_t stream) {
                  [this] { phi::backends::gpu::SetDeviceId(place_.device); });
 
   std::lock_guard<SpinLock> lock_guard(outstanding_event_map_lock_);
+  has_cross_stream_events_.store(true, std::memory_order_release);
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
   if (UNLIKELY(phi::backends::gpu::CUDAGraph::IsThisThreadCapturing())) {
     graph_capturing_stream_set_.insert(stream);
@@ -314,10 +339,19 @@ void StreamSafeCUDAAllocation::EraseStream(gpuStream_t stream) {
 }
 
 bool StreamSafeCUDAAllocation::CanBeFreed() {
+  if (LIKELY(!has_cross_stream_events_.load(std::memory_order_acquire))) {
+    return true;
+  }
+
+  std::lock_guard<SpinLock> lock_guard(outstanding_event_map_lock_);
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
   if (UNLIKELY(phi::backends::gpu::CUDAGraph::IsThisThreadCapturing())) {
-    return graph_capturing_stream_set_.empty() &&
-           outstanding_event_map_.empty();
+    const bool empty =
+        graph_capturing_stream_set_.empty() && outstanding_event_map_.empty();
+    if (empty) {
+      has_cross_stream_events_.store(false, std::memory_order_release);
+    }
+    return empty;
   }
 #endif
 
@@ -327,32 +361,30 @@ bool StreamSafeCUDAAllocation::CanBeFreed() {
   RecordGraphCapturingStreams();
 
   for (auto it = outstanding_event_map_.begin();
-       it != outstanding_event_map_.end();
-       ++it) {
-    gpuEvent_t& event = it->second;
+       it != outstanding_event_map_.end();) {
+    gpuEvent_t event = it->second;
 #ifdef PADDLE_WITH_CUDA
     gpuError_t err = cudaEventQuery(event);
     if (err == cudaErrorNotReady) {
       VLOG(9) << "Event " << event << " for " << ptr() << " is not completed";
-      // Erase the completed event before "it"
-      outstanding_event_map_.erase(outstanding_event_map_.begin(), it);
       return false;
     }
     PADDLE_ENFORCE_GPU_SUCCESS(err);
+    it = outstanding_event_map_.erase(it);
     PADDLE_ENFORCE_GPU_SUCCESS(cudaEventDestroy(event));
 #else
     gpuError_t err = hipEventQuery(event);
     if (err == hipErrorNotReady) {
       VLOG(9) << "Event " << event << " for " << ptr() << " is not completed";
-      // Erase the completed event before "it"
-      outstanding_event_map_.erase(outstanding_event_map_.begin(), it);
       return false;
     }
     PADDLE_ENFORCE_GPU_SUCCESS(err);
+    it = outstanding_event_map_.erase(it);
     PADDLE_ENFORCE_GPU_SUCCESS(hipEventDestroy(event));
 #endif
     VLOG(8) << "Destroy event " << event;
   }
+  has_cross_stream_events_.store(false, std::memory_order_release);
   return true;
 }
 
@@ -446,6 +478,10 @@ gpuStream_t StreamSafeCUDAAllocator::GetDefaultStream() const {
 
 void StreamSafeCUDAAllocator::SetDefaultStream(gpuStream_t stream) {
   default_stream_ = stream;
+}
+
+void StreamSafeCUDAAllocator::SetAutoRecordCrossStreamFree(bool enabled) {
+  auto_record_cross_stream_free_.store(enabled, std::memory_order_release);
 }
 
 phi::Allocation* StreamSafeCUDAAllocator::AllocateImpl(size_t size) {
@@ -642,6 +678,33 @@ void StreamSafeCUDAAllocator::FreeImpl(phi::Allocation* allocation) {
   }
 
   VLOG(8) << "Try free allocation " << stream_safe_cuda_allocation->ptr();
+  if (UNLIKELY(
+          auto_record_cross_stream_free_.load(std::memory_order_acquire))) {
+    if (const auto current = TryGetCurrentGPUStream(allocation->place());
+        current.has_value() &&
+        *current != stream_safe_cuda_allocation->GetOwningStream()) {
+      try {
+        phi::backends::gpu::GPUDeviceGuard dev_guard(place_.device);
+        stream_safe_cuda_allocation->RecordStream(*current);
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "Auto-record cross-stream free failed on "
+                     << allocation->place() << ": " << e.what();
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+        if (!phi::backends::gpu::CUDAGraph::IsThisThreadCapturing()) {
+#ifdef PADDLE_WITH_CUDA
+          const gpuError_t sync_err = cudaStreamSynchronize(*current);
+#else
+          const gpuError_t sync_err = hipStreamSynchronize(*current);
+#endif
+          if (sync_err != gpuSuccess) {
+            LOG(WARNING) << "Fallback stream sync failed on "
+                         << allocation->place() << ": error=" << sync_err;
+          }
+        }
+#endif
+      }
+    }
+  }
   if (stream_safe_cuda_allocation->CanBeFreed()) {
     VLOG(9) << "Directly delete allocation";
     MarkVMMV2RemapPendingStream(this, stream_safe_cuda_allocation);
@@ -650,6 +713,7 @@ void StreamSafeCUDAAllocator::FreeImpl(phi::Allocation* allocation) {
     VLOG(9) << "Put into unfreed_allocation list";
     std::lock_guard<SpinLock> lock_guard(unfreed_allocation_lock_);
     unfreed_allocations_.emplace_back(stream_safe_cuda_allocation);
+    unfreed_count_.fetch_add(1, std::memory_order_release);
   }
 }
 
@@ -771,23 +835,52 @@ size_t StreamSafeCUDAAllocator::CompactImpl(const Place& place) {
 }
 
 void StreamSafeCUDAAllocator::ProcessUnfreedAllocations() {
-  // NOTE(Ruibiao): This condition is to reduce lock completion. It does not
-  // need to be thread-safe since here occasional misjudgments are permissible.
-  if (unfreed_allocations_.empty()) {
-    return;
+  (void)ReclaimCompletedPending();
+}
+
+size_t StreamSafeCUDAAllocator::ReclaimCompletedPending() {
+  if (LIKELY(unfreed_count_.load(std::memory_order_acquire) == 0)) {
+    return 0;
   }
 
-  std::lock_guard<SpinLock> lock_guard(unfreed_allocation_lock_);
-  for (auto it = unfreed_allocations_.begin();
-       it != unfreed_allocations_.end();) {
-    if ((*it)->CanBeFreed()) {
-      MarkVMMV2RemapPendingStream(this, *it);
-      delete *it;
-      it = unfreed_allocations_.erase(it);
-    } else {
-      ++it;
+  std::list<StreamSafeCUDAAllocation*> to_delete;
+  struct RestoreGuard {
+    StreamSafeCUDAAllocator* self;
+    std::list<StreamSafeCUDAAllocation*>* pending;
+    ~RestoreGuard() {
+      if (!pending->empty()) {
+        std::lock_guard<SpinLock> lock_guard(self->unfreed_allocation_lock_);
+        self->unfreed_count_.fetch_add(pending->size(),
+                                       std::memory_order_release);
+        self->unfreed_allocations_.splice(self->unfreed_allocations_.end(),
+                                          *pending);
+      }
+    }
+  } restore_guard{this, &to_delete};
+
+  size_t reclaimed = 0;
+  {
+    std::lock_guard<SpinLock> lock_guard(unfreed_allocation_lock_);
+    for (auto it = unfreed_allocations_.begin();
+         it != unfreed_allocations_.end();) {
+      auto cur = it++;
+      if ((*cur)->CanBeFreed()) {
+        to_delete.splice(to_delete.end(), unfreed_allocations_, cur);
+        unfreed_count_.fetch_sub(1, std::memory_order_release);
+        ++reclaimed;
+      }
     }
   }
+
+  // Delete outside unfreed_allocation_lock_ so underlying FreeImpl cannot
+  // deadlock with cross-stream reclaim callbacks.
+  while (!to_delete.empty()) {
+    StreamSafeCUDAAllocation* alloc = to_delete.front();
+    MarkVMMV2RemapPendingStream(this, alloc);
+    to_delete.pop_front();
+    delete alloc;
+  }
+  return reclaimed;
 }
 
 StreamSafeCUDAAllocator::PendingAllocationStats
