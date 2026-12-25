@@ -106,6 +106,7 @@ py::dict DevCommInfoToDict(
   result["lsa_rank"] = dev_comm_info.lsa_rank;
   result["lsa_size"] = dev_comm_info.lsa_size;
   result["gin_context_count"] = dev_comm_info.gin_context_count;
+  result["lsa_multimem"] = dev_comm_info.lsa_multimem;
   return result;
 }
 
@@ -1345,15 +1346,19 @@ void BindDistributed(py::module *m) {
       // register_comm_buffer().
       .def(
           "get_or_create_dev_comm",
-          [](distributed::ProcessGroupNCCL &self, int gin_context_count) {
+          [](distributed::ProcessGroupNCCL &self,
+             int gin_context_count,
+             bool lsa_multimem) {
             phi::distributed::NCCLDevCommInfo dev_comm_info;
             {
               py::gil_scoped_release release;
-              dev_comm_info = self.GetOrCreateDevComm(gin_context_count);
+              dev_comm_info =
+                  self.GetOrCreateDevComm(gin_context_count, lsa_multimem);
             }
             return DevCommInfoToDict(dev_comm_info);
           },
-          py::arg("gin_context_count") = 4)
+          py::arg("gin_context_count") = 4,
+          py::arg("lsa_multimem") = false)
       .def(
           "alloc_host_window",
           [](distributed::ProcessGroupNCCL &self, size_t bytes) {

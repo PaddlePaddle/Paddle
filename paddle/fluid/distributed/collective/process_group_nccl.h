@@ -220,14 +220,22 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
 
   // Creates the device communicator on the first call (collective, see
   // NCCLCommContext::GetOrCreateDevComm()) and returns its properties. Every
-  // primitive except AllocHostWindow needs it. It raises when
-  // the LSA team of the device communicator does not match node-major rank
-  // order (lsa_rank != rank % lsa_size).
-  phi::distributed::NCCLDevCommInfo GetOrCreateDevComm(int gin_context_count);
+  // primitive except AllocHostWindow needs it. When lsa_multimem is true,
+  // verifies multimem support via ncclCommQueryProperties before requesting
+  // NVLS multicast on the LSA team. It raises when the LSA team of the device
+  // communicator does not match node-major rank order
+  // (lsa_rank != rank % lsa_size).
+  phi::distributed::NCCLDevCommInfo GetOrCreateDevComm(
+      int gin_context_count, bool lsa_multimem = false);
 
   // Properties of the device communicator. Raises when GetOrCreateDevComm()
   // has not been called.
   phi::distributed::NCCLDevCommInfo GetDevCommInfo();
+
+  // LSA multimem (multicast) device pointer at byte `offset` of `window`.
+  // Requires GetOrCreateDevComm() to have been called with lsa_multimem=true,
+  // and enforces a non-null multicast pointer.
+  void* LsaMultimemPointer(void* window, size_t offset);
 
   // Allocates and registers a pinned host memory window (collective, see
   // NCCLCommContext::AllocHostWindow()).
