@@ -568,9 +568,6 @@ _manager = async_offload._manager
 # 128 MiB fp32, so the D2H is still in flight right after forward.
 _BIG = [8192, 4096]
 
-# Set by TestRecomputeAsyncOffloadAllocators for its child processes.
-_EXPECT_PREFETCH_ENV = "_RECOMPUTE_ASYNC_OFFLOAD_EXPECT_PREFETCH"
-
 # Each child takes ~15s; fail well inside the 120s ctest budget on a hang.
 _CHILD_TIMEOUT_S = 60
 
@@ -670,12 +667,8 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
         _drain()
 
     def _expected_hits(self, n_seg):
-        enabled = async_offload._stream_safe_allocator_enabled()
-        expected = os.environ.get(_EXPECT_PREFETCH_ENV)
-        if expected is not None:
-            self.assertEqual(enabled, expected == "1")
         # The first backward segment has nothing prefetched.
-        return [False] + [enabled] * (n_seg - 1)
+        return [False] + [True] * (n_seg - 1)
 
     def _run_chain(self, mode, dtype="float32", n_seg=4):
         paddle.seed(1)
@@ -909,8 +902,6 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
         self.assertEqual([r() for r in dev.forward_states], [sc])
 
     def test_prefetch_failure_disables_for_process(self):
-        if not async_offload._stream_safe_allocator_enabled():
-            self.skipTest("prefetch needs the stream-safe allocator")
         sync = self._run_chain("sync")
         self._run_chain("async")  # creates the device offloader
         dev = _manager._devices[async_offload._current_gpu_id()]
@@ -999,37 +990,59 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
         for s, a in zip(sync_g, async_g):
             np.testing.assert_array_equal(a, s)
 
-    def test_prefetch_record_stream_protects_consumed_target(self):
+    def test_prefetch_reused_block_waits_main_reader(self):
         place = _current_expected_place()
+        paddle.device.synchronize()
+        paddle.device.cuda.empty_cache()  # makes the block reuse below exact
         vals = [paddle.randn(_BIG) for _ in range(4)]
         np_vals = [v.numpy() for v in vals]
         states = [_manager.begin_offload({0: v}) for v in vals]
         dev = _manager._devices[states[0].device_id]
-
-        def finish_prefetches():
-            for p in list(dev.pending):
-                p.event.synchronize()
-            _poll()
+        _finish_d2h()
 
         r3 = _manager.reload(states[3], place)  # miss; prefetches states[2]
-        self.assertIn(id(states[2]), dev.prefetched)
-        finish_prefetches()
         r2 = _manager.reload(states[2], place)  # consumes target A
-        ptr_a = r2[0].data_ptr()
         np.testing.assert_array_equal(r2[0].numpy(), np_vals[2])
-        finish_prefetches()  # drop pending refs so A is held only by r2
+        ptr_a = r2[0].data_ptr()
+        # A kernel's first launch under lazy module loading syncs the device.
+        r2[0] + 0.5
         keep = _busy(4, 8192)
         reader = r2[0] + 0.5  # pending main-stream reader of A
-        _manager.record_used(states[2], [r2[0]])
         del r2
-        # The prefetch for states[0] must not reuse A's block.
+        # The prefetch for states[0] reuses A while the reader is pending.
         r1 = _manager.reload(states[1], place)
-        entry = dev.prefetched.get(id(states[0]))
-        self.assertIsNotNone(entry)
-        self.assertNotEqual(entry.targets[0].data_ptr(), ptr_a)
-        dev.prefetch_stream.synchronize()
+        self.assertEqual(
+            dev.prefetched[id(states[0])].targets[0].data_ptr(), ptr_a
+        )
         np.testing.assert_array_equal(reader.numpy(), np_vals[2] + 0.5)
         np.testing.assert_array_equal(r1[0].numpy(), np_vals[1])
+        r0 = _manager.reload(states[0], place)
+        np.testing.assert_array_equal(r0[0].numpy(), np_vals[0])
+        del keep, r3
+
+    def test_prefetch_dropped_target_waits_h2d(self):
+        place = _current_expected_place()
+        paddle.device.synchronize()
+        paddle.device.cuda.empty_cache()
+        vals = [paddle.randn(_BIG) for _ in range(2)]
+        s0, s1 = (_manager.begin_offload({0: v}) for v in vals)
+        dev = _manager._devices[s1.device_id]
+        _finish_d2h()
+        # A kernel's first launch under lazy module loading syncs the device.
+        paddle.full(_BIG, 7.0)
+        paddle.device.synchronize()
+        paddle.device.cuda.empty_cache()  # leaves the target as the only fit
+
+        keep = _busy(4, 8192)  # holds the prefetch H2D back
+        r1 = _manager.reload(s1, place)  # prefetches s0
+        ptr = dev.prefetched[id(s0)].targets[0].data_ptr()
+        del s0
+        _poll()  # drops the dead state's target with its H2D unfinished
+        self.assertEqual(dev.prefetched, {})
+        x = paddle.full(_BIG, 7.0)
+        self.assertEqual(x.data_ptr(), ptr)
+        np.testing.assert_array_equal(x.numpy(), np.full(_BIG, 7.0, "float32"))
+        np.testing.assert_array_equal(r1[0].numpy(), vals[1].numpy())
         del keep
 
     def test_prefetch_nested_recompute(self):
@@ -1087,7 +1100,7 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
             for states, np_vals in (mb1, mb2):
                 for state, val in zip(reversed(states), reversed(np_vals)):
                     r = _manager.reload(state, place)
-                    _manager.record_used(state, r.values())
+                    _manager.finish_backward(state)
                     got.append(r[0])
                     want.append(val)
                 if states is mb1:
@@ -1124,7 +1137,7 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
                     self.assertEqual(dev.forward_states, [])
             del h
             paddle.device.synchronize()
-            paddle.empty([1])  # processes frees deferred by RecordStream
+            paddle.empty([1])  # processes the allocator's deferred frees
             paddle.device.synchronize()
             return paddle.device.cuda.memory_allocated()
 
@@ -1153,33 +1166,6 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
         for state, val in ((b1, np_vals[2]), (a1, np_vals[0])):
             r = _manager.reload(state, place)
             np.testing.assert_array_equal(r[0].numpy(), val)
-
-    def test_prefetch_allocator_flag_conditions(self):
-        good = {
-            "FLAGS_allocator_strategy": "auto_growth",
-            "FLAGS_use_system_allocator": False,
-            "FLAGS_use_stream_safe_cuda_allocator": True,
-            "FLAGS_use_cuda_malloc_async_allocator": False,
-        }
-        cases = [
-            (good, True),
-            ({**good, "FLAGS_allocator_strategy": "naive_best_fit"}, False),
-            ({**good, "FLAGS_use_system_allocator": True}, False),
-            ({**good, "FLAGS_use_stream_safe_cuda_allocator": False}, False),
-            ({**good, "FLAGS_use_cuda_malloc_async_allocator": True}, False),
-        ]
-        for flags, expected in cases:
-            with (
-                mock.patch.object(
-                    async_offload, "_stream_safe_allocator_state", None
-                ),
-                mock.patch.object(paddle, "get_flags", return_value=flags),
-            ):
-                self.assertEqual(
-                    async_offload._stream_safe_allocator_enabled(), expected
-                )
-        # Leave the cache unset so later tests query the real flags.
-        async_offload._stream_safe_allocator_state = None
 
     def test_training_steps_match_sync(self):
         def train(offload_async):
@@ -1247,9 +1233,8 @@ class TestRecomputeAsyncOffloadAllocators(unittest.TestCase):
         if not _has_cuda():
             self.skipTest("offload_async needs a CUDA device")
 
-    def _run_child(self, flags, expect_prefetch, tests):
+    def _run_child(self, flags, tests):
         env = dict(os.environ, **flags)
-        env[_EXPECT_PREFETCH_ENV] = "1" if expect_prefetch else "0"
         cmd = [sys.executable, os.path.abspath(__file__), "-v"]
         cmd += [f"TestRecomputeAsyncOffload.{t}" for t in tests]
         try:
@@ -1273,11 +1258,12 @@ class TestRecomputeAsyncOffloadAllocators(unittest.TestCase):
     def test_without_stream_safe_allocator(self):
         self._run_child(
             {"FLAGS_use_stream_safe_cuda_allocator": "0"},
-            expect_prefetch=False,
             tests=[
                 "test_clear_inflight",
                 "test_backward_target_block_reuse",
                 "test_prefetch_hits_and_grad",
+                "test_prefetch_reused_block_waits_main_reader",
+                "test_prefetch_dropped_target_waits_h2d",
             ],
         )
 
@@ -1286,10 +1272,9 @@ class TestRecomputeAsyncOffloadAllocators(unittest.TestCase):
             self.skipTest("VMM v2 allocator is not built on Windows")
         self._run_child(
             {"FLAGS_use_vmm_auto_growth_best_fit_allocator_v2": "1"},
-            expect_prefetch=True,
             tests=[
                 "test_training_steps_match_sync",
-                "test_prefetch_record_stream_protects_consumed_target",
+                "test_prefetch_hits_and_grad",
             ],
         )
 

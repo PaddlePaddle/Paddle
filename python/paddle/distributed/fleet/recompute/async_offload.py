@@ -61,6 +61,8 @@ class _Prefetched:
     state_ref: Any
     pending: _Pending
     targets: dict[int, Tensor]
+    # Targets come from this stream's pool and are only consumed on it.
+    stream: Any
 
 
 class _DeviceOffloader:
@@ -72,33 +74,6 @@ class _DeviceOffloader:
         self.forward_states: list[weakref.ReferenceType] = []
         self.prefetched: dict[int, _Prefetched] = {}
         self.prefetch_failed = False
-
-
-_stream_safe_allocator_state: bool | None = None
-
-
-def _stream_safe_allocator_enabled() -> bool:
-    global _stream_safe_allocator_state
-    if _stream_safe_allocator_state is None:
-        try:
-            flags = paddle.get_flags(
-                [
-                    "FLAGS_allocator_strategy",
-                    "FLAGS_use_system_allocator",
-                    "FLAGS_use_stream_safe_cuda_allocator",
-                    "FLAGS_use_cuda_malloc_async_allocator",
-                ]
-            )
-        except Exception:
-            return False
-        # Otherwise there are no per-stream pools and RecordStream is a no-op.
-        _stream_safe_allocator_state = (
-            flags.get("FLAGS_allocator_strategy") == "auto_growth"
-            and not flags.get("FLAGS_use_system_allocator", False)
-            and bool(flags.get("FLAGS_use_stream_safe_cuda_allocator", False))
-            and not flags.get("FLAGS_use_cuda_malloc_async_allocator", False)
-        )
-    return _stream_safe_allocator_state
 
 
 def _place_gpu_id(place) -> int | None:
@@ -186,7 +161,8 @@ class _AsyncOffloadManager:
     ) -> _Prefetched | None:
         entry = dev.prefetched.pop(key, None)
         if entry is not None:
-            # Stream-safe allocator orders target reuse after the prefetch H2D.
+            # Any later use or reuse of the targets is ordered after the H2D.
+            entry.stream.wait_event(entry.pending.event)
             entry.pending.resources = entry.pending.resources[0]
         return entry
 
@@ -276,8 +252,6 @@ class _AsyncOffloadManager:
             return
         if paddle.device.is_current_stream_capturing():
             return
-        if not _stream_safe_allocator_enabled():
-            return
         if nxt is None or nxt.device_id != dev.device_id:
             return
         key = id(nxt)
@@ -289,15 +263,22 @@ class _AsyncOffloadManager:
         while len(dev.prefetched) >= _MAX_PREFETCH:
             self._pop_prefetched_locked(dev, next(iter(dev.prefetched)))
 
+        main = paddle.device.current_stream()
         stream = dev.prefetch_stream
         try:
+            # Main's pool: the H2D waits for main's earlier users of the blocks.
+            with paddle.no_grad():
+                targets = {
+                    i: paddle.empty(nxt.shapes[i], dtype=nxt.dtypes[i])
+                    for i in nxt.pins
+                }
+            ev_alloc = paddle.device.Event()
+            ev_alloc.record(main)
             with paddle.device.stream_guard(stream), paddle.no_grad():
+                stream.wait_event(ev_alloc)
                 stream.wait_event(nxt.d2h_done)
-                targets = {}
                 for i, pin in nxt.pins.items():
-                    r = paddle.empty(nxt.shapes[i], dtype=nxt.dtypes[i])
-                    r.copy_(pin, non_blocking=True)
-                    targets[i] = r
+                    targets[i].copy_(pin, non_blocking=True)
                 ev = paddle.device.Event()
                 ev.record(stream)
         except Exception as e:
@@ -318,7 +299,9 @@ class _AsyncOffloadManager:
             event=ev,
             resources=(tuple(nxt.pins.values()), tuple(targets.values())),
         )
-        dev.prefetched[key] = _Prefetched(weakref.ref(nxt), pending, targets)
+        dev.prefetched[key] = _Prefetched(
+            weakref.ref(nxt), pending, targets, main
+        )
         dev.pending.append(pending)
 
     def reload(self, state: _AsyncOffloadState, place) -> dict[int, Tensor]:
@@ -332,8 +315,11 @@ class _AsyncOffloadManager:
                 return {i: pin.to(place) for i, pin in state.pins.items()}
 
             main = paddle.device.current_stream()
-            if entry is not None and entry.state_ref() is state:
-                main.wait_event(entry.pending.event)
+            if (
+                entry is not None
+                and entry.state_ref() is state
+                and entry.stream.cuda_stream == main.cuda_stream
+            ):
                 restored = entry.targets
             else:
                 main.wait_event(state.d2h_done)
@@ -355,11 +341,7 @@ class _AsyncOffloadManager:
             self._try_prefetch_locked(dev, pred)
         return restored
 
-    def record_used(self, state: _AsyncOffloadState, tensors) -> None:
-        """RecordStream records at call time; call after the consumers."""
-        for t in tensors:
-            if isinstance(t, core.eager.Tensor) and t._is_initialized():
-                t._record_stream()
+    def finish_backward(self, state: _AsyncOffloadState) -> None:
         with self._lock:
             self._poll_locked()
             dev = self._devices[state.device_id]

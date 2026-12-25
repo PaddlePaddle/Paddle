@@ -870,9 +870,7 @@ class RecomputeFunction(PyLayer):
                     forward_outputs_with_grad, backward_inputs_with_grad
                 )
             if async_state is not None:
-                _async_offload_manager.record_used(
-                    async_state, async_restored.values()
-                )
+                _async_offload_manager.finish_backward(async_state)
 
             # One gradient slot per flattened leaf, in the same order. A "no
             # replay grad" is reported either as None or, on some Paddle
