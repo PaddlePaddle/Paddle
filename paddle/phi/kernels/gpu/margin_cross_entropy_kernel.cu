@@ -43,6 +43,9 @@ __global__ void AddMarginToPositiveLogitsKernel(T* logit,
     if (real_label >= start_index && real_label < end_index) {
       int64_t offset = i * D + real_label - start_index;
       MT x = static_cast<MT>(logit[offset]);
+      // Rounding a normalized dot product can put it just outside [-1, 1].
+      const MT one = static_cast<MT>(1);
+      x = x > one ? one : (x < -one ? -one : x);
       MT theta = acos(x);
       theta *= static_cast<MT>(margin1);
       theta += static_cast<MT>(margin2);
