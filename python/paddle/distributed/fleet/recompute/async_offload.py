@@ -161,7 +161,7 @@ class _AsyncOffloadManager:
     ) -> _Prefetched | None:
         entry = dev.prefetched.pop(key, None)
         if entry is not None:
-            # Any later use or reuse of the targets is ordered after the H2D.
+            # Work on entry.stream, or ordered after it, now follows the H2D.
             entry.stream.wait_event(entry.pending.event)
             entry.pending.resources = entry.pending.resources[0]
         return entry
