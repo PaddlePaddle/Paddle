@@ -616,7 +616,24 @@ def _finish_d2h():
         for p in dev.pending:
             if p.kind == "d2h":
                 p.event.synchronize()
-    _manager.poll()
+    _poll()
+
+
+def _poll():
+    with _manager._lock:
+        _manager._poll_locked()
+
+
+def _drain():
+    with _manager._lock:
+        for dev in _manager._devices.values():
+            for p in dev.pending:
+                p.event.synchronize()
+        _manager._poll_locked()
+        for dev in _manager._devices.values():
+            dev.prefetched.clear()
+            dev.forward_states.clear()
+            dev.prefetch_failed = False
 
 
 def _pending_gpu_ptrs(dev):
@@ -650,7 +667,7 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
             self.skipTest("offload_async needs a CUDA device")
 
     def tearDown(self):
-        _manager.drain()
+        _drain()
 
     def _expected_hits(self, n_seg):
         enabled = async_offload._stream_safe_allocator_enabled()
@@ -750,7 +767,7 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
         np.testing.assert_array_equal((x * 1.0).numpy(), x_np)
         np.testing.assert_array_equal(x.numpy(), x_np)
 
-        _manager.drain()
+        _drain()
         self.assertTrue(x.place.is_cuda_pinned_place())
         np.testing.assert_array_equal(x.numpy(), x_np)
 
@@ -777,7 +794,7 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
                 getattr(x, clear)()
                 noise = paddle.full(_BIG, 9.0)
                 mem_before = paddle.device.cuda.memory_allocated()
-                _manager.drain()
+                _drain()
                 # The source is freed even when PyLayer still holds the impl.
                 freed = mem_before - paddle.device.cuda.memory_allocated()
                 self.assertGreaterEqual(freed, nbytes)
@@ -798,7 +815,7 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
         x = x0 * 1.0
         x_np = x0.numpy()
         out = recompute(_seg_one, x, offload_indices=[0], offload_async=True)
-        _manager.drain()
+        _drain()
 
         paddle.device.cuda.empty_cache()
         tmp = paddle.full(_BIG, 1.0)
@@ -992,7 +1009,7 @@ class TestRecomputeAsyncOffload(unittest.TestCase):
         def finish_prefetches():
             for p in list(dev.pending):
                 p.event.synchronize()
-            _manager.poll()
+            _poll()
 
         r3 = _manager.reload(states[3], place)  # miss; prefetches states[2]
         self.assertIn(id(states[2]), dev.prefetched)

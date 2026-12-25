@@ -190,10 +190,6 @@ class _AsyncOffloadManager:
             entry.pending.resources = entry.pending.resources[0]
         return entry
 
-    def poll(self) -> None:
-        with self._lock:
-            self._poll_locked()
-
     def _throttle_locked(self, dev: _DeviceOffloader) -> None:
         while True:
             inflight = [p for p in dev.pending if p.kind == "d2h"]
@@ -374,18 +370,6 @@ class _AsyncOffloadManager:
                 p.event.synchronize()
             self._poll_locked()
             dev.prefetched.clear()
-
-    def drain(self) -> None:
-        """Tests only."""
-        with self._lock:
-            for dev in self._devices.values():
-                for p in dev.pending:
-                    p.event.synchronize()
-            self._poll_locked()
-            for dev in self._devices.values():
-                dev.prefetched.clear()
-                dev.forward_states.clear()
-                dev.prefetch_failed = False
 
 
 _manager = _AsyncOffloadManager()
