@@ -4101,6 +4101,12 @@ def cosine_embedding_loss(
             "The data type of label Variable must be 'int32', 'int64', 'float32', 'float64'"
         )
 
+    if reduction not in ['sum', 'mean', 'none']:
+        raise ValueError(
+            "The value of 'reduction' in cosine_embedding_loss should be 'sum', "
+            f"'mean' or 'none', but received {reduction}, which is not allowed."
+        )
+
     prod_sum = (input1 * input2).sum(axis=-1)
     mag_square1 = paddle.square(input1).sum(axis=-1) + 10e-12
     mag_square2 = paddle.square(input2).sum(axis=-1) + 10e-12
