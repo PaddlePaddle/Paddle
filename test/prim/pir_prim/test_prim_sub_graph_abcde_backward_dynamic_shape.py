@@ -97,6 +97,26 @@ def batch_norm_net2(x, y, z):
     )
 
 
+def batch_norm_train_net1(x, y, z):
+    var = paddle.ones([40], dtype="float32")
+    mean = paddle.zeros([40], dtype='float32')
+    # use_global_stats=False keeps the batch_norm_grad op decomposable in the
+    # prim backward path. The global-stats NCHW FP32 4D path keeps the native
+    # kernel (decomp_trans.cc) and is covered by
+    # test_batch_norm_global_stats_decomp.py.
+    return paddle.nn.functional.batch_norm(
+        x, mean, var, y, z, use_global_stats=False
+    )
+
+
+def batch_norm_train_net2(x, y, z):
+    var = paddle.ones([40], dtype="float32")
+    mean = paddle.zeros([40], dtype='float32')
+    return paddle.nn.functional.batch_norm(
+        x, mean, var, y, z, use_global_stats=False
+    )
+
+
 def batch_norm_net3(x, y, z):
     var = paddle.ones([60], dtype="float32")
     mean = paddle.zeros([60], dtype='float32')
@@ -552,7 +572,7 @@ class TestPrimBatchNormWithGrad1(TestPrimThreeWithGrad):
         self.x = np.random.random(self.x_shape).astype(self.dtype)
         self.y = np.random.random(self.y_shape).astype(self.dtype)
         self.z = np.random.random(self.z_shape).astype(self.dtype)
-        self.net = batch_norm_net1
+        self.net = batch_norm_train_net1
         self.enable_cinn = False
         self.tol = 1e-5
 
@@ -571,7 +591,7 @@ class TestPrimBatchNormWithGrad2(TestPrimThreeWithGrad):
         self.x = np.random.random(self.x_shape).astype(self.dtype)
         self.y = np.random.random(self.y_shape).astype(self.dtype)
         self.z = np.random.random(self.z_shape).astype(self.dtype)
-        self.net = batch_norm_net2
+        self.net = batch_norm_train_net2
         self.enable_cinn = False
         self.tol = 1e-5
 
@@ -590,7 +610,7 @@ class TestPrimBatchNormWithGrad3(TestPrimThreeWithGrad):
         self.x = np.random.random(self.x_shape).astype(self.dtype)
         self.y = np.random.random(self.y_shape).astype(self.dtype)
         self.z = np.random.random(self.z_shape).astype(self.dtype)
-        self.net = batch_norm_net2
+        self.net = batch_norm_train_net2
         self.enable_cinn = False
         self.tol = 1e-5
 

@@ -4,6 +4,7 @@ set(TEST_PRIM_PURE_PIR_CASES
     test_decompose_op
     test_vjp_prim
     test_batch_norm_shape_check
+    test_batch_norm_global_stats_decomp
     test_builtin_slice
     test_prim_program
     test_prim_simpnet

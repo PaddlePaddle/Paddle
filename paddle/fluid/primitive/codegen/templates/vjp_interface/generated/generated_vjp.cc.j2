@@ -19,7 +19,7 @@ COMMON_DECLARE_string(tensor_operants_mode);
 namespace paddle {
 namespace primitive {
 {% macro sig(fwd_name, name, inputs, attrs, outputs) -%}
-std::vector<std::vector<paddle::Tensor>> {{fwd_name}}_vjp({{common.params(inputs, attrs, attrs is exist_mutable_attribute)}}, const std::vector<std::vector<bool>>& stop_gradients)
+std::vector<std::vector<paddle::Tensor>> {{fwd_name}}_vjp({{common.params(inputs, attrs, attrs is exist_mutable_attribute)}}, const std::vector<std::vector<bool>>& stop_gradients{% if fwd_name == "batch_norm" %}, bool preserve_global_stats_bn{% endif %})
 {%- endmacro -%}
 
 {% macro join_need_skip(attrs, api_name) %}
@@ -51,6 +51,13 @@ for (auto arg: stop_gradients) {
 std::string op_name = "{{api.name}}";
 auto need_skip = paddle::prim::StaticCompositeContext::Instance().CheckSkipCompOps(op_name);
 {{join_need_skip(api.attrs, api.name)}}
+{% if api.name == "batch_norm_grad" %}
+  // Match the global-stats BatchNorm path preserved in forward PIR.
+  need_skip = need_skip ||
+              (preserve_global_stats_bn && use_global_stats &&
+               data_format == "NCHW" && x.shape().size() == 4 &&
+               x.dtype() == phi::DataType::FLOAT32);
+{% endif %}
 if (paddle::prim::StaticCompositeContext::Instance().IsBwdPrimEnabled() && !need_skip) {
 {% filter indent(2, True) %}{{body_prim(api)}}{% endfilter %}
 } else {
