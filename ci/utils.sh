@@ -477,7 +477,7 @@ function cmake_base() {
         -DCUDA_ARCH_BIN="${CUDA_ARCH_BIN}"
         -DWITH_ONNXRUNTIME=${WITH_ONNXRUNTIME:-OFF}
         -DWITH_NVCC_LAZY=${WITH_NVCC_LAZY:-ON}
-        -DWITH_CUDNN_FRONTEND=${WITH_CUDNN_FRONTEND:-OFF}
+        -DWITH_CUDNN_FRONTEND=${WITH_CUDNN_FRONTEND:-ON}
         -DFA_BUILD_WITH_CACHE=${FA_BUILD_WITH_CACHE:ON}
     ========================================
 EOF
@@ -532,7 +532,7 @@ EOF
         -DWITH_ONNXRUNTIME=${WITH_ONNXRUNTIME:-OFF}  \
         -DWITH_NVCC_LAZY=${WITH_NVCC_LAZY:-ON} \
         -DFA_BUILD_WITH_CACHE=${FA_BUILD_WITH_CACHE:ON} \
-        -DWITH_CUDNN_FRONTEND=${WITH_CUDNN_FRONTEND:-OFF};build_error=$?
+        -DWITH_CUDNN_FRONTEND=${WITH_CUDNN_FRONTEND:-ON};build_error=$?
 
     if [ "$build_error" != 0 ];then
         return 7;

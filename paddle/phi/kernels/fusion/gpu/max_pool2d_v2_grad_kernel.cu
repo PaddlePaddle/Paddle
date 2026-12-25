@@ -143,17 +143,14 @@ void MaxPoolV2GradCUDNNKernel(const Context& dev_ctx,
                                     input_dtype,
                                     saved_idx_dtype);
 
-  if (plan_cache.FindPlan(feature_vector, handle)) {
-    const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
-    int64_t workspace_size = 0;
-    plan_cache.GetPlanAndWorkspaceSize(
-        feature_vector, &cached_plan, &workspace_size, handle);
-    helper::ExecutePlan(handle,
-                        &workspace_handle,
-                        &data_ptrs,
-                        &uids,
-                        cached_plan->get_raw_desc(),
-                        workspace_size);
+  helper::WorkspaceFallbackState fallback_state;
+  if (helper::TryExecuteCachedPlan(handle,
+                                   &workspace_handle,
+                                   &data_ptrs,
+                                   &uids,
+                                   feature_vector,
+                                   &plan_cache,
+                                   &fallback_state)) {
     return;
   }
 
@@ -209,7 +206,8 @@ void MaxPoolV2GradCUDNNKernel(const Context& dev_ctx,
                                &plans,
                                exhaustive_search,
                                feature_vector,
-                               &plan_cache);
+                               &plan_cache,
+                               &fallback_state);
 }
 
 template <typename T, typename Context>
