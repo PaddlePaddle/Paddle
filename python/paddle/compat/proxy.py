@@ -489,6 +489,327 @@ def _make_torch_proxy_spec(fullname: str):
 TORCH_PROXY_FINDER = TorchProxyMetaFinder()
 TORCH_MODULES_CACHE: dict[str, types.ModuleType] = {}
 
+_GLOBAL_COMPAT_LOCK = threading.RLock()
+_GLOBAL_COMPAT_GUARD_DEPTH: int = 0
+_GLOBAL_COMPAT_GUARD_THREADS: dict[int, int] = {}
+_GLOBAL_COMPAT_GUARD_BASE_STATE: tuple[bool, set[str], bool] | None = None
+
+_SCOPED_MODULES_MISSING = object()
+_SCOPED_MODULES_DELETED = object()
+
+
+class _ScopedModulesView(dict):
+    """Scoped ``sys.modules`` mapping view for lexically scoped modules.
+
+    Unblocked ``torch*`` lookups are resolved lazily against the finder's
+    private proxy table (ignoring any global ``sys.modules["torch"]`` entry,
+    including real torch or ``None`` sentinels). Writes and deletions to
+    unblocked ``torch*`` keys are isolated in ``_local_overrides`` so global
+    ``sys.modules`` is never mutated. All other keys delegate live to global
+    ``sys.modules``.
+    """
+
+    def __init__(self, finder: ScopedTorchProxyFinder) -> None:
+        super().__init__()
+        self._finder = finder
+        self._local_overrides: dict[str, Any] = {}
+
+    @staticmethod
+    def _is_proxied_key(key: Any) -> bool:
+        return (
+            isinstance(key, str)
+            and _is_torch_module(key)
+            and not _is_torch_proxy_blocked_module(key)
+        )
+
+    def _resolve_torch_proxy(self, key: str) -> Any:
+        with self._finder._lock:
+            override = self._local_overrides.get(key, _SCOPED_MODULES_MISSING)
+            if override is _SCOPED_MODULES_DELETED:
+                return _SCOPED_MODULES_MISSING
+            if override is not _SCOPED_MODULES_MISSING:
+                return override
+            cached = self._finder._proxy_table.get(key)
+            if cached is not None:
+                return cached
+            try:
+                return self._finder._build_scoped_proxy(
+                    key, self._finder._proxy_table
+                )
+            except ModuleNotFoundError as e:
+                if e.name is not None and (
+                    e.name == key or key.startswith(f"{e.name}.")
+                ):
+                    return _SCOPED_MODULES_MISSING
+                raise
+
+    def clear_overrides(self) -> None:
+        with self._finder._lock:
+            self._local_overrides.clear()
+
+    def __getitem__(self, key: Any) -> Any:
+        if self._is_proxied_key(key):
+            mod = self._resolve_torch_proxy(key)
+            if mod is _SCOPED_MODULES_MISSING:
+                raise KeyError(key)
+            return mod
+        return sys.modules[key]
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if self._is_proxied_key(key):
+            mod = self._resolve_torch_proxy(key)
+            return default if mod is _SCOPED_MODULES_MISSING else mod
+        return sys.modules.get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        if self._is_proxied_key(key):
+            return self._resolve_torch_proxy(key) is not _SCOPED_MODULES_MISSING
+        return key in sys.modules
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        if self._is_proxied_key(key):
+            with self._finder._lock:
+                if value is self._finder._proxy_table.get(key):
+                    self._local_overrides.pop(key, None)
+                else:
+                    self._local_overrides[key] = value
+            return
+        sys.modules[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        if self._is_proxied_key(key):
+            with self._finder._lock:
+                if self._resolve_torch_proxy(key) is _SCOPED_MODULES_MISSING:
+                    raise KeyError(key)
+                self._local_overrides[key] = _SCOPED_MODULES_DELETED
+            return
+        del sys.modules[key]
+
+    def pop(self, key: Any, *args: Any) -> Any:
+        if len(args) > 1:
+            raise TypeError(
+                f"pop expected at most 2 arguments, got {1 + len(args)}"
+            )
+        if self._is_proxied_key(key):
+            with self._finder._lock:
+                mod = self._resolve_torch_proxy(key)
+                if mod is _SCOPED_MODULES_MISSING:
+                    if args:
+                        return args[0]
+                    raise KeyError(key)
+                self._local_overrides[key] = _SCOPED_MODULES_DELETED
+                return mod
+        return sys.modules.pop(key, *args)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if self._is_proxied_key(key):
+            with self._finder._lock:
+                mod = self._resolve_torch_proxy(key)
+                if mod is not _SCOPED_MODULES_MISSING:
+                    return mod
+                self._local_overrides[key] = default
+                return default
+        return sys.modules.setdefault(key, default)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        for k, v in dict(*args, **kwargs).items():
+            self[k] = v
+
+    def _merged_snapshot(self) -> dict[str, Any]:
+        snap = dict(sys.modules)
+        with self._finder._lock:
+            for k in list(snap):
+                if self._is_proxied_key(k):
+                    del snap[k]
+            if (
+                "torch" not in self._local_overrides
+                and "torch" not in self._finder._proxy_table
+                and not _is_torch_proxy_blocked_module("torch")
+            ):
+                self._resolve_torch_proxy("torch")
+            snap.update(self._finder._proxy_table)
+            for k, v in self._local_overrides.items():
+                if v is _SCOPED_MODULES_DELETED:
+                    snap.pop(k, None)
+                else:
+                    snap[k] = v
+        return snap
+
+    def __bool__(self) -> bool:
+        return bool(
+            sys.modules or self._finder._proxy_table or self._local_overrides
+        )
+
+    def __iter__(self):
+        return iter(self._merged_snapshot())
+
+    def __len__(self) -> int:
+        return len(self._merged_snapshot())
+
+    def keys(self):
+        return self._merged_snapshot().keys()
+
+    def values(self):
+        return self._merged_snapshot().values()
+
+    def items(self):
+        return self._merged_snapshot().items()
+
+    def copy(self) -> dict[str, Any]:
+        return self._merged_snapshot()
+
+    def __or__(self, other: Any):
+        if isinstance(other, dict):
+            return self._merged_snapshot() | other
+        return NotImplemented
+
+    def __ror__(self, other: Any):
+        if isinstance(other, dict):
+            return other | self._merged_snapshot()
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return repr(self._merged_snapshot())
+
+
+class _ScopedSysProxy(types.ModuleType):
+    """Scoped ``sys`` module proxy whose ``modules`` attribute is isolated."""
+
+    def __init__(self, finder: ScopedTorchProxyFinder) -> None:
+        super().__init__("sys", getattr(sys, "__doc__", None))
+        object.__setattr__(self, "_scoped_modules", _ScopedModulesView(finder))
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "modules":
+            return object.__getattribute__(self, "_scoped_modules")
+        if name in ("_scoped_modules", "__class__"):
+            return object.__getattribute__(self, name)
+        return getattr(sys, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "modules":
+            raise AttributeError("cannot rebind scoped sys.modules")
+        setattr(sys, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(sys, name)
+
+    def __dir__(self) -> list[str]:
+        return dir(sys)
+
+
+class _ScopedImportlibUtilProxy(types.ModuleType):
+    """Scoped ``importlib.util`` proxy for ``find_spec("torch*")``."""
+
+    def __init__(self, finder: ScopedTorchProxyFinder) -> None:
+        super().__init__(
+            "importlib.util", getattr(importlib.util, "__doc__", None)
+        )
+        object.__setattr__(self, "_finder", finder)
+
+    def find_spec(self, name: str, package: str | None = None):
+        fullname = importlib.util.resolve_name(name, package)
+        if _is_torch_module(fullname) and not _is_torch_proxy_blocked_module(
+            fullname
+        ):
+            finder = object.__getattribute__(self, "_finder")
+            with finder._lock:
+                overrides = finder._scoped_sys._scoped_modules._local_overrides
+                override = overrides.get(fullname, _SCOPED_MODULES_MISSING)
+                if (
+                    override is not _SCOPED_MODULES_MISSING
+                    and override is not _SCOPED_MODULES_DELETED
+                ):
+                    if override is None:
+                        raise ModuleNotFoundError(
+                            f"import of {fullname} halted; None in sys.modules",
+                            name=fullname,
+                        )
+                    spec = getattr(override, "__spec__", None)
+                    if spec is None:
+                        raise ValueError(f"{fullname}.__spec__ is None")
+                    return spec
+                cached = finder._proxy_table.get(fullname)
+                if cached is not None:
+                    return cached.__spec__
+                try:
+                    return _make_torch_proxy_spec(fullname)
+                except ModuleNotFoundError as e:
+                    if e.name is not None and (
+                        e.name == fullname or fullname.startswith(f"{e.name}.")
+                    ):
+                        return None
+                    raise
+        return importlib.util.find_spec(name, package)
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in ("find_spec", "_finder", "__class__"):
+            return object.__getattribute__(self, name)
+        return getattr(importlib.util, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(importlib.util, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(importlib.util, name)
+
+    def __dir__(self) -> list[str]:
+        return dir(importlib.util)
+
+
+class _ScopedImportlibProxy(types.ModuleType):
+    """Scoped ``importlib`` proxy routing ``import_module`` and ``.util``."""
+
+    def __init__(self, finder: ScopedTorchProxyFinder) -> None:
+        super().__init__("importlib", getattr(importlib, "__doc__", None))
+        object.__setattr__(self, "_finder", finder)
+
+    def import_module(self, name: str, package: str | None = None):
+        fullname = importlib.util.resolve_name(name, package)
+        finder = object.__getattribute__(self, "_finder")
+        if fullname == "sys":
+            return finder._scoped_sys
+        if fullname == "importlib":
+            return finder._scoped_importlib
+        if fullname == "importlib.util":
+            return finder._scoped_importlib_util
+        if _is_torch_module(fullname) and not _is_torch_proxy_blocked_module(
+            fullname
+        ):
+            with finder._lock:
+                overrides = finder._scoped_sys._scoped_modules._local_overrides
+                override = overrides.get(fullname, _SCOPED_MODULES_MISSING)
+                if (
+                    override is not _SCOPED_MODULES_MISSING
+                    and override is not _SCOPED_MODULES_DELETED
+                ):
+                    if override is None:
+                        raise ModuleNotFoundError(
+                            f"import of {fullname} halted; None in sys.modules",
+                            name=fullname,
+                        )
+                    return override
+                return finder._build_scoped_proxy(fullname, finder._proxy_table)
+        return importlib.import_module(name, package)
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "util":
+            return object.__getattribute__(
+                self, "_finder"
+            )._scoped_importlib_util
+        if name in ("import_module", "_finder", "__class__"):
+            return object.__getattribute__(self, name)
+        return getattr(importlib, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(importlib, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(importlib, name)
+
+    def __dir__(self) -> list[str]:
+        return dir(importlib)
+
 
 class ScopedTorchProxyFinder:
     """Meta path finder for scoped ``torch -> paddle`` proxy loading.
@@ -515,9 +836,15 @@ class ScopedTorchProxyFinder:
             self._finder = finder
 
         def create_module(self, spec):
-            if hasattr(self._inner, "create_module"):
-                return self._inner.create_module(spec)
-            return None
+            self._finder._record_scoped_origin(getattr(spec, "origin", None))
+            stack = self._finder._active_loading_stack()
+            stack.append(spec.name)
+            try:
+                if hasattr(self._inner, "create_module"):
+                    return self._inner.create_module(spec)
+                return None
+            finally:
+                stack.pop()
 
         def exec_module(self, module):
             self._finder._refresh_scoped_builtins()
@@ -526,7 +853,16 @@ class ScopedTorchProxyFinder:
             # so replacing it later has no effect on the code being executed.
             module.__dict__["__builtins__"] = self._finder._scoped_builtins
             module.__dict__[MAGIC_ENABLED_MODULE_ATTR] = True
-            self._inner.exec_module(module)
+            origin = getattr(
+                getattr(module, "__spec__", None), "origin", None
+            ) or getattr(module, "__file__", None)
+            self._finder._record_scoped_origin(origin)
+            stack = self._finder._active_loading_stack()
+            stack.append(module.__name__)
+            try:
+                self._inner.exec_module(module)
+            finally:
+                stack.pop()
 
         def __getattr__(self, name):
             # get_source / get_code / get_resource_reader / is_package ...
@@ -541,6 +877,17 @@ class ScopedTorchProxyFinder:
         # imports from different threads build the same table.
         self._lock = threading.RLock()
         self._scoped_builtins: dict[str, Any] = {}
+        self._scoped_sys = _ScopedSysProxy(self)
+        self._scoped_importlib_util = _ScopedImportlibUtilProxy(self)
+        self._scoped_importlib = _ScopedImportlibProxy(self)
+        # Resolved realpaths of in-scope extension modules (.so) so C-API
+        # PyImport_* calls from those extensions remain lexically scoped even
+        # when invoked later from an out-of-scope caller.
+        self._scoped_extension_paths: set[str] = set()
+        self._realpath_cache: dict[str, str] = {}
+        # Thread-local stack of in-scope module names currently executing
+        # create_module/exec_module (covers single-phase C PyInit_* calls).
+        self._active_loading = threading.local()
 
     # ------------------------------------------------------------------
     # scope bookkeeping
@@ -602,6 +949,12 @@ class ScopedTorchProxyFinder:
     def _build_scoped_proxy(
         self, fullname: str, table: dict[str, ProxyModule]
     ) -> ProxyModule:
+        overrides = self._scoped_sys._scoped_modules._local_overrides
+        cur = fullname
+        while cur:
+            if overrides.get(cur) is _SCOPED_MODULES_DELETED:
+                overrides.pop(cur, None)
+            cur = cur.rpartition(".")[0]
         module = table.get(fullname)
         if module is not None:
             return module
@@ -622,13 +975,14 @@ class ScopedTorchProxyFinder:
         return module
 
     def drop_proxy_table(self) -> None:
-        """Clear the cached proxy table.
+        """Clear the cached proxy table and scoped ``sys.modules`` overrides.
 
         Already-bound modules keep their existing proxy objects; subsequent
         imports rebuild proxies lazily against the current ``GLOBAL_OVERRIDES``.
         """
         with self._lock:
             self._proxy_table.clear()
+            self._scoped_sys._scoped_modules.clear_overrides()
 
     # ------------------------------------------------------------------
     # private `__builtins__` and `__import__`
@@ -649,7 +1003,31 @@ class ScopedTorchProxyFinder:
     def _scoped_import(
         self, name, globals=None, locals=None, fromlist=(), level=0
     ):
-        """``__import__`` for in-scope modules: ``torch*`` resolves to proxies."""
+        """``__import__`` for in-scope modules.
+
+        Redirects ``torch*`` imports to private ``ProxyModule`` instances and
+        returns scoped views for ``sys``, ``importlib``, and ``importlib.util``
+        so that ``sys.modules.get("torch")``, ``importlib.import_module``,
+        and ``importlib.util.find_spec("torch")`` also resolve to proxies
+        without touching global ``sys.modules``.
+        """
+        if level == 0:
+            if name == "sys":
+                return self._scoped_sys
+            if name == "importlib":
+                if fromlist:
+                    builtins.__import__(name, globals, locals, fromlist, 0)
+                return self._scoped_importlib
+            if name == "importlib.util":
+                return (
+                    self._scoped_importlib_util
+                    if fromlist
+                    else self._scoped_importlib
+                )
+            if name.startswith("importlib."):
+                res = builtins.__import__(name, globals, locals, fromlist, 0)
+                return res if fromlist else self._scoped_importlib
+
         if (
             level != 0
             or not _is_torch_module(name)
@@ -703,8 +1081,127 @@ class ScopedTorchProxyFinder:
                     ) from None
             return leaf
 
+    def _active_loading_stack(self) -> list[str]:
+        stack = getattr(self._active_loading, "stack", None)
+        if stack is None:
+            stack = []
+            self._active_loading.stack = stack
+        return stack
+
+    def _resolve_realpath(self, path: str) -> str:
+        real = self._realpath_cache.get(path)
+        if real is None:
+            real = os.path.realpath(path)
+            self._realpath_cache[path] = real
+        return real
+
+    def _record_scoped_origin(self, origin: str | None) -> None:
+        if not origin or origin in ("built-in", "frozen"):
+            return
+        real = self._resolve_realpath(origin)
+        with self._lock:
+            self._scoped_extension_paths.add(real)
+
+    def _is_scoped_extension_path(self, path: str | None) -> bool:
+        if not path:
+            return False
+        real = self._resolve_realpath(path)
+        return real in self._scoped_extension_paths
+
+    def _is_c_import_in_scope(
+        self, globals_dict: Any, caller_path: str | None
+    ) -> bool:
+        if self not in sys.meta_path:
+            return False
+        if self._is_scoped_extension_path(caller_path):
+            return True
+        if isinstance(globals_dict, dict):
+            mod_name = globals_dict.get("__name__")
+            if isinstance(mod_name, str) and _is_torch_proxy_blocked_module(
+                mod_name
+            ):
+                return False
+            if globals_dict.get(MAGIC_ENABLED_MODULE_ATTR):
+                return True
+            if isinstance(mod_name, str) and self._is_in_scope(mod_name):
+                return True
+        stack = self._active_loading_stack()
+        if stack and not _is_torch_proxy_blocked_module(stack[-1]):
+            return True
+        frame = inspect.currentframe()
+        try:
+            while frame is not None:
+                f_globals = frame.f_globals
+                mod_name = f_globals.get("__name__")
+                if isinstance(mod_name, str) and not (
+                    mod_name == __name__
+                    or mod_name.startswith("importlib._bootstrap")
+                ):
+                    if _is_torch_proxy_blocked_module(mod_name):
+                        return False
+                    if f_globals.get(MAGIC_ENABLED_MODULE_ATTR):
+                        return True
+                    if self._is_in_scope(mod_name):
+                        return True
+                frame = frame.f_back
+        finally:
+            del frame
+        return False
+
 
 SCOPED_TORCH_PROXY_FINDER = ScopedTorchProxyFinder()
+
+
+def _scoped_c_import(
+    name: str,
+    globals_dict: Any = None,
+    locals_dict: Any = None,
+    fromlist: Any = None,
+    level: int = 0,
+    caller_path: str | None = None,
+    return_leaf: bool = False,
+) -> Any:
+    """Entry point invoked by link-time ``--wrap=PyImport_*`` C++ shims.
+
+    Returns the scoped ``ProxyModule`` (or local override) when a C/C++
+    extension imports an unblocked ``torch*`` module within an active lexical
+    scope, or ``None`` to tell the C shim to fall back to ``__real_PyImport_*``.
+    """
+    if (
+        level != 0
+        or not isinstance(name, str)
+        or not _is_torch_module(name)
+        or _is_torch_proxy_blocked_module(name)
+    ):
+        return None
+
+    finder = SCOPED_TORCH_PROXY_FINDER
+    if not finder._is_c_import_in_scope(globals_dict, caller_path):
+        return None
+
+    if return_leaf:
+        with finder._lock:
+            overrides = finder._scoped_sys._scoped_modules._local_overrides
+            override = overrides.get(name, _SCOPED_MODULES_MISSING)
+            if (
+                override is not _SCOPED_MODULES_MISSING
+                and override is not _SCOPED_MODULES_DELETED
+            ):
+                if override is None:
+                    raise ModuleNotFoundError(
+                        f"import of {name} halted; None in sys.modules",
+                        name=name,
+                    )
+                return override
+            return finder._build_scoped_proxy(name, finder._proxy_table)
+
+    return finder._scoped_import(
+        name,
+        globals_dict,
+        locals_dict,
+        fromlist or (),
+        level,
+    )
 
 
 def _clear_torch_proxy_modules():
@@ -818,10 +1315,11 @@ def enable_compat(
     Args:
         scope (str or Iterable[str], optional): Specific module or modules to enable
             the torch proxy for at level 1 or 3. Must be declared *before* importing
-            the target package; in-scope modules resolve ``import torch*`` through a
-            lexically bound private proxy table without modifying ``sys.modules["torch*"]``
-            (note that ``importlib.import_module("torch")`` and ``sys.modules["torch"]``
-            still refer to the real torch if installed). Scope declarations persist
+            the target package; in-scope modules resolve ``import torch*``,
+            ``sys.modules["torch*"]``, ``importlib.import_module("torch*")``,
+            and ``importlib.util.find_spec("torch*")`` via a private lexical
+            proxy table without modifying global ``sys.modules["torch*"]``.
+            Scope declarations persist
             across ``disable_compat()`` calls. If None, enables the torch proxy
             globally. Defaults to None.
         blocked_modules (str or Iterable[str], optional): Specific module or modules to
@@ -873,10 +1371,11 @@ def enable_compat(
         if scope is not None and not _use_legacy_scoped_proxy():
             _enable_scoped_compat(scope)
         else:
-            _register_compat_override()
-            _swap_torch_modules_to_cache()
-            _modify_scope_of_torch_proxy(scope, silent=silent)
-            sys.meta_path.insert(0, TORCH_PROXY_FINDER)
+            with _GLOBAL_COMPAT_LOCK:
+                _register_compat_override()
+                _swap_torch_modules_to_cache()
+                _modify_scope_of_torch_proxy(scope, silent=silent)
+                sys.meta_path.insert(0, TORCH_PROXY_FINDER)
         if _CompatLevel.API_ALIAS in compat_level:
             _apply_paddle_namespace_aliases()
     else:
@@ -900,17 +1399,21 @@ def disable_compat() -> None:
             ... except ModuleNotFoundError:
             ...     print("PyTorch compat is disabled.")
     """
-    if TORCH_PROXY_FINDER not in sys.meta_path and not _PADDLE_NAMESPACE_SAVED:
-        if SCOPED_TORCH_PROXY_FINDER not in sys.meta_path:
-            warnings.warn("torch compat is not installed.")
-        return
+    with _GLOBAL_COMPAT_LOCK:
+        if (
+            TORCH_PROXY_FINDER not in sys.meta_path
+            and not _PADDLE_NAMESPACE_SAVED
+        ):
+            if SCOPED_TORCH_PROXY_FINDER not in sys.meta_path:
+                warnings.warn("torch compat is not installed.")
+            return
 
-    if TORCH_PROXY_FINDER in sys.meta_path:
-        sys.meta_path.remove(TORCH_PROXY_FINDER)
-        _clear_torch_proxy_modules()
-        _copy_torch_modules_from_cache()
+        if TORCH_PROXY_FINDER in sys.meta_path:
+            sys.meta_path.remove(TORCH_PROXY_FINDER)
+            _clear_torch_proxy_modules()
+            _copy_torch_modules_from_cache()
 
-    _restore_paddle_namespace_aliases()
+        _restore_paddle_namespace_aliases()
 
 
 @contextmanager
@@ -957,6 +1460,7 @@ def use_compat_guard(
             ...
             ...     assert torch.sin is paddle.sin
     """
+    global _GLOBAL_COMPAT_GUARD_DEPTH, _GLOBAL_COMPAT_GUARD_BASE_STATE
     scope = _parse_scope(scope)
     if enable and scope is not None and not _use_legacy_scoped_proxy():
         # Lexical scope declaration stays installed; leaving the guard touches
@@ -964,35 +1468,117 @@ def use_compat_guard(
         _enable_scoped_compat(scope)
         yield
         return
-    already_has_torch_proxy = TORCH_PROXY_FINDER in sys.meta_path
-    original_local_enabled_scope = set(TORCH_PROXY_FINDER._local_enabled_scope)
-    original_globally_enabled = TORCH_PROXY_FINDER._globally_enabled
-    if enable == already_has_torch_proxy and (
-        (original_globally_enabled and scope is None)
-        or (original_local_enabled_scope == (scope or set()))
-    ):
-        yield
-        return
     if enable:
-        enable_compat(scope=scope, silent=silent)
+        cur_tid = threading.get_ident()
+        with _GLOBAL_COMPAT_LOCK:
+            other_active = any(
+                tid != cur_tid for tid in _GLOBAL_COMPAT_GUARD_THREADS
+            )
+            if other_active and not silent:
+                warnings.warn(
+                    "use_compat_guard() in global/legacy mode is not isolated "
+                    "across concurrent threads; prefer "
+                    "enable_compat(scope=...) for thread-safe lexical scoping.",
+                    category=UserWarning,
+                    stacklevel=3,
+                )
+            already_has_torch_proxy = TORCH_PROXY_FINDER in sys.meta_path
+            original_local_enabled_scope = set(
+                TORCH_PROXY_FINDER._local_enabled_scope
+            )
+            original_globally_enabled = TORCH_PROXY_FINDER._globally_enabled
+            if _GLOBAL_COMPAT_GUARD_DEPTH == 0:
+                _GLOBAL_COMPAT_GUARD_BASE_STATE = (
+                    already_has_torch_proxy,
+                    original_local_enabled_scope,
+                    original_globally_enabled,
+                )
+            _GLOBAL_COMPAT_GUARD_DEPTH += 1
+            _GLOBAL_COMPAT_GUARD_THREADS[cur_tid] = (
+                _GLOBAL_COMPAT_GUARD_THREADS.get(cur_tid, 0) + 1
+            )
+            already_matching = already_has_torch_proxy and (
+                (original_globally_enabled and scope is None)
+                or (original_local_enabled_scope == (scope or set()))
+            )
+            if not already_matching:
+                try:
+                    if already_has_torch_proxy:
+                        _modify_scope_of_torch_proxy(scope, silent=silent)
+                    else:
+                        enable_compat(scope=scope, silent=silent)
+                except BaseException:
+                    _GLOBAL_COMPAT_GUARD_DEPTH -= 1
+                    rem = _GLOBAL_COMPAT_GUARD_THREADS[cur_tid] - 1
+                    if rem <= 0:
+                        _GLOBAL_COMPAT_GUARD_THREADS.pop(cur_tid, None)
+                    else:
+                        _GLOBAL_COMPAT_GUARD_THREADS[cur_tid] = rem
+                    if _GLOBAL_COMPAT_GUARD_DEPTH == 0:
+                        _GLOBAL_COMPAT_GUARD_BASE_STATE = None
+                    raise
         try:
             yield
         finally:
-            TORCH_PROXY_FINDER._local_enabled_scope = (
-                original_local_enabled_scope
-            )
-            TORCH_PROXY_FINDER._globally_enabled = original_globally_enabled
-            disable_compat()
+            with _GLOBAL_COMPAT_LOCK:
+                _GLOBAL_COMPAT_GUARD_DEPTH -= 1
+                rem = _GLOBAL_COMPAT_GUARD_THREADS.get(cur_tid, 1) - 1
+                if rem <= 0:
+                    _GLOBAL_COMPAT_GUARD_THREADS.pop(cur_tid, None)
+                else:
+                    _GLOBAL_COMPAT_GUARD_THREADS[cur_tid] = rem
+                if _GLOBAL_COMPAT_GUARD_DEPTH == 0:
+                    base_state = _GLOBAL_COMPAT_GUARD_BASE_STATE
+                    _GLOBAL_COMPAT_GUARD_BASE_STATE = None
+                    if base_state is not None:
+                        (
+                            base_enabled,
+                            base_local_scope,
+                            base_globally_enabled,
+                        ) = base_state
+                        TORCH_PROXY_FINDER._local_enabled_scope = (
+                            base_local_scope
+                        )
+                        TORCH_PROXY_FINDER._globally_enabled = (
+                            base_globally_enabled
+                        )
+                        if not base_enabled:
+                            disable_compat()
+                elif not any(
+                    tid != cur_tid for tid in _GLOBAL_COMPAT_GUARD_THREADS
+                ):
+                    TORCH_PROXY_FINDER._local_enabled_scope = (
+                        original_local_enabled_scope
+                    )
+                    TORCH_PROXY_FINDER._globally_enabled = (
+                        original_globally_enabled
+                    )
+                    if not already_has_torch_proxy:
+                        disable_compat()
     else:
-        disable_compat()
+        with _GLOBAL_COMPAT_LOCK:
+            already_has_torch_proxy = TORCH_PROXY_FINDER in sys.meta_path
+            original_local_enabled_scope = set(
+                TORCH_PROXY_FINDER._local_enabled_scope
+            )
+            original_globally_enabled = TORCH_PROXY_FINDER._globally_enabled
+            if not already_has_torch_proxy:
+                should_restore = False
+            else:
+                should_restore = True
+                disable_compat()
+        if not should_restore:
+            yield
+            return
         try:
             yield
         finally:
-            enable_compat(scope=None, silent=True)
-            TORCH_PROXY_FINDER._local_enabled_scope = (
-                original_local_enabled_scope
-            )
-            TORCH_PROXY_FINDER._globally_enabled = original_globally_enabled
+            with _GLOBAL_COMPAT_LOCK:
+                enable_compat(scope=None, silent=True)
+                TORCH_PROXY_FINDER._local_enabled_scope = (
+                    original_local_enabled_scope
+                )
+                TORCH_PROXY_FINDER._globally_enabled = original_globally_enabled
 
 
 def extend_torch_proxy_blocked_modules(modules: Iterable[str]) -> None:
