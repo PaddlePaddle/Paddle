@@ -13,12 +13,10 @@
 # limitations under the License.
 
 from .recompute import (  # noqa: F401
-    RecomputeSession,
     current_recompute_segment_id,
     custom_state_manager,
     is_in_recompute,
     recompute,
-    recompute_scheduler_guard,
     recompute_sequential,
 )
 from .recompute_hybrid import recompute_hybrid  # noqa: F401

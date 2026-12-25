@@ -33,73 +33,42 @@ import numpy as np
 import paddle
 from paddle.distributed.fleet.layers.mpu.random import get_rng_state_tracker
 from paddle.distributed.fleet.recompute import (
-    RecomputeSession,
     current_recompute_segment_id,
     custom_state_manager,
     is_in_recompute,
     recompute,
-    recompute_scheduler_guard,
 )
 from paddle.distributed.fleet.recompute.recompute import (
     RecomputeFunction,
     _rc_flatten,
-    _recompute_with_scheduler,
-    _RngOptions,
-    detach_variable,
+    _recompute_with_replay,
+    _ReplayState,
     switch_rng_state_tracker,
 )
 
 
-class _SingleScheduler:
-    """Minimal scheduler test double for a single recompute segment."""
+class _ReplayHook:
+    """Minimal early-replay hook test double."""
 
     def __init__(self):
         self.replay_fn = None
         self.suspend_fn = None
         self.backward_events = []
 
-    def on_segment_forward(self, replay_fn, suspend_fn):
+    def register_replay(self, replay_fn, suspend_fn):
         self.replay_fn = replay_fn
         self.suspend_fn = suspend_fn
-        return "seg_handle"
 
     @contextlib.contextmanager
-    def on_segment_backward(self, handle):
-        self.backward_events.append(("enter", handle))
+    def backward(self):
+        self.backward_events.append("enter")
         try:
             yield
         finally:
-            self.backward_events.append(("exit", handle))
+            self.backward_events.append("exit")
 
 
-class _ChainScheduler:
-    """Two-layer predecessor scheduler driven through recompute_scheduler_guard."""
-
-    def __init__(self):
-        self.tasks = []
-        self.active_predecessor = None
-
-    def on_segment_forward(self, replay_fn, suspend_fn):
-        prev = self.tasks[-1] if self.tasks else None
-        task = {
-            "replay": replay_fn,
-            "suspend": suspend_fn,
-            "previous": prev,
-        }
-        self.tasks.append(task)
-        return task
-
-    @contextlib.contextmanager
-    def on_segment_backward(self, task):
-        prev_target = self.active_predecessor
-        self.active_predecessor = task["previous"]
-        try:
-            yield
-        finally:
-            self.active_predecessor = prev_target
-
-
-class TestReplayRNGAndEnvIsolation(unittest.TestCase):
+class TestReplayStateIsolation(unittest.TestCase):
     def setUp(self):
         self.tracker = get_rng_state_tracker()
         self.home = self.index()
@@ -116,20 +85,10 @@ class TestReplayRNGAndEnvIsolation(unittest.TestCase):
     def index():
         return paddle.incubate.get_rng_state(use_index=True)
 
-    @staticmethod
-    def _make_session(preserve_rng=True, preserve_ext=True, **kw):
-        _, session = RecomputeSession.from_inputs(
-            preserve_rng_state=preserve_rng,
-            preserve_external_rng_state=preserve_ext,
-            use_global_custom_state=False,
-            **kw,
-        )
-        return session
-
     def test_named_entry_and_nested_replay(self):
         for early in (False, True):
             with self.subTest(early=early):
-                sched = _SingleScheduler()
+                hook = _ReplayHook()
                 x = paddle.ones([16])
                 x.stop_gradient = False
 
@@ -139,11 +98,9 @@ class TestReplayRNGAndEnvIsolation(unittest.TestCase):
                         return y * paddle.rand(x.shape)
 
                 with self.tracker.rng_state("replay"):
-                    y = _recompute_with_scheduler(
-                        sched if early else None, body, x
-                    )
+                    y = _recompute_with_replay(hook if early else None, body, x)
                 if early:
-                    sched.replay_fn()
+                    hook.replay_fn()
                 y.sum().backward()
                 self.assertEqual(self.index(), self.home)
                 self.assertTrue(paddle.equal_all(x.grad, y).item())
@@ -152,12 +109,12 @@ class TestReplayRNGAndEnvIsolation(unittest.TestCase):
     def test_resume_in_different_caller_scope_and_segment_isolation(self):
         parent = getcurrent()
         token_obj = object()
-        session = self._make_session()
+        state = _ReplayState()
         draws = []
 
         def replay():
             with (
-                session.restore(segment_token=token_obj),
+                state.restore(token_obj),
                 self.tracker.rng_state("replay"),
             ):
                 for _ in range(2):
@@ -166,7 +123,7 @@ class TestReplayRNGAndEnvIsolation(unittest.TestCase):
                         current_recompute_segment_id(), id(token_obj)
                     )
                     draws.append(paddle.rand([16]))
-                    with session.suspend():
+                    with state.suspend():
                         parent.switch()
                     self.assertEqual(self.index(), self.named)
                     self.assertTrue(is_in_recompute())
@@ -196,7 +153,7 @@ class TestReplayRNGAndEnvIsolation(unittest.TestCase):
             self.assertTrue(paddle.equal_all(a, b).item())
 
     def test_worker_thread_pause_and_resume_preserves_local_no_grad(self):
-        sched = _SingleScheduler()
+        hook = _ReplayHook()
         ready = threading.Event()
         resume = threading.Event()
         observed = []
@@ -205,19 +162,18 @@ class TestReplayRNGAndEnvIsolation(unittest.TestCase):
             y = x * paddle.rand(x.shape)
             if paddle.is_grad_enabled():
                 with paddle.no_grad():
-                    with sched.suspend_fn():
+                    with hook.suspend_fn():
                         ready.set()
                         resume.wait()
-                    # Local no_grad inside replay must survive pause/resume.
                     observed.append(paddle.is_grad_enabled())
             return y * 3
 
         paddle.seed(1234)
         x = paddle.ones([8])
         x.stop_gradient = False
-        y = _recompute_with_scheduler(sched, body, x)
+        y = _recompute_with_replay(hook, body, x)
 
-        worker = threading.Thread(target=sched.replay_fn)
+        worker = threading.Thread(target=hook.replay_fn)
         worker.start()
         self.assertTrue(ready.wait(timeout=5))
         paddle.rand([4])
@@ -226,24 +182,21 @@ class TestReplayRNGAndEnvIsolation(unittest.TestCase):
 
         self.assertEqual(observed, [False])
         y.sum().backward()
-        self.assertEqual(
-            sched.backward_events,
-            [("enter", "seg_handle"), ("exit", "seg_handle")],
-        )
+        self.assertEqual(hook.backward_events, ["enter", "exit"])
         self.assertTrue(paddle.equal_all(x.grad, y).item())
 
     def test_failed_resume_restores_caller_and_can_retry(self):
-        session = self._make_session()
+        state = _ReplayState()
         with (
             self.assertRaisesRegex(RuntimeError, "resume failed"),
-            session.restore(),
+            state.restore(object()),
             self.tracker.rng_state("replay"),
             patch.object(
                 paddle.amp,
                 "auto_cast",
                 side_effect=RuntimeError("resume failed"),
             ),
-            session.suspend(),
+            state.suspend(),
         ):
             self.assertEqual(self.index(), self.home)
         self.assertFalse(is_in_recompute())
@@ -251,51 +204,82 @@ class TestReplayRNGAndEnvIsolation(unittest.TestCase):
         self.assertEqual(self.index(), self.home)
         self.assertEqual(self.tracker.states_["replay"], self.named)
         with self.tracker.rng_state("replay"):
-            with session.restore():
+            with state.restore():
                 self.assertEqual(self.index(), self.home)
             self.assertEqual(self.index(), self.named)
 
     def test_no_preservation_leaves_caller_index_alone(self):
         with self.tracker.rng_state("replay"):
-            session = self._make_session(preserve_rng=False)
-        with session.restore():
+            state = _ReplayState(preserve_rng_state=False)
+        with state.restore():
             self.assertEqual(self.index(), self.home)
-            with session.suspend():
+            with state.suspend():
                 self.assertEqual(self.index(), self.home)
         self.assertEqual(self.index(), self.home)
 
 
-class TestRecomputeSessionAndScheduler(unittest.TestCase):
+class TestRecomputeFunctionCompatibilityAndEarlyReplay(unittest.TestCase):
     def tearDown(self):
         custom_state_manager.custom_get_state_func = None
         custom_state_manager.custom_set_state_func = None
 
-    def test_forward_context_for_scheduled_vs_ordinary_recompute(self):
+    def test_direct_recompute_function_apply_signature_compatibility(self):
+        """External callers invoking RecomputeFunction.apply with its original 8-arg signature must work unchanged."""
+        x = paddle.randn([4, 8])
+        w = paddle.randn([8, 8])
+        x.stop_gradient = False
+        w.stop_gradient = False
+
+        def fn(a, b):
+            return paddle.matmul(a, b) * 2.0
+
+        leaves, spec = _rc_flatten((x, w), {})
+        out = RecomputeFunction.apply(
+            fn,
+            True,
+            True,
+            [],
+            lambda x=None: None,
+            lambda x=None: None,
+            spec,
+            *leaves,
+        )
+        out.sum().backward()
+
+        x_ref = x.detach().clone()
+        w_ref = w.detach().clone()
+        x_ref.stop_gradient = False
+        w_ref.stop_gradient = False
+        out_ref = fn(x_ref, w_ref)
+        out_ref.sum().backward()
+
+        self.assertTrue(paddle.equal_all(out, out_ref).item())
+        self.assertTrue(paddle.equal_all(x.grad, x_ref.grad).item())
+        self.assertTrue(paddle.equal_all(w.grad, w_ref.grad).item())
+
+    def test_forward_context_for_hooked_vs_ordinary_recompute(self):
         factor = contextvars.ContextVar("factor", default=1)
-        # 1. Scheduled recompute (both early and fallback) sees forward ContextVar.
         for early in (False, True):
-            sched = _SingleScheduler()
+            hook = _ReplayHook()
             x = paddle.ones([4])
             x.stop_gradient = False
             token = factor.set(3)
             try:
-                y = _recompute_with_scheduler(
-                    sched, lambda t: t * factor.get(), x
-                )
+                y = _recompute_with_replay(hook, lambda t: t * factor.get(), x)
             finally:
                 factor.reset(token)
             if early:
-                sched.replay_fn()
+                hook.replay_fn()
             y.sum().backward()
             self.assertEqual(factor.get(), 1)
             self.assertTrue(paddle.equal_all(x.grad, y).item())
 
-        # 2. Ordinary recompute (no scheduler) preserves legacy backward ContextVar visibility.
+        # Ordinary recompute (hook=None) keeps legacy backward ContextVar visibility.
         bwd_flag = contextvars.ContextVar("bwd_flag", default=False)
-        seen_in_passes = []
+        seen = []
 
         def legacy_body(t):
-            seen_in_passes.append(bwd_flag.get())
+            seen.append(bwd_flag.get())
             return t * 2
 
         x = paddle.ones([4])
@@ -306,70 +290,31 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
             out.sum().backward()
         finally:
             bwd_flag.reset(tok)
-        self.assertEqual(seen_in_passes, [False, True])
+        self.assertEqual(seen, [False, True])
 
-    def test_scheduler_guard_chains_layers_and_filters_ineligible_calls(self):
-        chain = _ChainScheduler()
-
-        class _WindowOp(paddle.autograd.PyLayer):
-            @staticmethod
-            def forward(ctx, t):
-                return t * 3
-
-            @staticmethod
-            def backward(ctx, dy):
-                if chain.active_predecessor is not None:
-                    chain.active_predecessor["replay"]()
-                return dy * 3
-
-        calls = []
-
-        def layer1(t):
-            calls.append(("L1", paddle.is_grad_enabled()))
-            # Nested inner recompute must NOT register as a top-level layer in chain.
-            inner = recompute(lambda z: z * 2, t)
-            return inner + 1
-
-        def layer2(t):
-            calls.append(("L2", paddle.is_grad_enabled()))
-            return _WindowOp.apply(t)
-
+    def test_hook_ignored_under_no_grad_or_frozen_inputs_and_rejects_non_reentrant(
+        self,
+    ):
         x = paddle.ones([4])
         x.stop_gradient = False
-        frozen = paddle.ones([4])  # stop_gradient=True
+        frozen = paddle.ones([4])
 
-        with recompute_scheduler_guard(chain):
-            # Ineligible calls that must NOT attach to chain:
-            with paddle.no_grad():
-                _ = recompute(lambda z: z + 1, x)
-            _ = recompute(lambda z: z + 1, frozen)
-            _ = recompute(lambda z: z * 2, x, use_reentrant=False)
-            _ = recompute(lambda z: z * 2, x, offload_indices=[0])
-            self.assertEqual(len(chain.tasks), 0)
+        hook1 = _ReplayHook()
+        with paddle.no_grad():
+            _ = _recompute_with_replay(hook1, lambda z: z + 1, x)
+        self.assertIsNone(hook1.replay_fn)
 
-            # Eligible top-level reentrant layers:
-            h1 = recompute(layer1, x)
-            h2 = recompute(layer2, h1)
-            self.assertEqual(len(chain.tasks), 2)
+        hook2 = _ReplayHook()
+        _ = _recompute_with_replay(hook2, lambda z: z + 1, frozen)
+        self.assertIsNone(hook2.replay_fn)
 
-        calls.clear()
-        h2.sum().backward()
-        # L2 replays at its backward entry, then inside L2's backward window _WindowOp
-        # triggers L1's early replay before L1's own backward runs.
-        self.assertEqual(calls, [("L2", True), ("L1", True)])
-        self.assertTrue(paddle.equal_all(x.grad, paddle.full([4], 6.0)).item())
-
-    def test_explicit_scheduler_rejects_non_reentrant(self):
-        sched = _SingleScheduler()
-        x = paddle.ones([2])
-        x.stop_gradient = False
+        hook3 = _ReplayHook()
         with self.assertRaisesRegex(ValueError, "use_reentrant=True"):
-            _recompute_with_scheduler(
-                sched, lambda t: t * 2, x, use_reentrant=False
+            _recompute_with_replay(
+                hook3, lambda z: z * 2, x, use_reentrant=False
             )
 
     def test_custom_state_none_value_and_failure_rollback(self):
-        # 1. Legitimate None custom state at forward time must be restored to None on replay.
         stash = None
         seen_during_replay = []
 
@@ -391,12 +336,11 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
             return t * 2
 
         y = recompute(body, x)
-        stash = 128  # Later microbatch mutates global stash
+        stash = 128
         y.sum().backward()
         self.assertEqual(seen_during_replay, [None, None])
-        self.assertEqual(stash, 128)  # Caller's stash restored after backward
+        self.assertEqual(stash, 128)
 
-        # 2. Asymmetric custom callbacks raise TypeError cleanly.
         custom_state_manager.custom_set_state_func = None
         with self.assertRaisesRegex(TypeError, "together"):
             recompute(lambda t: t * 2, x)
@@ -427,7 +371,6 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
         ):
             pass
 
-        # 3. Failing custom setter rolls back built-in Paddle / NumPy / Python RNGs.
         def draw():
             return (
                 paddle.rand([4]).numpy().tolist(),
@@ -440,58 +383,51 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
                 raise ValueError("custom restore failed")
 
         state_val = "forward"
-        _, spec = _rc_flatten((), {})
-        bad_session = RecomputeSession(
-            spec,
-            _RngOptions(
-                True,
-                True,
-                custom_get_state=lambda: state_val,
-                custom_set_state=fail_on_forward,
-            ),
+        bad_state = _ReplayState(
+            True,
+            True,
+            custom_get_state_func=lambda: state_val,
+            custom_set_state_func=fail_on_forward,
         )
         state_val = "caller"
         draw()
-        ref_session = RecomputeSession(spec, _RngOptions())
-        with ref_session.restore():
+        ref_state = _ReplayState()
+        with ref_state.restore():
             expected = draw()
         with (
             self.assertRaisesRegex(ValueError, "custom restore failed"),
-            bad_session.restore(),
+            bad_state.restore(),
         ):
             self.fail("replay must not run")
         self.assertEqual(draw(), expected)
 
     def test_default_dtype_across_suspensions_and_failed_resume(self):
         self.addCleanup(paddle.set_default_dtype, paddle.get_default_dtype())
-        _, spec = _rc_flatten((), {})
         for preserve in (False, True):
             with self.subTest(preserve_rng=preserve):
                 paddle.set_default_dtype("float32")
-                session = RecomputeSession(
-                    spec, _RngOptions(preserve_rng=preserve)
-                )
-                with session.restore():
+                state = _ReplayState(preserve_rng_state=preserve)
+                with state.restore():
                     paddle.set_default_dtype("float64")
-                    with session.suspend():
+                    with state.suspend():
                         self.assertEqual(paddle.ones([1]).dtype, paddle.float32)
                         paddle.set_default_dtype("float16")
                     self.assertEqual(paddle.ones([1]).dtype, paddle.float64)
                     paddle.set_default_dtype("float32")
-                    with session.suspend():
+                    with state.suspend():
                         self.assertEqual(paddle.ones([1]).dtype, paddle.float16)
                         paddle.set_default_dtype("float64")
                     self.assertEqual(paddle.ones([1]).dtype, paddle.float32)
                 self.assertEqual(paddle.get_default_dtype(), "float64")
-                with session.restore():
+                with state.restore():
                     self.assertEqual(paddle.get_default_dtype(), "float32")
                 self.assertEqual(paddle.get_default_dtype(), "float64")
 
         paddle.set_default_dtype("float32")
-        session = RecomputeSession(spec)
+        state = _ReplayState()
         with (
             self.assertRaisesRegex(RuntimeError, "resume failed"),
-            session.restore(),
+            state.restore(),
         ):
             paddle.set_default_dtype("float64")
             with (
@@ -500,7 +436,7 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
                     "auto_cast",
                     side_effect=RuntimeError("resume failed"),
                 ),
-                session.suspend(),
+                state.suspend(),
             ):
                 paddle.set_default_dtype("float16")
         self.assertEqual(paddle.get_default_dtype(), "float16")
@@ -508,7 +444,7 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
     @unittest.skipIf(greenlet is None, "requires greenlet")
     def test_greenlet_replay_consumed_by_parent(self):
         parent = getcurrent()
-        sched = _SingleScheduler()
+        hook = _ReplayHook()
 
         class Window(paddle.autograd.PyLayer):
             @staticmethod
@@ -519,7 +455,7 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
             @staticmethod
             def backward(ctx, grad):
                 if ctx.early:
-                    replay = greenlet(sched.replay_fn)
+                    replay = greenlet(hook.replay_fn)
                     replay.switch()
                     self.assertFalse(replay.dead)
                     self.assertFalse(paddle.is_grad_enabled())
@@ -545,11 +481,11 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
                 calls.append(paddle.is_grad_enabled())
                 out = x * w * paddle.rand(x.shape)
                 if early and paddle.is_grad_enabled():
-                    with sched.suspend_fn():
+                    with hook.suspend_fn():
                         parent.switch()
                 return out * paddle.rand(x.shape)
 
-            y = _recompute_with_scheduler(sched if early else None, body, x)
+            y = _recompute_with_replay(hook if early else None, body, x)
             Window.apply(y, early).sum().backward()
             self.assertEqual(calls, [False, True])
             self.assertEqual(grad_hooks, [True])
@@ -561,7 +497,7 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
     def test_early_and_fallback_idempotence_and_inplace_output_safety(self):
         for early in (True, False):
             with self.subTest(early=early):
-                sched = _SingleScheduler()
+                hook = _ReplayHook()
                 x = paddle.ones([4])
                 x.stop_gradient = False
                 w = paddle.full_like(x, 2)
@@ -572,40 +508,39 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
                     calls.append(paddle.is_grad_enabled())
                     return [hidden * weight, hidden * 3]
 
-                a, b = _recompute_with_scheduler(sched, body, x, weight=w)
+                a, b = _recompute_with_replay(hook, body, x, weight=w)
                 with paddle.no_grad():
                     a.add_(paddle.ones_like(a))
                     if early:
-                        sched.replay_fn()
-                        sched.replay_fn()  # Duplicate early trigger is a no-op
+                        hook.replay_fn()
+                        hook.replay_fn()
                     self.assertFalse(paddle.is_grad_enabled())
                     self.assertEqual(calls, [False, True] if early else [False])
                     self.assertEqual(a.mean().item(), 3)
                 (a + b).sum().backward()
-                sched.replay_fn()  # Late trigger after backward is a no-op
+                hook.replay_fn()
                 self.assertEqual(calls, [False, True])
                 self.assertEqual(x.grad.mean().item(), 5)
                 self.assertEqual(w.grad.mean().item(), 1)
 
     def test_public_kwargs_and_zero_cycle_gc_disabled(self):
-        def run_once(use_sched):
-            sched = _SingleScheduler() if use_sched else None
+        def run_once(use_hook):
+            hook = _ReplayHook() if use_hook else None
             x = paddle.ones([4])
             x.stop_gradient = False
             calls = []
 
-            def body(x, *, scheduler, owner):
-                calls.append((scheduler, owner))
+            def body(x, *, hook, owner):
+                calls.append((hook, owner))
                 return x * paddle.rand(x.shape)
 
-            with (
-                recompute_scheduler_guard(sched)
-                if use_sched
-                else contextlib.nullcontext()
-            ):
-                y = recompute(body, x, scheduler="user_kw", owner=2)
-            if use_sched:
-                sched.replay_fn()
+            y = (
+                _recompute_with_replay(hook, body, x, hook="user_kw", owner=2)
+                if use_hook
+                else recompute(body, x, hook="user_kw", owner=2)
+            )
+            if use_hook:
+                hook.replay_fn()
             y.sum().backward()
             self.assertEqual(calls, [("user_kw", 2), ("user_kw", 2)])
             self.assertTrue(paddle.equal_all(x.grad, y).item())
@@ -622,42 +557,42 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
 
     def test_lifecycle_guards_and_error_recovery(self):
         # 1. Re-entrant replay while paused is rejected without deadlock.
-        sched = _SingleScheduler()
+        hook = _ReplayHook()
         x = paddle.ones([4])
         x.stop_gradient = False
 
         def reenter_body(t):
             if paddle.is_grad_enabled():
                 with (
-                    sched.suspend_fn(),
+                    hook.suspend_fn(),
                     self.assertRaisesRegex(RuntimeError, "already running"),
                 ):
-                    sched.replay_fn()
+                    hook.replay_fn()
             return t * 2
 
-        y = _recompute_with_scheduler(sched, reenter_body, x)
-        sched.replay_fn()
+        y = _recompute_with_replay(hook, reenter_body, x)
+        hook.replay_fn()
         y.sum().backward()
         self.assertEqual(x.grad.mean().item(), 2)
 
         # 2. Failed early replay restores caller state and retries on backward.
         x2 = paddle.ones([4])
         x2.stop_gradient = False
-        sched2 = _SingleScheduler()
+        hook2 = _ReplayHook()
         should_fail = True
 
         def flaky_body(t):
             val = t * paddle.rand(t.shape)
             if should_fail and paddle.is_grad_enabled():
-                with sched2.suspend_fn():
+                with hook2.suspend_fn():
                     paddle.rand([5])
                 raise ValueError("replay failed")
             return val
 
-        y2 = _recompute_with_scheduler(sched2, flaky_body, x2)
+        y2 = _recompute_with_replay(hook2, flaky_body, x2)
         with paddle.no_grad():
             with self.assertRaisesRegex(ValueError, "replay failed"):
-                sched2.replay_fn()
+                hook2.replay_fn()
             self.assertFalse(paddle.is_grad_enabled())
         should_fail = False
         y2.sum().backward()
@@ -666,18 +601,18 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
         # 3. Backward rejects an unfinished (paused) early replay.
         if greenlet is not None:
             parent = getcurrent()
-            sched3 = _SingleScheduler()
+            hook3 = _ReplayHook()
             x3 = paddle.ones([4])
             x3.stop_gradient = False
 
             def park_body(t):
                 if paddle.is_grad_enabled():
-                    with sched3.suspend_fn():
+                    with hook3.suspend_fn():
                         parent.switch()
                 return t * 2
 
-            y3 = _recompute_with_scheduler(sched3, park_body, x3)
-            g = greenlet(sched3.replay_fn)
+            y3 = _recompute_with_replay(hook3, park_body, x3)
+            g = greenlet(hook3.replay_fn)
             g.switch()
             with self.assertRaisesRegex(
                 (RuntimeError, OSError), "finish early replay before backward"
@@ -686,7 +621,7 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
             g.switch()
 
         # 4. Output count change during early replay raises TypeError.
-        sched4 = _SingleScheduler()
+        hook4 = _ReplayHook()
         x4 = paddle.ones([4])
         x4.stop_gradient = False
         second = False
@@ -698,101 +633,25 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
             second = True
             return t * 2
 
-        _ = _recompute_with_scheduler(sched4, changing_outputs, x4)
+        _ = _recompute_with_replay(hook4, changing_outputs, x4)
         with self.assertRaisesRegex(TypeError, "output count changed"):
-            sched4.replay_fn()
+            hook4.replay_fn()
 
-        # 5. Calling suspend() outside replay or after session expiry raises RuntimeError.
-        _, spec = _rc_flatten((), {})
-        idle_session = RecomputeSession(spec)
+        # 5. Calling suspend() outside replay or after ctx expiry raises RuntimeError.
+        idle_state = _ReplayState()
         with (
             self.assertRaisesRegex(RuntimeError, "outside an active replay"),
-            idle_session.suspend(),
+            idle_state.suspend(),
         ):
             pass
-        dead_ref = weakref.ref(idle_session)
-        del idle_session
+        tmp_obj = type("_Tmp", (), {})()
+        dead_ref = weakref.ref(tmp_obj)
+        del tmp_obj
         with (
             self.assertRaisesRegex(RuntimeError, "outside an active replay"),
             RecomputeFunction._suspend_replay(dead_ref),
         ):
             pass
-
-        # 6. Calling session.backward() before replay raises RuntimeError.
-        unreplayed = RecomputeSession(spec)
-        with self.assertRaisesRegex(
-            RuntimeError, "has not run before backward"
-        ):
-            unreplayed.backward(())
-
-    def test_without_output_style_session_sharing(self):
-        """Verify output-discarding wrapper reuse (buffer refill + skip_missing_grads)."""
-
-        class _DiscardSpanFunction(paddle.autograd.PyLayer):
-            @staticmethod
-            def forward(ctx, fn, owner, session, *leaves):
-                ctx.set_materialize_grads(False)
-                outputs = session.run_first_forward(fn, segment_token=ctx)
-                session.outer_is_leaf = tuple(lf.is_leaf for lf in leaves)
-                ctx.save_for_backward(*detach_variable(tuple(leaves)))
-                ctx.session = session
-                owner["ctx"] = ctx
-                return outputs
-
-            @staticmethod
-            def backward(ctx, *output_grads):
-                session = ctx.session
-                ctx.session = None
-                if not session.is_ready:
-                    raise RuntimeError("RecomputeWithoutOutput missing replay")
-                return session.backward(
-                    output_grads,
-                    skip_missing_grads=True,
-                    require_grad_output=False,
-                )
-
-        def multi_out(a, b, unused_nonleaf):
-            del unused_nonleaf
-            # Return used output, unused differentiable output, and None slot.
-            return a * 2, b * 3, None
-
-        a = paddle.ones([4])
-        b = paddle.ones([4])
-        src = paddle.ones([4])
-        for t in (a, b, src):
-            t.stop_gradient = False
-        nonleaf = src * 5.0
-
-        leaves, session = RecomputeSession.from_inputs(
-            (a, b, nonleaf), {}, capture_context=True
-        )
-        owner = {}
-        out_a, out_b, out_none = _DiscardSpanFunction.apply(
-            multi_out, owner, session, *leaves
-        )
-        self.assertIsNone(out_none)
-
-        # Downstream saves out_a, then discards its buffer until hook fires.
-        loss = (out_a * 4).sum()
-        out_a._clear_data()
-
-        def refill_hook(_grad):
-            ctx = owner.pop("ctx", None)
-            if ctx is None:
-                return
-            recomputed = ctx.session.replay(
-                multi_out, ctx.saved_tensor(), segment_token=ctx
-            )
-            recomputed[0]._share_buffer_to(out_a)
-
-        loss.register_hook(refill_hook)
-        loss.backward()
-
-        self.assertTrue(paddle.equal_all(a.grad, paddle.full([4], 8.0)).item())
-        # b was differentiable in-segment, but out_b was unused downstream (grad=None).
-        self.assertIsNone(b.grad)
-        # nonleaf had an upstream producer and was unconsumed -> zero placeholder -> 0 grad at src.
-        self.assertTrue(paddle.equal_all(src.grad, paddle.zeros([4])).item())
 
 
 if __name__ == "__main__":
