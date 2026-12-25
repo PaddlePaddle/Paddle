@@ -1131,6 +1131,88 @@ create_test_cudnn_channel_last_fp16_class(TestWithStride_AsyPadding)
 create_test_cudnn_channel_last_fp16_class(TestWithGroup_AsyPadding)
 create_test_cudnn_channel_last_fp16_class(TestWithDilation_AsyPadding)
 
+class TestConvBiasDtype(unittest.TestCase):
+    def test_bias_dtype_mismatch(self):
+        paddle.disable_static()
+        x = paddle.randn([1, 3, 4, 4], dtype='float32')
+        w = paddle.randn([2, 3, 3, 3], dtype='float32')
+        b = paddle.randn([2], dtype='float64')
+        with self.assertRaises(ValueError):
+            paddle.nn.functional.conv2d(x, w, bias=b)
+
+    def test_matching_dtype_still_works(self):
+        paddle.disable_static()
+        x = paddle.randn([1, 3, 4, 4], dtype='float32')
+        w = paddle.randn([2, 3, 3, 3], dtype='float32')
+        b = paddle.randn([2], dtype='float32')
+        out = paddle.nn.functional.conv2d(x, w, bias=b)
+        self.assertEqual(out.shape, [1, 2, 2, 2])
+
+    def test_layer_conv2d_bias_dtype_mismatch(self):
+        paddle.disable_static()
+        layer = paddle.nn.Conv2D(3, 2, 3)
+        layer.bias = paddle.create_parameter(shape=[2], dtype='float64')
+        x = paddle.randn([1, 3, 4, 4], dtype='float32')
+        with self.assertRaises(ValueError):
+            layer(x)
+
+    def test_conv3d_bias_dtype_mismatch(self):
+        paddle.disable_static()
+        x = paddle.randn([1, 3, 4, 4, 4], dtype='float32')
+        w = paddle.randn([2, 3, 3, 3, 3], dtype='float32')
+        b = paddle.randn([2], dtype='float64')
+        with self.assertRaises(ValueError):
+            paddle.nn.functional.conv3d(x, w, bias=b)
+
+    def test_conv2d_transpose_bias_dtype_mismatch(self):
+        paddle.disable_static()
+        x = paddle.randn([1, 3, 4, 4], dtype='float32')
+        w = paddle.randn([3, 2, 3, 3], dtype='float32')
+        b = paddle.randn([2], dtype='float64')
+        with self.assertRaises(ValueError):
+            paddle.nn.functional.conv2d_transpose(x, w, bias=b)
+
+    def test_conv1d_cpu_float16_bias_is_normalized(self):
+        if paddle.device.get_device() != 'cpu':
+            self.skipTest('float16 bias normalization is a CPU-path behavior')
+        paddle.disable_static()
+        x = paddle.randn([1, 3, 8], dtype='float32')
+        w = paddle.randn([2, 3, 3], dtype='float32')
+        b = paddle.randn([2], dtype='float16')
+        out = paddle.nn.functional.conv1d(x, w, bias=b)
+        # The CPU path normalizes the float16 bias and casts the result back
+        # to float16 through float16_convert.
+        self.assertEqual(out.dtype, paddle.float16)
+        ref = paddle.nn.functional.conv1d(x, w, bias=b.astype('float32'))
+        np.testing.assert_allclose(
+            out.numpy(), ref.astype('float16').numpy(), rtol=1e-3, atol=1e-3
+        )
+
+    def test_conv1d_bias_dtype_mismatch(self):
+        paddle.disable_static()
+        x = paddle.randn([1, 3, 8], dtype='float32')
+        w = paddle.randn([2, 3, 3], dtype='float32')
+        b = paddle.randn([2], dtype='float64')
+        with self.assertRaises(ValueError):
+            paddle.nn.functional.conv1d(x, w, bias=b)
+
+    def test_conv1d_transpose_bias_dtype_mismatch(self):
+        paddle.disable_static()
+        x = paddle.randn([1, 3, 8], dtype='float32')
+        w = paddle.randn([3, 2, 3], dtype='float32')
+        b = paddle.randn([2], dtype='float64')
+        with self.assertRaises(ValueError):
+            paddle.nn.functional.conv1d_transpose(x, w, bias=b)
+
+    def test_conv3d_transpose_bias_dtype_mismatch(self):
+        paddle.disable_static()
+        x = paddle.randn([1, 3, 4, 4, 4], dtype='float32')
+        w = paddle.randn([3, 2, 3, 3, 3], dtype='float32')
+        b = paddle.randn([2], dtype='float64')
+        with self.assertRaises(ValueError):
+            paddle.nn.functional.conv3d_transpose(x, w, bias=b)
+
+
 if __name__ == '__main__':
     paddle.enable_static()
     unittest.main()
