@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import functools
@@ -322,6 +323,18 @@ custom_state_manager = CustomStatesManager()
 
 
 @contextlib.contextmanager
+def _switch_rng_index(target_index: list[int]):
+    prev_index = paddle.incubate.get_rng_state(use_index=True)
+    if prev_index != target_index:
+        paddle.incubate.set_rng_state(target_index, use_index=True)
+    try:
+        yield
+    finally:
+        if paddle.incubate.get_rng_state(use_index=True) != prev_index:
+            paddle.incubate.set_rng_state(prev_index, use_index=True)
+
+
+@contextlib.contextmanager
 def switch_rng_state_tracker(
     rng_state,
     tracker,
@@ -331,21 +344,6 @@ def switch_rng_state_tracker(
     custom_get_state_func=None,
     custom_set_state_func=None,
 ):
-    orig_rng_state = paddle.get_rng_state()
-    orig_rng_tracker = get_rng_state_tracker().get_states_tracker()
-    paddle.set_rng_state(rng_state)
-    get_rng_state_tracker().set_states_tracker(tracker)
-
-    orig_numpy_state = None
-    orig_random_state = None
-
-    if numpy_state is not None:
-        orig_numpy_state = np.random.get_state()
-        np.random.set_state(numpy_state)
-    if random_state is not None:
-        orig_random_state = random.getstate()
-        random.setstate(random_state)
-
     if custom_state is not None:
         if custom_get_state_func is None:
             raise TypeError(
@@ -357,10 +355,34 @@ def switch_rng_state_tracker(
                 "custom_set_state_func must be provided when custom_state "
                 "is not None"
             )
-        orig_custom_state = custom_get_state_func()
-        custom_set_state_func(custom_state)
+    if (custom_get_state_func is None) != (custom_set_state_func is None):
+        raise TypeError(
+            "custom_get_state_func and custom_set_state_func must be provided "
+            "together"
+        )
+
+    orig_rng_state = paddle.get_rng_state()
+    orig_rng_tracker = get_rng_state_tracker().get_states_tracker()
+    orig_numpy_state = (
+        np.random.get_state() if numpy_state is not None else None
+    )
+    orig_random_state = random.getstate() if random_state is not None else None
     try:
-        yield
+        paddle.set_rng_state(rng_state)
+        get_rng_state_tracker().set_states_tracker(tracker)
+        if numpy_state is not None:
+            np.random.set_state(numpy_state)
+        if random_state is not None:
+            random.setstate(random_state)
+        if custom_get_state_func is None:
+            yield
+        else:
+            orig_custom_state = custom_get_state_func()
+            try:
+                custom_set_state_func(custom_state)
+                yield
+            finally:
+                custom_set_state_func(orig_custom_state)
     finally:
         paddle.set_rng_state(orig_rng_state)
         get_rng_state_tracker().set_states_tracker(orig_rng_tracker)
@@ -369,9 +391,6 @@ def switch_rng_state_tracker(
         if orig_random_state is not None:
             random.setstate(orig_random_state)
 
-        if custom_state is not None:
-            custom_set_state_func(orig_custom_state)
-
 
 class _RCSpec:
     """Structure of a recompute segment's call, with every Tensor pulled out.
@@ -379,16 +398,17 @@ class _RCSpec:
     ``args`` / ``kwargs`` keep the original objects (used by the forward pass);
     ``unflatten`` rebuilds an equivalent call from replacement tensors.
 
-    Instances are deliberately tiny (three slots, no ``__dict__``): one spec is
+    Instances are deliberately tiny (no ``__dict__``): one spec is
     created per ``recompute`` call and kept alive on the PyLayer ctx.
     """
 
-    __slots__ = ("args", "kwargs", "unflatten")
+    __slots__ = ("args", "kwargs", "unflatten", "handle")
 
     def __init__(self, args, kwargs, unflatten):
         self.args = args
         self.kwargs = kwargs
         self.unflatten = unflatten
+        self.handle = None
 
 
 def _rebuild_dataclass(node, names, rs):
@@ -655,6 +675,304 @@ def _rc_flatten(args, kwargs, flatten_containers=False):
     return leaves, _RCSpec(tuple(args), dict(kwargs), unflatten)
 
 
+@dataclasses.dataclass(frozen=True)
+class _EnvSnapshot:
+    """Immutable snapshot of RNG, AMP, dtype, and grad state at forward entry or a pause point."""
+
+    default_dtype: str
+    grad_enabled: bool
+    is_fw_autocast: bool
+    amp_level: str
+    amp_dtype: str
+    amp_use_promote: bool
+    amp_white_list: Any
+    amp_black_list: Any
+    entry_rng_index: list[int] | None = None
+    active_rng_index: list[int] | None = None
+    fw_rng_state: Any = None
+    fwd_rng_state_tracker: Any = None
+    fwd_numpy_state: Any = None
+    fwd_random_state: Any = None
+    fwd_custom_state: Any = None
+
+
+class RecomputeState:
+    """Saves and restores forward RNG, AMP, dtype, grad, and recompute context,
+    supporting mid-replay pause and resume via ``pause()``.
+    """
+
+    def __init__(
+        self,
+        preserve_rng_state: bool = True,
+        preserve_external_rng_state: bool = True,
+        custom_get_state_func: Callable[[], Any] | None = None,
+        custom_set_state_func: Callable[[Any], None] | None = None,
+        *,
+        capture_context: bool = False,
+    ):
+        if preserve_rng_state and (
+            (custom_get_state_func is None) != (custom_set_state_func is None)
+        ):
+            raise TypeError(
+                "custom_get_state_func and custom_set_state_func must be set "
+                "together"
+            )
+        self.preserve_rng_state = preserve_rng_state
+        self.preserve_external_rng_state = preserve_external_rng_state
+        self.custom_get_state_func = custom_get_state_func
+        self.custom_set_state_func = custom_set_state_func
+        self._forward_env = self._capture(grad_enabled=True)
+        self._forward_context = (
+            contextvars.copy_context() if capture_context else None
+        )
+        self._lock = threading.Lock()
+        self._in_replay = False
+        self._is_paused = False
+        self._early_replay_closed = False
+        self._active_stack: contextlib.ExitStack | None = None
+        self._active_segment: Any = None
+
+    @property
+    def is_active(self) -> bool:
+        return (
+            self._in_replay or self._is_paused or self._active_stack is not None
+        )
+
+    def _capture(
+        self, *, grad_enabled: bool, entry_rng_index: list[int] | None = None
+    ) -> _EnvSnapshot:
+        # NOTE recompute with restore RNG supports one CUDA GPU per process.
+        active_idx = fw_rng_state = fwd_rng_state_tracker = None
+        fwd_numpy_state = fwd_random_state = fwd_custom_state = None
+        if self.preserve_rng_state:
+            active_idx = paddle.incubate.get_rng_state(use_index=True)
+            if entry_rng_index is None:
+                entry_rng_index = active_idx
+            with _switch_rng_index(entry_rng_index):
+                fw_rng_state = paddle.get_rng_state()
+            fwd_rng_state_tracker = get_rng_state_tracker().get_states_tracker()
+            if self.preserve_external_rng_state:
+                fwd_numpy_state = np.random.get_state()
+                fwd_random_state = random.getstate()
+            if self.custom_get_state_func is not None:
+                fwd_custom_state = self.custom_get_state_func()
+
+        tracer = framework._dygraph_tracer()
+        is_fw_autocast = tracer._amp_level != core.AmpLevel.O0
+        if tracer._amp_level == core.AmpLevel.O2:
+            amp_level = 'O2'
+        elif tracer._amp_level in (core.AmpLevel.O1, core.AmpLevel.O0):
+            amp_level = 'O1'
+        elif tracer._amp_level == core.AmpLevel.OD:
+            amp_level = 'OD'
+        else:
+            raise ValueError(f"unsupported amp level: {tracer._amp_level}")
+
+        if tracer._amp_dtype == 'float16':
+            amp_dtype = 'float16'
+        elif tracer._amp_dtype in ('bfloat16', 'float32'):
+            amp_dtype = 'bfloat16'
+        else:
+            raise ValueError(f"unsupported amp dtype: {tracer._amp_dtype}")
+
+        amp_use_promote = getattr(tracer, '_use_promote', True)
+        amp_white_list, amp_black_list = tracer._get_amp_op_list()
+
+        return _EnvSnapshot(
+            default_dtype=paddle.get_default_dtype(),
+            grad_enabled=grad_enabled,
+            is_fw_autocast=is_fw_autocast,
+            amp_level=amp_level,
+            amp_dtype=amp_dtype,
+            amp_use_promote=amp_use_promote,
+            amp_white_list=amp_white_list,
+            amp_black_list=amp_black_list,
+            entry_rng_index=entry_rng_index,
+            active_rng_index=active_idx,
+            fw_rng_state=fw_rng_state,
+            fwd_rng_state_tracker=fwd_rng_state_tracker,
+            fwd_numpy_state=fwd_numpy_state,
+            fwd_random_state=fwd_random_state,
+            fwd_custom_state=fwd_custom_state,
+        )
+
+    def _enter_stack(
+        self, stack: contextlib.ExitStack, env: _EnvSnapshot, segment: Any
+    ) -> None:
+        caller_dtype = paddle.get_default_dtype()
+        stack.callback(paddle.set_default_dtype, caller_dtype)
+        if env.default_dtype != caller_dtype:
+            paddle.set_default_dtype(env.default_dtype)
+
+        stack.enter_context(paddle.set_grad_enabled(env.grad_enabled))
+
+        if self.preserve_rng_state:
+            assert env.entry_rng_index is not None
+            assert env.active_rng_index is not None
+            stack.enter_context(_switch_rng_index(env.entry_rng_index))
+            stack.enter_context(
+                switch_rng_state_tracker(
+                    env.fw_rng_state,
+                    env.fwd_rng_state_tracker,
+                    env.fwd_numpy_state,
+                    env.fwd_random_state,
+                    env.fwd_custom_state,
+                    self.custom_get_state_func,
+                    self.custom_set_state_func,
+                )
+            )
+            stack.enter_context(_switch_rng_index(env.active_rng_index))
+
+        stack.enter_context(
+            paddle.amp.auto_cast(
+                enable=env.is_fw_autocast,
+                custom_white_list=env.amp_white_list,
+                custom_black_list=env.amp_black_list,
+                level=env.amp_level,
+                dtype=env.amp_dtype,
+                use_promote=env.amp_use_promote,
+            )
+        )
+        if segment is not None:
+            stack.enter_context(_recompute_segment(segment))
+        stack.enter_context(_recompute_context)
+
+    @contextlib.contextmanager
+    def _replay_slot(self, *, is_early: bool):
+        with self._lock:
+            if is_early and self._early_replay_closed:
+                yield False
+                return
+            if self.is_active:
+                raise RuntimeError("recompute replay is already running")
+            self._in_replay = True
+        try:
+            yield True
+        finally:
+            with self._lock:
+                self._in_replay = False
+
+    def close_early_replay(self) -> None:
+        with self._lock:
+            if self.is_active:
+                raise RuntimeError("finish early replay before backward")
+            self._early_replay_closed = True
+
+    @contextlib.contextmanager
+    def restore(self, segment: Any = None):
+        """Enter the saved forward environment for replay."""
+        with self._lock:
+            if self._active_stack is not None or self._is_paused:
+                raise RuntimeError("recompute replay is already running")
+            stack = contextlib.ExitStack()
+            self._active_stack = stack
+            self._active_segment = segment
+        try:
+            self._enter_stack(stack, self._forward_env, segment)
+            yield
+        finally:
+            self._active_segment = None
+            try:
+                if self._active_stack is not None:
+                    self._active_stack.close()
+            finally:
+                with self._lock:
+                    self._active_stack = None
+                    self._is_paused = False
+
+    @contextlib.contextmanager
+    def pause(self):
+        """Save mid-replay state and restore caller state across a pause."""
+        if self._active_stack is None:
+            raise RuntimeError(
+                "recompute pause() called outside an active replay"
+            )
+        paused_env = self._capture(
+            grad_enabled=paddle.is_grad_enabled(),
+            entry_rng_index=self._forward_env.entry_rng_index,
+        )
+        segment = self._active_segment
+        self._active_stack.close()
+        with self._lock:
+            self._active_stack = None
+            self._is_paused = True
+        try:
+            yield
+        finally:
+            new_stack = contextlib.ExitStack()
+            with self._lock:
+                self._active_stack = new_stack
+                self._is_paused = False
+            self._enter_stack(new_stack, paused_env, segment)
+
+    def run(
+        self, fn: Callable[..., Any], *args: Any, segment: Any = None, **kw: Any
+    ) -> Any:
+        def _call():
+            with self.restore(segment=segment):
+                return fn(*args, **kw)
+
+        if self._forward_context is not None:
+            return self._forward_context.copy().run(_call)
+        return _call()
+
+
+class RecomputeHandle:
+    """Lightweight handle for triggering early replay and pausing/resuming context."""
+
+    def __init__(self):
+        self._ctx_ref: weakref.ReferenceType[Any] | None = None
+
+    def _bind(self, ctx: Any) -> None:
+        if self._ctx_ref is not None:
+            raise RuntimeError("RecomputeHandle is already bound to a segment")
+        self._ctx_ref = weakref.ref(ctx)
+
+    @property
+    def is_bound(self) -> bool:
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        return ctx is not None and getattr(ctx, 'state', None) is not None
+
+    @property
+    def is_active(self) -> bool:
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        state = None if ctx is None else getattr(ctx, 'state', None)
+        return state is not None and state.is_active
+
+    @property
+    def is_replayed(self) -> bool:
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        return ctx is not None and (
+            getattr(ctx, 'outputs', None) is not None
+            or getattr(ctx, 'state', None) is None
+        )
+
+    def recompute(self, function, *args, **kwargs):
+        """Run reentrant ``recompute()`` and bind this handle when grad is tracked."""
+        return _recompute_with_handle(self, function, *args, **kwargs)
+
+    def replay(self) -> None:
+        """Run forward replay ahead of backward (no-op if unbound or already replayed)."""
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        if ctx is None or getattr(ctx, 'state', None) is None:
+            return
+        if getattr(ctx, 'outputs', None) is not None:
+            return
+        RecomputeFunction._recompute_forward(ctx, is_early=True)
+
+    @contextlib.contextmanager
+    def pause(self):
+        """Temporarily save mid-replay context and restore caller context."""
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        state = None if ctx is None else getattr(ctx, 'state', None)
+        if state is None:
+            raise RuntimeError(
+                "recompute pause() called outside an active replay"
+            )
+        with state.pause():
+            yield
+
+
 class RecomputeFunction(PyLayer):
     @staticmethod
     def forward(
@@ -673,52 +991,24 @@ class RecomputeFunction(PyLayer):
         ctx.preserve_external_rng_state = preserve_external_rng_state
         ctx.offload_indices = offload_indices
 
-        # NOTE the number of outputs of backward() should be equal to the number of tensors in forward()'s input
-        # the order of tensors in backward()'s output should be the same as tensors in forward()'s input
-        # None tensor inputs will be filtered in backward inputs.
-
-        # NOTE recompute with restore RNG only support one scenario where one process for one cuda gpu.
-        # one process with multiple gpu and mix-gpu-cpu scenarios are not support
-        if ctx.preserve_rng_state:
-            ctx.fw_rng_state = paddle.get_rng_state()
-            ctx.fwd_rng_state_tracker = (
-                get_rng_state_tracker().get_states_tracker()
-            )
-            if ctx.preserve_external_rng_state:
-                ctx.fwd_numpy_state = np.random.get_state()
-                ctx.fwd_random_state = random.getstate()
-            else:
-                ctx.fwd_numpy_state = None
-                ctx.fwd_random_state = None
-            ctx.fwd_custom_state = custom_get_state_func()
-            ctx.custom_get_state_func = custom_get_state_func
-            ctx.custom_set_state_func = custom_set_state_func
-
-        # TODO support AMP
-        tracer = framework._dygraph_tracer()
-        ctx.is_fw_autocast = (
-            False if tracer._amp_level == core.AmpLevel.O0 else True
-        )
-        if tracer._amp_level == core.AmpLevel.O2:
-            ctx.amp_level = 'O2'
-        elif tracer._amp_level in (core.AmpLevel.O1, core.AmpLevel.O0):
-            ctx.amp_level = 'O1'
-        else:
-            raise ValueError(f"unsupported amp level: {tracer._amp_level}")
-
-        if tracer._amp_dtype == 'float16':
-            ctx.amp_dtype = 'float16'
-        elif tracer._amp_dtype in ('bfloat16', 'float32'):
-            ctx.amp_dtype = 'bfloat16'
-        else:
-            raise ValueError(f"unsupported amp dtype: {tracer._amp_dtype}")
-
-        ctx.amp_white_list, ctx.amp_black_list = tracer._get_amp_op_list()
-
         # args == (spec, *leaves): the caller flattened the real call, so every
         # positional argument here is a Tensor and gets its own gradient slot.
         spec, leaves = args[0], list(args[1:])
         ctx.spec = spec
+        handle = getattr(spec, 'handle', None)
+        if handle is not None:
+            spec.handle = None
+
+        # NOTE the number of outputs of backward() should be equal to the number of tensors in forward()'s input
+        # the order of tensors in backward()'s output should be the same as tensors in forward()'s input
+        # None tensor inputs will be filtered in backward inputs.
+        ctx.state = RecomputeState(
+            preserve_rng_state,
+            preserve_external_rng_state,
+            custom_get_state_func,
+            custom_set_state_func,
+            capture_context=(handle is not None),
+        )
 
         # offload_indices indexes the flattened leaf list (Tensors only).
         n_leaves = len(leaves)
@@ -755,13 +1045,21 @@ class RecomputeFunction(PyLayer):
         if closure_values:
             ctx._hold_tensors(closure_values)
 
+        if handle is not None:
+            ctx.output_count = (
+                len(outputs) if isinstance(outputs, (tuple, list)) else 1
+            )
+            handle._bind(ctx)
         return outputs
 
     @staticmethod
-    def backward(ctx, *args):
-        with paddle.base.dygraph.guard():
-            # TODO need to check the recompute calling is valid or not
-
+    def _recompute_forward(ctx, *, is_early: bool = False):
+        state = ctx.state
+        if state is None:
+            return
+        with state._replay_slot(is_early=is_early) as should_run:
+            if not should_run or getattr(ctx, 'outputs', None) is not None:
+                return
             # Restore closure-captured tensors potentially emptied by
             # pipeline-parallel _clear_dataptr() before re-running forward.
             if getattr(ctx, '_has_held_tensors', False):
@@ -781,39 +1079,41 @@ class RecomputeFunction(PyLayer):
                 restored.stop_gradient = leaves[i].stop_gradient
                 leaves[i] = restored
             detached = detach_variable(tuple(leaves))
-            replay_args, replay_kwargs = ctx.spec.unflatten(detached)
 
-            # paddle.enable_grad()
-            tracer = framework._dygraph_tracer()
-            tracer._has_grad = True
+            def _call():
+                replay_args, replay_kwargs = ctx.spec.unflatten(detached)
+                return ctx.run_function(*replay_args, **replay_kwargs)
 
-            # NOTE support AMP
-            # need restore auto_cast state as well as w/b list
-            if ctx.preserve_rng_state:
-                rng_ctx = switch_rng_state_tracker(
-                    ctx.fw_rng_state,
-                    ctx.fwd_rng_state_tracker,
-                    ctx.fwd_numpy_state,
-                    ctx.fwd_random_state,
-                    ctx.fwd_custom_state,
-                    ctx.custom_get_state_func,
-                    ctx.custom_set_state_func,
-                )
-            else:
-                rng_ctx = contextlib.nullcontext()
-            with (
-                rng_ctx,
-                paddle.amp.auto_cast(
-                    enable=ctx.is_fw_autocast,
-                    custom_white_list=ctx.amp_white_list,
-                    custom_black_list=ctx.amp_black_list,
-                    level=ctx.amp_level,
-                    dtype=ctx.amp_dtype,
-                ),
-                _recompute_context,
-                _recompute_segment(ctx),
+            outputs = state.run(_call, segment=ctx)
+            if isinstance(outputs, core.eager.Tensor):
+                outputs = (outputs,)
+            elif isinstance(outputs, list):
+                outputs = tuple(outputs)
+            if is_early and (
+                not isinstance(outputs, tuple)
+                or len(outputs) != ctx.output_count
             ):
-                outputs = ctx.run_function(*replay_args, **replay_kwargs)
+                raise TypeError("recompute: output count changed during replay")
+            ctx.outer_is_leaf = is_autograd_leaf
+            ctx.leaves = detached
+            ctx.outputs = outputs
+            state._forward_context = None
+
+    @staticmethod
+    def backward(ctx, *args):
+        with paddle.base.dygraph.guard():
+            # TODO need to check the recompute calling is valid or not
+            ctx.state.close_early_replay()
+            try:
+                if getattr(ctx, 'outputs', None) is None:
+                    RecomputeFunction._recompute_forward(ctx)
+                outputs = ctx.outputs
+                detached = ctx.leaves
+                is_autograd_leaf = ctx.outer_is_leaf
+            finally:
+                ctx.outputs = None
+                ctx.leaves = None
+                ctx.state = None
 
             if isinstance(outputs, core.eager.Tensor):
                 outputs = (outputs,)
@@ -863,7 +1163,7 @@ class RecomputeFunction(PyLayer):
                 leaf_grad = leaf._grad_ivar()
                 # Case 2: a real gradient was produced; note numel() != 0 also
                 # filters out the empty shape=[0] "missing grad" tensor.
-                if leaf_grad is not None and leaf_grad.numel() != 0:
+                if leaf_grad is not None and 0 not in leaf_grad.shape:
                     grads.append(leaf_grad)
                     continue
                 # Case 3: true outer-graph leaf with no grad -> None is safe and
@@ -1187,6 +1487,13 @@ def recompute(function, *args, **kwargs):
             normal_loss: [0.0018744759727269411, 0.0, 0.035971127450466156, 0.0, 0.0], recompute_loss: [0.0018744759727269411, 0.0, 0.035971127450466156, 0.0, 0.0]
 
     """
+    return _recompute_with_handle(None, function, *args, **kwargs)
+
+
+def _recompute_with_handle(
+    handle: RecomputeHandle | None, function, /, *args, **kwargs
+):
+    """Internal reentrant entry with an optional ``RecomputeHandle``."""
     # Hack to mix *args with **kwargs in a python 2.7-compliant way
     preserve = kwargs.pop('preserve_rng_state', True)
     preserve_external_rng_state = kwargs.pop(
@@ -1198,17 +1505,20 @@ def recompute(function, *args, **kwargs):
     offload_indices = kwargs.pop('offload_indices', [])
     flatten_containers = kwargs.pop('flatten_containers', False)
 
-    if custom_state_manager.custom_get_state_func is None:
-        if custom_state_manager.custom_set_state_func is not None:
-            raise TypeError(
-                "custom_get_state_func and custom_set_state_func must be set "
-                "together on custom_state_manager"
-            )
-        custom_get_state_func = lambda x=None: None
-        custom_set_state_func = lambda x=None: None
-    else:
-        custom_get_state_func = custom_state_manager.custom_get_state_func
-        custom_set_state_func = custom_state_manager.custom_set_state_func
+    if handle is not None and (not in_dynamic_mode() or not use_reentrant):
+        raise ValueError(
+            "RecomputeHandle requires dynamic mode with use_reentrant=True"
+        )
+
+    if (custom_state_manager.custom_get_state_func is None) != (
+        custom_state_manager.custom_set_state_func is None
+    ):
+        raise TypeError(
+            "custom_get_state_func and custom_set_state_func must be set "
+            "together on custom_state_manager"
+        )
+    custom_get_state_func = custom_state_manager.custom_get_state_func
+    custom_set_state_func = custom_state_manager.custom_set_state_func
 
     if not in_dynamic_mode():
         from paddle.distributed.auto_parallel.interface import (
@@ -1231,8 +1541,15 @@ def recompute(function, *args, **kwargs):
         leaves, spec = _rc_flatten(
             args, kwargs, flatten_containers=flatten_containers
         )
-        if framework._dygraph_tracer()._has_grad:
+        trace_backward = bool(framework._dygraph_tracer()._has_grad)
+        if trace_backward:
             check_recompute_necessary(leaves)
+        if (
+            handle is not None
+            and trace_backward
+            and any(not lf.stop_gradient for lf in leaves)
+        ):
+            spec.handle = handle
         return RecomputeFunction.apply(
             function,
             preserve,
@@ -1248,6 +1565,9 @@ def recompute(function, *args, **kwargs):
             check_args = list(args)
             check_args.extend(list(kwargs.values()))
             check_recompute_necessary(check_args)
+        if custom_get_state_func is None:
+            custom_get_state_func = lambda x=None: None
+            custom_set_state_func = lambda x=None: None
         return _recompute_without_reentrant(
             function,
             custom_get_state_func,
