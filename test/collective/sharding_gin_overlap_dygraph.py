@@ -214,13 +214,6 @@ def _init_fleet():
     assert sharding_configs.gin_overlap_contexts == 2, (
         sharding_configs.gin_overlap_contexts
     )
-    assert sharding_configs.gin_overlap_connection_type == "rail", (
-        sharding_configs.gin_overlap_connection_type
-    )
-    # Rail-only GIN requires runtime NCCL >= 2.31.0; select 'full' via
-    # sharding_configs on NCCL 2.30.7-2.30.x to keep end-to-end coverage.
-    if paddle.base.core.nccl_version() < 23100:
-        sharding_configs.gin_overlap_connection_type = "full"
     fleet.init(is_collective=True, strategy=strategy)
 
 
@@ -728,11 +721,7 @@ def _assert_gin_run(run, expect_slot_reuse):
         id(b) for b in buckets
     }
     layout, dense_windows, _ = sharding_optimizer._gin_scheduler_state
-    expected_rail = paddle.base.core.nccl_version() >= 23100
-    assert dense_windows.gin_rail_only is expected_rail, (
-        dense_windows.gin_rail_only,
-        expected_rail,
-    )
+    assert dense_windows.gin_rail_only is True, dense_windows.gin_rail_only
     assert 1 <= dense_windows.gin_contexts <= 2, dense_windows.gin_contexts
     num_dense = len(layout.dense_order)
     intra_distance = layout.distance[0]

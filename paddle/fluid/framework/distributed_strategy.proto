@@ -144,8 +144,6 @@ message DygraphShardingConfig {
   optional double muon_owner_partition_mb = 22 [ default = 0.0 ];
   // Number of NCCL GIN contexts requested per device communicator (>= 1).
   optional int32 gin_overlap_contexts = 23 [ default = 2 ];
-  // GIN connection topology for device communicators: "rail" or "full".
-  optional string gin_overlap_connection_type = 24 [ default = "rail" ];
 }
 
 message HybridConfig {

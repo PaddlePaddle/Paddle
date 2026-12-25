@@ -214,13 +214,7 @@ class SingleProcessTestCase(unittest.TestCase):
             mock.patch.object(gcs.paddle.device, "synchronize", lambda: None),
             mock.patch("paddle.distributed.collective._nccl_symmetric_empty", paddle.zeros, create=True),
             mock.patch.object(gcs, "scheduler", None),
-            mock.patch.dict(
-                os.environ,
-                {
-                    "PADDLE_LOCAL_SIZE": "2",
-                    "FLAGS_pp_check_naninf": "0",
-                },
-            ),
+            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2", "FLAGS_pp_check_naninf": "0"}),
         ):  # fmt: skip
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1229,7 +1223,6 @@ def sharding_config(**overrides):
         "gin_overlap_dense_recv_pool_gb": POOL_CONFIG.gin_overlap_dense_recv_pool_gb,
         "gin_overlap_expert_recv_pool_gb": POOL_CONFIG.gin_overlap_expert_recv_pool_gb,
         "gin_overlap_contexts": 2,
-        "gin_overlap_connection_type": "rail",
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -1594,18 +1587,14 @@ class TestBuildGradCommScheduler(BuildTestCase):
         self.assertIsNone(gcs.scheduler)
 
 
-class TestGinContextsAndConnectionType(BuildTestCase):
+class TestGinContextsAndRailMode(BuildTestCase):
     def test_proto_defaults_on_distributed_strategy(self):
         strategy = paddle.distributed.fleet.DistributedStrategy()
         cfg = strategy.hybrid_configs["sharding_configs"]
         self.assertEqual(cfg.gin_overlap_contexts, 2)
-        self.assertEqual(cfg.gin_overlap_connection_type, "rail")
         self.assertEqual(gcs._gin_contexts(cfg), 2)
-        self.assertEqual(gcs._gin_connection_type(cfg), "rail")
         cfg.gin_overlap_contexts = 8
-        cfg.gin_overlap_connection_type = "full"
         self.assertEqual(gcs._gin_contexts(cfg), 8)
-        self.assertEqual(gcs._gin_connection_type(cfg), "full")
 
     def test_gin_contexts_default_and_config_overrides(self):
         self.assertEqual(gcs.GIN_CONTEXTS, 2)
@@ -1632,124 +1621,12 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         ):
             self.assertEqual(gcs._gin_contexts(), 2)
 
-    def test_gin_connection_type_default_and_config_overrides(self):
-        self.assertEqual(gcs._gin_connection_type(), "rail")
-        for raw, expected in (
-            ("", "rail"),
-            (" ", "rail"),
-            ("rail", "rail"),
-            ("RAIL", "rail"),
-            (" rail ", "rail"),
-            (" full ", "full"),
-            ("FULL", "full"),
-        ):
-            with self.subTest(raw=raw):
-                cfg = sharding_config(gin_overlap_connection_type=raw)
-                self.assertEqual(gcs._gin_connection_type(cfg), expected)
-        for bad in ("invalid", "custom", "none", "1", None, 1):
-            with (
-                self.subTest(bad=bad),
-                self.assertRaisesRegex(
-                    ValueError,
-                    r"sharding_configs\.gin_overlap_connection_type",
-                ),
-            ):
-                gcs._gin_connection_type(
-                    sharding_config(gin_overlap_connection_type=bad)
-                )
-        # Environment variables are ignored; strategy config is the sole source.
-        with mock.patch.dict(
-            os.environ,
-            {
-                "PADDLE_GIN_CONNECTION_TYPE": "full",
-                "GIN_CONNECTION_TYPE": "full",
-            },
-        ):
-            self.assertEqual(gcs._gin_connection_type(), "rail")
-        with mock.patch.dict(
-            os.environ,
-            {
-                "PADDLE_GIN_CONNECTION_TYPE": "bad",
-                "GIN_CONNECTION_TYPE": "bad",
-            },
-        ):
-            self.assertEqual(gcs._gin_connection_type(), "rail")
-
-        # Per-group resolution under 'rail' and 'full'.
-        dense_rpn2 = gcs._GroupLayout(
-            FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2),
-            "sharding",
-        )
-        expert_rpn1 = gcs._GroupLayout(
-            FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1),
-            "moe_sharding",
-        )
-        expert_rpn2 = gcs._GroupLayout(
-            FakeGroup([0, 1], rank=0, group_id=3, ranks_per_node=2),
-            "moe_sharding",
-        )
-        self.assertIsNone(gcs._resolve_group_rail_only(None, "rail"))
-        self.assertTrue(gcs._resolve_group_rail_only(dense_rpn2, "rail"))
-        self.assertTrue(gcs._resolve_group_rail_only(expert_rpn1, "rail"))
-        self.assertFalse(gcs._resolve_group_rail_only(expert_rpn2, "rail"))
-        self.assertFalse(gcs._resolve_group_rail_only(dense_rpn2, "full"))
-        self.assertFalse(gcs._resolve_group_rail_only(expert_rpn1, "full"))
-        self.assertFalse(gcs._resolve_group_rail_only(expert_rpn2, "full"))
-        with self.assertRaisesRegex(
-            ValueError, "invalid connection_type 'bad'"
-        ):
-            gcs._resolve_group_rail_only(dense_rpn2, "bad")
-        with self.assertRaisesRegex(
-            RuntimeError,
-            r"moe_sharding group has ranks_per_node=2.*"
-            r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
-            r"sharding_configs\.gin_overlap_connection_type='full'",
-        ):
-            gcs._validate_gin_connection_topology(expert_rpn2, True)
-
-    def test_build_config_overrides_passed_to_both_groups(self):
-        for (
-            case,
-            overrides,
-            expected_call,
-            expected_conn,
-            expected_total_qps,
-        ) in (
-            ("default rail ctx=2", {}, (2, True), "RAIL", 12),
-            (
-                "explicit rail ctx=2",
-                {"gin_overlap_connection_type": " RAIL "},
-                (2, True),
-                "RAIL",
-                12,
-            ),
-            (
-                "contexts=4 rail",
-                {"gin_overlap_contexts": 4},
-                (4, True),
-                "RAIL",
-                24,
-            ),
-            (
-                "contexts=1 full",
-                {
-                    "gin_overlap_contexts": 1,
-                    "gin_overlap_connection_type": "full",
-                },
-                (1, False),
-                "FULL",
-                8,
-            ),
-            (
-                "contexts=8 full",
-                {
-                    "gin_overlap_contexts": 8,
-                    "gin_overlap_connection_type": " FULL ",
-                },
-                (8, False),
-                "FULL",
-                64,
-            ),
+    def test_build_gin_contexts_passed_to_both_groups(self):
+        for case, overrides, expected_ctx, expected_total_qps in (
+            ("default ctx=2", {}, 2, 12),
+            ("contexts=1", {"gin_overlap_contexts": 1}, 1, 6),
+            ("contexts=4", {"gin_overlap_contexts": 4}, 4, 24),
+            ("contexts=8", {"gin_overlap_contexts": 8}, 8, 48),
         ):
             with self.subTest(case):
                 gcs.scheduler = None
@@ -1763,27 +1640,40 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                 gcs.logger.info.reset_mock()
                 gcs.build_grad_comm_scheduler(self.v2_opt())
                 self.assertEqual(
-                    self.world.process_group.dev_comm_calls, [expected_call]
+                    self.world.process_group.dev_comm_calls,
+                    [(expected_ctx, True)],
                 )
                 self.assertEqual(
-                    self.moe_group.process_group.dev_comm_calls, [expected_call]
+                    self.moe_group.process_group.dev_comm_calls,
+                    [(expected_ctx, True)],
                 )
                 info = " ".join(
                     call[0][0] for call in gcs.logger.info.call_args_list
                 )
                 self.assertIn(
-                    f"connection={expected_conn}, GIN contexts {expected_call[0]}",
+                    f"connection=RAIL, GIN contexts {expected_ctx}",
                     info,
                 )
                 self.assertIn(
                     f"total est_gdaki_qps_per_gpu={expected_total_qps}", info
                 )
 
-    def test_moe_sharding_ranks_per_node_gt_1_auto_full_and_direct_rail_raises(
-        self,
-    ):
-        # Default ('rail'): dense stays RAIL while moe_sharding with
-        # ranks_per_node=2 automatically switches to FULL.
+    def test_moe_sharding_rail_and_auto_full(self):
+        # moe_sharding with ranks_per_node=1 uses RAIL.
+        expert_rpn1_group = FakeGroup(
+            [0, 2], rank=1, group_id=2, ranks_per_node=1
+        )
+        expert_rpn1_layout = gcs._GroupLayout(expert_rpn1_group, "moe_sharding")
+        win_rpn1 = gcs._GroupWindows(expert_rpn1_layout, 4096, 4096, 4096)
+        self.assertTrue(win_rpn1.gin_rail_only)
+        self.assertEqual(win_rpn1.connected_peers, 2)
+        self.assertEqual(win_rpn1.est_gdaki_qps, 6)
+        self.assertEqual(
+            expert_rpn1_group.process_group.dev_comm_calls, [(2, True)]
+        )
+
+        # Dense stays RAIL while moe_sharding with ranks_per_node=2
+        # automatically switches to FULL.
         self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
         self.moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
         gcs.logger.info.reset_mock()
@@ -1806,49 +1696,19 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         )
         self.assertIn("total est_gdaki_qps_per_gpu=12", info)
 
-        # Direct _GroupWindows under default 'rail' also auto-selects FULL for
-        # moe_sharding with ranks_per_node > 1.
+        # Direct _GroupWindows also auto-selects FULL for moe_sharding with
+        # ranks_per_node > 1.
         expert_layout = gcs._GroupLayout(self.moe_group, "moe_sharding")
         win = gcs._GroupWindows(expert_layout, 4096, 4096, 4096)
         self.assertFalse(win.gin_rail_only)
         self.assertEqual(win.connected_peers, 2)
         self.assertEqual(win.est_gdaki_qps, 6)
 
-        # Forcing rail_only=True directly on moe_sharding with rpn > 1 raises
-        # before creating a device communicator.
-        bad_moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
-        bad_expert_layout = gcs._GroupLayout(bad_moe_group, "moe_sharding")
-        with self.assertRaisesRegex(
-            RuntimeError,
-            r"moe_sharding group has ranks_per_node=2.*"
-            r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
-            r"sharding_configs\.gin_overlap_connection_type='full'",
-        ):
-            gcs._GroupWindows(
-                bad_expert_layout, 4096, 4096, 4096, rail_only=True
-            )
-        self.assertEqual(bad_moe_group.process_group.dev_comm_calls, [])
-
-    def test_moe_sharding_ranks_per_node_gt_1_allowed_under_full(self):
-        gcs.scheduler = None
-        self.config = sharding_config(gin_overlap_connection_type="full")
-        self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
-        self.moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
-        built = gcs.build_grad_comm_scheduler(self.v2_opt())
-        self.assertIsInstance(built, RecordingScheduler)
-        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, False)])
-        self.assertEqual(
-            self.moe_group.process_group.dev_comm_calls, [(2, False)]
-        )
-
-    def test_rail_validation_uses_communicator_ranks_per_node_not_global_mod(
-        self,
-    ):
-        # Consistent with C++ ValidateGinGroupRailTopology and NCCL
-        # ncclTeamRail (which partitions rails by comm_rank % lsa_size rather
-        # than global_rank % PADDLE_LOCAL_SIZE), non-uniform global_rank %
-        # local_size layouts with uniform communicator ranks_per_node are
-        # permitted under rail mode.
+    def test_rail_mode_uses_communicator_ranks_per_node_not_global_mod(self):
+        # Consistent with NCCL ncclTeamRail (which partitions rails by
+        # comm_rank % lsa_size rather than global_rank % PADDLE_LOCAL_SIZE),
+        # non-uniform global_rank % local_size layouts with uniform
+        # communicator ranks_per_node use rail mode.
         cases = (
             (
                 "moe rpn=1 different global mod",
@@ -1941,80 +1801,50 @@ class TestGinContextsAndConnectionType(BuildTestCase):
                         moe.process_group.dev_comm_calls, [(2, True)]
                     )
 
-    def test_mismatched_gin_settings_across_ranks_raises_before_dev_comm(self):
-        # Verifies that differing sharding_configs.gin_overlap_contexts or
-        # sharding_configs.gin_overlap_connection_type / per-group rail_only
-        # across ranks fails via _all_ranks_same BEFORE any
-        # get_or_create_dev_comm() call (preventing NCCL GDAKI allToAll
-        # deadlocks and mismatched barrier allocations).
+    def test_mismatched_gin_contexts_across_ranks_raises_before_dev_comm(self):
+        # Verifies that differing sharding_configs.gin_overlap_contexts across
+        # ranks fails via _all_ranks_same BEFORE any get_or_create_dev_comm()
+        # call (preventing NCCL GDAKI allToAll deadlocks).
         cases = (
-            (
-                "mismatched gin_contexts on dense",
-                {},
-                [0, 2],
-                1,
-                [(4, "rail", True), (2, "rail", True)],
-            ),
-            (
-                "mismatched connection_type rail vs full",
-                {},
-                [0, 2],
-                1,
-                [(2, "full", False), (2, "full", False)],
-            ),
-            (
-                "mismatched connection_type full vs rail with moe rpn=2",
-                {"gin_overlap_connection_type": "full"},
-                [0, 1],
-                2,
-                [(2, "rail", True), (2, "rail", False)],
-            ),
-            (
-                "mismatched expert config over moe_group",
-                {},
-                [0, 2],
-                1,
-                [(2, "rail", True), (4, "rail", True)],
-            ),
-            (
-                "mismatched expert_rail_only over moe_group",
-                {},
-                [0, 2],
-                1,
-                [(2, "rail", True), (2, "rail", False)],
-            ),
+            ("mismatched gin_contexts on dense", [0, 2], 1, [4, 2]),
+            ("mismatched gin_contexts on expert", [0, 2], 1, [2, 4]),
+            ("mismatched gin_contexts dense only", None, None, [4]),
         )
-        for case, overrides, moe_ranks, moe_rpn, peer_configs in cases:
+        for case, moe_ranks, moe_rpn, peer_contexts in cases:
             with self.subTest(case):
                 gcs.scheduler = None
-                self.config = sharding_config(**overrides)
+                self.config = sharding_config()
                 self.world = FakeGroup(
                     range(4), rank=1, group_id=1, ranks_per_node=2
                 )
-                self.moe_group = FakeGroup(
-                    moe_ranks, rank=1, group_id=2, ranks_per_node=moe_rpn
-                )
+                if moe_ranks is not None:
+                    self.moe_group = FakeGroup(
+                        moe_ranks, rank=1, group_id=2, ranks_per_node=moe_rpn
+                    )
+                    opt = self.v2_opt()
+                else:
+                    opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
                 with (
                     mock.patch.object(
                         gcs.dist,
                         "all_reduce",
-                        two_rank_max_all_reduce(peer_configs),
+                        two_rank_max_all_reduce(peer_contexts),
                     ),
                     self.assertRaisesRegex(
                         RuntimeError,
-                        r"GIN communicator settings .* differ between ranks.*"
-                        r"sharding_configs\.gin_overlap_contexts.*"
-                        r"sharding_configs\.gin_overlap_connection_type",
+                        r"gin_contexts .* differs between ranks.*"
+                        r"sharding_configs\.gin_overlap_contexts",
                     ),
                 ):
-                    gcs.build_grad_comm_scheduler(self.v2_opt())
+                    gcs.build_grad_comm_scheduler(opt)
                 self.assertEqual(self.world.process_group.dev_comm_calls, [])
-                self.assertEqual(
-                    self.moe_group.process_group.dev_comm_calls, []
-                )
+                if moe_ranks is not None:
+                    self.assertEqual(
+                        self.moe_group.process_group.dev_comm_calls, []
+                    )
                 self.assertIsNone(gcs.scheduler)
 
-        # Matching settings across ranks pass _check_gin_config_consistent.
+        # Matching gin_contexts across ranks pass _check_gin_config_consistent.
         dense_layout = gcs._GroupLayout(
             FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2),
             "sharding",
@@ -2026,74 +1856,20 @@ class TestGinContextsAndConnectionType(BuildTestCase):
         with mock.patch.object(
             gcs.dist,
             "all_reduce",
-            two_rank_max_all_reduce([(2, "rail", True), (2, "rail", True)]),
+            two_rank_max_all_reduce([2, 2]),
         ):
-            gcs._check_gin_config_consistent(
-                dense_layout, expert_layout, 2, "rail", True, True
-            )
-
-        # Dense group consistency check excludes expert_rail_only so
-        # heterogeneous moe_sharding subgroups (with different ranks_per_node
-        # and therefore different expert_rail_only) do not cause a false
-        # mismatch on dense_layout.group.
-        recorded_checks = []
-
-        def spy_all_ranks_same(checks, world):
-            recorded_checks.append((list(checks), world))
-            return True
-
-        with mock.patch.object(gcs, "_all_ranks_same", spy_all_ranks_same):
-            gcs._check_gin_config_consistent(
-                dense_layout, expert_layout, 2, "rail", True, True
-            )
-            gcs._check_gin_config_consistent(
-                dense_layout, expert_layout, 2, "rail", True, False
-            )
-        self.assertEqual(
-            recorded_checks[0][0][0], ((2, "rail", True), dense_layout.group)
-        )
-        self.assertEqual(
-            recorded_checks[1][0][0], ((2, "rail", True), dense_layout.group)
-        )
-        self.assertEqual(
-            recorded_checks[0][0][1], ((2, "rail", True), expert_layout.group)
-        )
-        self.assertEqual(
-            recorded_checks[1][0][1], ((2, "rail", False), expert_layout.group)
-        )
-
-        # Direct mismatch on dense_rail_only or expert_rail_only still raises.
-        for case, peer_objs in (
-            (
-                "dense_rail_only mismatch",
-                [(2, "rail", False), (2, "rail", True)],
-            ),
-            (
-                "expert_rail_only mismatch",
-                [(2, "rail", True), (2, "rail", False)],
-            ),
+            gcs._check_gin_config_consistent(dense_layout, expert_layout, 2)
+        with mock.patch.object(
+            gcs.dist,
+            "all_reduce",
+            two_rank_max_all_reduce([2]),
         ):
-            with (
-                self.subTest(case),
-                mock.patch.object(
-                    gcs.dist,
-                    "all_reduce",
-                    two_rank_max_all_reduce(peer_objs),
-                ),
-                self.assertRaisesRegex(
-                    RuntimeError,
-                    "GIN communicator settings .* differ between ranks",
-                ),
-            ):
-                gcs._check_gin_config_consistent(
-                    dense_layout, expert_layout, 2, "rail", True, True
-                )
+            gcs._check_gin_config_consistent(dense_layout, None, 2)
 
     def test_invalid_config_raises_before_dev_comm(self):
         for overrides in (
             {"gin_overlap_contexts": 0},
             {"gin_overlap_contexts": -1},
-            {"gin_overlap_connection_type": "invalid"},
         ):
             with self.subTest(overrides=overrides):
                 self.config = sharding_config(**overrides)

@@ -35,14 +35,11 @@ Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets 
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
 
 Configuration (``strategy.hybrid_configs["sharding_configs"]``)
-  - ``gin_overlap_connection_type``: GIN connection topology for device communicators, ``'rail'`` (default) or
-    ``'full'``. Under ``'rail'``, ``sharding`` (dense) uses ``NCCL_GIN_CONNECTION_RAIL`` and ``moe_sharding``
-    (expert) uses ``NCCL_GIN_CONNECTION_RAIL`` when ``ranks_per_node == 1`` (identical QP count to ``'full'`` and
-    compatible with rail-only fabrics) or automatically switches to ``NCCL_GIN_CONNECTION_FULL`` when
-    ``ranks_per_node > 1``. Under ``'full'``, all groups use ``NCCL_GIN_CONNECTION_FULL``. Rail mode requires
-    runtime NCCL >= 2.31.0.
   - ``gin_overlap_contexts``: positive integer hint (>= 1) for GIN contexts requested per device communicator;
     default ``2`` (reduced from ``8`` to lower per-GPU GDAKI QP usage).
+  - GIN connection topology: ``sharding`` (dense) uses ``NCCL_GIN_CONNECTION_RAIL``; ``moe_sharding`` (expert) uses
+    ``NCCL_GIN_CONNECTION_RAIL`` when ``ranks_per_node == 1`` and automatically uses ``NCCL_GIN_CONNECTION_FULL``
+    when ``ranks_per_node > 1``. Requires runtime NCCL >= 2.31.0.
 """
 
 import copy
@@ -68,7 +65,7 @@ GinGradCommScheduler = _LIB.GinGradCommScheduler if _LIB is not None else None
 
 _BUILD_HINT = (
     "this Paddle was built without gin_overlap (WITH_GIN_OVERLAP): it needs WITH_DISTRIBUTE, WITH_GPU and WITH_NCCL, "
-    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h (runtime NCCL >= 2.31.0 for default rail mode), "
+    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h (runtime NCCL >= 2.31.0 for rail-only GIN), "
     "and a CUDA arch >= 9.0"
 )
 
@@ -747,110 +744,20 @@ def _gin_contexts(cfg=None):
     return raw
 
 
-def _gin_connection_type(cfg=None):
-    """GIN connection topology for device communicators (configured by
-    sharding_configs.gin_overlap_connection_type, default 'rail'). Returns
-    'rail' or 'full'. Empty or whitespace-only strings fall back to 'rail'.
-    Under 'rail', dense uses NCCL_GIN_CONNECTION_RAIL and expert uses
-    NCCL_GIN_CONNECTION_RAIL when ranks_per_node == 1 or automatically switches
-    to NCCL_GIN_CONNECTION_FULL when ranks_per_node > 1. Under 'full', all
-    groups use NCCL_GIN_CONNECTION_FULL."""
-    if cfg is None:
-        cfg = _sharding_configs()
-    raw = cfg.gin_overlap_connection_type
-    if not isinstance(raw, str):
-        raise ValueError(
-            "gin_overlap: sharding_configs.gin_overlap_connection_type must be "
-            f"'rail' or 'full', got {raw!r}"
-        )
-    value = raw.strip().lower()
-    if value == "":
-        return "rail"
-    if value not in ("rail", "full"):
-        raise ValueError(
-            "gin_overlap: sharding_configs.gin_overlap_connection_type must be "
-            f"'rail' or 'full', got {raw!r}"
-        )
-    return value
-
-
-def _validate_gin_connection_topology(layout, rail_only):
-    """Rejects communication group topologies that require cross-rail GIN puts
-    under rail-only mode:
-    - moe_sharding: requires ranks_per_node == 1 (expert puts and credits target
-      all ranks in the group, including same-node peers).
-    Matches C++ ValidateGinGroupRailTopology and NCCL ncclTeamRail semantics
-    (communicator-local ranks_per_node / lsa_size).
-    """
-    if layout is None or not rail_only:
-        return
-    if layout.what == "moe_sharding" and layout.ranks_per_node > 1:
-        raise RuntimeError(
-            f"gin_overlap: moe_sharding group has ranks_per_node={layout.ranks_per_node} "
-            f"(> 1, GPUs per node={layout.local_size}), which is unsupported under "
-            "NCCL_GIN_CONNECTION_RAIL (rail_only=True) because expert puts and credits "
-            "target all ranks in moe_sharding including non-rail peers. Ensure the "
-            "moe_sharding group has at most 1 member per node (ranks_per_node == 1) "
-            "or set sharding_configs.gin_overlap_connection_type='full'."
-        )
-
-
-def _resolve_group_rail_only(layout, connection_type, validate=True):
-    """Resolves whether a group uses NCCL_GIN_CONNECTION_RAIL (True) or
-    NCCL_GIN_CONNECTION_FULL (False). Returns None if layout is None."""
-    if layout is None:
-        return None
-    if connection_type == "full":
-        rail_only = False
-    elif connection_type == "rail":
-        rail_only = not (
-            layout.what == "moe_sharding" and layout.ranks_per_node > 1
-        )
-    else:
-        raise ValueError(
-            f"gin_overlap: invalid connection_type {connection_type!r}"
-        )
-    if validate:
-        _validate_gin_connection_topology(layout, rail_only)
-    return rail_only
-
-
-def _check_gin_config_consistent(
-    dense_layout,
-    expert_layout,
-    gin_contexts,
-    connection_type,
-    dense_rail_only,
-    expert_rail_only,
-):
-    """Collective: verifies all ranks agree on GIN communicator settings before
-    any ncclDevCommCreate call (mismatched gin_contexts deadlocks inside NCCL
-    GDAKI context creation; mismatched rail_only causes inconsistent
-    rankStride / barrier allocation)."""
-    checks = [
-        (
-            (gin_contexts, connection_type, dense_rail_only),
-            dense_layout.group,
-        )
-    ]
+def _check_gin_config_consistent(dense_layout, expert_layout, gin_contexts):
+    """Collective: verifies all ranks agree on gin_contexts before any
+    ncclDevCommCreate call (mismatched gin_contexts deadlocks inside NCCL
+    GDAKI context creation)."""
+    checks = [(gin_contexts, dense_layout.group)]
     if expert_layout is not None:
-        checks.append(
-            (
-                (gin_contexts, connection_type, expert_rail_only),
-                expert_layout.group,
-            )
-        )
+        checks.append((gin_contexts, expert_layout.group))
     if not _all_ranks_same(checks, dense_layout.group):
         raise RuntimeError(
-            "gin_overlap: GIN communicator settings "
-            f"(gin_contexts={gin_contexts}, "
-            f"connection_type={connection_type!r}, "
-            f"dense_rail_only={dense_rail_only}, "
-            f"expert_rail_only={expert_rail_only}) differ between ranks "
-            "(dense must match over the sharding group, expert over the "
-            "moe_sharding group); ensure sharding_configs.gin_overlap_contexts "
-            "and sharding_configs.gin_overlap_connection_type are set "
-            "identically on every rank"
+            f"gin_overlap: gin_contexts ({gin_contexts}) differs between "
+            "ranks (dense must match over the sharding group, expert over "
+            "the moe_sharding group); ensure "
+            "sharding_configs.gin_overlap_contexts is set identically on "
+            "every rank"
         )
 
 
@@ -866,16 +773,14 @@ class _GroupWindows:
         recv_bytes,
         host_bytes,
         gin_contexts=None,
-        rail_only=None,
     ):
         from paddle.distributed.collective import _nccl_symmetric_empty
 
         if gin_contexts is None:
             gin_contexts = _gin_contexts()
-        if rail_only is None:
-            rail_only = _resolve_group_rail_only(layout, _gin_connection_type())
-        else:
-            _validate_gin_connection_topology(layout, rail_only)
+        rail_only = not (
+            layout.what == "moe_sharding" and layout.ranks_per_node > 1
+        )
 
         pg = layout.group.process_group
         self.layout = layout
@@ -1169,7 +1074,6 @@ def build_grad_comm_scheduler(opt):
             f"sharding_configs.gin_overlap_timeout must be positive, got {cfg.gin_overlap_timeout}"
         )
     gin_contexts = _gin_contexts(cfg)
-    connection_type = _gin_connection_type(cfg)
     hcg = opt._hcg
     pp_degree = hcg.get_pipe_parallel_world_size()
     if pp_degree > 1:
@@ -1200,22 +1104,7 @@ def build_grad_comm_scheduler(opt):
         )
     dense_layout = _GroupLayout(world, "sharding")
     expert_layout = _GroupLayout(moe_group, "moe_sharding") if expert else None
-    dense_rail_only = _resolve_group_rail_only(
-        dense_layout, connection_type, validate=False
-    )
-    expert_rail_only = _resolve_group_rail_only(
-        expert_layout, connection_type, validate=False
-    )
-    _check_gin_config_consistent(
-        dense_layout,
-        expert_layout,
-        gin_contexts,
-        connection_type,
-        dense_rail_only,
-        expert_rail_only,
-    )
-    _validate_gin_connection_topology(dense_layout, dense_rail_only)
-    _validate_gin_connection_topology(expert_layout, expert_rail_only)
+    _check_gin_config_consistent(dense_layout, expert_layout, gin_contexts)
     order = (_release_order(opt, dense), _release_order(opt, expert))
     layout = _Layout(
         dense_layout,
@@ -1241,7 +1130,6 @@ def build_grad_comm_scheduler(opt):
         layout.dense_recv_bytes,
         layout.dense_host_bytes,
         gin_contexts=gin_contexts,
-        rail_only=dense_rail_only,
     )
     expert_windows = None
     if expert:
@@ -1251,7 +1139,6 @@ def build_grad_comm_scheduler(opt):
             layout.expert_recv_bytes,
             layout.expert_host_bytes,
             gin_contexts=gin_contexts,
-            rail_only=expert_rail_only,
         )
     dense_index = {id(b): i for i, b in enumerate(dense)}
     expert_index = {id(b): i for i, b in enumerate(expert)}

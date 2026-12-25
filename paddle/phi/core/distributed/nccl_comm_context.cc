@@ -342,15 +342,13 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
     // silently falling back to full-mesh QPs) was introduced in NCCL 2.31.0.
     int nccl_version = 0;
     NCCL_CHECK(phi::dynload::ncclGetVersion(&nccl_version));
-    if (nccl_version < kMinNcclVersionForGinRail) {
+    if (nccl_version < 23100) {
       PADDLE_THROW(common::errors::Unimplemented(
           "Rail-only GIN (NCCL_GIN_CONNECTION_RAIL) requires runtime NCCL "
-          "2.31.0 or newer (version code >= %d), because older NCCL versions "
-          "ignore rankStride in GDAKI and silently fall back to "
+          "2.31.0 or newer (version code >= 23100), because older NCCL "
+          "versions ignore rankStride in GDAKI and silently fall back to "
           "NCCL_GIN_CONNECTION_FULL, but the loaded NCCL version code is %d. "
-          "Please upgrade NCCL to 2.31.0 or newer, or explicitly set "
-          "sharding_configs.gin_overlap_connection_type='full'.",
-          kMinNcclVersionForGinRail,
+          "Please upgrade NCCL to 2.31.0 or newer.",
           nccl_version));
     }
   }
