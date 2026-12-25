@@ -27,7 +27,6 @@
 #include "paddle/phi/kernels/funcs/interpolate_function.h"
 #include "paddle/phi/kernels/funcs/math_cuda_utils.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
-#include "paddle/common/flags.h"
 #include "paddle/phi/kernels/gpu/interpolate.cuh"
 #include "paddle/phi/kernels/primitive/datamover_primitives.h"
 
@@ -38,8 +37,7 @@
 
 COMMON_DECLARE_bool(use_accuracy_compatible_kernel);
 
-#if defined(PADDLE_WITH_CUDA) && !defined(PADDLE_WITH_HIP)
-#include "paddle/common/flags.h"
+#ifdef PADDLE_WITH_CUDA
 COMMON_DECLARE_bool(cudnn_deterministic);
 #endif
 namespace phi {
