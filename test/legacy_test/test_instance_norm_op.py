@@ -320,5 +320,18 @@ class TestElasticNormOpCase2(unittest.TestCase):
                 )
 
 
+class TestInstanceNormDegenerateInput(unittest.TestCase):
+    def test_spatial_size_one(self):
+        for shape in ([1, 10, 1], [2, 3, 1, 1]):
+            x = paddle.randn(shape)
+            with self.assertRaises(ValueError):
+                paddle.nn.functional.instance_norm(x)
+
+    def test_nc_input_is_allowed(self):
+        x = paddle.randn([2, 100])
+        out = paddle.nn.functional.instance_norm(x)
+        self.assertEqual(out.shape, [2, 100])
+
+
 if __name__ == '__main__':
     unittest.main()

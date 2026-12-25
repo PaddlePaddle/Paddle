@@ -1005,5 +1005,12 @@ class TestGroupNormAPIV2_Param_Static(unittest.TestCase):
                     )
 
 
+class TestGroupNormDegenerateInput(unittest.TestCase):
+    def test_numel_not_larger_than_groups(self):
+        for shape, groups in ([[1, 10, 1], 10], [[2, 3, 1, 1], 6]):
+            x = paddle.randn(shape)
+            with self.assertRaises(ValueError):
+                paddle.nn.functional.group_norm(x, groups)
+
 if __name__ == '__main__':
     unittest.main()

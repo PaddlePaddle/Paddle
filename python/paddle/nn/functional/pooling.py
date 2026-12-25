@@ -652,6 +652,20 @@ def max_pool1d(
     # use 2d to implement 1d should expand padding in advance.
     padding = _expand_low_nd_padding(padding)
 
+    if padding_algorithm != 'SAME':
+        flat_padding = []
+        for pad in padding:
+            if isinstance(pad, (list, tuple)):
+                flat_padding.extend(pad)
+            else:
+                flat_padding.append(pad)
+        max_pad = max(flat_padding) if flat_padding else 0
+        if max_pad > kernel_size[1] // 2:
+            raise ValueError(
+                "padding should be at most half of kernel size, but got "
+                f"padding={max_pad} and kernel_size={kernel_size[1]}"
+            )
+
     # Check if dilation is non-trivial (not all ones)
     has_dilation = any(d != 1 for d in dilation_list)
 
