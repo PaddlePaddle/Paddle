@@ -20,8 +20,8 @@ function run_linux_cpu_test() {
     export FLAGS_CI_PIPELINE=py3
     mkdir -p ${PADDLE_ROOT}/build
     cd ${PADDLE_ROOT}/build
-    echo "::group::Installing test dependencies..."
-    pip install hypothesis "greenlet>=3.1.1"
+    echo "::group::Installing hypothesis..."
+    pip install hypothesis
     echo "::endgroup::"
     if [ -d "${PADDLE_ROOT}/dist/" ]; then
         echo "::group::Installing paddle wheel..."
