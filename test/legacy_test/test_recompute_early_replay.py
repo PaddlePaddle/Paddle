@@ -33,20 +33,19 @@ import numpy as np
 import paddle
 from paddle.distributed.fleet.layers.mpu.random import get_rng_state_tracker
 from paddle.distributed.fleet.recompute import (
+    RecomputeSession,
     current_recompute_segment_id,
     custom_state_manager,
     is_in_recompute,
+    recompute,
+    recompute_scheduler_guard,
 )
 from paddle.distributed.fleet.recompute.recompute import (
-    RECOMPUTE_SESSION_API_VERSION,
     RecomputeFunction,
-    RecomputeSession,
     _rc_flatten,
     _recompute_with_scheduler,
     _RngOptions,
     detach_variable,
-    recompute,
-    recompute_scheduler_guard,
     switch_rng_state_tracker,
 )
 
@@ -119,16 +118,13 @@ class TestReplayRNGAndEnvIsolation(unittest.TestCase):
 
     @staticmethod
     def _make_session(preserve_rng=True, preserve_ext=True, **kw):
-        _, spec = _rc_flatten((), {})
-        opts = _RngOptions(
-            preserve_rng=preserve_rng,
-            preserve_external_rng=preserve_ext,
+        _, session = RecomputeSession.from_inputs(
+            preserve_rng_state=preserve_rng,
+            preserve_external_rng_state=preserve_ext,
+            use_global_custom_state=False,
             **kw,
         )
-        return RecomputeSession(spec, opts)
-
-    def test_api_version_exposed(self):
-        self.assertEqual(RECOMPUTE_SESSION_API_VERSION, 1)
+        return session
 
     def test_named_entry_and_nested_replay(self):
         for early in (False, True):
@@ -767,8 +763,9 @@ class TestRecomputeSessionAndScheduler(unittest.TestCase):
             t.stop_gradient = False
         nonleaf = src * 5.0
 
-        leaves, spec = _rc_flatten((a, b, nonleaf), {})
-        session = RecomputeSession(spec, _RngOptions(), capture_context=True)
+        leaves, session = RecomputeSession.from_inputs(
+            (a, b, nonleaf), {}, capture_context=True
+        )
         owner = {}
         out_a, out_b, out_none = _DiscardSpanFunction.apply(
             multi_out, owner, session, *leaves

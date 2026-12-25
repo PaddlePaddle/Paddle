@@ -53,8 +53,6 @@ if TYPE_CHECKING:
 
 __all__ = []
 
-RECOMPUTE_SESSION_API_VERSION = 1
-
 _recompute_scheduler: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "paddle_recompute_scheduler", default=None
 )
@@ -880,6 +878,41 @@ class RecomputeSession:
         self.outer_is_leaf: list[bool] | tuple[bool, ...] | None = None
         self.leaves: tuple[Any, ...] | None = None
         self.outputs: tuple[Any, ...] | None = None
+
+    @classmethod
+    def from_inputs(
+        cls,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+        *,
+        flatten_containers: bool = False,
+        preserve_rng_state: bool = True,
+        preserve_external_rng_state: bool = True,
+        custom_get_state_func: Callable[[], Any] | None = None,
+        custom_set_state_func: Callable[[Any], None] | None = None,
+        use_global_custom_state: bool = True,
+        capture_context: bool = False,
+    ) -> tuple[list[paddle.Tensor], RecomputeSession]:
+        """Flatten call inputs and capture the current forward execution environment."""
+        if (
+            use_global_custom_state
+            and custom_get_state_func is None
+            and custom_set_state_func is None
+        ):
+            custom_get_state_func = custom_state_manager.custom_get_state_func
+            custom_set_state_func = custom_state_manager.custom_set_state_func
+        options = _RngOptions(
+            preserve_rng=preserve_rng_state,
+            preserve_external_rng=preserve_external_rng_state,
+            custom_get_state=custom_get_state_func,
+            custom_set_state=custom_set_state_func,
+        )
+        leaves, spec = _rc_flatten(
+            args,
+            {} if kwargs is None else kwargs,
+            flatten_containers=flatten_containers,
+        )
+        return leaves, cls(spec, options, capture_context=capture_context)
 
     @property
     def is_pending(self) -> bool:
