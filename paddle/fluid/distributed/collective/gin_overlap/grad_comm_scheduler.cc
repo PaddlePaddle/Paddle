@@ -979,7 +979,7 @@ void GinGradCommScheduler::SubmitGatherPut(int entry, cudaEvent_t wait_event) {
     put.peer = xfer.peer;
     put.counter_window = group.windows.host_window;
     put.counter_offset = static_cast<size_t>(xfer.counter_offset);
-    group.pg->Put({put}, stream_gather_put_, 0, next_gather_put_ctx_offset_++);
+    group.pg->Put({put}, stream_gather_put_, next_gather_put_ctx_offset_++);
   }
   if (step_prof_active_) {
     RecordOpProfileEnd(kGinProfGather, bucket, stream_gather_put_);

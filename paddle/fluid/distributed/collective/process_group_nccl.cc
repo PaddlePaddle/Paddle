@@ -1622,15 +1622,9 @@ phi::distributed::NCCLHostWindow ProcessGroupNCCL::AllocHostWindow(
 
 void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
                            gpuStream_t stream,
-                           int num_blocks,
                            int context_offset) {
   CheckGinSupported();
 #ifdef PADDLE_WITH_GIN_OVERLAP
-  PADDLE_ENFORCE_GE(
-      num_blocks,
-      0,
-      common::errors::InvalidArgument(
-          "num_blocks must not be negative, but got %d.", num_blocks));
   PADDLE_ENFORCE_GE(
       context_offset,
       0,
@@ -1667,15 +1661,17 @@ void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
                      "counter");
   }
   gin_overlap::PutBatch batch{};
-  batch.context_offset = context_offset;
+  batch.context_offset = context_offset % dev_comm_info.gin_context_count;
   auto launch_batch = [&]() {
-    const int grid_blocks = num_blocks > 0 ? num_blocks : batch.count;
     PADDLE_ENFORCE_GPU_SUCCESS(
         gin_overlap::LaunchPut(dev_comm_info.dev_comm,
                                batch,
                                dev_comm_info.gin_context_count,
-                               grid_blocks,
                                stream));
+    batch.context_offset = static_cast<int>(
+        (static_cast<unsigned>(batch.context_offset) +
+         static_cast<unsigned>(batch.count)) %
+        static_cast<unsigned>(dev_comm_info.gin_context_count));
     batch.count = 0;
   };
   for (const auto& put : puts) {

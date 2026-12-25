@@ -95,6 +95,9 @@ class TestShardingGinOverlap(test_base.CommunicationTestDistBase):
     def test_adamw_recv_pool_slot_reuse(self):
         self._run_case(sharding_case.GIN_ADAMW_RECV_POOL_WRAP_CASE)
 
+    def test_adamw_expert_put(self):
+        self._run_case(sharding_case.GIN_ADAMW_EXPERT_PUT_CASE)
+
     def test_muon_default_config(self):
         self._run_case(sharding_case.GIN_MUON_CASE)
 
