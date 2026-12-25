@@ -45,6 +45,7 @@ Every rank asserts on its own, so a failure anywhere fails the launcher.
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -63,11 +64,13 @@ CASE_ENV = "SHARDING_GIN_OVERLAP_CASE"
 PART_A_CASE = "fused_all_gather_and_owner_partition"
 GIN_ADAMW_CASE = "gin_adamw"
 GIN_ADAMW_RECV_POOL_WRAP_CASE = "gin_adamw_recv_pool_wrap"
+GIN_ADAMW_TAIL_FULL_SM_CASE = "gin_adamw_tail_full_sm"
 GIN_MUON_CASE = "gin_muon"
 GIN_MUON_EXTRA_GRAD_SCALE_CASE = "gin_muon_extra_grad_scale"
 GIN_CASES = (
     GIN_ADAMW_CASE,
     GIN_ADAMW_RECV_POOL_WRAP_CASE,
+    GIN_ADAMW_TAIL_FULL_SM_CASE,
     GIN_MUON_CASE,
     GIN_MUON_EXTRA_GRAD_SCALE_CASE,
 )
@@ -106,6 +109,7 @@ class RunConfig:
     muon_owner_partition_mb: float = 0.0
     dense_recv_pool_gb: float | None = None
     use_extra_grad_scales: bool = False
+    tail_full_sm_profile: bool = False
 
 
 @dataclass
@@ -399,7 +403,11 @@ def _train(config, initial_weights, micro_batches):
             else None
         )
         if scheduler is not None:
-            if step_index == 0:
+            if config.tail_full_sm_profile:
+                scheduler.set_profiling(True)
+                assert scheduler.is_profiling()
+                scheduler.record_profile_anchor()
+            elif step_index == 0:
                 assert not scheduler.is_profiling()
             elif step_index == 1:
                 scheduler.set_profiling(True)
@@ -409,9 +417,24 @@ def _train(config, initial_weights, micro_batches):
                 scheduler.set_profiling(False)
                 assert not scheduler.is_profiling()
         for micro_index, inputs in enumerate(step_inputs):
+            if (
+                scheduler is not None
+                and config.tail_full_sm_profile
+                and step_index == 1
+                and micro_index == len(step_inputs) - 1
+            ):
+                # Enter kRun before the final micro-batch reports buckets, and
+                # verify repeated release_async() calls while kRun are no-ops.
+                scheduler.release_async(32, 32)
+                for _ in range(1500):
+                    scheduler.release_async(8, 8)
             loss = model(paddle.to_tensor(inputs)).square().mean()
             loss.backward()
-            if scheduler is not None and step_index == 1:
+            if (
+                scheduler is not None
+                and not config.tail_full_sm_profile
+                and step_index == 1
+            ):
                 gin_core = paddle.base.core.gin_overlap
                 if micro_index == 0:
                     # Partial mask before buckets are full: exercises window
@@ -428,8 +451,17 @@ def _train(config, initial_weights, micro_batches):
                         | gin_core.GATHER
                     )
                     scheduler.release(all_ops, 16, 64)
-        if scheduler is not None and step_index == 1:
+        if scheduler is not None and (
+            config.tail_full_sm_profile or step_index == 1
+        ):
             scheduler.record_profile_bwd_end()
+        if scheduler is not None and config.tail_full_sm_profile:
+            paddle.device.synchronize()
+            if step_index == 1:
+                # Let the proxy finish kRun buckets before FinishStep() so
+                # pre-FinishStep block counts (32 / 32) are observed cleanly.
+                dist.barrier()
+                time.sleep(0.05)
         if extra_scales is not None and not config.gin_overlap:
             with paddle.no_grad():
                 for param in model.parameters():
@@ -441,7 +473,14 @@ def _train(config, initial_weights, micro_batches):
         optimizer.clear_grad()
         if scheduler is not None:
             prof = scheduler.get_step_profile()
-            if step_index == 1:
+            if config.tail_full_sm_profile:
+                _assert_tail_full_sm_profile(
+                    prof,
+                    expected_step=step_index + 1,
+                    num_buckets=len(record.sharding_optimizer._gin_buckets),
+                    expect_upgraded=(step_index != 1),
+                )
+            elif step_index == 1:
                 _assert_step_profile(
                     prof,
                     expected_step=step_index + 1,
@@ -453,6 +492,37 @@ def _train(config, initial_weights, micro_batches):
         record.all_gather_batches.append(list(_current_all_gather_batches))
         record.params.append([param.numpy() for param in model.parameters()])
     return record
+
+
+def _assert_tail_full_sm_profile(
+    prof, expected_step, num_buckets, expect_upgraded
+):
+    """Checks pre-FinishStep vs FinishStep full-SM block counts across steps."""
+    assert prof is not None, "expected step profile when profiling is enabled"
+    assert prof["step"] == expected_step, prof["step"]
+    assert prof["num_buckets"] == num_buckets, prof["num_buckets"]
+    assert len(prof["buckets"]) == num_buckets, len(prof["buckets"])
+    sm_count = paddle.device.cuda.get_device_properties().multi_processor_count
+    expected_intra = max(16, 2 * sm_count) if expect_upgraded else 32
+    expected_final = max(64, 4 * sm_count) if expect_upgraded else 32
+    for bp in prof["buckets"]:
+        ops = bp["ops"]
+        assert "intra_sum" in ops and "final_sum" in ops, bp
+        assert ops["intra_sum"][4] == expected_intra, (
+            expected_step,
+            expect_upgraded,
+            sm_count,
+            bp,
+        )
+        assert ops["final_sum"][4] == expected_final, (
+            expected_step,
+            expect_upgraded,
+            sm_count,
+            bp,
+        )
+        if expect_upgraded:
+            assert ops["intra_sum"][4] >= 2 * sm_count, bp
+            assert ops["final_sum"][4] >= 4 * sm_count, bp
 
 
 def _assert_step_profile(prof, expected_step, num_buckets, expect_2d):
@@ -789,7 +859,12 @@ def run_gin(case, initial_weights, micro_batches):
     baseline = _train(
         RunConfig(optimizer, optimizer), initial_weights, micro_batches
     )
-    gin_config = RunConfig(f"{optimizer} gin_overlap", optimizer, True)
+    gin_config = RunConfig(
+        f"{optimizer} gin_overlap",
+        optimizer,
+        True,
+        tail_full_sm_profile=(case == GIN_ADAMW_TAIL_FULL_SM_CASE),
+    )
     expect_slot_reuse = case == GIN_ADAMW_RECV_POOL_WRAP_CASE
     if expect_slot_reuse:
         gin_config.name += " small recv pool"

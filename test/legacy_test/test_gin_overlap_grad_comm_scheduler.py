@@ -1339,7 +1339,8 @@ class TestBuildGradCommScheduler(BuildTestCase):
         )  # fmt: skip
         self.assertEqual(kwargs["gather"], [])
         self.assertEqual(kwargs["num_window_marks"], gcs.NUM_WINDOW_MARKS)
-        self.assertEqual(kwargs["num_tail_marks"], 5 + gcs.TAIL_EXTRA_MARKS)
+        self.assertNotIn("num_tail_marks", kwargs)
+        self.assertFalse(hasattr(gcs, "TAIL_EXTRA_MARKS"))
         _, dense_windows, expert_windows = opt._gin_scheduler_state
         buckets = opt._comm_buffer_list
         self.assertEqual(opt._gin_buckets, buckets)
