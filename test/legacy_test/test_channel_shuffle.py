@@ -373,5 +373,18 @@ class TestChannelShuffleBF16OP(OpTest):
         self.check_grad_with_place(place, ['X'], 'Out', check_pir=True)
 
 
+
+class TestChannelShuffleEmptyInput(unittest.TestCase):
+    def test_empty_spatial_dim(self):
+        x = paddle.zeros([2, 4, 0, 0])
+        out = paddle.nn.functional.channel_shuffle(x, 2)
+        self.assertEqual(out.shape, x.shape)
+
+    def test_empty_channel_dim(self):
+        x = paddle.zeros([2, 0, 3, 3])
+        out = paddle.nn.functional.channel_shuffle(x, 2)
+        self.assertEqual(out.shape, x.shape)
+
+
 if __name__ == '__main__':
     unittest.main()
