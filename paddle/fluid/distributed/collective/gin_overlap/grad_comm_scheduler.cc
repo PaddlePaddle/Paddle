@@ -365,6 +365,19 @@ void GinGradCommScheduler::InitGroup(int kind,
   group.rank_in_node = dev_comm_info.lsa_rank;
   group.num_nodes = dev_comm_info.nranks / lsa_size;
   group.node_index = dev_comm_info.rank / lsa_size;
+  if (kind == kGinExpertBucket && dev_comm_info.gin_rail_only) {
+    PADDLE_ENFORCE_LE(
+        group.ranks_per_node,
+        1,
+        common::errors::InvalidArgument(
+            "The moe_sharding group has ranks_per_node=%d (> 1), which is "
+            "unsupported under NCCL_GIN_CONNECTION_RAIL (rail_only=true) "
+            "because expert puts and credits target all ranks in moe_sharding "
+            "including non-rail peers. Ensure the moe_sharding group has at "
+            "most 1 member per node or creates its device communicator with "
+            "rail_only=false.",
+            group.ranks_per_node));
+  }
 }
 
 void GinGradCommScheduler::CheckTables(

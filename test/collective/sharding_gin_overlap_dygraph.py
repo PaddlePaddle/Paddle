@@ -211,6 +211,9 @@ def _init_fleet():
     sharding_configs.split_param = True
     sharding_configs.accumulate_steps = ACCUMULATE_STEPS
     sharding_configs.comm_buffer_size_MB = COMM_BUFFER_SIZE_MB
+    assert sharding_configs.gin_overlap_contexts == 2, (
+        sharding_configs.gin_overlap_contexts
+    )
     fleet.init(is_collective=True, strategy=strategy)
 
 
@@ -717,7 +720,9 @@ def _assert_gin_run(run, expect_slot_reuse):
     assert {id(b) for b in sharding_optimizer._gin_buckets} == {
         id(b) for b in buckets
     }
-    layout = sharding_optimizer._gin_scheduler_state[0]
+    layout, dense_windows, _ = sharding_optimizer._gin_scheduler_state
+    assert dense_windows.gin_rail_only is True, dense_windows.gin_rail_only
+    assert 1 <= dense_windows.gin_contexts <= 2, dense_windows.gin_contexts
     num_dense = len(layout.dense_order)
     intra_distance = layout.distance[0]
     assert len(intra_distance) == num_dense > 1, intra_distance

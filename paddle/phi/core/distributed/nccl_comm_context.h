@@ -57,6 +57,9 @@ struct NCCLDevCommInfo {
   int lsa_size{0};
   // Number of GIN contexts the device communicator was created with.
   int gin_context_count{0};
+  // Whether GIN connections use rail-only mode (NCCL_GIN_CONNECTION_RAIL)
+  // rather than full mesh (NCCL_GIN_CONNECTION_FULL).
+  bool gin_rail_only{false};
 };
 
 // A window over pinned host memory, returned by
@@ -175,20 +178,24 @@ class NCCLCommContext final : public CommContext {
 
   // True when Paddle was built with PADDLE_WITH_GIN_OVERLAP (the NCCL device
   // API: NCCL 2.30.7 or newer with nccl_device.h, CUDA 13.0 or newer, sm_90 or
-  // newer) and the loaded NCCL is 2.30.7 or newer and provides the host entry
-  // points of that API.
+  // newer) and the loaded NCCL is 2.30.7 or newer (2.31.0 or newer for
+  // rail_only=true) and provides the host entry points of that API.
   static bool IsDevCommSupported();
 
   // Returns the device communicator (ncclDevComm) of this communicator and
   // creates it on the first call. Creation is collective: every rank must make
   // the first call, in the same order relative to other collective calls. The
-  // device communicator has full GIN connectivity, one GIN signal and no GIN
-  // counter; gin_context_count is a hint for the number of GIN contexts, the
-  // number created is NCCLDevCommInfo::gin_context_count. Later calls return
-  // the cached device communicator and must pass the same hint. Windows can be
-  // registered before or after the device communicator is created. It is
-  // destroyed by DestroyNCCLComm() before the communicator.
-  NCCLDevCommInfo GetOrCreateDevComm(int gin_context_count);
+  // device communicator has full GIN connectivity when rail_only is false
+  // (NCCL_GIN_CONNECTION_FULL) or rail-only GIN connectivity when rail_only is
+  // true (NCCL_GIN_CONNECTION_RAIL; requires runtime NCCL 2.31.0 or newer),
+  // one GIN signal and no GIN counter;
+  // gin_context_count is a hint for the number of GIN contexts, the number
+  // created is NCCLDevCommInfo::gin_context_count. Later calls return the
+  // cached device communicator and must pass the same hint and rail_only
+  // setting. Windows can be registered before or after the device communicator
+  // is created. It is destroyed by DestroyNCCLComm() before the communicator.
+  NCCLDevCommInfo GetOrCreateDevComm(int gin_context_count,
+                                     bool rail_only = false);
 
   // The device communicator created by GetOrCreateDevComm(). Raises when it
   // has not been created.
