@@ -182,7 +182,6 @@ class TestRunProgramSavedHooks(unittest.TestCase):
         ):
             np.testing.assert_array_equal(actual, want)
 
-    @unittest.skipUnless(GPU_AVAILABLE, "requires GPU")
     def test_native_segment_saved_hooks_retain_graph(self):
         with (
             min_graph_size_guard(0),
@@ -277,7 +276,6 @@ class TestRunProgramSavedHooks(unittest.TestCase):
         ):
             np.testing.assert_allclose(actual, want, rtol=1e-5, atol=1e-6)
 
-    @unittest.skipUnless(GPU_AVAILABLE, "requires GPU")
     def test_recompute_saved_hooks_retain_graph(self):
         with (
             min_graph_size_guard(0),
@@ -286,7 +284,6 @@ class TestRunProgramSavedHooks(unittest.TestCase):
         ):
             self.check_recompute_retain_graph(4)
 
-    @unittest.skipUnless(GPU_AVAILABLE, "requires GPU")
     def test_eager_retain_graph_is_unchanged(self):
         depth = 4
         arrays = [
