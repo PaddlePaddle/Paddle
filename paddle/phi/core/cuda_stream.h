@@ -107,4 +107,10 @@ class CUDAStream {
   mutable AtomicNonBlockingState non_blocking_state_;
 };
 
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+/*! \brief Return the active CUDAStream for `place` if initialized and ready,
+ *  or nullptr otherwise (non-blocking, non-initializing). */
+PADDLE_API const CUDAStream* TryGetActiveCUDAStream(const Place& place);
+#endif
+
 }  // namespace phi
