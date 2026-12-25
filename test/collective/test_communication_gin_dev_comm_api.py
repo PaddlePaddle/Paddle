@@ -70,6 +70,20 @@ class TestCommunicationGinDevCommAPI(test_base.CommunicationTestDistBase):
             with open(skip_file) as reason:
                 self.skipTest(reason.read())
 
+    def test_gin_copy_2d_to_peers(self):
+        if not hasattr(core, "gin_overlap"):
+            self.skipTest("this Paddle was built without gin_overlap")
+        skip_file = os.path.join(
+            self._log_dir.name, "gin_copy_2d_unavailable.txt"
+        )
+        self.run_test_case(
+            "communication_gin_copy_2d_dygraph.py",
+            user_defined_envs={gin_dev_comm_case.SKIP_FILE_ENV: skip_file},
+        )
+        if os.path.exists(skip_file):
+            with open(skip_file) as reason:
+                self.skipTest(reason.read())
+
     def tearDown(self):
         super().tearDown()
 

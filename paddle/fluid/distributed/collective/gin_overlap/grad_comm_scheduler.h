@@ -45,10 +45,11 @@
 //
 // Ops of a dense bucket (rank (node_index, rank_in_node) owns column
 // rank_in_node, i.e. blocks {n * ranks_per_node + rank_in_node}):
-//   1. INTRA_COPY: CopyToPeers writes this rank's blocks of column l into this
-//      rank's row of the intra-node segment of node-local rank l, then
-//      IncrementPeerCounter adds 1 to this rank's intra-node arrival counter
-//      of the bucket on l.
+//   1. INTRA_COPY: writes this rank's blocks of column l into this rank's row
+//      of the intra-node segment of node-local rank l in ring-rotated peer
+//      order (via CopyToPeers when num_nodes == 1, or Copy2DToPeers when
+//      num_nodes > 1), then IncrementPeerCounter adds 1 to this rank's
+//      intra-node arrival counter of the bucket on l.
 //   2. INTRA_SUM: each block of this rank's column becomes the sum over the
 //      node (LaunchIntraNodeSum, in place), then IncrementPeerCounter returns
 //      an intra-node credit to the other ranks of the node.
