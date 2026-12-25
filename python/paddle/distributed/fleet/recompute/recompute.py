@@ -402,13 +402,13 @@ class _RCSpec:
     created per ``recompute`` call and kept alive on the PyLayer ctx.
     """
 
-    __slots__ = ("args", "kwargs", "unflatten", "replay_hook")
+    __slots__ = ("args", "kwargs", "unflatten", "handle")
 
     def __init__(self, args, kwargs, unflatten):
         self.args = args
         self.kwargs = kwargs
         self.unflatten = unflatten
-        self.replay_hook = None
+        self.handle = None
 
 
 def _rebuild_dataclass(node, names, rs):
@@ -696,17 +696,19 @@ class _EnvSnapshot:
     fwd_custom_state: Any = None
 
 
-class _ReplayState:
-    """RNG, AMP, dtype, and grad state shared by ordinary and early replay."""
-
-    supports_rng_index = True
+class RecomputeState:
+    """Saves and restores forward RNG, AMP, dtype, grad, and recompute context,
+    supporting mid-replay pause and resume via ``pause()``.
+    """
 
     def __init__(
         self,
-        preserve_rng_state=True,
-        preserve_external_rng_state=True,
-        custom_get_state_func=None,
-        custom_set_state_func=None,
+        preserve_rng_state: bool = True,
+        preserve_external_rng_state: bool = True,
+        custom_get_state_func: Callable[[], Any] | None = None,
+        custom_set_state_func: Callable[[Any], None] | None = None,
+        *,
+        capture_context: bool = False,
     ):
         if preserve_rng_state and (
             (custom_get_state_func is None) != (custom_set_state_func is None)
@@ -720,8 +722,21 @@ class _ReplayState:
         self.custom_get_state_func = custom_get_state_func
         self.custom_set_state_func = custom_set_state_func
         self._forward_env = self._capture(grad_enabled=True)
+        self._forward_context = (
+            contextvars.copy_context() if capture_context else None
+        )
+        self._lock = threading.Lock()
+        self._in_replay = False
+        self._is_paused = False
+        self._early_replay_closed = False
         self._active_stack: contextlib.ExitStack | None = None
         self._active_segment: Any = None
+
+    @property
+    def is_active(self) -> bool:
+        return (
+            self._in_replay or self._is_paused or self._active_stack is not None
+        )
 
     def _capture(
         self, *, grad_enabled: bool, entry_rng_index: list[int] | None = None
@@ -828,25 +843,54 @@ class _ReplayState:
         stack.enter_context(_recompute_context)
 
     @contextlib.contextmanager
-    def restore(self, segment=None):
-        stack = contextlib.ExitStack()
-        self._active_stack = stack
-        self._active_segment = segment
+    def _replay_slot(self, *, is_early: bool):
+        with self._lock:
+            if is_early and self._early_replay_closed:
+                yield False
+                return
+            if self.is_active:
+                raise RuntimeError("recompute replay is already running")
+            self._in_replay = True
+        try:
+            yield True
+        finally:
+            with self._lock:
+                self._in_replay = False
+
+    def close_early_replay(self) -> None:
+        with self._lock:
+            if self.is_active:
+                raise RuntimeError("finish early replay before backward")
+            self._early_replay_closed = True
+
+    @contextlib.contextmanager
+    def restore(self, segment: Any = None):
+        """Enter the saved forward environment for replay."""
+        with self._lock:
+            if self._active_stack is not None or self._is_paused:
+                raise RuntimeError("recompute replay is already running")
+            stack = contextlib.ExitStack()
+            self._active_stack = stack
+            self._active_segment = segment
         try:
             self._enter_stack(stack, self._forward_env, segment)
             yield
         finally:
             self._active_segment = None
-            if self._active_stack is not None:
-                self._active_stack.close()
-                self._active_stack = None
+            try:
+                if self._active_stack is not None:
+                    self._active_stack.close()
+            finally:
+                with self._lock:
+                    self._active_stack = None
+                    self._is_paused = False
 
     @contextlib.contextmanager
-    def suspend(self):
-        """Yield the caller's state, then resume with the current replay state."""
+    def pause(self):
+        """Save mid-replay state and restore caller state across a pause."""
         if self._active_stack is None:
             raise RuntimeError(
-                "recompute suspend() called outside an active replay"
+                "recompute pause() called outside an active replay"
             )
         paused_env = self._capture(
             grad_enabled=paddle.is_grad_enabled(),
@@ -854,13 +898,90 @@ class _ReplayState:
         )
         segment = self._active_segment
         self._active_stack.close()
-        self._active_stack = None
+        with self._lock:
+            self._active_stack = None
+            self._is_paused = True
         try:
             yield
         finally:
             new_stack = contextlib.ExitStack()
-            self._active_stack = new_stack
+            with self._lock:
+                self._active_stack = new_stack
+                self._is_paused = False
             self._enter_stack(new_stack, paused_env, segment)
+
+    def run(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        segment: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Run ``fn`` inside ``restore(segment)`` (and saved forward ``ContextVar``s if enabled)."""
+
+        def _call():
+            with self.restore(segment=segment):
+                return fn(*args, **kwargs)
+
+        if self._forward_context is not None:
+            return self._forward_context.copy().run(_call)
+        return _call()
+
+
+class RecomputeHandle:
+    """Lightweight handle for triggering early replay and pausing/resuming context."""
+
+    def __init__(self):
+        self._ctx_ref: weakref.ReferenceType[Any] | None = None
+
+    def _bind(self, ctx: Any) -> None:
+        if self._ctx_ref is not None:
+            raise RuntimeError("RecomputeHandle is already bound to a segment")
+        self._ctx_ref = weakref.ref(ctx)
+
+    @property
+    def is_bound(self) -> bool:
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        return ctx is not None and getattr(ctx, 'state', None) is not None
+
+    @property
+    def is_active(self) -> bool:
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        state = None if ctx is None else getattr(ctx, 'state', None)
+        return state is not None and state.is_active
+
+    @property
+    def is_replayed(self) -> bool:
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        return ctx is not None and (
+            getattr(ctx, 'outputs', None) is not None
+            or getattr(ctx, 'state', None) is None
+        )
+
+    def recompute(self, function, *args, **kwargs):
+        """Run reentrant ``recompute()`` and bind this handle when grad is tracked."""
+        return _recompute_with_handle(self, function, *args, **kwargs)
+
+    def replay(self) -> None:
+        """Run forward replay ahead of backward (no-op if unbound or already replayed)."""
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        if ctx is None or getattr(ctx, 'state', None) is None:
+            return
+        if getattr(ctx, 'outputs', None) is not None:
+            return
+        RecomputeFunction._recompute_forward(ctx, is_early=True)
+
+    @contextlib.contextmanager
+    def pause(self):
+        """Temporarily save mid-replay context and restore caller context."""
+        ctx = None if self._ctx_ref is None else self._ctx_ref()
+        state = None if ctx is None else getattr(ctx, 'state', None)
+        if state is None:
+            raise RuntimeError(
+                "recompute pause() called outside an active replay"
+            )
+        with state.pause():
+            yield
 
 
 class RecomputeFunction(PyLayer):
@@ -881,23 +1002,24 @@ class RecomputeFunction(PyLayer):
         ctx.preserve_external_rng_state = preserve_external_rng_state
         ctx.offload_indices = offload_indices
 
-        # NOTE the number of outputs of backward() should be equal to the number of tensors in forward()'s input
-        # the order of tensors in backward()'s output should be the same as tensors in forward()'s input
-        # None tensor inputs will be filtered in backward inputs.
-        ctx.state = _ReplayState(
-            preserve_rng_state,
-            preserve_external_rng_state,
-            custom_get_state_func,
-            custom_set_state_func,
-        )
-
         # args == (spec, *leaves): the caller flattened the real call, so every
         # positional argument here is a Tensor and gets its own gradient slot.
         spec, leaves = args[0], list(args[1:])
         ctx.spec = spec
-        hook = getattr(spec, 'replay_hook', None)
-        if hook is not None:
-            spec.replay_hook = None
+        handle = getattr(spec, 'handle', None)
+        if handle is not None:
+            spec.handle = None
+
+        # NOTE the number of outputs of backward() should be equal to the number of tensors in forward()'s input
+        # the order of tensors in backward()'s output should be the same as tensors in forward()'s input
+        # None tensor inputs will be filtered in backward inputs.
+        ctx.state = RecomputeState(
+            preserve_rng_state,
+            preserve_external_rng_state,
+            custom_get_state_func,
+            custom_set_state_func,
+            capture_context=(handle is not None),
+        )
 
         # offload_indices indexes the flattened leaf list (Tensors only).
         n_leaves = len(leaves)
@@ -911,8 +1033,6 @@ class RecomputeFunction(PyLayer):
                     f"list."
                 )
 
-        if hook is not None:
-            ctx.forward_context = contextvars.copy_context()
         with _recompute_segment(ctx), paddle.no_grad(), _recompute_context:
             outputs = run_function(*spec.args, **spec.kwargs)
 
@@ -936,113 +1056,75 @@ class RecomputeFunction(PyLayer):
         if closure_values:
             ctx._hold_tensors(closure_values)
 
-        if hook is not None:
-            ctx.replay_hook = hook
+        if handle is not None:
             ctx.output_count = (
                 len(outputs) if isinstance(outputs, (tuple, list)) else 1
             )
-            ctx._replay_lock = threading.Lock()
-            ctx._replay_active = False
-            ctx._replay_closed = False
-            ctx_ref = weakref.ref(ctx)
-            hook.register_replay(
-                functools.partial(RecomputeFunction.run_recompute_now, ctx_ref),
-                functools.partial(RecomputeFunction._suspend_replay, ctx_ref),
-            )
+            handle._bind(ctx)
         return outputs
 
     @staticmethod
-    def _suspend_replay(ctx_ref):
-        ctx = ctx_ref()
-        if ctx is None or getattr(ctx, 'state', None) is None:
-            raise RuntimeError(
-                "recompute suspend() called outside an active replay"
-            )
-        return ctx.state.suspend()
-
-    @staticmethod
-    def run_recompute_now(ref):
-        """Replay forward once ahead of backward."""
-        ctx = ref()
-        if ctx is None or getattr(ctx, 'replay_hook', None) is None:
+    def _recompute_forward(ctx, *, is_early: bool = False):
+        state = ctx.state
+        if state is None:
             return
-        with ctx._replay_lock:
-            if ctx._replay_closed or getattr(ctx, 'outputs', None) is not None:
+        with state._replay_slot(is_early=is_early) as should_run:
+            if not should_run or getattr(ctx, 'outputs', None) is not None:
                 return
-            if ctx._replay_active:
-                raise RuntimeError("recompute replay is already running")
-            ctx._replay_active = True
-        try:
-            RecomputeFunction._recompute_forward(ctx, is_early=True)
-        finally:
-            with ctx._replay_lock:
-                ctx._replay_active = False
+            # Restore closure-captured tensors potentially emptied by
+            # pipeline-parallel _clear_dataptr() before re-running forward.
+            if getattr(ctx, '_has_held_tensors', False):
+                ctx._restore_held_tensors()
 
-    @staticmethod
-    def _recompute_forward(ctx, *, is_early=False):
-        # Restore closure-captured tensors potentially emptied by
-        # pipeline-parallel _clear_dataptr() before re-running forward.
-        if getattr(ctx, '_has_held_tensors', False):
-            ctx._restore_held_tensors()
+            # Restore inputs
+            leaves = list(ctx.saved_tensor())
+            # Capture leaf-ness before the offload restore below: .to()/.cpu()
+            # create fresh tensors that always report is_leaf=True, losing
+            # whether the original input had an upstream producer.
+            is_autograd_leaf = [lf.is_leaf for lf in leaves]
+            for i in ctx.offload_indices:
+                restored = leaves[i].to(
+                    paddle.base.framework._current_expected_place()
+                )
+                # NOTE(zhiqiu): tensor.to(device) sets stop_gradient=True
+                restored.stop_gradient = leaves[i].stop_gradient
+                leaves[i] = restored
+            detached = detach_variable(tuple(leaves))
 
-        # Restore inputs
-        leaves = list(ctx.saved_tensor())
-        # Capture leaf-ness before the offload restore below: .to()/.cpu()
-        # create fresh tensors that always report is_leaf=True, losing
-        # whether the original input had an upstream producer.
-        is_autograd_leaf = [lf.is_leaf for lf in leaves]
-        for i in ctx.offload_indices:
-            restored = leaves[i].to(
-                paddle.base.framework._current_expected_place()
-            )
-            # NOTE(zhiqiu): tensor.to(device) sets stop_gradient=True
-            restored.stop_gradient = leaves[i].stop_gradient
-            leaves[i] = restored
-        detached = detach_variable(tuple(leaves))
-
-        def _run():
-            with ctx.state.restore(ctx):
+            def _call():
                 replay_args, replay_kwargs = ctx.spec.unflatten(detached)
                 return ctx.run_function(*replay_args, **replay_kwargs)
 
-        context = getattr(ctx, 'forward_context', None)
-        outputs = context.copy().run(_run) if context is not None else _run()
-        if isinstance(outputs, core.eager.Tensor):
-            outputs = (outputs,)
-        elif isinstance(outputs, list):
-            outputs = tuple(outputs)
-        if is_early and (
-            not isinstance(outputs, tuple) or len(outputs) != ctx.output_count
-        ):
-            raise TypeError("recompute: output count changed during replay")
-        ctx.outer_is_leaf = is_autograd_leaf
-        ctx.leaves = detached
-        ctx.outputs = outputs
-        ctx.forward_context = None
+            outputs = state.run(_call, segment=ctx)
+            if isinstance(outputs, core.eager.Tensor):
+                outputs = (outputs,)
+            elif isinstance(outputs, list):
+                outputs = tuple(outputs)
+            if is_early and (
+                not isinstance(outputs, tuple)
+                or len(outputs) != ctx.output_count
+            ):
+                raise TypeError("recompute: output count changed during replay")
+            ctx.outer_is_leaf = is_autograd_leaf
+            ctx.leaves = detached
+            ctx.outputs = outputs
+            state._forward_context = None
 
     @staticmethod
     def backward(ctx, *args):
         with paddle.base.dygraph.guard():
             # TODO need to check the recompute calling is valid or not
-            hook = getattr(ctx, 'replay_hook', None)
+            ctx.state.close_early_replay()
             try:
-                if hook is not None:
-                    with ctx._replay_lock:
-                        if ctx._replay_active:
-                            raise RuntimeError(
-                                "finish early replay before backward"
-                            )
-                        ctx._replay_closed = True
                 if getattr(ctx, 'outputs', None) is None:
                     RecomputeFunction._recompute_forward(ctx)
                 outputs = ctx.outputs
                 detached = ctx.leaves
                 is_autograd_leaf = ctx.outer_is_leaf
             finally:
-                ctx.replay_hook = None
-                ctx.forward_context = None
                 ctx.outputs = None
                 ctx.leaves = None
+                ctx.state = None
 
             if isinstance(outputs, core.eager.Tensor):
                 outputs = (outputs,)
@@ -1073,12 +1155,7 @@ class RecomputeFunction(PyLayer):
                 )
 
             # actually backward
-            backward_scope = (
-                hook.backward()
-                if hook is not None
-                else contextlib.nullcontext()
-            )
-            with backward_scope, paddle.amp.auto_cast(enable=False):
+            with paddle.amp.auto_cast(enable=False):
                 paddle.autograd.backward(
                     forward_outputs_with_grad, backward_inputs_with_grad
                 )
@@ -1421,11 +1498,13 @@ def recompute(function, *args, **kwargs):
             normal_loss: [0.0018744759727269411, 0.0, 0.035971127450466156, 0.0, 0.0], recompute_loss: [0.0018744759727269411, 0.0, 0.035971127450466156, 0.0, 0.0]
 
     """
-    return _recompute_with_replay(None, function, *args, **kwargs)
+    return _recompute_with_handle(None, function, *args, **kwargs)
 
 
-def _recompute_with_replay(hook, function, /, *args, **kwargs):
-    """Internal reentrant entry with an optional early-replay hook."""
+def _recompute_with_handle(
+    handle: RecomputeHandle | None, function, /, *args, **kwargs
+):
+    """Internal reentrant entry with an optional ``RecomputeHandle``."""
     # Hack to mix *args with **kwargs in a python 2.7-compliant way
     preserve = kwargs.pop('preserve_rng_state', True)
     preserve_external_rng_state = kwargs.pop(
@@ -1437,9 +1516,9 @@ def _recompute_with_replay(hook, function, /, *args, **kwargs):
     offload_indices = kwargs.pop('offload_indices', [])
     flatten_containers = kwargs.pop('flatten_containers', False)
 
-    if hook is not None and (not in_dynamic_mode() or not use_reentrant):
+    if handle is not None and (not in_dynamic_mode() or not use_reentrant):
         raise ValueError(
-            "Early replay hook requires dynamic mode with use_reentrant=True"
+            "RecomputeHandle requires dynamic mode with use_reentrant=True"
         )
 
     if (custom_state_manager.custom_get_state_func is None) != (
@@ -1477,11 +1556,11 @@ def _recompute_with_replay(hook, function, /, *args, **kwargs):
         if trace_backward:
             check_recompute_necessary(leaves)
         if (
-            hook is not None
+            handle is not None
             and trace_backward
             and any(not lf.stop_gradient for lf in leaves)
         ):
-            spec.replay_hook = hook
+            spec.handle = handle
         return RecomputeFunction.apply(
             function,
             preserve,
