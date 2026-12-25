@@ -244,5 +244,266 @@ cudaError_t LaunchFinalSum(float* shard,
       shard, recv, layout, scale, num_blocks, stream, num_threads);
 }
 
+namespace {
+
+constexpr int kMeshSourcesPerBatch = 8;
+
+__device__ __forceinline__ int MeshRecvRow(int source, int self_index) {
+  return source - (source > self_index);
+}
+
+template <bool kScale>
+__device__ __forceinline__ void MeshAccumulate(float* sum,
+                                               float value,
+                                               float scale) {
+  if constexpr (kScale) {
+    *sum = __fadd_rn(*sum, __fmul_rn(value, scale));
+  } else {
+    *sum += value;
+  }
+}
+
+template <bool kScale>
+__device__ __forceinline__ void MeshAccumulate4(float4* sum,
+                                                const float4& value,
+                                                float scale) {
+  MeshAccumulate<kScale>(&sum->x, value.x, scale);
+  MeshAccumulate<kScale>(&sum->y, value.y, scale);
+  MeshAccumulate<kScale>(&sum->z, value.z, scale);
+  MeshAccumulate<kScale>(&sum->w, value.w, scale);
+}
+
+__global__ void MeshIntraSumKernel(float* __restrict__ row_send,
+                                   const float* __restrict__ grad,
+                                   const float* __restrict__ intra_recv,
+                                   size_t numel,
+                                   int ranks_per_node,
+                                   int mesh_rows,
+                                   int mesh_cols,
+                                   int rank_in_node) {
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const size_t first_index =
+      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t num_nodes =
+      static_cast<size_t>(mesh_rows) * static_cast<size_t>(mesh_cols);
+  const uintptr_t addr_bits =
+      reinterpret_cast<uintptr_t>(row_send) |
+      reinterpret_cast<uintptr_t>(grad) |
+      (ranks_per_node > 1 ? reinterpret_cast<uintptr_t>(intra_recv) : 0);
+
+  if ((numel & 3) == 0 && (addr_bits & 15) == 0) {
+    const size_t numel4 = numel / 4;
+    const size_t total4 = num_nodes * numel4;
+    const size_t recv_row_stride4 = num_nodes * numel4;
+    float4* row_send4 = reinterpret_cast<float4*>(row_send);
+    const float4* grad4 = reinterpret_cast<const float4*>(grad);
+    const float4* recv4 = reinterpret_cast<const float4*>(intra_recv);
+    for (size_t index = first_index; index < total4; index += grid_stride) {
+      const size_t out_s = index / numel4;
+      const size_t element = index - out_s * numel4;
+      const size_t out_col = out_s / static_cast<size_t>(mesh_rows);
+      const size_t out_row = out_s - out_col * static_cast<size_t>(mesh_rows);
+      const size_t in_s = out_row * static_cast<size_t>(mesh_cols) + out_col;
+      const float4* self_element =
+          grad4 + (in_s * ranks_per_node + rank_in_node) * numel4 + element;
+      const float4* recv_element = recv4 + in_s * numel4 + element;
+      float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+      for (int batch_start = 0; batch_start < ranks_per_node;
+           batch_start += kMeshSourcesPerBatch) {
+        float4 batch_values[kMeshSourcesPerBatch];
+#pragma unroll
+        for (int batch_offset = 0; batch_offset < kMeshSourcesPerBatch;
+             ++batch_offset) {
+          const int ring_step = batch_start + batch_offset;
+          if (ring_step < ranks_per_node) {
+            const int source = (rank_in_node + 1 + ring_step) % ranks_per_node;
+            batch_values[batch_offset] =
+                *((source == rank_in_node)
+                      ? self_element
+                      : recv_element + MeshRecvRow(source, rank_in_node) *
+                                           recv_row_stride4);
+          }
+        }
+#pragma unroll
+        for (int batch_offset = 0; batch_offset < kMeshSourcesPerBatch;
+             ++batch_offset) {
+          if (batch_start + batch_offset < ranks_per_node) {
+            MeshAccumulate4<false>(&sum, batch_values[batch_offset], 1.f);
+          }
+        }
+      }
+      row_send4[out_s * numel4 + element] = sum;
+    }
+    return;
+  }
+
+  const size_t total_numel = num_nodes * numel;
+  const size_t recv_row_stride = num_nodes * numel;
+  for (size_t index = first_index; index < total_numel; index += grid_stride) {
+    const size_t out_s = index / numel;
+    const size_t element = index - out_s * numel;
+    const size_t out_col = out_s / static_cast<size_t>(mesh_rows);
+    const size_t out_row = out_s - out_col * static_cast<size_t>(mesh_rows);
+    const size_t in_s = out_row * static_cast<size_t>(mesh_cols) + out_col;
+    const float* self_element =
+        grad + (in_s * ranks_per_node + rank_in_node) * numel + element;
+    const float* recv_element = intra_recv + in_s * numel + element;
+    float sum = 0.f;
+    for (int ring_step = 0; ring_step < ranks_per_node; ++ring_step) {
+      const int source = (rank_in_node + 1 + ring_step) % ranks_per_node;
+      const float value = (source == rank_in_node)
+                              ? *self_element
+                              : recv_element[MeshRecvRow(source, rank_in_node) *
+                                             recv_row_stride];
+      MeshAccumulate<false>(&sum, value, 1.f);
+    }
+    row_send[out_s * numel + element] = sum;
+  }
+}
+
+template <bool kScale>
+__global__ void OutOfPlaceSumKernel(float* __restrict__ dst,
+                                    const float* __restrict__ self_values,
+                                    const float* __restrict__ recv,
+                                    size_t numel,
+                                    int num_sources,
+                                    int self_index,
+                                    float scale) {
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const size_t first_index =
+      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const uintptr_t addr_bits =
+      reinterpret_cast<uintptr_t>(dst) |
+      reinterpret_cast<uintptr_t>(self_values) |
+      (num_sources > 1 ? reinterpret_cast<uintptr_t>(recv) : 0);
+
+  if ((numel & 3) == 0 && (addr_bits & 15) == 0) {
+    const size_t numel4 = numel / 4;
+    float4* dst4 = reinterpret_cast<float4*>(dst);
+    const float4* self_values4 = reinterpret_cast<const float4*>(self_values);
+    const float4* recv4 = reinterpret_cast<const float4*>(recv);
+    for (size_t index = first_index; index < numel4; index += grid_stride) {
+      const float4* self_element = self_values4 + index;
+      const float4* recv_element = recv4 + index;
+      float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+      for (int batch_start = 0; batch_start < num_sources;
+           batch_start += kMeshSourcesPerBatch) {
+        float4 batch_values[kMeshSourcesPerBatch];
+#pragma unroll
+        for (int batch_offset = 0; batch_offset < kMeshSourcesPerBatch;
+             ++batch_offset) {
+          const int ring_step = batch_start + batch_offset;
+          if (ring_step < num_sources) {
+            const int source = (self_index + 1 + ring_step) % num_sources;
+            batch_values[batch_offset] = *(
+                (source == self_index)
+                    ? self_element
+                    : recv_element + MeshRecvRow(source, self_index) * numel4);
+          }
+        }
+#pragma unroll
+        for (int batch_offset = 0; batch_offset < kMeshSourcesPerBatch;
+             ++batch_offset) {
+          if (batch_start + batch_offset < num_sources) {
+            MeshAccumulate4<kScale>(&sum, batch_values[batch_offset], scale);
+          }
+        }
+      }
+      dst4[index] = sum;
+    }
+    return;
+  }
+
+  for (size_t index = first_index; index < numel; index += grid_stride) {
+    const float* self_element = self_values + index;
+    const float* recv_element = recv + index;
+    float sum = 0.f;
+    for (int ring_step = 0; ring_step < num_sources; ++ring_step) {
+      const int source = (self_index + 1 + ring_step) % num_sources;
+      const float value =
+          (source == self_index)
+              ? *self_element
+              : recv_element[MeshRecvRow(source, self_index) * numel];
+      MeshAccumulate<kScale>(&sum, value, scale);
+    }
+    dst[index] = sum;
+  }
+}
+
+}  // namespace
+
+cudaError_t LaunchMeshIntraSum(float* row_send,
+                               const float* grad,
+                               const float* intra_recv,
+                               size_t numel,
+                               int ranks_per_node,
+                               int mesh_rows,
+                               int mesh_cols,
+                               int rank_in_node,
+                               int num_blocks,
+                               cudaStream_t stream,
+                               int num_threads) {
+  if (ranks_per_node < 1 || rank_in_node < 0 ||
+      rank_in_node >= ranks_per_node || mesh_rows < 1 || mesh_cols < 1) {
+    return cudaErrorInvalidValue;
+  }
+  if (num_blocks < 1 || num_threads < 1) {
+    return cudaErrorInvalidConfiguration;
+  }
+  if (numel == 0) return cudaSuccess;
+  MeshIntraSumKernel<<<num_blocks, num_threads, 0, stream>>>(row_send,
+                                                             grad,
+                                                             intra_recv,
+                                                             numel,
+                                                             ranks_per_node,
+                                                             mesh_rows,
+                                                             mesh_cols,
+                                                             rank_in_node);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchMeshRowSum(float* dst,
+                             const float* self_values,
+                             const float* recv,
+                             size_t numel,
+                             int num_sources,
+                             int self_index,
+                             int num_blocks,
+                             cudaStream_t stream,
+                             int num_threads) {
+  if (num_sources < 1 || self_index < 0 || self_index >= num_sources) {
+    return cudaErrorInvalidValue;
+  }
+  if (num_blocks < 1 || num_threads < 1) {
+    return cudaErrorInvalidConfiguration;
+  }
+  if (numel == 0) return cudaSuccess;
+  OutOfPlaceSumKernel<false><<<num_blocks, num_threads, 0, stream>>>(
+      dst, self_values, recv, numel, num_sources, self_index, 1.f);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchMeshFinalSum(float* dst,
+                               const float* self_values,
+                               const float* recv,
+                               size_t numel,
+                               int num_sources,
+                               int self_index,
+                               float scale,
+                               int num_blocks,
+                               cudaStream_t stream,
+                               int num_threads) {
+  if (num_sources < 1 || self_index < 0 || self_index >= num_sources) {
+    return cudaErrorInvalidValue;
+  }
+  if (num_blocks < 1 || num_threads < 1) {
+    return cudaErrorInvalidConfiguration;
+  }
+  if (numel == 0) return cudaSuccess;
+  OutOfPlaceSumKernel<true><<<num_blocks, num_threads, 0, stream>>>(
+      dst, self_values, recv, numel, num_sources, self_index, scale);
+  return cudaGetLastError();
+}
+
 }  // namespace distributed
 }  // namespace paddle

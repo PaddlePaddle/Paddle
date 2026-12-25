@@ -30,14 +30,17 @@ import paddle
 from paddle.base import core
 
 _SCRIPT = "sharding_gin_overlap_dygraph.py"
-# The NCCL device (LSA/GIN) API that gin_overlap is built on.
+# The NCCL device (LSA/GIN) API that gin_overlap is built on:
+# full-mesh mode needs NCCL >= 2.30.7; default rail mode needs NCCL >= 2.31.0.
 _MIN_NCCL_VERSION = 23007
 
 
 def _gin_overlap_skip_reason():
     """Why this build or machine cannot run gin_overlap, or None: the
     conditions of the WITH_GIN_OVERLAP gate in cmake/configure.cmake that
-    Python can see, the gin_overlap bindings, and the GPUs."""
+    Python can see (CUDA >= 13.0, sm_90+, NCCL >= 2.30.7; on NCCL 2.30.7-2.30.x
+    sharding_gin_overlap_dygraph.py selects sharding_configs.gin_overlap_connection_type='full'),
+    the gin_overlap bindings, and the GPUs."""
     if not paddle.is_compiled_with_cuda() or paddle.is_compiled_with_rocm():
         return "gin_overlap needs a CUDA build"
     cuda_major = int(str(paddle.version.cuda()).split(".")[0])

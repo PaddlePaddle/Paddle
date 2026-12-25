@@ -1275,6 +1275,111 @@ class TestGinOverlapProfiler(unittest.TestCase):
             pos_by_idx = {b["gin_idx"]: b["order_pos"] for b in meta["buffers"]}
             self.assertEqual(pos_by_idx, {1: 0, 0: 1})
 
+    def test_mesh2d_cpp_profile_ops_and_windows_compatible(self):
+        # Mesh2D C++ step profile includes row_sum (5-tuple) and col_put
+        # (4-tuple) in bucket ops and folds mesh2d releases into window
+        # released counts so profiler summaries classify windows accurately.
+        mesh_cpp = {
+            "step": 1,
+            "num_buckets": 1,
+            "num_dense": 1,
+            "num_expert": 0,
+            "dense_ranks_per_node": 2,
+            "dense_num_nodes": 8,
+            "expert_size": 0,
+            "bwd_end_ms": 20.0,
+            "finish_end_ms": 22.0,
+            "finish_cpu_ms": {
+                "proxy_wait_ms": 0.5,
+                "wait_owned_gathers_ms": 0.1,
+                "join_flush_ms": 0.1,
+                "total_ms": 0.7,
+            },
+            "buckets": [
+                {
+                    "b": 0,
+                    "kind": 0,
+                    "shard_bytes": 1024,
+                    "total_bytes": 16384,
+                    "is_2d": False,
+                    "is_owner": False,
+                    "ready_ms": 5.0,
+                    "ops": {
+                        "intra_copy": (5.5, 6.0, 0, 0),
+                        "intra_sum": (6.1, 6.4, 0, 1, 16),
+                        "put": (6.5, 7.0, 0, 2),
+                        "row_sum": (7.1, 7.5, 0, 3, 64),
+                        "col_put": (7.6, 8.1, 0, 4),
+                        "final_sum": (8.2, 8.6, 0, 5, 64),
+                    },
+                }
+            ],
+            "windows": [
+                {
+                    "w": 0,
+                    "gpu_ms": 5.4,
+                    "ops_mask": 1 | 4 | 16,
+                    "intra_blocks": 0,
+                    "final_blocks": 0,
+                    "released": [1, 0, 0, 0, 0, 0, 0],
+                    "blockers": [-1, 8, 7, 8, 8, 8],
+                },
+                {
+                    "w": 1,
+                    "gpu_ms": 7.0,
+                    "ops_mask": 2 | 8,
+                    "intra_blocks": 16,
+                    "final_blocks": 64,
+                    "released": [0, 0, 0, 0, 1, 0, 0],
+                    "blockers": [8, -1, 8, 8, 12, 8],
+                },
+                {
+                    "w": 2,
+                    "gpu_ms": 7.5,
+                    "ops_mask": 1 | 4 | 16,
+                    "intra_blocks": 0,
+                    "final_blocks": 0,
+                    "released": [0, 0, 1, 0, 0, 0, 0],
+                    "blockers": [-1, 8, -1, 8, 8, 8],
+                },
+            ],
+        }
+        ev_start = gin_profiler._HostEvent()
+        ev_start.record()
+        ev_end = gin_profiler._HostEvent()
+        ev_end.record()
+        step_state = {
+            "step": 1,
+            "gin_mode": True,
+            "anchor_ev": ev_start,
+            "anchor_wall": 0.0,
+            "anchor_is_prev_sync": False,
+            "ev": {"rg_enter": ev_start, "rg_exit": ev_end},
+            "wall": {"rg_enter": 0.0, "rg_exit": 0.01},
+            "fwd_spans": [],
+            "bwd_spans": [(ev_start, ev_end)],
+            "deepep_bwd": [],
+            "opt_update_spans": [],
+            "sync_2d_spans": [],
+            "sync_1d_spans": [],
+            "sync_2d_bytes_override": None,
+            "fallback_2d_cnt": 0,
+            "fallback_2d_bytes": 0,
+            "fallback_1d_cnt": 0,
+            "fallback_1d_bytes": 0,
+            "gin_cpp_profile": mesh_cpp,
+        }
+        rec = gin_profiler._finalize_record(step_state)
+        self.assertEqual(rec["gin_summary"]["n_buckets"], 1)
+        self.assertEqual(rec["gin_summary"]["n_late"], 0)
+        self.assertEqual(rec["gin_summary"]["n_comm_releases"], 2)
+        self.assertEqual(rec["gin_summary"]["n_empty_comm_releases"], 0)
+        self.assertEqual(rec["gin_summary"]["n_sm_releases"], 1)
+        self.assertEqual(rec["gin_summary"]["n_empty_sm_releases"], 0)
+        self.assertEqual(rec["bytes"]["gin_total_bytes"], 16384)
+        self.assertIn("row_sum", rec["gin_cpp_profile"]["buckets"][0]["ops"])
+        self.assertIn("col_put", rec["gin_cpp_profile"]["buckets"][0]["ops"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -404,6 +404,111 @@ TEST(GinOverlapSumTest, BlockAndThreadCountsDoNotChangeBits) {
   }
 }
 
+TEST(GinOverlapSumTest, Mesh2DKernelsMatchReference) {
+  // Verify LaunchMeshIntraSum (column-major [C][R] transpose + intra-node sum)
+  // across aligned float4 and scalar paths, including ranks_per_node == 1.
+  for (int rpn : {1, 2, 8, 9}) {
+    for (size_t numel : {3, 4, 256, 513}) {
+      const int R = 3;
+      const int C = 4;
+      const int N = R * C;
+      const int self_l = rpn > 1 ? (rpn / 2) : 0;
+      const std::vector<float> grad = RandomFloats(N * rpn * numel, 11);
+      const std::vector<float> intra_recv =
+          rpn > 1 ? RandomFloats((rpn - 1) * N * numel, 12)
+                  : std::vector<float>{};
+      std::vector<float> expected(N * numel, 0.f);
+      for (int c = 0; c < C; ++c) {
+        for (int r = 0; r < R; ++r) {
+          const size_t in_s = static_cast<size_t>(r) * C + c;
+          const size_t out_s = static_cast<size_t>(c) * R + r;
+          for (size_t e = 0; e < numel; ++e) {
+            expected[out_s * numel + e] = ReferenceRingSum(
+                rpn, self_l, /*use_scale=*/false, 1.0f, [&](int source) {
+                  if (source == self_l) {
+                    return grad[(in_s * rpn + self_l) * numel + e];
+                  }
+                  const int row = source - (source > self_l);
+                  return intra_recv[(row * N + in_s) * numel + e];
+                });
+          }
+        }
+      }
+      DeviceFloats d_grad(grad, 0);
+      DeviceFloats d_out(std::vector<float>(N * numel, -1.f), 0);
+      DeviceFloats d_recv(rpn > 1 ? intra_recv : std::vector<float>{0.f}, 0);
+      ASSERT_EQ(cudaSuccess,
+                LaunchMeshIntraSum(d_out.data(),
+                                   d_grad.data(),
+                                   rpn > 1 ? d_recv.data() : nullptr,
+                                   numel,
+                                   rpn,
+                                   R,
+                                   C,
+                                   self_l,
+                                   /*num_blocks=*/4,
+                                   /*stream=*/nullptr));
+      CHECK_CUDA(cudaDeviceSynchronize());
+      ExpectSameBits(expected, d_out.CopyToHost(), "LaunchMeshIntraSum");
+      ExpectSameBits(grad, d_grad.CopyToHost(), "LaunchMeshIntraSum grad RO");
+    }
+  }
+
+  // Verify LaunchMeshRowSum and LaunchMeshFinalSum across float4 and scalar
+  // paths (including num_sources > 8 batching and unaligned offsets).
+  for (int num_sources : {2, 4, 9, 16}) {
+    for (size_t numel : {3, 4, 257, 1024}) {
+      for (size_t off : {size_t{0}, size_t{1}}) {
+        const int self_idx = num_sources / 2;
+        const float scale = 0.3f;
+        const std::vector<float> self_vals = RandomFloats(numel, 21);
+        const std::vector<float> recv =
+            RandomFloats((num_sources - 1) * numel, 22);
+        std::vector<float> exp_row(numel);
+        std::vector<float> exp_final(numel);
+        for (size_t e = 0; e < numel; ++e) {
+          auto fetch = [&](int source) {
+            if (source == self_idx) return self_vals[e];
+            const int row = source - (source > self_idx);
+            return recv[row * numel + e];
+          };
+          exp_row[e] =
+              ReferenceRingSum(num_sources, self_idx, false, 1.0f, fetch);
+          exp_final[e] =
+              ReferenceRingSum(num_sources, self_idx, true, scale, fetch);
+        }
+        DeviceFloats d_self(self_vals, off);
+        DeviceFloats d_recv(recv, off);
+        DeviceFloats d_row_out(std::vector<float>(numel, -1.f), off);
+        DeviceFloats d_final_out(std::vector<float>(numel, -1.f), off);
+        ASSERT_EQ(cudaSuccess,
+                  LaunchMeshRowSum(d_row_out.data(),
+                                   d_self.data(),
+                                   d_recv.data(),
+                                   numel,
+                                   num_sources,
+                                   self_idx,
+                                   /*num_blocks=*/3,
+                                   /*stream=*/nullptr));
+        ASSERT_EQ(cudaSuccess,
+                  LaunchMeshFinalSum(d_final_out.data(),
+                                     d_self.data(),
+                                     d_recv.data(),
+                                     numel,
+                                     num_sources,
+                                     self_idx,
+                                     scale,
+                                     /*num_blocks=*/3,
+                                     /*stream=*/nullptr));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        ExpectSameBits(exp_row, d_row_out.CopyToHost(), "LaunchMeshRowSum");
+        ExpectSameBits(
+            exp_final, d_final_out.CopyToHost(), "LaunchMeshFinalSum");
+      }
+    }
+  }
+}
+
 // Out-of-range layouts return cudaErrorInvalidValue without launching, so the
 // output is not written and no CUDA error is left behind.
 TEST(GinOverlapSumTest, InvalidLayoutsAreRejected) {

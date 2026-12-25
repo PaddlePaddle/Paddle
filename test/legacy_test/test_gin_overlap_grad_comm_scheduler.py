@@ -28,6 +28,7 @@ import contextlib
 import os
 import unittest
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest import mock
 
 import paddle
@@ -77,6 +78,35 @@ def same_on_every_rank_broadcast_object_list(object_list, src=0, group=None):
     """broadcast_object_list when every rank holds this rank's values: leaves object_list unchanged."""
 
 
+def log_text(log_fn):
+    return " ".join(call[0][0] for call in log_fn.call_args_list)
+
+
+def gin_cfg_pair(
+    d_ctx=2,
+    d_conn="rail",
+    d_rail=True,
+    d_algo="auto",
+    d_thr=32,
+    d_shape=None,
+    e_ctx=None,
+    e_conn=None,
+    e_rail=True,
+    e_algo=None,
+    e_thr=None,
+):
+    return [
+        (d_ctx, d_conn, d_rail, d_algo, d_thr, d_shape),
+        (
+            d_ctx if e_ctx is None else e_ctx,
+            d_conn if e_conn is None else e_conn,
+            e_rail,
+            d_algo if e_algo is None else e_algo,
+            d_thr if e_thr is None else e_thr,
+        ),
+    ]
+
+
 class FakeProcessGroup:
     """process_group of a fake group: the window API of _GroupWindows, and an all_gather whose row r is the sent
     tensor + 1000 * r (so the test can tell which rank a gathered value came from)."""
@@ -84,10 +114,12 @@ class FakeProcessGroup:
     def __init__(self, nranks, lsa_size, lsa_rank, window_handle=7):
         self.nranks = nranks
         self.dev_comm = {
-            "gin_context_count": 8,
+            "gin_context_count": None,
             "lsa_size": lsa_size,
             "lsa_rank": lsa_rank,
+            "gin_rail_only": None,
         }
+        self.dev_comm_calls = []
         self.window_handle = window_handle
         self.registered = []
         self.gathered_numels = []
@@ -99,8 +131,14 @@ class FakeProcessGroup:
     def alloc_host_window(self, nbytes):
         return self.window_handle, 0, gcs._align(nbytes, 4096)
 
-    def get_or_create_dev_comm(self, gin_contexts):
-        return self.dev_comm
+    def get_or_create_dev_comm(self, gin_contexts, rail_only=False):
+        self.dev_comm_calls.append((gin_contexts, rail_only))
+        info = dict(self.dev_comm)
+        if info["gin_context_count"] is None:
+            info["gin_context_count"] = gin_contexts
+        if info["gin_rail_only"] is None:
+            info["gin_rail_only"] = rail_only
+        return info
 
     def all_gather(self, send, recv):
         # sync_params gathers in place (send is a slice of recv): read it before any row is written
@@ -206,7 +244,13 @@ class SingleProcessTestCase(unittest.TestCase):
             mock.patch.object(gcs.paddle.device, "synchronize", lambda: None),
             mock.patch("paddle.distributed.collective._nccl_symmetric_empty", paddle.zeros, create=True),
             mock.patch.object(gcs, "scheduler", None),
-            mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2", "FLAGS_pp_check_naninf": "0"}),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PADDLE_LOCAL_SIZE": "2",
+                    "FLAGS_pp_check_naninf": "0",
+                },
+            ),
         ):  # fmt: skip
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -264,22 +308,29 @@ class TestRecvPoolRing(unittest.TestCase):
 
 
 class TestRecvPoolSizes(unittest.TestCase):
-    TEXTS = ("intra bound", "inter bound", "expert bound")
-    # largest (dense, expert) bucket in bytes; only used when a pool size is auto (<= 0)
-    NO_BUCKETS = (0, 0)
+    DENSE_TEXTS = ("intra bound", "inter bound")
+    EXPERT_TEXTS = ("expert bound",)
 
     def test_dense_pool_split_in_proportion_to_the_lower_bounds(self):
         # 40960 B split 3:1 = 30720 / 10240, each rounded down to 4 KB
-        sizes = gcs._recv_pool_sizes(
-            [12288, 4096, 0], self.TEXTS, gib(40960), 1.0, self.NO_BUCKETS
+        sizes = gcs._split_pool_segments(
+            [12288, 4096],
+            self.DENSE_TEXTS,
+            gib(40960),
+            0,
+            "gin_overlap_dense_recv_pool_gb",
         )
-        self.assertEqual(sizes, [28672, 8192, 0])
+        self.assertEqual(sizes, [28672, 8192])
 
     def test_expert_pool_rounded_down_to_4kb(self):
-        sizes = gcs._recv_pool_sizes(
-            [0, 0, 8192], self.TEXTS, 1.0, gib(12388), self.NO_BUCKETS
+        sizes = gcs._split_pool_segments(
+            [8192],
+            self.EXPERT_TEXTS,
+            gib(12388),
+            0,
+            "gin_overlap_expert_recv_pool_gb",
         )
-        self.assertEqual(sizes, [0, 0, 12288])
+        self.assertEqual(sizes, [12288])
 
     def test_auto_pool_is_twice_the_largest_bucket_rounded_up_to_a_gib(self):
         for largest_bucket, pool_gib in ((1, 1), (2**29, 1), (2**29 + 1, 2), (3 * 2**30, 6), (3 * 2**30 + 4096, 7)):  # fmt: skip
@@ -289,9 +340,24 @@ class TestRecvPoolSizes(unittest.TestCase):
     def test_auto_dense_pool_is_split_like_an_explicit_one(self):
         # 4 nodes x 8 ranks, largest dense bucket 3 GiB + 4 KB -> auto 7 GiB, the same split as 7 GiB set by hand
         largest = 3 * 2**30 + 4096
-        bounds = [gcs._align(largest * 7 // 8, 4096), gcs._align(largest // 8, 4096), 0]  # fmt: skip
-        auto = gcs._recv_pool_sizes(bounds, self.TEXTS, 0.0, 0.0, (largest, 0))
-        explicit = gcs._recv_pool_sizes(bounds, self.TEXTS, 7.0, 0.0, (0, 0))
+        bounds = [
+            gcs._align(largest * 7 // 8, 4096),
+            gcs._align(largest // 8, 4096),
+        ]
+        auto = gcs._split_pool_segments(
+            bounds,
+            self.DENSE_TEXTS,
+            0.0,
+            largest,
+            "gin_overlap_dense_recv_pool_gb",
+        )
+        explicit = gcs._split_pool_segments(
+            bounds,
+            self.DENSE_TEXTS,
+            7.0,
+            0,
+            "gin_overlap_dense_recv_pool_gb",
+        )
         self.assertEqual(auto, explicit)
         # each segment is rounded down to 4 KB, so together they may be one 4 KB page short of the 7 GiB
         self.assertIn(7 * 2**30 - sum(auto), (0, 4096))
@@ -299,8 +365,14 @@ class TestRecvPoolSizes(unittest.TestCase):
         self.assertGreaterEqual(auto[1], bounds[1])
 
     def test_auto_expert_pool(self):
-        sizes = gcs._recv_pool_sizes([0, 0, 2**28], self.TEXTS, 0.0, -1.0, (0, 2**28))  # fmt: skip
-        self.assertEqual(sizes, [0, 0, 2**30])
+        sizes = gcs._split_pool_segments(
+            [2**28],
+            self.EXPERT_TEXTS,
+            -1.0,
+            2**28,
+            "gin_overlap_expert_recv_pool_gb",
+        )
+        self.assertEqual(sizes, [2**30])
 
     def test_auto_pools_always_meet_the_lower_bounds(self):
         # the slots of one bucket of B bytes: (L - 1) / L of it intra-node, 1 / L inter-node, all of it for experts
@@ -311,26 +383,62 @@ class TestRecvPoolSizes(unittest.TestCase):
                         largest = 4 * shard_numel * nodes * ranks_per_node
                         intra = gcs._align((ranks_per_node - 1) * nodes * shard_numel * 4) if ranks_per_node > 1 else 0  # fmt: skip
                         inter = gcs._align(nodes * shard_numel * 4) if nodes > 1 else 0  # fmt: skip
-                        bounds = [gcs._align(intra, 4096), gcs._align(inter, 4096), gcs._align(gcs._align(largest), 4096)]  # fmt: skip
-                        sizes = gcs._recv_pool_sizes(bounds, self.TEXTS, 0.0, 0.0, (largest, largest))  # fmt: skip
-                        for size, bound in zip(sizes, bounds):
+                        dense_bounds = [
+                            gcs._align(intra, 4096),
+                            gcs._align(inter, 4096),
+                        ]
+                        expert_bounds = [gcs._align(gcs._align(largest), 4096)]
+                        dense_sizes = gcs._split_pool_segments(
+                            dense_bounds,
+                            self.DENSE_TEXTS,
+                            0.0,
+                            largest,
+                            "gin_overlap_dense_recv_pool_gb",
+                        )
+                        expert_sizes = gcs._split_pool_segments(
+                            expert_bounds,
+                            self.EXPERT_TEXTS,
+                            0.0,
+                            largest,
+                            "gin_overlap_expert_recv_pool_gb",
+                        )
+                        for size, bound in zip(
+                            (*dense_sizes, *expert_sizes),
+                            (*dense_bounds, *expert_bounds),
+                        ):
                             self.assertGreaterEqual(size, bound)
 
     def test_too_small_pools_raise(self):
         cases = (
-            ([8192, 8192, 0], gib(12288), 1.0, "dense_recv_pool_gb=.* is too small.*intra bound.*inter bound"),
+            (
+                [8192, 8192],
+                self.DENSE_TEXTS,
+                gib(12288),
+                "gin_overlap_dense_recv_pool_gb",
+                "dense_recv_pool_gb=.* is too small.*intra bound.*inter bound",
+            ),
             # unaligned bounds: the 4 KB rounding of the split drops both below their bound
-            ([5000, 5000, 0], gib(10000), 1.0, "after the split, intra bound is not met"),
-            ([0, 0, 8192], 1.0, gib(4096), "expert_recv_pool_gb=.* is too small: expert bound"),
-        )  # fmt: skip
-        for bounds, dense_gb, expert_gb, message in cases:
+            (
+                [5000, 5000],
+                self.DENSE_TEXTS,
+                gib(10000),
+                "gin_overlap_dense_recv_pool_gb",
+                "after the split, intra bound is not met",
+            ),
+            (
+                [8192],
+                self.EXPERT_TEXTS,
+                gib(4096),
+                "gin_overlap_expert_recv_pool_gb",
+                "expert_recv_pool_gb=.* is too small: expert bound",
+            ),
+        )
+        for bounds, texts, pool_gb, pool_name, message in cases:
             with (
                 self.subTest(message),
                 self.assertRaisesRegex(RuntimeError, message),
             ):
-                gcs._recv_pool_sizes(
-                    bounds, self.TEXTS, dense_gb, expert_gb, self.NO_BUCKETS
-                )
+                gcs._split_pool_segments(bounds, texts, pool_gb, 0, pool_name)
 
 
 class TestReleaseOrder(unittest.TestCase):
@@ -669,7 +777,7 @@ class TestAllRanksSame(unittest.TestCase):
 
 
 # The layout used by the _Layout tests, with PADDLE_LOCAL_SIZE=2:
-#   sharding group 4 ranks = 2 nodes x 2, moe_sharding group 2 ranks on one node.
+#   sharding group 4 ranks = 2 nodes x 2, moe_sharding group 2 ranks = 2 nodes x 1.
 #   dense buckets 1024 / 512 / 1536 fp32 -> shards 256 / 128 / 384 -> intra-node and inter-node slots 8 B x shard =
 #   2048 / 1024 / 3072 B; expert buckets 128 / 64 -> shards 64 / 32 -> slots 512 / 256 B. Every lower bound rounds
 #   up to 4096 B. Dense pool 8192 B -> 4096 + 4096; expert pool 4096 B.
@@ -687,7 +795,7 @@ class LayoutTestCase(SingleProcessTestCase):
     def setUp(self):
         super().setUp()
         self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
-        self.moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 2], rank=1, group_id=2, ranks_per_node=1)
         self.dense_layout = gcs._GroupLayout(self.world, "sharding")
         self.expert_layout = gcs._GroupLayout(self.moe_group, "moe_sharding")
 
@@ -881,6 +989,15 @@ class TestLayout(LayoutTestCase):
 
 
 class TestGroupWindows(LayoutTestCase):
+    def setUp(self):
+        super().setUp()
+        self.config = sharding_config()
+        patcher = mock.patch.object(
+            gcs, "_sharding_configs", lambda: self.config
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_windows_are_allocated_registered_and_checked(self):
         windows = gcs._GroupWindows(self.dense_layout, 12288, 100, 4000)
         self.assertEqual(
@@ -889,9 +1006,17 @@ class TestGroupWindows(LayoutTestCase):
         self.assertEqual(
             self.world.process_group.registered, [windows.send, windows.recv]
         )
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, True)])
         self.assertEqual(
-            (windows.handles(), windows.host_bytes, windows.gin_contexts),
-            ((7, 7, 7), 4096, 8),
+            (
+                windows.handles(),
+                windows.host_bytes,
+                windows.gin_contexts,
+                windows.gin_rail_only,
+                windows.connected_peers,
+                windows.est_gdaki_qps,
+            ),
+            ((7, 7, 7), 4096, 2, True, 2, 6),
         )
 
     def test_unusable_windows_raise(self):
@@ -905,6 +1030,7 @@ class TestGroupWindows(LayoutTestCase):
             ("lsa_size", 4),
             ("lsa_rank", 0),
             ("gin_context_count", 0),
+            ("gin_rail_only", False),
         ):
             with self.subTest(key):
                 saved = process_group.dev_comm[key]
@@ -915,6 +1041,82 @@ class TestGroupWindows(LayoutTestCase):
                 ):
                     gcs._GroupWindows(self.dense_layout, 4096, 4096, 4096)
                 process_group.dev_comm[key] = saved
+
+    def test_verify_group_direct_default_and_parent_override(self):
+        # Direct mode (omitting verify_group): verification all_reduce uses
+        # layout.group. With verify_group=parent_group (mesh2d subgroups):
+        # verification all_reduce runs on parent_group so GIN-only subgroups
+        # never execute a standard NCCL collective.
+        sub_group = FakeGroup([0, 1], rank=1, group_id=10, ranks_per_node=2)
+        sub_layout = gcs._GroupLayout(sub_group, "sharding_row")
+        for label, build_windows, expected_group in (
+            (
+                "direct default",
+                lambda: gcs._GroupWindows(self.dense_layout, 4096, 4096, 4096),
+                self.dense_layout.group,
+            ),
+            (
+                "parent override",
+                lambda: gcs._GroupWindows(
+                    sub_layout, 4096, 4096, 4096, verify_group=self.world
+                ),
+                self.world,
+            ),
+        ):
+            with self.subTest(label):
+                calls = []
+
+                def record_all_reduce(tensor, op=None, group=None):
+                    calls.append(
+                        (
+                            group,
+                            op,
+                            list(tensor.shape),
+                            tensor.dtype,
+                            tensor.numpy().tolist(),
+                        )
+                    )
+
+                with mock.patch.object(
+                    gcs.dist, "all_reduce", record_all_reduce
+                ):
+                    build_windows()
+                self.assertEqual(len(calls), 1)
+                group, op, shape, dtype, vals = calls[0]
+                self.assertIs(group, expected_group)
+                self.assertEqual(
+                    (op, shape, dtype, vals),
+                    (gcs.dist.ReduceOp.MIN, [3], paddle.int32, [1, -2, 2]),
+                )
+
+        # Remote failure on another rank in verify_group still raises across the group.
+        for label, remote_vec in (
+            ("remote dev_comm_usable == 0", [0, -2, 2]),
+            ("remote ranks_per_node mismatch", [1, -4, 4]),
+        ):
+            with self.subTest(label):
+                seen_groups = []
+
+                def failing_all_reduce(
+                    tensor, op=None, group=None, _remote=remote_vec
+                ):
+                    seen_groups.append(group)
+                    other = paddle.to_tensor(_remote, dtype="int32")
+                    tensor.copy_(paddle.minimum(tensor, other), False)
+
+                with (
+                    mock.patch.object(
+                        gcs.dist, "all_reduce", failing_all_reduce
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        "device communicator of the sharding_row group is unusable",
+                    ),
+                ):
+                    gcs._GroupWindows(
+                        sub_layout, 4096, 4096, 4096, verify_group=self.world
+                    )
+                self.assertEqual(seen_groups, [self.world])
 
 
 def send_window(numel):
@@ -1196,6 +1398,11 @@ def sharding_config(**overrides):
         "accumulate_steps": 1,
         "gin_overlap_dense_recv_pool_gb": POOL_CONFIG.gin_overlap_dense_recv_pool_gb,
         "gin_overlap_expert_recv_pool_gb": POOL_CONFIG.gin_overlap_expert_recv_pool_gb,
+        "gin_overlap_contexts": 2,
+        "gin_overlap_connection_type": "rail",
+        "gin_overlap_inter_algo": "auto",
+        "gin_overlap_mesh_threshold": 32,
+        "gin_overlap_mesh_shape": "",
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -1295,7 +1502,7 @@ class BuildTestCase(LayoutTestCase):
             self.moe_group,
             act=HOOK_ACTION.REDUCE,
             grad_storage=numbered_grad_storage(63),
-            _dst=1,
+            _dst=2,
         )
         expert_2d_param.main_grad = expert_2d.grad_storage
         opt = muon_opt(
@@ -1368,12 +1575,22 @@ class TestBuildGradCommScheduler(BuildTestCase):
                 )
                 p = b._params[0]
                 self.assertEqual(p.backward_hooks, [("hook", b, p.name, True)])
-        info = " ".join(call[0][0] for call in gcs.logger.info.call_args_list)
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, True)])
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls, [(2, True)]
+        )
+        info = log_text(gcs.logger.info)
         self.assertIn(
-            "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, GIN contexts 8",
+            "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
             info,
         )
-        self.assertIn("moe_sharding group send", info)
+        self.assertIn(
+            "moe_sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
+            info,
+        )
+        self.assertIn("total est_gdaki_qps_per_gpu=12", info)
 
     def test_v2_dense_only_without_expert_parallelism(self):
         opt = self.v2_opt(
@@ -1421,7 +1638,7 @@ class TestBuildGradCommScheduler(BuildTestCase):
         self.assertEqual(
             dense_2d_param.backward_hooks, [("hook", dense_2d, "dense_2d")]
         )
-        info = " ".join(call[0][0] for call in gcs.logger.info.call_args_list)
+        info = log_text(gcs.logger.info)
         self.assertIn(
             "2 2D buckets gathered to their owners (dense 1 / expert 1)",
             info,
@@ -1548,6 +1765,455 @@ class TestBuildGradCommScheduler(BuildTestCase):
         ):
             gcs.build_grad_comm_scheduler(opt)
         self.assertIsNone(gcs.scheduler)
+
+
+class TestGinContextsAndConnectionType(BuildTestCase):
+    def _reset_groups(self, moe_ranks=(0, 2), moe_rpn=1):
+        gcs.scheduler = None
+        gcs.logger.info.reset_mock()
+        self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup(
+            list(moe_ranks), rank=1, group_id=2, ranks_per_node=moe_rpn
+        )
+
+    def _assert_no_dev_comm(self):
+        self.assertEqual(self.world.process_group.dev_comm_calls, [])
+        self.assertEqual(self.moe_group.process_group.dev_comm_calls, [])
+
+    def test_proto_defaults_on_distributed_strategy(self):
+        strategy = paddle.distributed.fleet.DistributedStrategy()
+        cfg = strategy.hybrid_configs["sharding_configs"]
+        self.assertEqual(cfg.gin_overlap_contexts, 2)
+        self.assertEqual(cfg.gin_overlap_connection_type, "rail")
+        self.assertEqual(cfg.gin_overlap_inter_algo, "auto")
+        self.assertEqual(cfg.gin_overlap_mesh_threshold, 32)
+        self.assertEqual(cfg.gin_overlap_mesh_shape, "")
+        self.assertEqual(gcs._gin_contexts(cfg), 2)
+        self.assertEqual(gcs._gin_connection_type(cfg), "rail")
+        self.assertEqual(gcs._gin_inter_algo(cfg), "auto")
+        self.assertEqual(gcs._gin_mesh_threshold(cfg), 32)
+        self.assertIsNone(gcs._gin_mesh_shape(cfg))
+        cfg.gin_overlap_contexts = 8
+        cfg.gin_overlap_connection_type = "full"
+        cfg.gin_overlap_inter_algo = "mesh2d"
+        cfg.gin_overlap_mesh_threshold = 16
+        cfg.gin_overlap_mesh_shape = "2x4"
+        self.assertEqual(gcs._gin_contexts(cfg), 8)
+        self.assertEqual(gcs._gin_connection_type(cfg), "full")
+        self.assertEqual(gcs._gin_inter_algo(cfg), "mesh2d")
+        self.assertEqual(gcs._gin_mesh_threshold(cfg), 16)
+        self.assertEqual(gcs._gin_mesh_shape(cfg), (2, 4))
+
+    def test_gin_contexts_default_and_config_overrides(self):
+        self.assertEqual(gcs.GIN_CONTEXTS, 2)
+        self.assertEqual(gcs._gin_contexts(), 2)
+        for value in (1, 2, 4, 8):
+            with self.subTest(value=value):
+                cfg = sharding_config(gin_overlap_contexts=value)
+                self.assertEqual(gcs._gin_contexts(cfg), value)
+        for bad in (0, -1, -8, True, False, 2.5, "4", None):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(
+                    ValueError, r"sharding_configs\.gin_overlap_contexts"
+                ),
+            ):
+                gcs._gin_contexts(sharding_config(gin_overlap_contexts=bad))
+        # Environment variables are ignored; strategy config is the sole source.
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONTEXTS": "4", "GIN_CONTEXTS": "8"}
+        ):
+            self.assertEqual(gcs._gin_contexts(), 2)
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONTEXTS": "0", "GIN_CONTEXTS": "0"}
+        ):
+            self.assertEqual(gcs._gin_contexts(), 2)
+
+    def test_gin_connection_type_default_and_config_overrides(self):
+        self.assertEqual(gcs._gin_connection_type(), "rail")
+        for raw, expected in (
+            ("", "rail"),
+            (" ", "rail"),
+            ("rail", "rail"),
+            ("RAIL", "rail"),
+            (" rail ", "rail"),
+            (" full ", "full"),
+            ("FULL", "full"),
+        ):
+            with self.subTest(raw=raw):
+                cfg = sharding_config(gin_overlap_connection_type=raw)
+                self.assertEqual(gcs._gin_connection_type(cfg), expected)
+        for bad in ("invalid", "custom", "none", "1", None, 1):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(
+                    ValueError,
+                    r"sharding_configs\.gin_overlap_connection_type",
+                ),
+            ):
+                gcs._gin_connection_type(
+                    sharding_config(gin_overlap_connection_type=bad)
+                )
+        # Environment variables are ignored; strategy config is the sole source.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_CONNECTION_TYPE": "full",
+                "GIN_CONNECTION_TYPE": "full",
+            },
+        ):
+            self.assertEqual(gcs._gin_connection_type(), "rail")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_CONNECTION_TYPE": "bad",
+                "GIN_CONNECTION_TYPE": "bad",
+            },
+        ):
+            self.assertEqual(gcs._gin_connection_type(), "rail")
+
+        # Per-group resolution under 'rail' and 'full'.
+        dense_rpn2 = gcs._GroupLayout(
+            FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2),
+            "sharding",
+        )
+        expert_rpn1 = gcs._GroupLayout(
+            FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1),
+            "moe_sharding",
+        )
+        expert_rpn2 = gcs._GroupLayout(
+            FakeGroup([0, 1], rank=0, group_id=3, ranks_per_node=2),
+            "moe_sharding",
+        )
+        self.assertIsNone(gcs._resolve_group_rail_only(None, "rail"))
+        self.assertTrue(gcs._resolve_group_rail_only(dense_rpn2, "rail"))
+        self.assertTrue(gcs._resolve_group_rail_only(expert_rpn1, "rail"))
+        self.assertFalse(gcs._resolve_group_rail_only(expert_rpn2, "rail"))
+        self.assertFalse(gcs._resolve_group_rail_only(dense_rpn2, "full"))
+        self.assertFalse(gcs._resolve_group_rail_only(expert_rpn1, "full"))
+        self.assertFalse(gcs._resolve_group_rail_only(expert_rpn2, "full"))
+        with self.assertRaisesRegex(
+            ValueError, "invalid connection_type 'bad'"
+        ):
+            gcs._resolve_group_rail_only(dense_rpn2, "bad")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"moe_sharding group has ranks_per_node=2.*"
+            r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
+            r"sharding_configs\.gin_overlap_connection_type='full'",
+        ):
+            gcs._validate_gin_connection_topology(expert_rpn2, True)
+
+    def test_build_config_overrides_passed_to_both_groups(self):
+        cases = (
+            ("default rail ctx=2", {}, (2, True), "RAIL", 12),
+            (
+                "explicit rail ctx=2",
+                {"gin_overlap_connection_type": " RAIL "},
+                (2, True),
+                "RAIL",
+                12,
+            ),
+            (
+                "contexts=4 rail",
+                {"gin_overlap_contexts": 4},
+                (4, True),
+                "RAIL",
+                24,
+            ),
+            (
+                "contexts=1 full",
+                {
+                    "gin_overlap_contexts": 1,
+                    "gin_overlap_connection_type": "full",
+                },
+                (1, False),
+                "FULL",
+                8,
+            ),
+            (
+                "contexts=8 full",
+                {
+                    "gin_overlap_contexts": 8,
+                    "gin_overlap_connection_type": " FULL ",
+                },
+                (8, False),
+                "FULL",
+                64,
+            ),
+        )
+        for (
+            case,
+            overrides,
+            expected_call,
+            expected_conn,
+            expected_qps,
+        ) in cases:
+            with self.subTest(case):
+                self._reset_groups()
+                self.config = sharding_config(**overrides)
+                gcs.build_grad_comm_scheduler(self.v2_opt())
+                self.assertEqual(
+                    self.world.process_group.dev_comm_calls, [expected_call]
+                )
+                self.assertEqual(
+                    self.moe_group.process_group.dev_comm_calls, [expected_call]
+                )
+                info = log_text(gcs.logger.info)
+                self.assertIn(
+                    f"connection={expected_conn}, GIN contexts {expected_call[0]}",
+                    info,
+                )
+                self.assertIn(
+                    f"total est_gdaki_qps_per_gpu={expected_qps}", info
+                )
+
+    def test_moe_sharding_ranks_per_node_gt_1_auto_full_and_direct_rail_raises(
+        self,
+    ):
+        # Default ('rail'): dense stays RAIL while moe_sharding with
+        # ranks_per_node=2 automatically switches to FULL.
+        self._reset_groups(moe_ranks=(0, 1), moe_rpn=2)
+        self.assertIsInstance(
+            gcs.build_grad_comm_scheduler(self.v2_opt()), RecordingScheduler
+        )
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, True)])
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls, [(2, False)]
+        )
+        info = log_text(gcs.logger.info)
+        self.assertIn(
+            "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
+            info,
+        )
+        self.assertIn(
+            "moe_sharding group send 0.000 + recv 0.000 GiB, host 4096 B, connection=FULL, GIN contexts 2, peers=2, est_gdaki_qps=6",
+            info,
+        )
+        self.assertIn("total est_gdaki_qps_per_gpu=12", info)
+
+        # Direct _GroupWindows under default 'rail' also auto-selects FULL for
+        # moe_sharding with ranks_per_node > 1.
+        expert_layout = gcs._GroupLayout(self.moe_group, "moe_sharding")
+        win = gcs._GroupWindows(expert_layout, 4096, 4096, 4096)
+        self.assertEqual(
+            (win.gin_rail_only, win.connected_peers, win.est_gdaki_qps),
+            (False, 2, 6),
+        )
+
+        # Forcing rail_only=True directly on moe_sharding with rpn > 1 raises
+        # before creating a device communicator.
+        bad_moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
+        bad_expert_layout = gcs._GroupLayout(bad_moe_group, "moe_sharding")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"moe_sharding group has ranks_per_node=2.*"
+            r"NCCL_GIN_CONNECTION_RAIL.*ranks_per_node == 1.*"
+            r"sharding_configs\.gin_overlap_connection_type='full'",
+        ):
+            gcs._GroupWindows(
+                bad_expert_layout, 4096, 4096, 4096, rail_only=True
+            )
+        self.assertEqual(bad_moe_group.process_group.dev_comm_calls, [])
+
+    def test_moe_sharding_ranks_per_node_gt_1_allowed_under_full(self):
+        self._reset_groups(moe_ranks=(0, 1), moe_rpn=2)
+        self.config = sharding_config(gin_overlap_connection_type="full")
+        built = gcs.build_grad_comm_scheduler(self.v2_opt())
+        self.assertIsInstance(built, RecordingScheduler)
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, False)])
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls, [(2, False)]
+        )
+
+    def test_rail_validation_uses_communicator_ranks_per_node_not_global_mod(
+        self,
+    ):
+        # Consistent with C++ ValidateGinGroupRailTopology and NCCL ncclTeamRail
+        # (which partitions rails by comm_rank % lsa_size rather than
+        # global_rank % PADDLE_LOCAL_SIZE), non-uniform global_rank % local_size
+        # layouts with uniform communicator ranks_per_node are permitted under
+        # rail mode.
+        def _check(
+            case,
+            local_size,
+            world_ranks,
+            world_rpn,
+            moe_ranks=None,
+            dense_numel=256,
+        ):
+            with (
+                self.subTest(case),
+                mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": local_size}),
+            ):
+                gcs.scheduler = None
+                self.world = FakeGroup(
+                    world_ranks, rank=0, group_id=1, ranks_per_node=world_rpn
+                )
+                moe = (
+                    FakeGroup(moe_ranks, rank=0, group_id=2, ranks_per_node=1)
+                    if moe_ranks is not None
+                    else None
+                )
+                opt = self.v2_opt(
+                    [dense_numel], [64] if moe else [], FakeHcg(self.world, moe)
+                )
+                self.assertIsInstance(
+                    gcs.build_grad_comm_scheduler(opt), RecordingScheduler
+                )
+                self.assertEqual(
+                    self.world.process_group.dev_comm_calls, [(2, True)]
+                )
+                if moe is not None:
+                    self.assertEqual(
+                        moe.process_group.dev_comm_calls, [(2, True)]
+                    )
+
+        _check("moe rpn=1 different global mod", "2", range(4), 2, [0, 3])
+        _check("dense rpn=1 different global mod", "8", range(0, 64, 9), 1)
+        _check(
+            "dense rpn=3 different global mod",
+            "8",
+            range(0, 16, 3),
+            3,
+            dense_numel=240,
+        )
+        _check("dense rpn=1 rail=2", "8", [2, 10, 18, 26], 1)
+        _check("dense rpn=4 rails=(0,2,4,6)", "8", range(0, 16, 2), 4)
+
+    def test_mismatched_gin_settings_across_ranks_raises_before_dev_comm(self):
+        # Verifies that differing sharding_configs.gin_overlap_contexts or
+        # sharding_configs.gin_overlap_connection_type / per-group rail_only
+        # across ranks fails via _all_ranks_same BEFORE any
+        # get_or_create_dev_comm() call (preventing NCCL GDAKI allToAll
+        # deadlocks and mismatched barrier allocations).
+        err_pat = (
+            r"GIN communicator settings .* differ between ranks.*"
+            r"sharding_configs\.gin_overlap_contexts.*"
+            r"sharding_configs\.gin_overlap_connection_type"
+        )
+        for case, overrides, moe_ranks, moe_rpn, peer_cfgs in (
+            (
+                "gin_contexts dense",
+                {},
+                (0, 2),
+                1,
+                gin_cfg_pair(d_ctx=4, e_ctx=2),
+            ),
+            (
+                "mismatched connection_type rail vs full",
+                {},
+                (0, 2),
+                1,
+                gin_cfg_pair(d_conn="full", d_rail=False, e_rail=False),
+            ),
+            (
+                "mismatched connection_type full vs rail with moe rpn=2",
+                {"gin_overlap_connection_type": "full"},
+                (0, 1),
+                2,
+                gin_cfg_pair(e_rail=False),
+            ),
+            ("expert ctx", {}, (0, 2), 1, gin_cfg_pair(e_ctx=4)),
+            ("expert rail_only", {}, (0, 2), 1, gin_cfg_pair(e_rail=False)),
+        ):
+            with self.subTest(case):
+                self._reset_groups(moe_ranks=moe_ranks, moe_rpn=moe_rpn)
+                self.config = sharding_config(**overrides)
+                with (
+                    mock.patch.object(
+                        gcs.dist,
+                        "all_reduce",
+                        two_rank_max_all_reduce(peer_cfgs),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, err_pat),
+                ):
+                    gcs.build_grad_comm_scheduler(self.v2_opt())
+                self._assert_no_dev_comm()
+                self.assertIsNone(gcs.scheduler)
+
+        dense_layout = gcs._GroupLayout(
+            FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2),
+            "sharding",
+        )
+        expert_layout = gcs._GroupLayout(
+            FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1),
+            "moe_sharding",
+        )
+        with mock.patch.object(
+            gcs.dist, "all_reduce", two_rank_max_all_reduce(gin_cfg_pair())
+        ):
+            gcs._check_gin_config_consistent(
+                dense_layout, expert_layout, 2, "rail", True, True
+            )
+
+        # Dense group consistency check excludes expert_rail_only so
+        # heterogeneous moe_sharding subgroups (with different ranks_per_node
+        # and therefore different expert_rail_only) do not cause a false
+        # mismatch on dense_layout.group; expert group excludes dense-only
+        # mesh_shape.
+        recorded = []
+
+        def record_all_ranks_same(checks, world):
+            recorded.append(list(checks))
+            return True
+
+        with mock.patch.object(gcs, "_all_ranks_same", record_all_ranks_same):
+            for expert_rail_only in (True, False):
+                gcs._check_gin_config_consistent(
+                    dense_layout,
+                    expert_layout,
+                    2,
+                    "rail",
+                    True,
+                    expert_rail_only,
+                    inter_algo="mesh2d",
+                    mesh_threshold=32,
+                    mesh_shape=(2, 4),
+                )
+        for idx, expert_rail_only in ((0, True), (1, False)):
+            self.assertEqual(
+                recorded[idx][0],
+                ((2, "rail", True, "mesh2d", 32, (2, 4)), dense_layout.group),
+            )
+            self.assertEqual(
+                recorded[idx][1],
+                (
+                    (2, "rail", expert_rail_only, "mesh2d", 32),
+                    expert_layout.group,
+                ),
+            )
+
+        for case, peer_objs in (
+            ("dense_rail_only mismatch", gin_cfg_pair(d_rail=False)),
+            ("expert_rail_only mismatch", gin_cfg_pair(e_rail=False)),
+        ):
+            with (
+                self.subTest(case),
+                mock.patch.object(
+                    gcs.dist, "all_reduce", two_rank_max_all_reduce(peer_objs)
+                ),
+                self.assertRaisesRegex(RuntimeError, err_pat),
+            ):
+                gcs._check_gin_config_consistent(
+                    dense_layout, expert_layout, 2, "rail", True, True
+                )
+
+    def test_invalid_config_raises_before_dev_comm(self):
+        for overrides in (
+            {"gin_overlap_contexts": 0},
+            {"gin_overlap_contexts": -1},
+            {"gin_overlap_connection_type": "invalid"},
+            {"gin_overlap_inter_algo": "ring"},
+            {"gin_overlap_mesh_threshold": 0},
+            {"gin_overlap_mesh_threshold": -1},
+            {"gin_overlap_mesh_shape": "1x8"},
+        ):
+            with self.subTest(overrides=overrides):
+                self.config = sharding_config(**overrides)
+                with self.assertRaises(ValueError):
+                    gcs.build_grad_comm_scheduler(self.v2_opt())
+                self._assert_no_dev_comm()
 
 
 class TestShardingConfigs(unittest.TestCase):
@@ -1712,7 +2378,7 @@ class TestDynamicReleaseOrder(BuildTestCase):
 
     def test_rank0_logs_reconfigure_summary_and_matching_skip(self):
         self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
-        self.moe_group = FakeGroup([0, 1], rank=0, group_id=2, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1)
 
         opt = self.v2_opt()
         gcs.build_grad_comm_scheduler(opt)
@@ -2717,6 +3383,2926 @@ class TestExtraGradScale(unittest.TestCase):
                 self.assertEqual(
                     opt_cls.set_extra_grad_scale(opt_off, scales), set()
                 )
+
+
+class _StrategyCase(NamedTuple):
+    num_nodes: int
+    ranks_per_node: int
+    inter_algo: str
+    threshold: int
+    mesh_shape: tuple
+    is_expert: bool
+    expected: tuple
+    warning_tokens: tuple
+
+
+class TestMesh2DFactorizationAndConfig(SingleProcessTestCase):
+    def setUp(self):
+        super().setUp()
+        self.config = sharding_config()
+        patcher = mock.patch.object(
+            gcs, "_sharding_configs", lambda: self.config
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_factor_mesh2d(self):
+        expected = {
+            **dict.fromkeys((1, 2, 3, 5, 7, 13, 67, 127), None),
+            4: (2, 2),
+            6: (2, 3),
+            8: (2, 4),
+            12: (3, 4),
+            16: (4, 4),
+            32: (4, 8),
+            36: (6, 6),
+            64: (8, 8),
+            96: (8, 12),
+            128: (8, 16),
+            256: (16, 16),
+            288: (18, 16),
+            384: (24, 16),
+            512: (16, 32),
+            768: (24, 32),
+            1024: (32, 32),
+            1152: (36, 32),
+            1280: (40, 32),
+            2048: (32, 64),
+        }
+        for num_nodes, shape in expected.items():
+            with self.subTest(num_nodes=num_nodes):
+                got = gcs._factor_mesh2d(num_nodes)
+                self.assertEqual(got, shape)
+                if got is not None:
+                    self.assertGreaterEqual(got[0], 2)
+                    self.assertGreaterEqual(got[1], 2)
+                    self.assertEqual(got[0] * got[1], num_nodes)
+
+    def test_config_parsing_and_ignored_env_vars(self):
+        # gin_overlap_inter_algo
+        self.assertEqual(gcs._gin_inter_algo(), "auto")
+        for raw, expected in (
+            ("", "auto"),
+            (" ", "auto"),
+            ("auto", "auto"),
+            ("DIRECT", "direct"),
+            (" mesh2d ", "mesh2d"),
+        ):
+            with self.subTest(field="inter_algo", raw=raw):
+                cfg = sharding_config(gin_overlap_inter_algo=raw)
+                self.assertEqual(gcs._gin_inter_algo(cfg), expected)
+        for bad in ("ring", "invalid", None, 1):
+            with (
+                self.subTest(field="inter_algo", bad=bad),
+                self.assertRaisesRegex(
+                    ValueError, r"sharding_configs\.gin_overlap_inter_algo"
+                ),
+            ):
+                gcs._gin_inter_algo(sharding_config(gin_overlap_inter_algo=bad))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_INTER_ALGO": "mesh2d",
+                "GIN_INTER_ALGO": "direct",
+            },
+        ):
+            self.assertEqual(gcs._gin_inter_algo(), "auto")
+        with mock.patch.dict(
+            os.environ,
+            {"PADDLE_GIN_INTER_ALGO": "bad", "GIN_INTER_ALGO": "bad"},
+        ):
+            self.assertEqual(gcs._gin_inter_algo(), "auto")
+
+        # gin_overlap_mesh_threshold
+        self.assertEqual(gcs.GIN_MESH_THRESHOLD, 32)
+        self.assertEqual(gcs._gin_mesh_threshold(), 32)
+        for value in (1, 4, 32, 64, 128):
+            with self.subTest(field="mesh_threshold", value=value):
+                cfg = sharding_config(gin_overlap_mesh_threshold=value)
+                self.assertEqual(gcs._gin_mesh_threshold(cfg), value)
+        for bad in (0, -1, -8, True, False, 16.5, "32", None):
+            with (
+                self.subTest(field="mesh_threshold", bad=bad),
+                self.assertRaisesRegex(
+                    ValueError,
+                    r"sharding_configs\.gin_overlap_mesh_threshold",
+                ),
+            ):
+                gcs._gin_mesh_threshold(
+                    sharding_config(gin_overlap_mesh_threshold=bad)
+                )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_MESH_THRESHOLD": "4",
+                "GIN_MESH_THRESHOLD": "16",
+            },
+        ):
+            self.assertEqual(gcs._gin_mesh_threshold(), 32)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_MESH_THRESHOLD": "0",
+                "GIN_MESH_THRESHOLD": "-1",
+            },
+        ):
+            self.assertEqual(gcs._gin_mesh_threshold(), 32)
+
+        # gin_overlap_mesh_shape
+        self.assertIsNone(gcs._gin_mesh_shape())
+        for raw, expected in (
+            (None, None),
+            ("", None),
+            (" ", None),
+            ("2x4", (2, 4)),
+            (" 3X4 ", (3, 4)),
+            ("32x36", (32, 36)),
+        ):
+            with self.subTest(field="mesh_shape", raw=raw):
+                cfg = sharding_config(gin_overlap_mesh_shape=raw)
+                self.assertEqual(gcs._gin_mesh_shape(cfg), expected)
+        for bad in ("8", "2x4x2", "1x8", "8x1", "axb", "-2x4", 8, (2, 4)):
+            with (
+                self.subTest(field="mesh_shape", bad=bad),
+                self.assertRaisesRegex(
+                    ValueError, r"sharding_configs\.gin_overlap_mesh_shape"
+                ),
+            ):
+                gcs._gin_mesh_shape(sharding_config(gin_overlap_mesh_shape=bad))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PADDLE_GIN_MESH_SHAPE": "2x4",
+                "GIN_MESH_SHAPE": "4x4",
+            },
+        ):
+            self.assertIsNone(gcs._gin_mesh_shape())
+        with mock.patch.dict(
+            os.environ,
+            {"PADDLE_GIN_MESH_SHAPE": "bad", "GIN_MESH_SHAPE": "bad"},
+        ):
+            self.assertIsNone(gcs._gin_mesh_shape())
+
+    def test_resolve_inter_strategy(self):
+        prime_warns = ("2D mesh", "O(N)", "composite")
+        default_thr = gcs.GIN_MESH_THRESHOLD
+        self.assertEqual(default_thr, 32)
+        cases = (
+            # Default threshold boundary: 32 <= 32 -> direct, 36 > 32 -> 6x6, 64 > 32 -> 8x8.
+            _StrategyCase(
+                32, 8, "auto", default_thr, None, False, ("direct", None), ()
+            ),
+            _StrategyCase(
+                36,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("mesh2d", (6, 6)),
+                (),
+            ),
+            _StrategyCase(
+                64,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("mesh2d", (8, 8)),
+                (),
+            ),
+            _StrategyCase(
+                256,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("mesh2d", (16, 16)),
+                (),
+            ),
+            # Prime node count under auto warns clearly and falls back to direct.
+            _StrategyCase(
+                37,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("direct", None),
+                prime_warns,
+            ),
+            _StrategyCase(
+                67,
+                8,
+                "auto",
+                default_thr,
+                None,
+                False,
+                ("direct", None),
+                prime_warns,
+            ),
+            # Explicit direct keeps direct even above threshold or with mesh_shape
+            # (warning that mesh_shape is ignored under direct).
+            _StrategyCase(
+                256,
+                8,
+                "direct",
+                default_thr,
+                (16, 16),
+                False,
+                ("direct", None),
+                ("sharding_configs.gin_overlap_mesh_shape=16x16", "ignored"),
+            ),
+            # Explicit mesh_shape under auto / mesh2d works for 8-node testing.
+            _StrategyCase(
+                8, 8, "auto", default_thr, (2, 4), False, ("mesh2d", (2, 4)), ()
+            ),
+            _StrategyCase(
+                8,
+                8,
+                "mesh2d",
+                default_thr,
+                (2, 4),
+                False,
+                ("mesh2d", (2, 4)),
+                (),
+            ),
+            # Expert under auto respects threshold and ranks_per_node == 1.
+            _StrategyCase(
+                32, 1, "auto", default_thr, None, True, ("direct", None), ()
+            ),
+            _StrategyCase(
+                36, 1, "auto", default_thr, None, True, ("mesh2d", (6, 6)), ()
+            ),
+            _StrategyCase(
+                64, 1, "auto", default_thr, None, True, ("mesh2d", (8, 8)), ()
+            ),
+            _StrategyCase(8, 1, "auto", 4, None, True, ("mesh2d", (2, 4)), ()),
+            _StrategyCase(
+                8,
+                2,
+                "auto",
+                4,
+                None,
+                True,
+                ("direct", None),
+                ("ranks_per_node",),
+            ),
+            _StrategyCase(
+                7, 1, "auto", 4, None, True, ("direct", None), prime_warns
+            ),
+            # Expert under forced mesh2d skips threshold when factorable and rpn == 1;
+            # otherwise warns and falls back to direct.
+            _StrategyCase(
+                8, 1, "mesh2d", default_thr, None, True, ("mesh2d", (2, 4)), ()
+            ),
+            *(
+                _StrategyCase(
+                    num_nodes,
+                    rpn,
+                    "mesh2d",
+                    default_thr,
+                    None,
+                    True,
+                    ("direct", None),
+                    ("direct",),
+                )
+                for num_nodes, rpn in ((2, 1), (3, 1), (7, 1), (8, 2))
+            ),
+        )
+        with mock.patch.object(gcs, "logger"):
+            for case in cases:
+                with self.subTest(case=case):
+                    gcs.logger.warning.reset_mock()
+                    what = "moe_sharding" if case.is_expert else "sharding"
+                    got = gcs._resolve_inter_strategy(
+                        case.num_nodes,
+                        case.ranks_per_node,
+                        what,
+                        case.inter_algo,
+                        case.threshold,
+                        mesh_shape=case.mesh_shape,
+                        is_expert=case.is_expert,
+                    )
+                    self.assertEqual(got, case.expected)
+                    if case.warning_tokens:
+                        self.assertTrue(gcs.logger.warning.called)
+                        msg = gcs.logger.warning.call_args[0][0]
+                        for tok in case.warning_tokens:
+                            self.assertIn(tok, msg)
+                    else:
+                        self.assertFalse(gcs.logger.warning.called)
+            # Mismatched mesh_shape and prime dense node count under forced mesh2d raise ValueError.
+            with self.assertRaisesRegex(
+                ValueError,
+                r"sharding_configs\.gin_overlap_mesh_shape=2x4 expects 8 nodes",
+            ):
+                gcs._resolve_inter_strategy(
+                    16, 8, "sharding", "auto", default_thr, mesh_shape=(2, 4)
+                )
+            with self.assertRaisesRegex(ValueError, "cannot factor"):
+                gcs._resolve_inter_strategy(
+                    67, 8, "sharding", "mesh2d", default_thr
+                )
+
+    def test_mesh2d_subgroup_rank_tuples_matches_global_rank_formula(self):
+        # Binds Python subgroup rank-tuple construction (after dist.new_group's
+        # ascending sort) directly to C++ GinMeshLayout::Rank(col_group.rank,
+        # row_group.node_index, row_group.rank_in_node) == group_rank for both
+        # row-major and column-major layouts (including R > C and sparse EP ranks).
+        cases = (
+            (2, 4, 2, False, list(range(16))),
+            (3, 4, 2, False, list(range(24))),
+            (4, 3, 1, False, list(range(12))),
+            (2, 4, 1, True, list(range(1, 16, 2))),
+            (3, 4, 1, True, [i * 8 + 3 for i in range(12)]),
+            (4, 3, 1, True, [i * 4 + 1 for i in range(12)]),
+        )
+        for rows, cols, ranks_per_node, col_major, group_ranks in cases:
+            with self.subTest(
+                rows=rows, cols=cols, rpn=ranks_per_node, col_major=col_major
+            ):
+                mesh_layout = gcs._Mesh2DLayout(
+                    rows=rows,
+                    cols=cols,
+                    ranks_per_node=ranks_per_node,
+                    col_major=col_major,
+                )
+                row_tuples, col_tuples = gcs._mesh2d_subgroup_rank_tuples(
+                    [group_ranks],
+                    mesh_layout,
+                    "moe_sharding" if col_major else "sharding",
+                )
+                self.assertEqual(len(row_tuples), rows)
+                self.assertEqual(len(col_tuples), cols * ranks_per_node)
+                for group_rank, global_rank in enumerate(group_ranks):
+                    containing_rows = [
+                        sorted(t) for t in row_tuples if global_rank in t
+                    ]
+                    containing_cols = [
+                        sorted(t) for t in col_tuples if global_rank in t
+                    ]
+                    self.assertEqual(len(containing_rows), 1)
+                    self.assertEqual(len(containing_cols), 1)
+                    row_group_rank = containing_rows[0].index(global_rank)
+                    row_node_index = row_group_rank // ranks_per_node
+                    row_local_rank = row_group_rank % ranks_per_node
+                    col_group_rank = containing_cols[0].index(global_rank)
+                    # C++ GinGradCommScheduler::GlobalRank formula:
+                    reconstructed = mesh_layout.rank(
+                        col_group_rank, row_node_index, row_local_rank
+                    )
+                    self.assertEqual(reconstructed, group_rank)
+                    if col_major:
+                        self.assertEqual(
+                            row_node_index * rows + col_group_rank, group_rank
+                        )
+                    else:
+                        self.assertEqual(
+                            (col_group_rank * cols + row_node_index)
+                            * ranks_per_node
+                            + row_local_rank,
+                            group_rank,
+                        )
+
+
+class TestMesh2DBuilder(BuildTestCase):
+    """Verifies mesh2d sub-group partitioning, zero full-cluster dev_comm,
+    shared send registration across row_group & col_group, 16-tuple bucket
+    table, 5-tuple gather table, and init logs."""
+
+    MESH_2X4_CONFIG = {
+        "gin_overlap_inter_algo": "mesh2d",
+        "gin_overlap_mesh_shape": "2x4",
+        "gin_overlap_mesh_threshold": 4,
+    }
+
+    @staticmethod
+    def _forbid_all_gather(*args, **kwargs):
+        raise AssertionError("dist.all_gather_object() must not be called")
+
+    @staticmethod
+    def _is_verify_ar(op, shape, dtype):
+        return (
+            op == gcs.dist.ReduceOp.MIN
+            and shape == [3]
+            and dtype == paddle.int32
+        )
+
+    @staticmethod
+    def _expected_2x4_groups(starts, *, is_expert=False):
+        rows, cols = [], []
+        for s in starts:
+            if is_expert:
+                # Column-major (R=2, C=4, L=1):
+                #   row r -> [s + r*2 + c*4] (stride R=2 in sibling indices)
+                #   col c -> [s + c*4, s + c*4 + 2] (contiguous R=2 sibling indices)
+                rows.extend(
+                    list(range(s + offset, s + 16, 4)) for offset in range(4)
+                )
+                cols.extend(
+                    [s + blk + k, s + blk + k + 2]
+                    for blk in range(0, 16, 4)
+                    for k in (0, 1)
+                )
+            else:
+                rows.extend((list(range(s, s + 8)), list(range(s + 8, s + 16))))
+                cols.extend([i, i + 8] for i in range(s, s + 8))
+        return rows + cols
+
+    def _make_fake_new_group(self, my_global_rank, local_size):
+        created = []
+
+        def fake_new_group(ranks, **kwargs):
+            ranks = list(ranks)
+            created.append(ranks)
+            if my_global_rank in ranks:
+                per_node = {}
+                for r in ranks:
+                    per_node[r // local_size] = (
+                        per_node.get(r // local_size, 0) + 1
+                    )
+                return FakeGroup(
+                    ranks,
+                    rank=ranks.index(my_global_rank),
+                    group_id=100 + len(created),
+                    ranks_per_node=next(iter(per_node.values())),
+                )
+            return FakeGroup(ranks, rank=-1, group_id=100 + len(created))
+
+        return created, fake_new_group
+
+    def _setup_mesh_groups(
+        self,
+        world_ranks,
+        world_rpn,
+        moe_ranks=None,
+        moe_rpn=1,
+        my_rank=0,
+        pp_degree=1,
+        fsdp_lists=None,
+        auto_fsdp=False,
+        pp_group=None,
+        dense_pool_gb=0.0,
+        expert_pool_gb=0.0,
+    ):
+        gcs.scheduler = None
+        gcs.logger.info.reset_mock()
+        gcs.logger.warning.reset_mock()
+        w_ranks = list(world_ranks)
+        world = FakeGroup(
+            w_ranks,
+            rank=w_ranks.index(my_rank),
+            group_id=1,
+            ranks_per_node=world_rpn,
+        )
+        moe = None
+        if moe_ranks is not None:
+            m_ranks = list(moe_ranks)
+            m_idx = m_ranks.index(my_rank) if my_rank in m_ranks else 0
+            moe = FakeGroup(
+                m_ranks, rank=m_idx, group_id=2, ranks_per_node=moe_rpn
+            )
+        self.world, self.moe_group = world, moe
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=dense_pool_gb,
+            gin_overlap_expert_recv_pool_gb=expert_pool_gb,
+        )
+        hcg = FakeHcg(world, moe, pp_degree=pp_degree)
+        if auto_fsdp:
+
+            def _auto(is_expert=False):
+                if is_expert and moe is not None:
+                    return [
+                        list(range(0, len(w_ranks), 2)),
+                        list(range(1, len(w_ranks), 2)),
+                    ]
+                return [w_ranks]
+
+            hcg._fsdp_comm_lists = _auto
+        elif fsdp_lists is not None:
+            hcg._fsdp_comm_lists = fsdp_lists
+        if pp_group is not None:
+            hcg.get_pipe_parallel_group = lambda: pp_group
+        return world, moe, hcg
+
+    def _capture_layout_log(self, d_numels, e_numels, cfg, *, mesh=None):
+        with mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "2"}):
+            d_lay = gcs._GroupLayout(
+                FakeGroup(range(16), rank=0, group_id=1, ranks_per_node=2),
+                "sharding",
+            )
+            e_lay = gcs._GroupLayout(
+                FakeGroup(
+                    list(range(0, 16, 2)), rank=0, group_id=2, ranks_per_node=1
+                ),
+                "moe_sharding",
+            )
+            order = (list(range(len(d_numels))), list(range(len(e_numels))))
+            lay = gcs._Layout(
+                d_lay,
+                e_lay,
+                d_numels,
+                e_numels,
+                order,
+                cfg,
+                dense_mesh=mesh,
+                expert_mesh=mesh,
+            )
+            with (
+                mock.patch.object(gcs, "logger") as lg,
+                mock.patch.object(gcs.dist, "get_rank", lambda: 0),
+            ):
+                lay.log("windows text")
+        return lay, lg.info.call_args[0][0]
+
+    @contextlib.contextmanager
+    def _mesh_env(
+        self,
+        cfg_overrides=None,
+        *,
+        env=None,
+        local_size=2,
+        my_rank=0,
+        world_size=None,
+        get_rank=None,
+        new_group=None,
+        all_reduce=None,
+        all_gather_object=None,
+        create_nccl_config=None,
+        pp_accum=None,
+    ):
+        created = []
+        if new_group is None:
+            created, new_group = self._make_fake_new_group(my_rank, local_size)
+        prev_config = self.config
+        if cfg_overrides:
+            merged = dict(vars(self.config))
+            merged.update(cfg_overrides)
+            self.config = SimpleNamespace(**merged)
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(
+                    mock.patch.dict(
+                        os.environ,
+                        {"PADDLE_LOCAL_SIZE": str(local_size), **(env or {})},
+                    )
+                )
+                for attr, val in (
+                    ("new_group", new_group),
+                    (
+                        "get_world_size",
+                        (lambda: world_size)
+                        if world_size is not None
+                        else None,
+                    ),
+                    (
+                        "get_rank",
+                        (lambda: get_rank) if get_rank is not None else None,
+                    ),
+                    ("all_reduce", all_reduce),
+                    ("all_gather_object", all_gather_object),
+                    ("create_nccl_config", create_nccl_config),
+                ):
+                    if val is not None:
+                        stack.enter_context(
+                            mock.patch.object(gcs.dist, attr, val)
+                        )
+                if pp_accum is not None:
+                    stack.enter_context(
+                        mock.patch.object(
+                            paddle.distributed.fleet.fleet,
+                            "_user_defined_strategy",
+                            SimpleNamespace(
+                                pipeline_configs={"accumulate_steps": pp_accum}
+                            ),
+                            create=True,
+                        )
+                    )
+                yield created
+        finally:
+            self.config = prev_config
+
+    def _build_env(self, opt, cfg_overrides=None, **kw):
+        with self._mesh_env(cfg_overrides, **kw) as created:
+            return gcs.build_grad_comm_scheduler(opt), created
+
+    def test_build_mesh2d_dense_and_expert_no_full_dev_comm(self):
+        # 8 nodes x 2 GPUs/node = 16 ranks; mesh2d = 2x4 for dense (row=4*2=8,
+        # col=2), and expert has 8 nodes x 1 GPU/node = 8 ranks (mesh2d = 2x4
+        # via threshold=4). Test from global rank 11 (node=5 -> row=1, col=1,
+        # local=1).
+        my_rank, moe_ranks = 11, list(range(1, 16, 2))
+        world, moe, hcg = self._setup_mesh_groups(
+            range(16), 2, moe_ranks, 1, my_rank=my_rank, auto_fsdp=True
+        )
+        opt = self.v2_opt([256, 128, 384], [64, 32], hcg=hcg)
+        built, created = self._build_env(
+            opt,
+            {**self.MESH_2X4_CONFIG, "gin_overlap_contexts": 2},
+            my_rank=my_rank,
+            get_rank=0,
+        )
+
+        # Full sharding_group & moe_sharding_group must NEVER create a dev_comm.
+        self.assertEqual(world.process_group.dev_comm_calls, [])
+        self.assertEqual(moe.process_group.dev_comm_calls, [])
+        layout, d_row, e_row = opt._gin_scheduler_state
+        d_col, e_col = opt._gin_mesh_state
+        self.assertEqual(
+            (layout.dense_mesh, layout.expert_mesh), ((2, 4), (2, 4))
+        )
+        self.assertEqual(
+            (
+                d_row.layout.group.ranks,
+                d_col.layout.group.ranks,
+                e_row.layout.group.ranks,
+                e_col.layout.group.ranks,
+            ),
+            (list(range(8, 16)), [3, 11], [3, 7, 11, 15], [9, 11]),
+        )
+        self.assertIn("row_send", layout.dense_mesh_segments)
+        self.assertNotIn("row_send", layout.expert_mesh_segments)
+        # 2-wave dist.new_group ordering: all row groups before all col groups.
+        self.assertEqual(
+            created,
+            [
+                *self._expected_2x4_groups([0]),
+                *self._expected_2x4_groups([0], is_expert=True),
+            ],
+        )
+        # Shared send tensor registered on BOTH row_group and col_group (zero dup alloc).
+        self.assertIs(d_col.send, d_row.send)
+        self.assertIs(e_col.send, e_row.send)
+        for win in (d_row, d_col, e_row, e_col):
+            self.assertEqual(
+                win.layout.group.process_group.dev_comm_calls, [(2, True)]
+            )
+
+        kw = built.kwargs
+        self.assertIs(kw["dense_group"], d_row.layout.group.process_group)
+        self.assertIs(kw["dense_col_group"], d_col.layout.group.process_group)
+        self.assertIs(kw["expert_group"], e_row.layout.group.process_group)
+        self.assertIs(kw["expert_col_group"], e_col.layout.group.process_group)
+        self.assertEqual(
+            (
+                kw["dense_mesh_rows"],
+                kw["dense_mesh_cols"],
+                kw["dense_mesh_col_major"],
+                kw["expert_mesh_rows"],
+                kw["expert_mesh_cols"],
+                kw["expert_mesh_col_major"],
+            ),
+            (2, 4, False, 2, 4, True),
+        )
+        self.assertEqual(len(kw["buckets"]), 5)
+        for row in kw["buckets"]:
+            self.assertEqual(len(row), 16)
+            if row[0] == DENSE:
+                for idx in (10, 12, 14):
+                    self.assertGreaterEqual(row[idx], 1)
+            else:
+                self.assertEqual((row[9], row[10]), (0, -1))
+                for idx in (7, 12, 14):
+                    self.assertGreaterEqual(row[idx], 1)
+
+        info = log_text(gcs.logger.info)
+        for snippet in (
+            "dense inter_algo=mesh2d (2x4)",
+            "row_group size=8, col_group size=2",
+            "expert inter_algo=mesh2d (2x4)",
+            "gin_contexts=2",
+            "est_gdaki_qps=16",
+            "total est_gdaki_qps_per_gpu=32",
+            "extra col_group recv pools:",
+            "additional to gin_overlap_dense_recv_pool_gb",
+            "additional to gin_overlap_expert_recv_pool_gb",
+            "not deducted from gin_overlap_dense_recv_pool_gb",
+            "not deducted from gin_overlap_expert_recv_pool_gb",
+            "sharding_configs.gin_overlap_mesh_shape=2x4 applies only to the sharding (dense) group",
+        ):
+            self.assertIn(snippet, info)
+
+    def test_build_mesh2d_subgroups_fail_fast_never_calls_all_gather_object(
+        self,
+    ):
+        self.assertFalse(hasattr(gcs, "_SPLIT_GROUP_ID_COUNTER"))
+        sibling0, sibling1 = list(range(0, 16)), list(range(16, 32))
+        grp0 = FakeGroup(sibling0, rank=11, group_id=1, ranks_per_node=2)
+        layout0 = gcs._GroupLayout(grp0, "sharding")
+
+        def hcg_with(fn):
+            h = FakeHcg(grp0)
+            h._fsdp_comm_lists = fn
+            return h
+
+        for label, hcg_case, explicit_siblings in (
+            ("hcg=None", None, None),
+            ("missing _fsdp_comm_lists", FakeHcg(grp0), None),
+            (
+                "empty _fsdp_comm_lists",
+                hcg_with(lambda is_expert=False: []),
+                None,
+            ),
+            (
+                "my_ranks not in _fsdp_comm_lists",
+                hcg_with(lambda is_expert=False: [sibling1]),
+                None,
+            ),
+            ("explicit sibling_rank_lists omits my_ranks", None, [sibling1]),
+            ("explicit sibling_rank_lists empty", None, []),
+        ):
+            with (
+                self.subTest(fail_fast=label),
+                self._mesh_env(
+                    my_rank=11,
+                    world_size=32,
+                    all_gather_object=self._forbid_all_gather,
+                ),
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    r"group size=16 < world_size=32.*misalign dist\.new_group",
+                ),
+            ):
+                gcs._build_mesh2d_subgroups(
+                    layout0,
+                    (2, 4),
+                    hcg_case,
+                    False,
+                    sibling_rank_lists=explicit_siblings,
+                )
+
+        with self._mesh_env(
+            my_rank=11, world_size=32, all_gather_object=self._forbid_all_gather
+        ) as created:
+            row_l, col_l = gcs._build_mesh2d_subgroups(
+                layout0,
+                (2, 4),
+                hcg_with(mock.Mock(side_effect=AssertionError("unused"))),
+                False,
+                sibling_rank_lists=[sibling1, sibling0],
+            )
+        self.assertEqual(created, self._expected_2x4_groups([0, 16]))
+        self.assertEqual(
+            (row_l.group.ranks, col_l.group.ranks),
+            (list(range(8, 16)), [3, 11]),
+        )
+
+        with self._mesh_env(
+            env={"NCCL_COMM_SPLIT_SHARE_RESOURCES": "1"},
+            my_rank=11,
+            world_size=16,
+            all_gather_object=self._forbid_all_gather,
+        ) as created_single:
+            row_s, col_s = gcs._build_mesh2d_subgroups(
+                layout0, (2, 4), FakeHcg(grp0), False
+            )
+        self.assertEqual(
+            ((row_s.size, col_s.size), created_single),
+            ((8, 2), self._expected_2x4_groups([0])),
+        )
+
+        # _setup_mesh2d_subgroups must raise explicitly when mesh_layout is set
+        # but by_mesh contains no matching mesh shape for this rank.
+        kind_layout = gcs._KindLayout(
+            kind="dense",
+            group_layout=layout0,
+            numels=[256],
+            order=[0],
+            mesh_layout=gcs._Mesh2DLayout(
+                rows=2, cols=4, ranks_per_node=2, col_major=False
+            ),
+            send_offsets=[0],
+            send_bytes=1024,
+        )
+        with (
+            self._mesh_env(my_rank=11, world_size=16),
+            self.assertRaisesRegex(
+                RuntimeError,
+                "mesh2d is enabled for sharding with shape 2x4, but no matching sibling subgroup was built",
+            ),
+        ):
+            gcs._setup_mesh2d_subgroups(kind_layout, {}, FakeHcg(grp0))
+
+    def test_build_mesh2d_subgroups_new_group_two_wave_order(self):
+        # Verify dist.new_group() always creates ALL row subgroups (wave 1)
+        # strictly before ALL column subgroups (wave 2), with identical global
+        # order across all ranks and sibling groups.
+        ep_s0, ep_s1 = list(range(0, 16, 2)), list(range(1, 16, 2))
+        tp_s0 = [n * 8 + l for n in range(4) for l in range(4)]
+        tp_s1 = [n * 8 + l for n in range(4) for l in range(4, 8)]
+
+        def _check(
+            name,
+            world_size,
+            local_size,
+            mesh,
+            is_expert,
+            siblings,
+            expected,
+            checks,
+        ):
+            orders = []
+            for ranks, my_rank, expected_row, expected_col in checks:
+                with self.subTest(case=name, my_rank=my_rank):
+                    rpn = 1 if is_expert else len(ranks) // (mesh[0] * mesh[1])
+                    grp = FakeGroup(
+                        ranks,
+                        rank=ranks.index(my_rank),
+                        group_id=2 if is_expert else 1,
+                        ranks_per_node=rpn,
+                    )
+                    hcg = None
+                    if siblings is not None:
+                        hcg = FakeHcg(grp, grp if is_expert else None)
+                        hcg._fsdp_comm_lists = (
+                            lambda is_expert=False, _s=siblings: _s
+                        )
+                    with self._mesh_env(
+                        local_size=local_size,
+                        my_rank=my_rank,
+                        world_size=world_size,
+                    ) as created:
+                        lay = gcs._GroupLayout(
+                            grp, "moe_sharding" if is_expert else "sharding"
+                        )
+                        row_l, col_l = gcs._build_mesh2d_subgroups(
+                            lay, mesh, hcg=hcg, is_expert=is_expert
+                        )
+                    self.assertEqual(created, expected)
+                    orders.append(created)
+                    if expected_row is not None:
+                        self.assertEqual(
+                            (row_l.group.ranks, col_l.group.ranks),
+                            (expected_row, expected_col),
+                        )
+                    else:
+                        self.assertEqual((row_l.size, col_l.size), (8, 2))
+            self.assertEqual(orders[0], orders[1])
+            return orders[0]
+
+        _check(
+            "2x2_L1",
+            4,
+            1,
+            (2, 2),
+            False,
+            None,
+            [[0, 1], [2, 3], [0, 2], [1, 3]],
+            (
+                (list(range(4)), 0, [0, 1], [0, 2]),
+                (list(range(4)), 3, [2, 3], [1, 3]),
+            ),
+        )
+        _check(
+            "2x4_L8",
+            64,
+            8,
+            (2, 4),
+            False,
+            None,
+            [
+                list(range(32)),
+                list(range(32, 64)),
+                *([i, i + 32] for i in range(32)),
+            ],
+            (
+                (list(range(64)), 0, list(range(32)), [0, 32]),
+                (list(range(64)), 45, list(range(32, 64)), [13, 45]),
+            ),
+        )
+        ep_created = _check(
+            "2x4_L1_2siblings",
+            16,
+            2,
+            (2, 4),
+            True,
+            [ep_s1, ep_s0],
+            self._expected_2x4_groups([0], is_expert=True),
+            (
+                (ep_s0, 0, [0, 4, 8, 12], [0, 2]),
+                (ep_s1, 11, [3, 7, 11, 15], [9, 11]),
+            ),
+        )
+        self.assertEqual(
+            sorted(r for g in ep_created[:4] for r in g), list(range(16))
+        )
+        self.assertEqual(
+            sorted(r for g in ep_created[4:] for r in g), list(range(16))
+        )
+        _check(
+            "2x2_L4_2siblings",
+            32,
+            8,
+            (2, 2),
+            False,
+            [tp_s1, tp_s0],
+            sorted([tp_s0[:8], tp_s0[8:], tp_s1[:8], tp_s1[8:]])
+            + sorted(
+                [[s[i], s[i + 8]] for s in (tp_s0, tp_s1) for i in range(8)]
+            ),
+            ((tp_s0, 0, None, None), (tp_s1, 29, None, None)),
+        )
+
+    def test_build_grad_comm_scheduler_symmetric_world_all_gather_and_heterogeneous_pp(
+        self,
+    ):
+        sibling0, sibling1 = list(range(0, 16)), list(range(16, 32))
+        mesh_2x4 = {
+            "gin_overlap_inter_algo": "mesh2d",
+            "gin_overlap_mesh_shape": "2x4",
+        }
+        # 1) No-overhead paths NEVER call dist.all_gather_object().
+        for label, world_size, cfg_ov, lists in (
+            (
+                "std_hcg",
+                32,
+                mesh_2x4,
+                lambda is_expert=False: [sibling0, sibling1],
+            ),
+            ("direct", 32, {"gin_overlap_inter_algo": "direct"}, None),
+            ("single_group", 16, mesh_2x4, None),
+        ):
+            with self.subTest(no_gather=label):
+                _, _, hcg = self._setup_mesh_groups(
+                    sibling0, 2, my_rank=11, fsdp_lists=lists
+                )
+                self._build_env(
+                    self.v2_opt([256, 128], [], hcg=hcg),
+                    cfg_ov,
+                    my_rank=11,
+                    world_size=world_size,
+                    all_gather_object=self._forbid_all_gather,
+                )
+
+        # 2) Custom hcg on heterogeneous PP=2: Stage 0 (dense only) & Stage 1 (dense + expert).
+        s0_m0, s0_m1 = list(range(0, 16, 2)), list(range(1, 16, 2))
+        s1_m0, s1_m1 = list(range(16, 32, 2)), list(range(17, 32, 2))
+        world_payloads = (
+            [(sibling0, (2, 4), None, None)] * 16
+            + [(sibling1, (2, 4), s1_m0, (2, 4))] * 8
+            + [(sibling1, (2, 4), s1_m1, (2, 4))] * 8
+        )
+        expected_dense = self._expected_2x4_groups([0, 16])
+        expected_s1_moe = self._expected_2x4_groups([16], is_expert=True)
+        stage_created = {}
+        for stage_name, my_rank, dense_ranks, moe_ranks, has_expert in (
+            ("stage0_no_expert", 3, sibling0, None, False),
+            ("stage1_with_expert", 27, sibling1, s1_m1, True),
+        ):
+            with self.subTest(pp_stage=stage_name):
+                _, _, hcg = self._setup_mesh_groups(
+                    dense_ranks, 2, moe_ranks, 1, my_rank=my_rank, pp_degree=2
+                )
+                opt = self.v2_opt(
+                    [256, 128], [64, 32] if has_expert else [], hcg=hcg
+                )
+                gather_calls = []
+
+                def fake_world_gather(out, obj, group=None, _c=gather_calls):
+                    _c.append((obj, group))
+                    out.extend(reversed(world_payloads))
+
+                built, created = self._build_env(
+                    opt,
+                    self.MESH_2X4_CONFIG,
+                    my_rank=my_rank,
+                    world_size=32,
+                    all_gather_object=fake_world_gather,
+                    pp_accum=1,
+                )
+                self.assertEqual(
+                    (len(gather_calls), gather_calls[0][1]), (1, None)
+                )
+                self.assertEqual(created, expected_dense + expected_s1_moe)
+                stage_created[stage_name] = created
+                if has_expert:
+                    self.assertIsNotNone(opt._gin_scheduler_state[2])
+                    self.assertIsNotNone(opt._gin_mesh_state[1])
+                    self.assertEqual(
+                        built.kwargs["expert_group"].dev_comm_calls, [(2, True)]
+                    )
+                    self.assertEqual(
+                        built.kwargs["expert_col_group"].dev_comm_calls,
+                        [(2, True)],
+                    )
+                else:
+                    self.assertEqual(
+                        (
+                            opt._gin_scheduler_state[2],
+                            opt._gin_mesh_state[1],
+                            built.kwargs["expert_group"],
+                            built.kwargs["expert_windows"],
+                        ),
+                        (None, None, None, (0, 0, 0)),
+                    )
+        self.assertEqual(
+            stage_created["stage0_no_expert"],
+            stage_created["stage1_with_expert"],
+        )
+
+        # 3) Standard hcg WITH _fsdp_comm_lists on heterogeneous PP=2 aligns via PP MAX all_reduce.
+        pp_grp = FakeGroup([3, 19], rank=0, group_id=3, ranks_per_node=1)
+        _, m_s0, hcg_pp = self._setup_mesh_groups(
+            sibling0,
+            2,
+            s0_m1,
+            1,
+            my_rank=3,
+            pp_degree=2,
+            pp_group=pp_grp,
+            fsdp_lists=lambda is_expert=False: (
+                [s0_m0, s0_m1, s1_m0, s1_m1]
+                if is_expert
+                else [sibling0, sibling1]
+            ),
+        )
+        opt_s0 = self.v2_opt([256, 128], [], hcg=hcg_pp)
+
+        def pp_max_all_reduce(tensor, op=None, group=None):
+            if group is pp_grp and op == gcs.dist.ReduceOp.MAX:
+                tensor.fill_(1)
+
+        built_s0, created_s0 = self._build_env(
+            opt_s0,
+            self.MESH_2X4_CONFIG,
+            my_rank=3,
+            world_size=32,
+            pp_accum=1,
+            all_gather_object=self._forbid_all_gather,
+            all_reduce=pp_max_all_reduce,
+        )
+        self.assertEqual(
+            created_s0,
+            expected_dense + self._expected_2x4_groups([0, 16], is_expert=True),
+        )
+        self.assertEqual(
+            (
+                opt_s0._gin_scheduler_state[2],
+                opt_s0._gin_mesh_state[1],
+                m_s0.process_group.dev_comm_calls,
+                built_s0.kwargs["expert_group"],
+            ),
+            (None, None, [], None),
+        )
+
+        # 4) _gather_mesh2d_world_siblings rejects incomplete world coverage.
+        dense_layout0 = gcs._GroupLayout(
+            FakeGroup(sibling0, rank=0, group_id=1, ranks_per_node=2),
+            "sharding",
+        )
+
+        def incomplete_gather(out, obj, group=None):
+            out.append((sibling0, (2, 4), None, None))
+
+        with (
+            mock.patch.object(gcs.dist, "all_gather_object", incomplete_gather),
+            self.assertRaisesRegex(
+                RuntimeError,
+                r"incomplete sibling rank lists covering 16/32 ranks",
+            ),
+        ):
+            gcs._gather_mesh2d_world_siblings(
+                dense_layout0, (2, 4), None, None, 32
+            )
+
+    def test_mesh_shape_logging_direct_and_moe_sharding(self):
+        moe_r0 = list(range(0, 16, 2))
+        for algo, has_moe, rank, expect_warn, expect_info in (
+            ("direct", True, 0, True, False),
+            ("direct", True, 1, False, False),
+            ("auto", True, 0, False, True),
+            ("mesh2d", True, 0, False, True),
+            ("auto", True, 1, False, False),
+            ("auto", False, 0, False, False),
+        ):
+            with self.subTest(algo=algo, has_moe=has_moe, rank=rank):
+                _, _, hcg = self._setup_mesh_groups(
+                    range(16),
+                    2,
+                    moe_r0 if has_moe else None,
+                    1,
+                    my_rank=rank,
+                    auto_fsdp=True,
+                )
+                opt = self.v2_opt([256], [64] if has_moe else [], hcg=hcg)
+                self._build_env(
+                    opt,
+                    {
+                        "gin_overlap_inter_algo": algo,
+                        "gin_overlap_mesh_shape": "2x4",
+                    },
+                    my_rank=rank,
+                    get_rank=rank,
+                )
+                warns = log_text(gcs.logger.warning)
+                infos = log_text(gcs.logger.info)
+                if expect_warn:
+                    self.assertIn(
+                        "sharding_configs.gin_overlap_mesh_shape=2x4 is ignored when inter_algo='direct'",
+                        warns,
+                    )
+                else:
+                    self.assertNotIn(
+                        "sharding_configs.gin_overlap_mesh_shape", warns
+                    )
+                if expect_info:
+                    self.assertIn(
+                        "sharding_configs.gin_overlap_mesh_shape=2x4 applies only to the sharding (dense) group; moe_sharding uses automatic 2D mesh factorization",
+                        infos,
+                    )
+                else:
+                    self.assertNotIn(
+                        "sharding_configs.gin_overlap_mesh_shape", infos
+                    )
+
+    def test_layout_log_reports_separate_col_recv_pool(self):
+        cfg = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        _, direct_msg = self._capture_layout_log([256], [64], cfg)
+        self.assertNotIn("extra col_group recv pools", direct_msg)
+
+        mesh_l, msg = self._capture_layout_log([256], [64], cfg, mesh=(2, 4))
+        self.assertIn("extra col_group recv pools:", msg)
+        for kind, row_b, col_b in (
+            ("dense", mesh_l.dense_recv_bytes, mesh_l.dense_col_recv_bytes),
+            ("expert", mesh_l.expert_recv_bytes, mesh_l.expert_col_recv_bytes),
+        ):
+            self.assertIn(
+                f"{kind} col_group recv {col_b / 2**30:.3f} GiB "
+                f"(separate col_group window, additional to gin_overlap_{kind}_recv_pool_gb; "
+                f"total {kind} recv {(row_b + col_b) / 2**30:.3f} GiB)",
+                msg,
+            )
+
+    def test_build_mesh2d_forced_dense_with_small_expert_fallback(self):
+        world, moe, hcg = self._setup_mesh_groups(range(16), 2, [0, 2], 1)
+        opt = self.v2_opt([256], [64], hcg=hcg)
+        self._build_env(
+            opt, {"gin_overlap_inter_algo": "mesh2d"}, world_size=16
+        )
+        layout = opt._gin_scheduler_state[0]
+        self.assertEqual(
+            (layout.dense_mesh, layout.expert_mesh), ((2, 4), None)
+        )
+        self.assertEqual(
+            (
+                world.process_group.dev_comm_calls,
+                moe.process_group.dev_comm_calls,
+            ),
+            ([], [(2, True)]),
+        )
+        self.assertTrue(gcs.logger.warning.called)
+
+    def test_build_mesh2d_expert_only_and_layout_guards(self):
+        world, moe, hcg = self._setup_mesh_groups(
+            range(16), 2, list(range(0, 16, 2)), 1, auto_fsdp=True
+        )
+        opt = self.v2_opt([256], [64], hcg=hcg)
+        orig_resolve = gcs._resolve_inter_strategy
+
+        def expert_only(
+            n, rpn, what, algo, thresh, mesh_shape=None, is_expert=False
+        ):
+            return (
+                ("direct", None)
+                if not is_expert
+                else orig_resolve(
+                    n, rpn, what, "mesh2d", thresh, None, is_expert=True
+                )
+            )
+
+        with (
+            self._mesh_env(),
+            mock.patch.object(gcs, "_resolve_inter_strategy", expert_only),
+        ):
+            built = gcs.build_grad_comm_scheduler(opt)
+        layout = opt._gin_scheduler_state[0]
+        self.assertEqual(
+            (layout.dense_mesh, layout.expert_mesh), (None, (2, 4))
+        )
+        self.assertEqual(
+            (
+                world.process_group.dev_comm_calls,
+                moe.process_group.dev_comm_calls,
+            ),
+            ([(2, True)], []),
+        )
+        dense_row, expert_row = built.kwargs["buckets"]
+        self.assertEqual(
+            (len(dense_row), dense_row[9:]), (16, (0, -1, 0, -1, 0, -1, 0))
+        )
+        self.assertNotIn("row_send", layout.expert_mesh_segments)
+        self.assertEqual((expert_row[9], expert_row[10]), (0, -1))
+        self.assertGreaterEqual(expert_row[7], 1)
+        self.assertGreaterEqual(expert_row[12], 1)
+        self.assertGreaterEqual(expert_row[14], 1)
+        info = log_text(gcs.logger.info)
+        self.assertIn("dense inter_algo=direct", info)
+        self.assertIn("expert inter_algo=mesh2d (2x4)", info)
+
+        # Helper & _Layout / _build_mesh2d_subgroups validation guards
+        self.assertEqual(gcs._proportional_col_segment(8192, 4096, 0), 0)
+        self.assertEqual(gcs._proportional_col_segment(8192, 0, 5000), 8192)
+        for bounds, pool_gb, pat in (
+            ([8192, 8192], gib(4096), "too small"),
+            ([5000, 5000], gib(10000), "after the split"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, pat):
+                gcs._split_pool_segments(
+                    bounds,
+                    ["seg0", "seg1"],
+                    pool_gb,
+                    0,
+                    "test_pool",
+                    include_bound_in_auto=True,
+                )
+
+        d_lay, e_lay = (
+            gcs._GroupLayout(world, "sharding"),
+            gcs._GroupLayout(moe, "moe_sharding"),
+        )
+        self.assertIsNone(
+            gcs._Layout(
+                d_lay,
+                e_lay,
+                [256],
+                [],
+                ([0], []),
+                self.config,
+                dense_mesh=(2, 4),
+                expert_mesh=(2, 4),
+            ).expert_mesh
+        )
+        for args, kw, pat in (
+            (
+                (d_lay, None, [256], [], ([0], []), self.config),
+                {"dense_mesh": (2, 2)},
+                "invalid dense mesh2d shape",
+            ),
+            (
+                (d_lay, e_lay, [256], [64], ([0], [0]), self.config),
+                {"dense_mesh": (2, 4), "expert_mesh": (2, 2)},
+                "invalid expert mesh2d shape",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, pat):
+                gcs._Layout(*args, **kw)
+        bad_hcg = FakeHcg(world)
+        bad_hcg._fsdp_comm_lists = lambda is_expert=False: [
+            list(range(16)),
+            list(range(16, 20)),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "expected 16 for mesh"):
+            gcs._build_mesh2d_subgroups(d_lay, (2, 4), bad_hcg)
+
+    def test_build_mesh2d_muon_2d_gather_5tuple(self):
+        world, moe, hcg = self._setup_mesh_groups(range(16), 2, [0, 2], 1)
+        dense_1d = bucket(
+            [param("d1")], world, grad_storage=numbered_grad_storage(256)
+        )
+        p2d = param("d2", 300, [15, 20])
+        dense_2d = bucket(
+            [p2d],
+            world,
+            act=HOOK_ACTION.REDUCE,
+            grad_storage=numbered_grad_storage(300),
+            _dst=11,
+        )
+        p2d.main_grad = dense_2d.grad_storage
+        e2d_p = expert_param("e2", 63, [7, 9])
+        expert_2d = bucket(
+            [e2d_p],
+            moe,
+            act=HOOK_ACTION.REDUCE,
+            grad_storage=numbered_grad_storage(63),
+            _dst=2,
+        )
+        e2d_p.main_grad = expert_2d.grad_storage
+        opt = muon_opt(world, moe, [dense_1d], [dense_2d, expert_2d])
+        opt._hcg = hcg
+        opt._parameter_list = [p2d, dense_1d._params[0], e2d_p]
+        opt._create_backward_hook = lambda b, p: ("hook", b, p.name)
+
+        with self._mesh_env({"gin_overlap_mesh_shape": "2x4"}, world_size=16):
+            built = gcs.build_grad_comm_scheduler(opt)
+        self.assertEqual(world.process_group.dev_comm_calls, [])
+        self.assertEqual(moe.process_group.dev_comm_calls, [(2, True)])
+        dense_g, expert_g = built.kwargs["gather"]
+        self.assertEqual((len(dense_g), dense_g[0], dense_g[1]), (5, 1, 11))
+        self.assertGreater(dense_g[4], 0)
+        self.assertEqual((len(expert_g), expert_g[4]), (5, 0))
+
+    def test_build_mesh2d_verify_group_never_runs_all_reduce_on_subgroups(self):
+        # In mesh2d mode, every _GroupWindows verification all_reduce runs on
+        # the parent group (world/moe) rather than the newly created row/col
+        # subgroups so GIN-only subgroups never activate lazy collective channels.
+        my_rank = 11
+        world, moe, hcg = self._setup_mesh_groups(
+            range(16),
+            2,
+            list(range(1, 16, 2)),
+            1,
+            my_rank=my_rank,
+            auto_fsdp=True,
+        )
+
+        # 1) Mesh2d: every all_reduce runs on parent group (world/moe), never subgroups.
+        mesh_calls = []
+
+        def record_mesh_ar(tensor, op=None, group=None):
+            mesh_calls.append((group, op, list(tensor.shape), tensor.dtype))
+
+        gcs.scheduler = None
+        opt = self.v2_opt([256, 128], [64, 32], hcg=hcg)
+        with self._mesh_env(
+            self.MESH_2X4_CONFIG,
+            my_rank=my_rank,
+            get_rank=0,
+            all_reduce=record_mesh_ar,
+        ):
+            gcs.build_grad_comm_scheduler(opt)
+        subgroups = {
+            win.layout.group
+            for win in (*opt._gin_scheduler_state[1:], *opt._gin_mesh_state)
+        }
+        for group, *_ in mesh_calls:
+            self.assertNotIn(group, subgroups)
+            self.assertIn(group, {world, moe})
+        self.assertEqual(
+            [
+                group
+                for group, op, sh, dt in mesh_calls
+                if self._is_verify_ar(op, sh, dt)
+            ],
+            [world, world, moe, moe],
+        )
+
+        # 2) Direct mode: never calls dist.new_group() and verifies on world/moe.
+        direct_calls = []
+
+        def record_direct_ar(tensor, op=None, group=None):
+            direct_calls.append((group, op, list(tensor.shape), tensor.dtype))
+
+        def forbid_new_group(*args, **kwargs):
+            raise AssertionError("direct mode must not call dist.new_group()")
+
+        gcs.scheduler = None
+        opt_direct = self.v2_opt([256, 128], [64, 32], hcg=hcg)
+        with self._mesh_env(
+            {"gin_overlap_inter_algo": "direct"},
+            my_rank=my_rank,
+            get_rank=0,
+            new_group=forbid_new_group,
+            all_reduce=record_direct_ar,
+        ):
+            gcs.build_grad_comm_scheduler(opt_direct)
+        self.assertEqual(
+            [
+                group
+                for group, op, sh, dt in direct_calls
+                if self._is_verify_ar(op, sh, dt)
+            ],
+            [world, moe],
+        )
+
+        # 3) Remote failure on dense_col propagates through parent world without touching subgroups.
+        for label, remote_vec in (
+            ("remote dev_comm_usable == 0 on col", [0, -1, 1]),
+            ("remote ranks_per_node mismatch on col", [1, -2, 2]),
+        ):
+            with self.subTest(label):
+                gcs.scheduler = None
+                _, base_new_group = self._make_fake_new_group(my_rank, 2)
+                created_subgroups, seen_groups = [], []
+                verify_count = 0
+
+                def track_new_group(ranks, **kw):
+                    grp = base_new_group(ranks)
+                    created_subgroups.append(grp)
+                    return grp
+
+                def fail_second(tensor, op=None, group=None, _rem=remote_vec):
+                    nonlocal verify_count
+                    seen_groups.append(group)
+                    if self._is_verify_ar(op, list(tensor.shape), tensor.dtype):
+                        verify_count += 1
+                        if verify_count == 2:
+                            tensor.copy_(
+                                paddle.minimum(
+                                    tensor,
+                                    paddle.to_tensor(_rem, dtype="int32"),
+                                ),
+                                False,
+                            )
+
+                opt_fail = self.v2_opt([256, 128], [64, 32], hcg=hcg)
+                with (
+                    self._mesh_env(
+                        self.MESH_2X4_CONFIG,
+                        my_rank=my_rank,
+                        get_rank=0,
+                        new_group=track_new_group,
+                        all_reduce=fail_second,
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        "device communicator of the sharding_col group is unusable",
+                    ),
+                ):
+                    gcs.build_grad_comm_scheduler(opt_fail)
+                for group in seen_groups:
+                    self.assertNotIn(group, created_subgroups)
+                    self.assertIn(group, {world, moe})
+
+    def test_mesh2d_step1_reconfigure_recomputes_all_mesh_rings(self):
+        world, moe, hcg = self._setup_mesh_groups(
+            range(16),
+            2,
+            list(range(0, 16, 2)),
+            1,
+            auto_fsdp=True,
+            dense_pool_gb=gib(4096 * 4),
+            expert_pool_gb=gib(4096 * 3),
+        )
+        opt = self.v2_opt([256, 1024, 512], [128, 512, 256], hcg=hcg)
+        opt._parameter_list.append(opt._comm_buffer_list[-1]._params[0])
+        with self._mesh_env(self.MESH_2X4_CONFIG, world_size=16) as created:
+            built = gcs.build_grad_comm_scheduler(opt)
+        old_table = built.kwargs["buckets"]
+        self.assertEqual(len(old_table), 6)
+        for row in old_table:
+            self.assertEqual(len(row), 16)
+
+        for idx in (0, 2, 1, 3, 5, 4):
+            gcs.bucket_ready(opt._gin_buckets[idx], gcs.dist.ReduceOp.AVG)
+        barriers = []
+        with mock.patch.object(
+            gcs.dist, "barrier", lambda group=None: barriers.append(group)
+        ):
+            gcs.finish_step(opt)
+
+        self.assertEqual(barriers, [world, moe])
+        self.assertGreater(len(created), 0)
+        self.assertEqual(len(built.reconfigured), 1)
+        reconf = built.reconfigured[0]
+        self.assertEqual(
+            (reconf["dense_order"], reconf["expert_order"]),
+            ([0, 2, 1], [3, 5, 4]),
+        )
+        new_layout, new_table = opt._gin_scheduler_state[0], reconf["buckets"]
+        self.assertEqual(new_table, new_layout.bucket_table())
+        self.assertNotEqual(new_table, old_table)
+
+        for old_row, new_row in zip(old_table, new_table):
+            self.assertEqual(
+                (old_row[:5], old_row[15]), (new_row[:5], new_row[15])
+            )
+            is_dense = new_row[0] == DENSE
+            shard_bytes = new_row[3] * 4
+            mesh_segments = (
+                new_layout.dense_mesh_segments
+                if is_dense
+                else new_layout.expert_mesh_segments
+            )
+            mesh_rows, mesh_cols = (
+                new_layout.dense_mesh if is_dense else new_layout.expert_mesh
+            )
+            checks = [
+                (
+                    "row_recv",
+                    new_row[6 if is_dense else 5],
+                    new_row[8 if is_dense else 7],
+                    (mesh_cols - 1) * mesh_rows * shard_bytes,
+                ),
+                ("col_work", new_row[11], new_row[12], mesh_rows * shard_bytes),
+                (
+                    "col_recv",
+                    new_row[13],
+                    new_row[14],
+                    (mesh_rows - 1) * shard_bytes,
+                ),
+            ]
+            if is_dense:
+                checks.insert(
+                    0,
+                    (
+                        "row_send",
+                        new_row[9],
+                        new_row[10],
+                        mesh_cols * mesh_rows * shard_bytes,
+                    ),
+                )
+            else:
+                self.assertEqual((new_row[9], new_row[10]), (0, -1))
+                self.assertNotIn("row_send", mesh_segments)
+            for key, offset, depth, span in checks:
+                seg = mesh_segments[key]
+                self.assertGreaterEqual(depth, 1)
+                self.assertLessEqual(depth, 3)
+                self.assertGreaterEqual(offset, seg.base)
+                self.assertLessEqual(offset + span, seg.base + seg.size)
+
+    def test_mesh2d_per_group_rail_and_config_consistency(self):
+        base_cfg = {
+            "gin_overlap_inter_algo": "mesh2d",
+            "gin_overlap_mesh_shape": "2x2",
+        }
+
+        def fsdp(is_expert=False):
+            return (
+                [[0, 1], [2, 3], [4, 5], [6, 7]]
+                if is_expert
+                else [list(range(8))]
+            )
+
+        # 1) Default 'rail': dense mesh2d uses RAIL, moe rpn=2 falls back to direct FULL.
+        _, _, hcg = self._setup_mesh_groups(
+            range(8), 2, [0, 1], 2, fsdp_lists=fsdp
+        )
+        opt = self.v2_opt(
+            dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+        )
+        with self._mesh_env(base_cfg):
+            built = gcs.build_grad_comm_scheduler(opt)
+        self.assertIsInstance(built, RecordingScheduler)
+        _, dense_win, expert_win = opt._gin_scheduler_state
+        dense_col_win, expert_col_win = opt._gin_mesh_state
+        self.assertEqual(
+            (
+                dense_win.gin_rail_only,
+                dense_col_win.gin_rail_only,
+                expert_win.gin_rail_only,
+                expert_col_win,
+            ),
+            (True, True, False, None),
+        )
+
+        # 2) Full mode uses FULL on both groups; mismatched settings reject before new_group.
+        gcs.scheduler = None
+        opt_full = self.v2_opt(
+            dense_numels=[256, 128], expert_numels=[64, 32], hcg=hcg
+        )
+        with self._mesh_env(
+            {**base_cfg, "gin_overlap_connection_type": "full"}
+        ):
+            built_full = gcs.build_grad_comm_scheduler(opt_full)
+        self.assertIsInstance(built_full, RecordingScheduler)
+        _, d_win_f, e_win_f = opt_full._gin_scheduler_state
+        d_col_win_f, e_col_win_f = opt_full._gin_mesh_state
+        self.assertEqual(
+            (
+                d_win_f.gin_rail_only,
+                d_col_win_f.gin_rail_only,
+                e_win_f.gin_rail_only,
+                e_col_win_f,
+            ),
+            (False, False, False, None),
+        )
+
+        # Direct rail_only=True on moe_sharding_row with rpn > 1 raises.
+        bad_moe_row = gcs._GroupLayout(
+            FakeGroup([0, 1], rank=0, group_id=9, ranks_per_node=2),
+            "moe_sharding_row",
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"moe_sharding group has ranks_per_node=2.*NCCL_GIN_CONNECTION_RAIL",
+        ):
+            gcs._validate_gin_connection_topology(bad_moe_row, True)
+
+        gcs.scheduler = None
+        ng_calls = []
+        with (
+            self._mesh_env(
+                base_cfg,
+                new_group=lambda r, **kw: ng_calls.append(list(r)),
+                all_reduce=two_rank_max_all_reduce(
+                    [
+                        (4, "rail", True, "mesh2d", 32, (2, 2)),
+                        (2, "rail", False, "mesh2d", 32),
+                    ]
+                ),
+            ),
+            self.assertRaisesRegex(
+                RuntimeError,
+                "GIN communicator settings .* differ between ranks",
+            ),
+        ):
+            gcs.build_grad_comm_scheduler(
+                self.v2_opt(
+                    dense_numels=[256, 128],
+                    expert_numels=[64, 32],
+                    hcg=hcg,
+                )
+            )
+        self.assertEqual(ng_calls, [])
+
+    def test_mismatched_mesh2d_config_raises_before_strategy_layout_and_dev_comm(
+        self,
+    ):
+        a, t, sh = (
+            "gin_overlap_inter_algo",
+            "gin_overlap_mesh_threshold",
+            "gin_overlap_mesh_shape",
+        )
+        cases = (
+            (
+                "algo mesh2d vs direct",
+                8,
+                {a: "mesh2d"},
+                gin_cfg_pair(d_algo="direct"),
+                a,
+            ),
+            (
+                "algo mesh2d vs auto 2n",
+                4,
+                {a: "mesh2d"},
+                gin_cfg_pair(d_algo="auto"),
+                a,
+            ),
+            ("thr 1 vs 32", 8, {t: 1}, gin_cfg_pair(d_thr=32), t),
+            (
+                "shape 2x2 vs None",
+                8,
+                {a: "mesh2d", sh: "2x2"},
+                gin_cfg_pair(d_algo="mesh2d"),
+                sh,
+            ),
+            (
+                "shape 2x4 vs None",
+                8,
+                {a: "auto", sh: "2x4"},
+                gin_cfg_pair(),
+                sh,
+            ),
+            (
+                "exp algo mismatch",
+                8,
+                {a: "mesh2d"},
+                gin_cfg_pair(d_algo="mesh2d", e_algo="direct"),
+                a,
+            ),
+            (
+                "exp thr mismatch",
+                8,
+                {t: 1},
+                gin_cfg_pair(d_thr=1, e_thr=32),
+                t,
+            ),
+        )
+        for case, ws, cfg_ov, peer_cfgs, cfg_field in cases:
+            with self.subTest(case):
+                world, moe, hcg = self._setup_mesh_groups(
+                    range(ws), 2, list(range(0, ws, 2)), 1
+                )
+                ng_calls = []
+                with (
+                    self._mesh_env(
+                        cfg_ov,
+                        new_group=lambda r, **kw: ng_calls.append(list(r)),
+                        all_reduce=two_rank_max_all_reduce(peer_cfgs),
+                    ),
+                    mock.patch.object(gcs, "_resolve_inter_strategy") as m_res,
+                    mock.patch.object(gcs, "_Layout") as m_lay,
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        rf"GIN communicator settings .* differ between ranks.*sharding_configs\.{cfg_field}",
+                    ),
+                ):
+                    gcs.build_grad_comm_scheduler(
+                        self.v2_opt([256, 128], [64, 32], hcg=hcg)
+                    )
+                m_res.assert_not_called()
+                m_lay.assert_not_called()
+                self.assertEqual(
+                    (
+                        ng_calls,
+                        world.process_group.dev_comm_calls,
+                        moe.process_group.dev_comm_calls,
+                        gcs.scheduler,
+                    ),
+                    ([], [], [], None),
+                )
+
+    def test_mesh2d_subgroups_pass_num_rma_ctx_zero_nccl_config(self):
+        my_rank = 11
+        _, _, hcg = self._setup_mesh_groups(
+            range(16),
+            2,
+            list(range(1, 16, 2)),
+            1,
+            my_rank=my_rank,
+            auto_fsdp=True,
+        )
+        opt = self.v2_opt([256, 128], [64, 32], hcg=hcg)
+        sentinel_cfg, config_requests, created_calls = object(), [], []
+        _, base_ng = self._make_fake_new_group(my_rank, 2)
+
+        def recording_ng(ranks, nccl_config=None):
+            created_calls.append((list(ranks), nccl_config))
+            return base_ng(ranks)
+
+        def recording_create_nccl_config(cfg):
+            config_requests.append(dict(cfg))
+            return sentinel_cfg
+
+        with self._mesh_env(
+            self.MESH_2X4_CONFIG,
+            my_rank=my_rank,
+            get_rank=0,
+            new_group=recording_ng,
+            create_nccl_config=recording_create_nccl_config,
+        ):
+            gcs.build_grad_comm_scheduler(opt)
+        self.assertEqual(
+            config_requests, [{"num_rma_ctx": 0}, {"num_rma_ctx": 0}]
+        )
+        self.assertEqual(len(created_calls), 22)
+        for _, cfg in created_calls:
+            self.assertIs(cfg, sentinel_cfg)
+
+    def test_create_mesh2d_new_groups_nccl_config_and_create_api(self):
+        mesh_layout = gcs._Mesh2DLayout(rows=2, cols=2, ranks_per_node=1)
+        for exc_cls, msg in (
+            (TypeError, "unexpected keyword argument 'num_rma_ctx'"),
+            (RuntimeError, "num_rma_ctx needs NCCL"),
+            (ValueError, "invalid"),
+        ):
+            with (
+                mock.patch.object(
+                    gcs.dist, "create_nccl_config", side_effect=exc_cls(msg)
+                ),
+                self.assertRaisesRegex(exc_cls, msg),
+            ):
+                gcs._create_mesh2d_new_groups(
+                    [list(range(4))], mesh_layout, "sharding"
+                )
+        with mock.patch.object(
+            paddle.distributed.collective, "_default_backend", None
+        ):
+            self.assertIsNone(gcs.dist.create_nccl_config({"num_rma_ctx": 0}))
+
+        core = paddle.base.core
+        if hasattr(core, "NCCLConfig"):
+            self.assertIsNotNone(core.NCCLConfig.create())
+            self.assertIsNotNone(core.NCCLConfig.create(num_rma_ctx=-1))
+            with self.assertRaises(ValueError):
+                core.NCCLConfig.create(num_rma_ctx=-2)
+            if (
+                paddle.is_compiled_with_cuda()
+                and not paddle.is_compiled_with_rocm()
+                and hasattr(core, "nccl_version")
+                and core.nccl_version() >= 23007
+            ):
+                self.assertIsInstance(
+                    core.NCCLConfig.create(num_rma_ctx=0), core.NCCLConfig
+                )
+                self.assertIsInstance(
+                    core.NCCLConfig.create(
+                        commName="mesh2d_ut", ll_buffsize=0, num_rma_ctx=0
+                    ),
+                    core.NCCLConfig,
+                )
+                with mock.patch.object(
+                    paddle.distributed.collective, "_default_backend", "nccl"
+                ):
+                    self.assertIsInstance(
+                        gcs.dist.create_nccl_config({"num_rma_ctx": 0}),
+                        core.NCCLConfig,
+                    )
+
+    def test_mesh2d_log_holds_counts_row_send_and_row_recv_accurately(self):
+        # 2x4 mesh (N=8), L=2 -> dense pool 264 KiB gives exact holds=3;
+        # expert has no row_send (only row_recv slot = 6 * 4 KiB = 24 KiB),
+        # so 112 KiB gives holds=4 (vs holds=3 for direct 32 KiB slot).
+        cfg = sharding_config(
+            gin_overlap_dense_recv_pool_gb=gib(264 * 1024),
+            gin_overlap_expert_recv_pool_gb=gib(112 * 1024),
+        )
+        _, msg = self._capture_layout_log(
+            [16 * 1024, 16 * 1024], [8 * 1024, 8 * 1024], cfg, mesh=(2, 4)
+        )
+        for tok in (
+            "dense intra-node segment",
+            "median slot 0.0 MiB, holds 3)",
+            "row_send 0.000 GiB (median slot 0.0 MiB, holds 3), row_recv 0.000 GiB (median slot 0.0 MiB, holds 3))",
+            "expert segment 0.000 GiB (set, lower bound 0.000, row_recv 0.000 GiB (median slot 0.0 MiB, holds 4))",
+        ):
+            self.assertIn(tok, msg)
+        self.assertNotIn("holds 7", msg)
+        self.assertEqual(msg.count("row_send "), 1)
+
+
+class TestMesh2DEndToEndSimulation(SingleProcessTestCase):
+    """End-to-end numerical & protocol simulation of the full two-hop mesh2d
+    pipeline (INTRA_COPY -> INTRA_SUM -> ROW_PUT -> ROW_SUM -> COL_PUT ->
+    FINAL_SUM -> Two-hop 2D GATHER) across 2 steps with ring wrap-around."""
+
+    @staticmethod
+    def _ring_sum(sources, self_index, scale=None):
+        """Matches the exact (self_index + 1 + step) % count ring summation
+        order in sum.cu (LaunchMeshIntraSum / LaunchMeshRowSum /
+        LaunchMeshFinalSum) so float32 results align bit-for-bit."""
+        import numpy as np
+
+        acc = np.zeros_like(sources[0], dtype=np.float32)
+        for step in range(len(sources)):
+            val = sources[(self_index + 1 + step) % len(sources)].astype(
+                np.float32
+            )
+            if scale is not None:
+                val = np.float32(val * np.float32(scale))
+            acc = np.float32(acc + val)
+        return acc
+
+    def _check_peers(self, host, base, count, skip, target, exact=False):
+        cmp_fn = self.assertEqual if exact else self.assertGreaterEqual
+        for i in range(count):
+            if i != skip:
+                cmp_fn(int(host[base + i]), target)
+
+    def _sim_mesh_row_put(self, state, bucket_state):
+        layout = state.mesh_layout
+        target = bucket_state.credit_target(bucket_state.row[8])
+        block_len = bucket_state.row_block_numel
+        for global_rank in range(state.world_size):
+            row_idx = layout.row(global_rank)
+            col_idx = layout.col(global_rank)
+            local_idx = layout.local(global_rank)
+            for step in range(layout.cols - 1):
+                peer_col = (col_idx + 1 + step) % layout.cols
+                self.assertGreaterEqual(
+                    int(
+                        state.row_host[global_rank][state.credit_row + peer_col]
+                    ),
+                    target,
+                )
+                peer_global = layout.rank(row_idx, peer_col, local_idx)
+                self.assertEqual(layout.local(peer_global), local_idx)
+                self.assertEqual(layout.row(peer_global), row_idx)
+                dst_slot = col_idx - (1 if col_idx > peer_col else 0)
+                src_start = bucket_state.row_send_offset + peer_col * block_len
+                dst_start = bucket_state.row_recv_offset + dst_slot * block_len
+                state.row_recv[peer_global][
+                    dst_start : dst_start + block_len
+                ] = state.row_recv[global_rank][
+                    src_start : src_start + block_len
+                ]
+                state.row_host[peer_global][bucket_state.row_signal] += 1
+
+    def _sim_mesh_col_put(self, state, bucket_state):
+        layout = state.mesh_layout
+        target = bucket_state.credit_target(bucket_state.row[14])
+        shard_numel = bucket_state.shard_numel
+        for global_rank in range(state.world_size):
+            row_idx = layout.row(global_rank)
+            col_idx = layout.col(global_rank)
+            local_idx = layout.local(global_rank)
+            for step in range(layout.rows - 1):
+                peer_row = (row_idx + 1 + step) % layout.rows
+                self.assertGreaterEqual(
+                    int(
+                        state.col_host[global_rank][state.credit_col + peer_row]
+                    ),
+                    target,
+                )
+                peer_global = layout.rank(peer_row, col_idx, local_idx)
+                self.assertEqual(layout.local(peer_global), local_idx)
+                self.assertEqual(layout.col(peer_global), col_idx)
+                dst_slot = row_idx - (1 if row_idx > peer_row else 0)
+                src_start = (
+                    bucket_state.col_work_offset + peer_row * shard_numel
+                )
+                dst_start = (
+                    bucket_state.col_recv_offset + dst_slot * shard_numel
+                )
+                state.col_recv[peer_global][
+                    dst_start : dst_start + shard_numel
+                ] = state.col_recv[global_rank][
+                    src_start : src_start + shard_numel
+                ]
+                state.col_host[peer_global][bucket_state.col_signal] += 1
+
+    def _sim_mesh_row_sum(self, state, bucket_state, step_idx):
+        layout = state.mesh_layout
+        block_len = bucket_state.row_block_numel
+        col_work_target = bucket_state.credit_target(bucket_state.row[12])
+        for global_rank in range(state.world_size):
+            row_idx = layout.row(global_rank)
+            col_idx = layout.col(global_rank)
+            local_idx = layout.local(global_rank)
+            self.assertEqual(
+                int(state.row_host[global_rank][bucket_state.row_signal]),
+                (step_idx + 1) * (layout.cols - 1),
+            )
+            self._check_peers(
+                state.col_host[global_rank],
+                state.credit_col,
+                layout.rows,
+                row_idx,
+                col_work_target,
+            )
+            sources = []
+            for source_col in range(layout.cols):
+                if source_col == col_idx:
+                    start = (
+                        bucket_state.row_send_offset + source_col * block_len
+                    )
+                else:
+                    slot = source_col - (1 if source_col > col_idx else 0)
+                    start = bucket_state.row_recv_offset + slot * block_len
+                sources.append(
+                    state.row_recv[global_rank][start : start + block_len]
+                )
+            state.col_recv[global_rank][
+                bucket_state.col_work_offset : bucket_state.col_work_offset
+                + block_len
+            ] = self._ring_sum(sources, col_idx)
+            for peer_col in range(layout.cols):
+                if peer_col != col_idx:
+                    peer_global = layout.rank(row_idx, peer_col, local_idx)
+                    state.row_host[peer_global][state.credit_row + col_idx] += 1
+
+    def _sim_mesh_final_sum(self, state, bucket_state, step_idx):
+        layout = state.mesh_layout
+        shard_numel = bucket_state.shard_numel
+        outputs = {}
+        for global_rank in range(state.world_size):
+            row_idx = layout.row(global_rank)
+            col_idx = layout.col(global_rank)
+            local_idx = layout.local(global_rank)
+            self.assertEqual(
+                int(state.col_host[global_rank][bucket_state.col_signal]),
+                (step_idx + 1) * (layout.rows - 1),
+            )
+            sources = []
+            for source_row in range(layout.rows):
+                if source_row == row_idx:
+                    start = (
+                        bucket_state.col_work_offset + source_row * shard_numel
+                    )
+                else:
+                    slot = source_row - (1 if source_row > row_idx else 0)
+                    start = bucket_state.col_recv_offset + slot * shard_numel
+                sources.append(
+                    state.col_recv[global_rank][start : start + shard_numel]
+                )
+            result = self._ring_sum(sources, row_idx, scale=bucket_state.scale)
+            dst_start = bucket_state.send_offset + global_rank * shard_numel
+            state.send_buf[global_rank][dst_start : dst_start + shard_numel] = (
+                result
+            )
+            outputs[global_rank] = result
+            for peer_row in range(layout.rows):
+                if peer_row != row_idx:
+                    peer_global = layout.rank(peer_row, col_idx, local_idx)
+                    state.col_host[peer_global][state.credit_col + row_idx] += 1
+        return outputs
+
+    def _sim_two_hop_gather(
+        self, state, bucket_state, step_idx, bucket_idx, owner, expected_shards
+    ):
+        import numpy as np
+
+        layout = state.mesh_layout
+        ranks_per_node = layout.ranks_per_node
+        mesh_cols = layout.cols
+        mesh_rows = layout.rows
+        shard_numel = bucket_state.shard_numel
+        owner_row = layout.row(owner)
+        owner_col = layout.col(owner)
+        owner_local = layout.local(owner)
+        gather_row_counter = (state.gather_row_base + 8 * bucket_idx) // 8
+        gather_intra_counter = (
+            state.gather_intra_base + bucket_idx * 16 * 8
+        ) // 8
+        gather_col_counter = (state.gather_col_base + 8 * bucket_idx) // 8
+
+        def copy_shard(src, dst, offset, count, hosts, counter_index):
+            state.send_buf[dst][offset : offset + count] = state.send_buf[src][
+                offset : offset + count
+            ]
+            hosts[dst][counter_index] += 1
+
+        for global_rank in range(state.world_size):
+            node, local_rank = divmod(global_rank, ranks_per_node)
+            if local_rank != owner_local:
+                copy_shard(
+                    global_rank,
+                    node * ranks_per_node + owner_local,
+                    bucket_state.send_offset + global_rank * shard_numel,
+                    shard_numel,
+                    state.row_host,
+                    gather_intra_counter + local_rank,
+                )
+        for global_rank in range(state.world_size):
+            node, local_rank = divmod(global_rank, ranks_per_node)
+            row_idx = layout.row(global_rank)
+            col_idx = layout.col(global_rank)
+            if local_rank == owner_local and col_idx != owner_col:
+                self._check_peers(
+                    state.row_host[global_rank],
+                    gather_intra_counter,
+                    ranks_per_node,
+                    owner_local,
+                    step_idx + 1,
+                    exact=True,
+                )
+                target_global = layout.rank(row_idx, owner_col, owner_local)
+                self.assertEqual(
+                    (layout.row(target_global), layout.local(target_global)),
+                    (row_idx, owner_local),
+                )
+                copy_shard(
+                    global_rank,
+                    target_global,
+                    bucket_state.send_offset
+                    + node * ranks_per_node * shard_numel,
+                    ranks_per_node * shard_numel,
+                    state.row_host,
+                    gather_row_counter,
+                )
+        for global_rank in range(state.world_size):
+            row_idx = layout.row(global_rank)
+            col_idx = layout.col(global_rank)
+            local_rank = layout.local(global_rank)
+            if (
+                local_rank == owner_local
+                and col_idx == owner_col
+                and row_idx != owner_row
+            ):
+                self._check_peers(
+                    state.row_host[global_rank],
+                    gather_intra_counter,
+                    ranks_per_node,
+                    owner_local,
+                    step_idx + 1,
+                    exact=True,
+                )
+                self.assertEqual(
+                    int(state.row_host[global_rank][gather_row_counter]),
+                    (step_idx + 1) * (mesh_cols - 1),
+                )
+                copy_shard(
+                    global_rank,
+                    owner,
+                    bucket_state.send_offset
+                    + row_idx * layout.row_stride * shard_numel,
+                    layout.row_stride * shard_numel,
+                    state.col_host,
+                    gather_col_counter,
+                )
+        self._check_peers(
+            state.row_host[owner],
+            gather_intra_counter,
+            ranks_per_node,
+            owner_local,
+            step_idx + 1,
+            exact=True,
+        )
+        self.assertEqual(
+            int(state.row_host[owner][gather_row_counter]),
+            (step_idx + 1) * (mesh_cols - 1),
+        )
+        self.assertEqual(
+            int(state.col_host[owner][gather_col_counter]),
+            (step_idx + 1) * (mesh_rows - 1),
+        )
+        for global_rank in range(state.world_size):
+            offset = bucket_state.send_offset + global_rank * shard_numel
+            np.testing.assert_array_equal(
+                state.send_buf[owner][offset : offset + shard_numel],
+                expected_shards[global_rank],
+            )
+
+    def _run_mesh2d_simulation(self, mesh_rows, mesh_cols, ranks_per_node):
+        import numpy as np
+
+        mesh_layout = gcs._Mesh2DLayout(
+            rows=mesh_rows,
+            cols=mesh_cols,
+            ranks_per_node=ranks_per_node,
+            col_major=False,
+        )
+        num_nodes = mesh_rows * mesh_cols
+        world_size = mesh_layout.total_size
+        shard_numels, order = [8, 12, 16], [2, 0, 1]
+        bucket_numels = [shard * world_size for shard in shard_numels]
+        world = FakeGroup(
+            range(world_size),
+            rank=0,
+            group_id=1,
+            ranks_per_node=ranks_per_node,
+        )
+        with mock.patch.dict(
+            os.environ, {"PADDLE_LOCAL_SIZE": str(ranks_per_node)}
+        ):
+            dense_group_layout = gcs._GroupLayout(world, "sharding")
+        max_shard = max(shard_numels)
+        tight_pool = max(
+            (
+                gcs._align(
+                    (ranks_per_node - 1) * num_nodes * max_shard * 4, 4096
+                )
+                if ranks_per_node > 1
+                else 0
+            )
+            + gcs._align(mesh_cols * mesh_rows * max_shard * 4, 4096)
+            + gcs._align((mesh_cols - 1) * mesh_rows * max_shard * 4, 4096),
+            max(bucket_numels) * 4,
+        )
+        cfg = sharding_config(
+            gin_overlap_dense_recv_pool_gb=gib(tight_pool),
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        layout = gcs._Layout(
+            dense_group_layout,
+            None,
+            bucket_numels,
+            [],
+            (order, []),
+            cfg,
+            dense_mesh=(mesh_rows, mesh_cols),
+        )
+        table = layout.bucket_table()
+        self.assertEqual(len(table), 3)
+        for row in table:
+            self.assertEqual(len(row), 16)
+
+        state = SimpleNamespace(
+            mesh_layout=mesh_layout,
+            world_size=world_size,
+            row_host=[
+                np.zeros(layout.dense_host_bytes // 8, dtype=np.uint64)
+                for _ in range(world_size)
+            ],
+            col_host=[
+                np.zeros(layout.dense_col_host_bytes // 8, dtype=np.uint64)
+                for _ in range(world_size)
+            ],
+            credit_intra=layout.credit[0] // 8,
+            credit_row=layout.credit[1] // 8,
+            credit_col=layout.credit_dense_col // 8,
+            gather_row_base=layout.gather_dense[0],
+            gather_intra_base=layout.gather_dense[1],
+            gather_col_base=layout.gather_dense_col,
+        )
+        send_len = max(layout.dense_send_bytes, 4096) // 4
+        row_recv_len = max(layout.dense_recv_bytes, 4096) // 4
+        col_recv_len = max(layout.dense_col_recv_bytes, 4096) // 4
+        rng = np.random.default_rng(
+            42 + mesh_rows * 100 + mesh_cols * 10 + ranks_per_node
+        )
+        extra_scales = [1.0, 2.5, 0.75]
+        owners = [0, world_size // 2, world_size - 1]
+
+        for step_idx in range(2):
+            state.send_buf = [
+                np.zeros(send_len, dtype=np.float32) for _ in range(world_size)
+            ]
+            state.row_recv = [
+                np.full(row_recv_len, np.nan, dtype=np.float32)
+                for _ in range(world_size)
+            ]
+            state.col_recv = [
+                np.full(col_recv_len, np.nan, dtype=np.float32)
+                for _ in range(world_size)
+            ]
+            orig_grads = {}
+            for bucket_idx, shard_numel in enumerate(shard_numels):
+                grad_all = rng.uniform(
+                    -2.0, 2.0, size=(world_size, world_size, shard_numel)
+                ).astype(np.float32)
+                orig_grads[bucket_idx] = grad_all
+                send_offset = table[bucket_idx][1] // 4
+                for global_rank in range(world_size):
+                    state.send_buf[global_rank][
+                        send_offset : send_offset + world_size * shard_numel
+                    ] = grad_all[global_rank].reshape(-1)
+
+            for pos, bucket_idx in enumerate(order):
+                row = table[bucket_idx]
+
+                def credit_target(depth, _step=step_idx, _pos=pos):
+                    if depth < 0:
+                        return 0
+                    return max(0, _step * len(order) + _pos - depth + 1)
+
+                bucket_state = SimpleNamespace(
+                    row=row,
+                    send_offset=row[1] // 4,
+                    intra_offset=row[5] // 4,
+                    row_recv_offset=row[6] // 4,
+                    row_send_offset=row[9] // 4,
+                    col_work_offset=row[11] // 4,
+                    col_recv_offset=row[13] // 4,
+                    row_signal=row[2] // 8,
+                    intra_arrive=row[4] // 8,
+                    col_signal=row[15] // 8,
+                    shard_numel=row[3],
+                    row_block_numel=mesh_rows * row[3],
+                    scale=np.float32(
+                        extra_scales[bucket_idx] / float(world_size)
+                    ),
+                    credit_target=credit_target,
+                )
+                # Stages 1-2: INTRA_COPY -> INTRA_SUM (col-major into row_send + intra_credit)
+                if ranks_per_node > 1:
+                    intra_target = bucket_state.credit_target(row[7])
+                    for global_rank in range(world_size):
+                        node, local_rank = divmod(global_rank, ranks_per_node)
+                        self._check_peers(
+                            state.row_host[global_rank],
+                            state.credit_intra,
+                            ranks_per_node,
+                            local_rank,
+                            intra_target,
+                        )
+                        for peer_local in range(ranks_per_node):
+                            if peer_local == local_rank:
+                                continue
+                            peer_global = node * ranks_per_node + peer_local
+                            dst_slot = local_rank - (
+                                1 if peer_local < local_rank else 0
+                            )
+                            for node_idx in range(num_nodes):
+                                src_off = (
+                                    bucket_state.send_offset
+                                    + (node_idx * ranks_per_node + peer_local)
+                                    * bucket_state.shard_numel
+                                )
+                                dst_off = (
+                                    bucket_state.intra_offset
+                                    + (dst_slot * num_nodes + node_idx)
+                                    * bucket_state.shard_numel
+                                )
+                                state.row_recv[peer_global][
+                                    dst_off : dst_off + bucket_state.shard_numel
+                                ] = state.send_buf[global_rank][
+                                    src_off : src_off + bucket_state.shard_numel
+                                ]
+                            state.row_host[peer_global][
+                                bucket_state.intra_arrive + local_rank
+                            ] += 1
+                row_send_target = bucket_state.credit_target(row[10])
+                for global_rank in range(world_size):
+                    node, local_rank = divmod(global_rank, ranks_per_node)
+                    self._check_peers(
+                        state.row_host[global_rank],
+                        bucket_state.intra_arrive,
+                        ranks_per_node,
+                        local_rank,
+                        step_idx + 1,
+                        exact=True,
+                    )
+                    self._check_peers(
+                        state.row_host[global_rank],
+                        state.credit_row,
+                        mesh_cols,
+                        node % mesh_cols,
+                        row_send_target,
+                    )
+                    for out_col in range(mesh_cols):
+                        for out_row in range(mesh_rows):
+                            in_node = out_row * mesh_cols + out_col
+                            sources = []
+                            for peer_local in range(ranks_per_node):
+                                if peer_local == local_rank:
+                                    off = (
+                                        bucket_state.send_offset
+                                        + (
+                                            in_node * ranks_per_node
+                                            + local_rank
+                                        )
+                                        * bucket_state.shard_numel
+                                    )
+                                    sources.append(
+                                        state.send_buf[global_rank][
+                                            off : off + bucket_state.shard_numel
+                                        ]
+                                    )
+                                else:
+                                    slot = peer_local - (
+                                        1 if peer_local > local_rank else 0
+                                    )
+                                    off = (
+                                        bucket_state.intra_offset
+                                        + (slot * num_nodes + in_node)
+                                        * bucket_state.shard_numel
+                                    )
+                                    sources.append(
+                                        state.row_recv[global_rank][
+                                            off : off + bucket_state.shard_numel
+                                        ]
+                                    )
+                            dst_off = (
+                                bucket_state.row_send_offset
+                                + (out_col * mesh_rows + out_row)
+                                * bucket_state.shard_numel
+                            )
+                            state.row_recv[global_rank][
+                                dst_off : dst_off + bucket_state.shard_numel
+                            ] = self._ring_sum(sources, local_rank)
+                    for peer_local in range(ranks_per_node):
+                        if peer_local != local_rank:
+                            state.row_host[node * ranks_per_node + peer_local][
+                                state.credit_intra + local_rank
+                            ] += 1
+
+                # Stages 3-7: ROW_PUT -> ROW_SUM -> COL_PUT -> FINAL_SUM -> Two-Hop 2D GATHER
+                self._sim_mesh_row_put(state, bucket_state)
+                self._sim_mesh_row_sum(state, bucket_state, step_idx)
+                self._sim_mesh_col_put(state, bucket_state)
+                expected_shards = self._sim_mesh_final_sum(
+                    state, bucket_state, step_idx
+                )
+                for global_rank in range(world_size):
+                    ref = orig_grads[bucket_idx][:, global_rank, :].astype(
+                        np.float64
+                    ).sum(axis=0) * float(bucket_state.scale)
+                    np.testing.assert_allclose(
+                        expected_shards[global_rank], ref, rtol=1e-5, atol=1e-5
+                    )
+                self._sim_two_hop_gather(
+                    state,
+                    bucket_state,
+                    step_idx,
+                    bucket_idx,
+                    owners[bucket_idx],
+                    expected_shards,
+                )
+
+    def _run_expert_colmajor_mesh2d_simulation(self, mesh_rows, mesh_cols):
+        """End-to-end simulation of column-major expert mesh2d (L == 1,
+        E = R * C, global_rank = col * R + row) without row_send / prep:
+        ROW_PUT (direct from send_window) -> ROW_SUM (self_values direct from
+        send_window) -> COL_PUT -> FINAL_SUM -> Col-Major Two-Hop 2D GATHER."""
+        import numpy as np
+
+        mesh_layout = gcs._Mesh2DLayout(
+            rows=mesh_rows, cols=mesh_cols, ranks_per_node=1, col_major=True
+        )
+        expert_size = mesh_layout.total_size
+        shard_numels, order = [8, 12, 16], [2, 0, 1]
+        dense_numels = [4 * expert_size * 4]
+        expert_numels = [shard * expert_size for shard in shard_numels]
+        world = FakeGroup(
+            range(expert_size), rank=0, group_id=1, ranks_per_node=1
+        )
+        moe = FakeGroup(
+            range(expert_size), rank=0, group_id=2, ranks_per_node=1
+        )
+        with mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": "1"}):
+            dense_group_layout = gcs._GroupLayout(world, "sharding")
+            expert_group_layout = gcs._GroupLayout(moe, "moe_sharding")
+
+        max_shard = max(shard_numels)
+        # Tight expert recv pool at exact (E - R) * max_shard lower bound (no row_send).
+        tight_expert_pool = gcs._align(
+            (mesh_cols - 1) * mesh_rows * max_shard * 4, 4096
+        )
+        cfg = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=gib(tight_expert_pool),
+        )
+        layout = gcs._Layout(
+            dense_group_layout,
+            expert_group_layout,
+            dense_numels,
+            expert_numels,
+            ([0], order),
+            cfg,
+            expert_mesh=(mesh_rows, mesh_cols),
+        )
+        self.assertEqual(layout.lower_bounds[2], tight_expert_pool)
+        self.assertNotIn("row_send", layout.expert_mesh_segments)
+        table = layout.bucket_table()[1:]  # skip the single dummy dense bucket
+        self.assertEqual(len(table), 3)
+        for row in table:
+            self.assertEqual(len(row), 16)
+            self.assertEqual((row[0], row[9], row[10]), (EXPERT, 0, -1))
+
+        row_host = [
+            np.zeros(layout.expert_host_bytes // 8, dtype=np.uint64)
+            for _ in range(expert_size)
+        ]
+        col_host = [
+            np.zeros(layout.expert_col_host_bytes // 8, dtype=np.uint64)
+            for _ in range(expert_size)
+        ]
+        credit_row = layout.credit[2] // 8
+        credit_col = layout.credit_expert_col // 8
+        gather_row_base = layout.gather_expert[0]
+        gather_col_base = layout.gather_expert_col
+
+        send_len = max(layout.expert_send_bytes, 4096) // 4
+        row_recv_len = max(layout.expert_recv_bytes, 4096) // 4
+        col_recv_len = max(layout.expert_col_recv_bytes, 4096) // 4
+        rng = np.random.default_rng(1337 + mesh_rows * 100 + mesh_cols)
+        extra_scales = [1.0, 2.5, 0.75]
+        owners = [0, expert_size // 2, expert_size - 1]
+
+        for step_idx in range(2):
+            send_buf = [
+                np.zeros(send_len, dtype=np.float32) for _ in range(expert_size)
+            ]
+            row_recv = [
+                np.full(row_recv_len, np.nan, dtype=np.float32)
+                for _ in range(expert_size)
+            ]
+            col_recv = [
+                np.full(col_recv_len, np.nan, dtype=np.float32)
+                for _ in range(expert_size)
+            ]
+            orig_grads = {}
+            for bucket_idx, shard_numel in enumerate(shard_numels):
+                grad_all = rng.uniform(
+                    -2.0, 2.0, size=(expert_size, expert_size, shard_numel)
+                ).astype(np.float32)
+                orig_grads[bucket_idx] = grad_all
+                send_offset = table[bucket_idx][1] // 4
+                for global_rank in range(expert_size):
+                    send_buf[global_rank][
+                        send_offset : send_offset + expert_size * shard_numel
+                    ] = grad_all[global_rank].reshape(-1)
+
+            for pos, bucket_idx in enumerate(order):
+                row = table[bucket_idx]
+                send_offset = row[1] // 4
+                row_recv_offset = (
+                    row[5] // 4
+                )  # expert row_recv is recv_offset[0]
+                col_work_offset = row[11] // 4
+                col_recv_offset = row[13] // 4
+                row_signal = row[2] // 8
+                col_signal = row[15] // 8
+                shard_numel = row[3]
+                row_block_numel = mesh_rows * shard_numel
+                scale = np.float32(
+                    extra_scales[bucket_idx] / float(expert_size)
+                )
+
+                def credit_target(depth, _step=step_idx, _pos=pos):
+                    if depth < 0:
+                        return 0
+                    return max(0, _step * len(order) + _pos - depth + 1)
+
+                # Stage 1: ROW_PUT directly from send_window[peer_col * R] -> peer's row_recv
+                row_recv_target = credit_target(row[7])
+                for global_rank in range(expert_size):
+                    col_idx = mesh_layout.col(global_rank)
+                    row_idx = mesh_layout.row(global_rank)
+                    for step in range(mesh_cols - 1):
+                        peer_col = (col_idx + 1 + step) % mesh_cols
+                        self.assertGreaterEqual(
+                            int(row_host[global_rank][credit_row + peer_col]),
+                            row_recv_target,
+                        )
+                        peer_global = mesh_layout.rank(row_idx, peer_col)
+                        dst_slot = col_idx - (1 if col_idx > peer_col else 0)
+                        src_start = send_offset + peer_col * row_block_numel
+                        dst_start = row_recv_offset + dst_slot * row_block_numel
+                        row_recv[peer_global][
+                            dst_start : dst_start + row_block_numel
+                        ] = send_buf[global_rank][
+                            src_start : src_start + row_block_numel
+                        ]
+                        row_host[peer_global][row_signal] += 1
+
+                # Stage 2: ROW_SUM reads self directly from send_window[my_col * R] + row_recv
+                col_work_target = credit_target(row[12])
+                for global_rank in range(expert_size):
+                    col_idx = mesh_layout.col(global_rank)
+                    row_idx = mesh_layout.row(global_rank)
+                    self.assertEqual(
+                        int(row_host[global_rank][row_signal]),
+                        (step_idx + 1) * (mesh_cols - 1),
+                    )
+                    self._check_peers(
+                        col_host[global_rank],
+                        credit_col,
+                        mesh_rows,
+                        row_idx,
+                        col_work_target,
+                    )
+                    sources = []
+                    for source_col in range(mesh_cols):
+                        if source_col == col_idx:
+                            start = send_offset + col_idx * row_block_numel
+                            sources.append(
+                                send_buf[global_rank][
+                                    start : start + row_block_numel
+                                ]
+                            )
+                        else:
+                            slot = source_col - (
+                                1 if source_col > col_idx else 0
+                            )
+                            start = row_recv_offset + slot * row_block_numel
+                            sources.append(
+                                row_recv[global_rank][
+                                    start : start + row_block_numel
+                                ]
+                            )
+                    col_recv[global_rank][
+                        col_work_offset : col_work_offset + row_block_numel
+                    ] = self._ring_sum(sources, col_idx)
+                    for peer_col in range(mesh_cols):
+                        if peer_col != col_idx:
+                            row_host[mesh_layout.rank(row_idx, peer_col)][
+                                credit_row + col_idx
+                            ] += 1
+
+                # Stage 3: COL_PUT from col_work[peer_row] -> peer's col_recv
+                col_recv_target = credit_target(row[14])
+                for global_rank in range(expert_size):
+                    col_idx = mesh_layout.col(global_rank)
+                    row_idx = mesh_layout.row(global_rank)
+                    for step in range(mesh_rows - 1):
+                        peer_row = (row_idx + 1 + step) % mesh_rows
+                        self.assertGreaterEqual(
+                            int(col_host[global_rank][credit_col + peer_row]),
+                            col_recv_target,
+                        )
+                        peer_global = mesh_layout.rank(peer_row, col_idx)
+                        dst_slot = row_idx - (1 if row_idx > peer_row else 0)
+                        src_start = col_work_offset + peer_row * shard_numel
+                        dst_start = col_recv_offset + dst_slot * shard_numel
+                        col_recv[peer_global][
+                            dst_start : dst_start + shard_numel
+                        ] = col_recv[global_rank][
+                            src_start : src_start + shard_numel
+                        ]
+                        col_host[peer_global][col_signal] += 1
+
+                # Stage 4: FINAL_SUM writes send_window[col * R + row] and verifies exact bits
+                expected_shards = {}
+                for global_rank in range(expert_size):
+                    col_idx = mesh_layout.col(global_rank)
+                    row_idx = mesh_layout.row(global_rank)
+                    self.assertEqual(
+                        int(col_host[global_rank][col_signal]),
+                        (step_idx + 1) * (mesh_rows - 1),
+                    )
+                    sources = []
+                    for source_row in range(mesh_rows):
+                        if source_row == row_idx:
+                            start = col_work_offset + row_idx * shard_numel
+                        else:
+                            slot = source_row - (
+                                1 if source_row > row_idx else 0
+                            )
+                            start = col_recv_offset + slot * shard_numel
+                        sources.append(
+                            col_recv[global_rank][start : start + shard_numel]
+                        )
+                    result = self._ring_sum(sources, row_idx, scale=scale)
+                    dst_start = send_offset + global_rank * shard_numel
+                    send_buf[global_rank][
+                        dst_start : dst_start + shard_numel
+                    ] = result
+                    expected_shards[global_rank] = result
+                    for peer_row in range(mesh_rows):
+                        if peer_row != row_idx:
+                            col_host[mesh_layout.rank(peer_row, col_idx)][
+                                credit_col + row_idx
+                            ] += 1
+
+                    # Bitwise check against two-level ring-order ground truth
+                    row_sums = [
+                        self._ring_sum(
+                            [
+                                orig_grads[bucket_idx][
+                                    mesh_layout.rank(rr, cc), global_rank, :
+                                ]
+                                for cc in range(mesh_cols)
+                            ],
+                            col_idx,
+                        )
+                        for rr in range(mesh_rows)
+                    ]
+                    bit_ref = self._ring_sum(row_sums, row_idx, scale=scale)
+                    np.testing.assert_array_equal(result, bit_ref)
+                    fp64_ref = orig_grads[bucket_idx][:, global_rank, :].astype(
+                        np.float64
+                    ).sum(axis=0) * float(scale)
+                    np.testing.assert_allclose(
+                        result, fp64_ref, rtol=1e-5, atol=1e-5
+                    )
+
+                # Stage 5: Col-Major Two-Hop 2D GATHER (Hop 1 col_group -> Hop 2 row_group)
+                owner = owners[bucket_idx]
+                owner_col = mesh_layout.col(owner)
+                owner_row = mesh_layout.row(owner)
+                gather_row_counter = (gather_row_base + 8 * bucket_idx) // 8
+                gather_col_counter = (gather_col_base + 8 * bucket_idx) // 8
+
+                for global_rank in range(expert_size):
+                    col_idx = mesh_layout.col(global_rank)
+                    row_idx = mesh_layout.row(global_rank)
+                    if row_idx != owner_row:
+                        dst_rank = mesh_layout.rank(owner_row, col_idx)
+                        off = send_offset + global_rank * shard_numel
+                        send_buf[dst_rank][off : off + shard_numel] = send_buf[
+                            global_rank
+                        ][off : off + shard_numel]
+                        col_host[dst_rank][gather_col_counter] += 1
+                for global_rank in range(expert_size):
+                    col_idx = mesh_layout.col(global_rank)
+                    row_idx = mesh_layout.row(global_rank)
+                    if row_idx == owner_row and col_idx != owner_col:
+                        self.assertEqual(
+                            int(col_host[global_rank][gather_col_counter]),
+                            (step_idx + 1) * (mesh_rows - 1),
+                        )
+                        off = send_offset + col_idx * row_block_numel
+                        send_buf[owner][off : off + row_block_numel] = send_buf[
+                            global_rank
+                        ][off : off + row_block_numel]
+                        row_host[owner][gather_row_counter] += 1
+                self.assertEqual(
+                    int(col_host[owner][gather_col_counter]),
+                    (step_idx + 1) * (mesh_rows - 1),
+                )
+                self.assertEqual(
+                    int(row_host[owner][gather_row_counter]),
+                    (step_idx + 1) * (mesh_cols - 1),
+                )
+                for global_rank in range(expert_size):
+                    off = send_offset + global_rank * shard_numel
+                    np.testing.assert_array_equal(
+                        send_buf[owner][off : off + shard_numel],
+                        expected_shards[global_rank],
+                    )
+
+    def test_simulation_2x4x2_16_gpus(self):
+        self._run_mesh2d_simulation(2, 4, 2)
+
+    def test_simulation_3x4x2_24_gpus(self):
+        self._run_mesh2d_simulation(3, 4, 2)
+
+    def test_simulation_2x4x1_8_gpus_single_rank_per_node(self):
+        self._run_mesh2d_simulation(2, 4, 1)
+
+    def test_simulation_expert_colmajor_2x4(self):
+        self._run_expert_colmajor_mesh2d_simulation(2, 4)
+
+    def test_simulation_expert_colmajor_3x4(self):
+        self._run_expert_colmajor_mesh2d_simulation(3, 4)
+
+    def test_simulation_expert_colmajor_4x3(self):
+        self._run_expert_colmajor_mesh2d_simulation(4, 3)
+
+    def test_simulation_expert_colmajor_3x2(self):
+        self._run_expert_colmajor_mesh2d_simulation(3, 2)
+
+
+class TestMesh2DAutoRecvPool(SingleProcessTestCase):
+    """Verifies auto recv pool sizing in mesh2d for both dense and expert
+    groups so every mesh segment holds >= 2 maximum-sized slots instead of
+    degrading to ring depth 1 when total_bound > largest_bucket_bytes."""
+
+    def _assert_mesh_auto_pool(
+        self,
+        recv_bytes,
+        target_gib,
+        slack_pages,
+        mesh_segments,
+        mesh_rows,
+        mesh_cols,
+        shard_numel,
+        num_buckets,
+        *,
+        extra_seg_slots=(),
+        extra_dists=(),
+        has_row_send=True,
+    ):
+        target_bytes = target_gib * 2**30
+        self.assertLessEqual(recv_bytes, target_bytes)
+        self.assertGreaterEqual(recv_bytes, target_bytes - slack_pages * 4096)
+        mesh_keys = (
+            ("row_send", "row_recv", "col_work", "col_recv")
+            if has_row_send
+            else ("row_recv", "col_work", "col_recv")
+        )
+        if not has_row_send:
+            self.assertNotIn("row_send", mesh_segments)
+        seg_slots = [
+            *extra_seg_slots,
+            (
+                mesh_segments["row_recv"].size,
+                gcs._align((mesh_cols - 1) * mesh_rows * shard_numel * 4),
+            ),
+            (
+                mesh_segments["col_work"].size,
+                gcs._align(mesh_rows * shard_numel * 4),
+            ),
+            (
+                mesh_segments["col_recv"].size,
+                gcs._align((mesh_rows - 1) * shard_numel * 4),
+            ),
+        ]
+        if has_row_send:
+            seg_slots.append(
+                (
+                    mesh_segments["row_send"].size,
+                    gcs._align(mesh_cols * mesh_rows * shard_numel * 4),
+                )
+            )
+        for seg_size, slot_size in seg_slots:
+            self.assertGreaterEqual(seg_size, 2 * slot_size)
+        for dist_map in (
+            *extra_dists,
+            *(mesh_segments[key].distances for key in mesh_keys),
+        ):
+            self.assertEqual(len(dist_map), num_buckets)
+            for depth in dist_map.values():
+                self.assertGreaterEqual(depth, 2)
+
+    def test_expert_mesh2d_colmajor_pool_bound_and_depth_improvement(self):
+        # 8x12 expert (E=96, R=8, C=12, L=1): without row_send, lower bound is
+        # (E - R) * shard = 88 * shard (vs 96 * shard direct and 184 * shard
+        # with row_send), giving 96/88 = 1.091x ring depth and fitting a 512 MiB
+        # bucket with depth >= 2 inside a 1 GiB auto pool.
+        mesh_rows, mesh_cols, local_size = 8, 12, 8
+        num_nodes = mesh_rows * mesh_cols
+        world = FakeGroup(
+            range(num_nodes * local_size),
+            rank=0,
+            group_id=1,
+            ranks_per_node=local_size,
+        )
+        moe = FakeGroup(
+            [n * local_size for n in range(num_nodes)],
+            rank=0,
+            group_id=2,
+            ranks_per_node=1,
+        )
+        with mock.patch.dict(
+            os.environ, {"PADDLE_LOCAL_SIZE": str(local_size)}
+        ):
+            dense_layout = gcs._GroupLayout(world, "sharding")
+            expert_layout = gcs._GroupLayout(moe, "moe_sharding")
+
+        def make_layout(shard_numel, expert_pool_gb=0.0, use_mesh=True):
+            cfg = sharding_config(
+                gin_overlap_dense_recv_pool_gb=0.0,
+                gin_overlap_expert_recv_pool_gb=expert_pool_gb,
+            )
+            return gcs._Layout(
+                dense_layout,
+                expert_layout,
+                [4 * dense_layout.size * 16],
+                [shard_numel * num_nodes] * 12,
+                ([0], list(reversed(range(12)))),
+                cfg,
+                expert_mesh=(mesh_rows, mesh_cols) if use_mesh else None,
+            )
+
+        shard_512 = (512 * 2**20 // 4) // num_nodes
+        self.assertLessEqual(shard_512 * num_nodes * 4, 2**29)
+        lay = make_layout(shard_512)
+        expected_bound = gcs._align(
+            gcs._align((num_nodes - mesh_rows) * shard_512 * 4), 4096
+        )
+        self.assertEqual(lay.lower_bounds[2], expected_bound)
+        self.assertAlmostEqual(
+            (num_nodes * shard_512 * 4)
+            / ((num_nodes - mesh_rows) * shard_512 * 4),
+            96.0 / 88.0,
+            places=6,
+        )
+        self._assert_mesh_auto_pool(
+            lay.expert_recv_bytes,
+            1,
+            1,
+            lay.expert_mesh_segments,
+            mesh_rows,
+            mesh_cols,
+            shard_512,
+            12,
+            has_row_send=False,
+        )
+        for row in lay.bucket_table()[1:]:
+            self.assertEqual((row[9], row[10]), (0, -1))
+
+        # Fixed pool sized to 12 * (88 * s): mesh2d holds all 12 buckets without
+        # same-step wrap (min depth == 12), while direct (96 * s) wraps at 11.
+        shard_96m = (96 * 2**20 // 4) // num_nodes
+        pool_12x88 = gib(
+            12 * gcs._align((num_nodes - mesh_rows) * shard_96m * 4)
+        )
+        lay_mesh = make_layout(
+            shard_96m, expert_pool_gb=pool_12x88, use_mesh=True
+        )
+        lay_direct = make_layout(
+            shard_96m, expert_pool_gb=pool_12x88, use_mesh=False
+        )
+        self.assertEqual(
+            min(lay_mesh.expert_mesh_segments["row_recv"].distances.values()),
+            12,
+        )
+        self.assertLess(min(lay_direct.distance[2].values()), 12)
+
+        # Explicit pool above (E - R) * s (~469.3 MiB) succeeds; below raises.
+        lay_half = make_layout(shard_512, expert_pool_gb=0.5)
+        self.assertEqual(lay_half.expert_recv_bytes, 2**29)
+        with self.assertRaisesRegex(
+            RuntimeError, r"gin_overlap_expert_recv_pool_gb=0\.4.*too small"
+        ):
+            make_layout(shard_512, expert_pool_gb=0.4)
+
+    def test_dense_mesh2d_auto_pool_512mib_promotes_to_2gib_and_depth_ge_2(
+        self,
+    ):
+        mesh_rows, mesh_cols, local_size = 2, 32, 8
+        num_nodes = mesh_rows * mesh_cols
+        world_size = num_nodes * local_size
+        world = FakeGroup(
+            range(world_size), rank=0, group_id=1, ranks_per_node=local_size
+        )
+        with mock.patch.dict(
+            os.environ, {"PADDLE_LOCAL_SIZE": str(local_size)}
+        ):
+            dense_layout = gcs._GroupLayout(world, "sharding")
+        numel_512 = 512 * 2**20 // 4
+        shard_512 = numel_512 // world_size
+        self.assertEqual(numel_512 % (4 * world_size), 0)
+        cfg_auto = sharding_config(
+            gin_overlap_dense_recv_pool_gb=0.0,
+            gin_overlap_expert_recv_pool_gb=0.0,
+        )
+        lay = gcs._Layout(
+            dense_layout,
+            None,
+            [numel_512] * 3,
+            [],
+            ([2, 1, 0], []),
+            cfg_auto,
+            dense_mesh=(mesh_rows, mesh_cols),
+        )
+        self._assert_mesh_auto_pool(
+            lay.dense_recv_bytes,
+            2,
+            3,
+            lay.dense_mesh_segments,
+            mesh_rows,
+            mesh_cols,
+            shard_512,
+            3,
+            extra_seg_slots=(
+                (
+                    lay.segment_bytes[0],
+                    gcs._align((local_size - 1) * num_nodes * shard_512 * 4),
+                ),
+            ),
+            extra_dists=(lay.distance[0],),
+        )
+
+    def test_split_pool_segments_mesh_auto_and_explicit_pool_gb(self):
+        dense_bounds = [448 * 2**20, 64 * 2**20, 62 * 2**20]
+        dense_sizes = gcs._split_pool_segments(
+            dense_bounds,
+            ["intra", "row_send", "row_recv"],
+            0.0,
+            512 * 2**20,
+            "dense_pool",
+            include_bound_in_auto=True,
+        )
+        self.assertLessEqual(2 * 2**30 - sum(dense_sizes), 3 * 4096)
+        for seg, bound in zip(dense_sizes, dense_bounds):
+            self.assertGreaterEqual(seg, 2 * bound)
+        self.assertEqual(
+            gcs._split_pool_segments(
+                [256 * 2**20],
+                ["intra"],
+                -1.0,
+                600 * 2**20,
+                "dense_pool",
+                include_bound_in_auto=True,
+            ),
+            [2 * 2**30],
+        )
+        explicit = gcs._split_pool_segments(
+            dense_bounds,
+            ["intra", "row_send", "row_recv"],
+            1.0,
+            512 * 2**20,
+            "dense_pool",
+            include_bound_in_auto=True,
+        )
+        self.assertLessEqual(2**30 - sum(explicit), 3 * 4096)
+        self.assertEqual(
+            gcs._split_pool_segments(
+                [0, 0], ["a", "b"], 0.0, 0, "p", include_bound_in_auto=True
+            ),
+            [0, 0],
+        )
 
 
 if __name__ == "__main__":

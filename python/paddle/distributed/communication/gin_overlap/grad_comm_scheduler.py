@@ -33,13 +33,34 @@ Layout
     init checks it with a crc.
 Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets nd..nd+ne-1
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
+
+Configuration (``strategy.hybrid_configs["sharding_configs"]``)
+  - ``gin_overlap_connection_type``: GIN connection topology for device communicators, ``'rail'`` (default) or
+    ``'full'``. Under ``'rail'``, ``sharding`` (dense) uses ``NCCL_GIN_CONNECTION_RAIL`` and ``moe_sharding``
+    (expert) uses ``NCCL_GIN_CONNECTION_RAIL`` when ``ranks_per_node == 1`` (identical QP count to ``'full'`` and
+    compatible with rail-only fabrics) or automatically switches to ``NCCL_GIN_CONNECTION_FULL`` when
+    ``ranks_per_node > 1``. Under ``'full'``, all groups use ``NCCL_GIN_CONNECTION_FULL``. Rail mode requires
+    runtime NCCL >= 2.31.0.
+  - ``gin_overlap_contexts``: positive integer hint (>= 1) for GIN contexts requested per device communicator;
+    default ``2`` (reduced from ``8`` to lower per-GPU GDAKI QP usage).
+  - ``gin_overlap_inter_algo``: inter-node reduce_scatter / gather strategy, ``'auto'`` (default), ``'direct'``,
+    or ``'mesh2d'``. Under ``'auto'``, groups with more than ``gin_overlap_mesh_threshold`` (default ``32``) nodes
+    switch to two-hop 2D mesh (``R x C``).
+  - ``gin_overlap_mesh_threshold``: positive integer (>= 1) node-count threshold above which
+    ``gin_overlap_inter_algo='auto'`` activates 2D mesh; default ``32``.
+  - ``gin_overlap_mesh_shape``: optional ``'RxC'`` (``R >= 2, C >= 2``) override for the ``sharding`` (dense)
+    group mesh shape when ``gin_overlap_inter_algo != 'direct'`` (empty string = automatic factorization).
 """
 
+from __future__ import annotations
+
 import copy
+import math
 import os
 import statistics
 import zlib
 from collections import Counter
+from dataclasses import dataclass, replace
 
 import paddle
 import paddle.distributed as dist
@@ -58,11 +79,17 @@ GinGradCommScheduler = _LIB.GinGradCommScheduler if _LIB is not None else None
 
 _BUILD_HINT = (
     "this Paddle was built without gin_overlap (WITH_GIN_OVERLAP): it needs WITH_DISTRIBUTE, WITH_GPU and WITH_NCCL, "
-    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h, and a CUDA arch >= 9.0"
+    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h (runtime NCCL >= 2.31.0 for default rail mode), "
+    "and a CUDA arch >= 9.0"
 )
 
-# GIN contexts requested for each device communicator (a hint).
-GIN_CONTEXTS = 8
+# Default GIN contexts requested for each device communicator (a hint; reduced from 8 to 2).
+# Configured by sharding_configs.gin_overlap_contexts.
+GIN_CONTEXTS = 2
+# Default node-count threshold above which inter_algo="auto" switches from
+# direct inter-node puts to two-hop 2D mesh (RxC). Configured by
+# sharding_configs.gin_overlap_mesh_threshold.
+GIN_MESH_THRESHOLD = 32
 # Size of the mark ring of release().
 NUM_WINDOW_MARKS = 1024
 # Tail marks per step = number of buckets + TAIL_EXTRA_MARKS: one for the hand-over, one per bucket reported after
@@ -390,58 +417,416 @@ def _auto_pool_bytes(largest_bucket_bytes):
     return -(-2 * largest_bucket_bytes // 2**30) * 2**30
 
 
-def _recv_pool_sizes(
-    lower_bounds, bound_texts, dense_gb, expert_gb, largest_bucket_bytes
+def _split_pool_segments(
+    bounds,
+    bound_texts,
+    pool_gb,
+    largest_bucket_bytes,
+    pool_name,
+    include_bound_in_auto=False,
 ):
-    """Sizes (bytes, multiples of 4 KB) of the three segments. dense_gb / expert_gb <= 0 = auto (_auto_pool_bytes of
-    largest_bucket_bytes = (largest dense bucket, largest expert bucket) in bytes). The dense pool is split between
-    the intra-node and inter-node segments in proportion to their lower bounds."""
-    sizes = list(lower_bounds)
-    dense_bound = lower_bounds[0] + lower_bounds[1]
-    dense_text = f"gin_overlap_dense_recv_pool_gb={dense_gb:g}" + (
-        " (auto)" if dense_gb <= 0 else ""
+    """Splits one recv pool proportionally across len(bounds) segments (each
+    rounded down to 4 KB), ensuring every segment meets its lower bound."""
+    total_bound = sum(bounds)
+    if total_bound <= 0:
+        return [0] * len(bounds)
+    pool_text = f"{pool_name}={pool_gb:g}" + (" (auto)" if pool_gb <= 0 else "")
+    auto_basis = (
+        max(largest_bucket_bytes, total_bound)
+        if include_bound_in_auto
+        else largest_bucket_bytes
     )
-    if dense_bound > 0:
-        dense_pool = (
-            int(dense_gb * 2**30)
-            if dense_gb > 0
-            else _auto_pool_bytes(largest_bucket_bytes[0])
+    pool = int(pool_gb * 2**30) if pool_gb > 0 else _auto_pool_bytes(auto_basis)
+    if pool < total_bound:
+        detail = (
+            bound_texts[0]
+            if len(bounds) == 1
+            else f"the segment lower bounds add up to {total_bound / 2**30:.3f} GiB "
+            f"({total_bound} B); " + "; ".join(bound_texts)
         )
-        if dense_pool < dense_bound:
+        raise RuntimeError(
+            f"{pool_text}: the pool of {pool / 2**30:.3f} GiB is too small: {detail}"
+        )
+    sizes = [(bound * pool // total_bound) // 4096 * 4096 for bound in bounds]
+    for size, bound, text in zip(sizes, bounds, bound_texts):
+        if size < bound:
             raise RuntimeError(
-                f"{dense_text}: the pool of {dense_pool / 2**30:.3f} GiB is too small: the lower bounds of the "
-                f"intra-node and inter-node segments add up to {dense_bound / 2**30:.3f} GiB ({dense_bound} B); "
-                f"{bound_texts[0]}; {bound_texts[1]}"
+                f"{pool_text}: after the split, {text} is not met "
+                f"(got {size / 2**30:.3f} GiB)"
             )
-        sizes[0] = (lower_bounds[0] * dense_pool // dense_bound) // 4096 * 4096
-        sizes[1] = (lower_bounds[1] * dense_pool // dense_bound) // 4096 * 4096
-        for i in (0, 1):
-            if sizes[i] < lower_bounds[i]:
-                raise RuntimeError(
-                    f"{dense_text}: after the split, {bound_texts[i]} is not met (got {sizes[i] / 2**30:.3f} GiB)"
-                )
-    if lower_bounds[2] > 0:
-        expert_text = f"gin_overlap_expert_recv_pool_gb={expert_gb:g}" + (
-            " (auto)" if expert_gb <= 0 else ""
-        )
-        expert_pool = (
-            int(expert_gb * 2**30) // 4096 * 4096
-            if expert_gb > 0
-            else _auto_pool_bytes(largest_bucket_bytes[1])
-        )
-        if expert_pool < lower_bounds[2]:
-            raise RuntimeError(
-                f"{expert_text}: the pool of {expert_pool / 2**30:.3f} GiB is too small: {bound_texts[2]}"
-            )
-        sizes[2] = expert_pool
     return sizes
+
+
+def _proportional_col_segment(row_seg, row_bound, col_bound):
+    """Sizes a mesh2d col_group recv segment (col_work or col_recv) so it
+    holds at least as many ring slots as the corresponding row_group segment
+    while staying >= col_bound and 4 KB aligned.
+
+    Allocated in ``col_group``'s separate recv window in addition to
+    ``gin_overlap_dense_recv_pool_gb`` / ``gin_overlap_expert_recv_pool_gb``
+    (not deducted from the row_group pool budget)."""
+    if col_bound <= 0:
+        return 0
+    if row_bound <= 0:
+        return _align(col_bound, 4096)
+    scaled = (row_seg * col_bound + row_bound - 1) // row_bound
+    return _align(max(col_bound, scaled), 4096)
+
+
+@dataclass(frozen=True)
+class _Mesh2DLayout:
+    """Strided coordinate layout of a 2D node mesh (rows x cols nodes, each
+    with ranks_per_node local ranks):
+      rank = row * row_stride + col * col_stride + local_rank.
+
+    Row-major (col_major=False): row_stride = cols * ranks_per_node,
+      col_stride = ranks_per_node (uses row_send transpose buffer).
+    Column-major (col_major=True, requires ranks_per_node == 1):
+      row_stride = 1, col_stride = rows (columns are contiguous in
+      send_window, so no row_send buffer is needed).
+    """
+
+    rows: int
+    cols: int
+    ranks_per_node: int
+    col_major: bool = False
+
+    def __post_init__(self):
+        if self.rows < 2 or self.cols < 2:
+            raise ValueError(
+                f"gin_overlap: mesh2d shape must satisfy R >= 2 and C >= 2, "
+                f"got {self.rows}x{self.cols}"
+            )
+        if self.col_major and self.ranks_per_node != 1:
+            raise ValueError(
+                f"gin_overlap: column-major mesh2d requires "
+                f"ranks_per_node == 1, got {self.ranks_per_node}"
+            )
+
+    @property
+    def shape(self):
+        return (self.rows, self.cols)
+
+    @property
+    def row_stride(self):
+        return 1 if self.col_major else self.cols * self.ranks_per_node
+
+    @property
+    def col_stride(self):
+        return self.rows if self.col_major else self.ranks_per_node
+
+    @property
+    def total_size(self):
+        return self.rows * self.cols * self.ranks_per_node
+
+    @property
+    def has_row_send(self):
+        return not self.col_major
+
+    def rank(self, row, col, local_rank=0):
+        return row * self.row_stride + col * self.col_stride + local_rank
+
+    def row(self, rank):
+        return (rank // self.row_stride) % self.rows
+
+    def col(self, rank):
+        return (rank // self.col_stride) % self.cols
+
+    def local(self, rank):
+        return rank % self.ranks_per_node
+
+    def row_member_indices(self, row):
+        return tuple(
+            self.rank(row, col, local_rank)
+            for col in range(self.cols)
+            for local_rank in range(self.ranks_per_node)
+        )
+
+    def col_member_indices(self, col, local_rank=0):
+        return tuple(
+            self.rank(row, col, local_rank) for row in range(self.rows)
+        )
+
+
+def _default_mesh2d_col_major(kind):
+    """Single policy deciding mesh2d coordinate order by bucket kind:
+    expert groups (L == 1) use column-major so columns are contiguous in
+    send_window without a row_send transpose buffer; dense uses row-major."""
+    return kind == "expert"
+
+
+def _make_mesh2d_layout(kind, mesh, group_layout):
+    """Validates and converts a mesh shape tuple or _Mesh2DLayout into a
+    _Mesh2DLayout for `group_layout` (or returns None when mesh is None)."""
+    if mesh is None:
+        return None
+    if isinstance(mesh, _Mesh2DLayout):
+        mesh_layout = mesh
+        rows, cols = mesh_layout.rows, mesh_layout.cols
+        col_major = mesh_layout.col_major
+    else:
+        rows, cols = mesh
+        col_major = _default_mesh2d_col_major(kind)
+        mesh_layout = None
+    if (
+        (col_major and group_layout.ranks_per_node != 1)
+        or rows < 2
+        or cols < 2
+        or rows * cols != group_layout.num_nodes
+    ):
+        extra = (
+            f"moe_sharding num_nodes={group_layout.num_nodes}, "
+            f"ranks_per_node={group_layout.ranks_per_node}"
+            if kind == "expert"
+            else f"num_nodes={group_layout.num_nodes}"
+        )
+        raise ValueError(
+            f"gin_overlap: invalid {kind} mesh2d shape {rows}x{cols} for {extra}"
+        )
+    if mesh_layout is None:
+        mesh_layout = _Mesh2DLayout(
+            rows=rows,
+            cols=cols,
+            ranks_per_node=group_layout.ranks_per_node,
+            col_major=col_major,
+        )
+    return mesh_layout
+
+
+@dataclass
+class _PoolSegmentPlan:
+    """Layout of one ring segment inside a group's recv window."""
+
+    base: int
+    size: int
+    lower_bound: int
+    slot_bytes: list
+    offsets: dict
+    distances: dict
+
+
+@dataclass
+class _GroupRecvPlan:
+    """Recv-pool plan returned by _plan_group_recv_pool() for one group."""
+
+    segments: dict
+    recv_bytes: int
+    col_recv_bytes: int
+    crc_table: tuple | None
+
+
+@dataclass
+class _KindLayout:
+    """Per-kind (dense or expert) window sizes, mesh layout, and offsets."""
+
+    kind: str
+    group_layout: object
+    numels: list
+    order: list
+    mesh_layout: _Mesh2DLayout | None
+    send_offsets: list
+    send_bytes: int
+    recv_bytes: int = 0
+    col_recv_bytes: int = 0
+    mesh_segments: dict | None = None
+    host_bytes: int = 0
+    col_host_bytes: int = 0
+    credit_col_offset: int = 0
+    gather_arrive_offset: int = 0
+    gather_intra_arrive_offset: int = 0
+    gather_col_arrive_offset: int = 0
+
+
+def _plan_group_recv_pool(
+    kind, group_layout, numels, order, mesh_layout, pool_gb
+):
+    """Plans recv-pool segments, base offsets, ring layouts, optional mesh2d
+    col_group segments, and CRC table for one group (dense or expert).
+
+    Returns a :class:`_GroupRecvPlan` holding ``segments`` (mapping segment
+    name to :class:`_PoolSegmentPlan`), ``recv_bytes``, ``col_recv_bytes``,
+    and ``crc_table``.
+    """
+    is_dense = kind == "dense"
+    active = is_dense or bool(numels)
+    group_size = group_layout.size if active else 1
+    shards = [numel // group_size for numel in numels]
+
+    def _slot_sizes(multiplier):
+        return [_align(multiplier * shard * 4) for shard in shards]
+
+    row_specs, col_specs = [], []
+    if is_dense:
+        row_specs.append(
+            (
+                "intra",
+                "dense intra-node segment",
+                _slot_sizes(
+                    (group_layout.ranks_per_node - 1) * group_layout.num_nodes
+                ),
+            )
+        )
+    if mesh_layout is not None:
+        mesh_rows, mesh_cols = mesh_layout.rows, mesh_layout.cols
+        if mesh_layout.has_row_send:
+            row_specs.append(
+                (
+                    "row_send",
+                    f"{kind} mesh2d row_send segment",
+                    _slot_sizes(mesh_cols * mesh_rows),
+                )
+            )
+        row_specs.append(
+            (
+                "row_recv",
+                f"{kind} mesh2d row_recv segment",
+                _slot_sizes((mesh_cols - 1) * mesh_rows),
+            )
+        )
+        col_specs.extend(
+            (
+                (
+                    "col_work",
+                    "row_send" if mesh_layout.has_row_send else "row_recv",
+                    _slot_sizes(mesh_rows),
+                ),
+                ("col_recv", "row_recv", _slot_sizes(mesh_rows - 1)),
+            )
+        )
+    elif is_dense:
+        num_nodes = group_layout.num_nodes
+        row_specs.append(
+            (
+                "inter",
+                "dense inter-node segment",
+                _slot_sizes(num_nodes if num_nodes > 1 else 0),
+            )
+        )
+    else:
+        row_specs.append(
+            (
+                "expert",
+                "expert segment",
+                _slot_sizes(group_size if group_size > 1 else 0),
+            )
+        )
+
+    local_bounds = [
+        _align(max(slot_list, default=0), 4096)
+        for _, _, slot_list in (*row_specs, *col_specs)
+    ]
+    bounds_tensor = paddle.to_tensor(
+        [*local_bounds, 4 * max(numels, default=0)], dtype="int64"
+    )
+    if active:
+        dist.all_reduce(
+            bounds_tensor, op=dist.ReduceOp.MAX, group=group_layout.group
+        )
+    num_row_specs = len(row_specs)
+    row_bounds = [int(bounds_tensor[i]) for i in range(num_row_specs)]
+    col_bounds = [
+        int(bounds_tensor[num_row_specs + i]) for i in range(len(col_specs))
+    ]
+    largest_bytes = int(bounds_tensor[len(local_bounds)])
+
+    bound_texts = []
+    for (_, display_name, slot_list), global_bound, local_bound in zip(
+        row_specs, row_bounds, local_bounds[:num_row_specs]
+    ):
+        suffix = ""
+        if mesh_layout is None:
+            largest_index = (
+                max(range(len(slot_list)), key=slot_list.__getitem__)
+                if slot_list
+                else -1
+            )
+            suffix = (
+                f" (largest bucket on this rank {kind}#{largest_index}, "
+                f"slot {local_bound / 2**30:.3f} GiB)"
+            )
+        bound_texts.append(
+            f"{display_name} lower bound {global_bound / 2**30:.3f} GiB{suffix}"
+        )
+
+    row_sizes = _split_pool_segments(
+        row_bounds,
+        bound_texts,
+        pool_gb,
+        largest_bytes,
+        f"gin_overlap_{kind}_recv_pool_gb",
+        include_bound_in_auto=mesh_layout is not None,
+    )
+
+    segments = {}
+
+    def _place(key, slot_list, segment_bytes, lower_bound, cursor):
+        offsets, distances = _recv_pool_ring(order, slot_list, segment_bytes)
+        segments[key] = _PoolSegmentPlan(
+            base=cursor,
+            size=segment_bytes,
+            lower_bound=lower_bound,
+            slot_bytes=slot_list,
+            offsets=offsets,
+            distances=distances,
+        )
+        return cursor + segment_bytes
+
+    recv_bytes = 0
+    for (key, _, slot_list), segment_bytes, global_bound in zip(
+        row_specs, row_sizes, row_bounds
+    ):
+        recv_bytes = _place(
+            key, slot_list, segment_bytes, global_bound, recv_bytes
+        )
+
+    col_recv_bytes = 0
+    for (key, pair_key, slot_list), col_bound in zip(col_specs, col_bounds):
+        paired = segments[pair_key]
+        col_segment_bytes = _proportional_col_segment(
+            paired.size, paired.lower_bound, col_bound
+        )
+        col_recv_bytes = _place(
+            key, slot_list, col_segment_bytes, col_bound, col_recv_bytes
+        )
+
+    crc_table = (
+        (
+            "mesh2d" if mesh_layout is not None else "direct",
+            mesh_layout.shape if mesh_layout is not None else None,
+            group_layout.ranks_per_node if is_dense else group_size,
+            group_layout.num_nodes if is_dense else 0,
+            order,
+            tuple(
+                (key, seg.size, seg.slot_bytes, seg.offsets, seg.distances)
+                for key, seg in segments.items()
+            ),
+        )
+        if active
+        else None
+    )
+    return _GroupRecvPlan(
+        segments=segments,
+        recv_bytes=recv_bytes,
+        col_recv_bytes=col_recv_bytes,
+        crc_table=crc_table,
+    )
 
 
 class _Layout:
     """Window, recv pool and host window layout of both groups (see the module docstring). Collective: computes
     lower bounds with all_reduce and checks with a crc that every rank has the same layout."""
 
-    def __init__(self, dense, expert, dense_numels, expert_numels, order, cfg):
+    def __init__(
+        self,
+        dense,
+        expert,
+        dense_numels,
+        expert_numels,
+        order,
+        cfg,
+        dense_mesh=None,
+        expert_mesh=None,
+    ):
         self.dense, self.expert = dense, expert
         self.dense_numels, self.expert_numels = (
             list(dense_numels),
@@ -469,123 +854,157 @@ class _Layout:
                     f"gin_overlap: expert bucket size {numel} is not divisible by the moe_sharding group size "
                     f"{expert.size}"
                 )
+        if expert_mesh is not None and (
+            expert is None or not self.expert_numels
+        ):
+            expert_mesh = None
+        self.dense_mesh_layout = _make_mesh2d_layout("dense", dense_mesh, dense)
+        self.expert_mesh_layout = _make_mesh2d_layout(
+            "expert", expert_mesh, expert
+        )
+        self.dense_mesh = (
+            self.dense_mesh_layout.shape
+            if self.dense_mesh_layout is not None
+            else None
+        )
+        self.expert_mesh = (
+            self.expert_mesh_layout.shape
+            if self.expert_mesh_layout is not None
+            else None
+        )
         self.dense_send, self.dense_send_bytes = _send_layout(self.dense_numels)
         self.expert_send, self.expert_send_bytes = _send_layout(
             self.expert_numels
         )
+        self.kind_layouts = {
+            "dense": _KindLayout(
+                kind="dense",
+                group_layout=dense,
+                numels=self.dense_numels,
+                order=self.dense_order,
+                mesh_layout=self.dense_mesh_layout,
+                send_offsets=self.dense_send,
+                send_bytes=self.dense_send_bytes,
+            ),
+            "expert": _KindLayout(
+                kind="expert",
+                group_layout=expert,
+                numels=self.expert_numels,
+                order=self.expert_order,
+                mesh_layout=self.expert_mesh_layout,
+                send_offsets=self.expert_send,
+                send_bytes=self.expert_send_bytes,
+            ),
+        }
         self._recv_pool(cfg)
         self._host_windows()
 
     def _recv_pool(self, cfg):
-        dense, expert = self.dense, self.expert
-        ranks_per_node, num_nodes = dense.ranks_per_node, dense.num_nodes
-        expert_size = max(expert.size, 1) if self.expert_numels else 1
-        dense_shard_numels = [n // dense.size for n in self.dense_numels]
-        expert_shard_numels = [n // expert_size for n in self.expert_numels]
-        slot_bytes = [
-            # intra-node segment: the rows pushed by the other ranks_per_node - 1 ranks
-            [
-                _align((ranks_per_node - 1) * num_nodes * shard_numel * 4)
-                if ranks_per_node > 1
-                else 0
-                for shard_numel in dense_shard_numels
-            ],
-            # inter-node segment: num_nodes rows, this rank's row stays empty
-            [
-                _align(num_nodes * shard_numel * 4) if num_nodes > 1 else 0
-                for shard_numel in dense_shard_numels
-            ],
-            # expert segment: expert_size rows, this rank's row stays empty
-            [
-                _align(expert_size * shard_numel * 4) if expert_size > 1 else 0
-                for shard_numel in expert_shard_numels
-            ],
-        ]
-        largest_bucket = [
-            max(range(len(slots)), key=lambda i: slots[i]) if slots else -1
-            for slots in slot_bytes
-        ]
-        local_bounds = [
-            _align(max(slots, default=0), 4096) for slots in slot_bytes
-        ]
-        # [intra bound, inter bound, largest dense bucket bytes] and [expert bound, largest expert bucket bytes]
-        dense_bounds = paddle.to_tensor(
-            [*local_bounds[:2], 4 * max(self.dense_numels, default=0)],
-            dtype="int64",
-        )
-        dist.all_reduce(dense_bounds, op=dist.ReduceOp.MAX, group=dense.group)
-        expert_bounds = paddle.to_tensor(
-            [local_bounds[2], 4 * max(self.expert_numels, default=0)],
-            dtype="int64",
-        )
-        if self.expert_numels:
-            dist.all_reduce(
-                expert_bounds, op=dist.ReduceOp.MAX, group=expert.group
-            )
-        lower_bounds = [
-            int(dense_bounds[0]),
-            int(dense_bounds[1]),
-            int(expert_bounds[0]),
-        ]
-        names = (
-            "dense intra-node segment",
-            "dense inter-node segment",
-            "expert segment",
-        )
-        bound_texts = [
-            f"{names[i]} lower bound {lower_bounds[i] / 2**30:.3f} GiB (largest bucket on this rank "
-            f"{'dense' if i < 2 else 'expert'}#{largest_bucket[i]}, slot {local_bounds[i] / 2**30:.3f} GiB)"
-            for i in range(3)
-        ]
-        segment_bytes = _recv_pool_sizes(
-            lower_bounds,
-            bound_texts,
-            cfg.gin_overlap_dense_recv_pool_gb,
-            cfg.gin_overlap_expert_recv_pool_gb,
-            (int(dense_bounds[2]), int(expert_bounds[1])),
-        )
-        # whether each segment was auto-sized (pool size <= 0), for the init log
         dense_auto = cfg.gin_overlap_dense_recv_pool_gb <= 0
-        self.auto_sized = (
-            dense_auto,
-            dense_auto,
-            cfg.gin_overlap_expert_recv_pool_gb <= 0,
+        expert_auto = cfg.gin_overlap_expert_recv_pool_gb <= 0
+        self.auto_sized = (dense_auto, dense_auto, expert_auto)
+
+        dense_plan = _plan_group_recv_pool(
+            "dense",
+            self.dense,
+            self.dense_numels,
+            self.dense_order,
+            self.dense_mesh_layout,
+            cfg.gin_overlap_dense_recv_pool_gb,
         )
-        intra_offsets, intra_distance = _recv_pool_ring(
-            self.dense_order, slot_bytes[0], segment_bytes[0]
+        expert_plan = _plan_group_recv_pool(
+            "expert",
+            self.expert,
+            self.expert_numels,
+            self.expert_order,
+            self.expert_mesh_layout,
+            cfg.gin_overlap_expert_recv_pool_gb,
         )
-        inter_offsets, inter_distance = _recv_pool_ring(
-            self.dense_order, slot_bytes[1], segment_bytes[1]
+        checks = [(dense_plan.crc_table, self.dense.group)] + (
+            [(expert_plan.crc_table, self.expert.group)]
+            if expert_plan.crc_table is not None
+            else []
         )
-        expert_offsets, expert_distance = _recv_pool_ring(
-            self.expert_order, slot_bytes[2], segment_bytes[2]
-        )
-        # Senders compute the write offsets on their peers from their own table, so it must match on all ranks.
-        dense_table = (
-            segment_bytes[0], segment_bytes[1], ranks_per_node, num_nodes, self.dense_order, slot_bytes[0],
-            slot_bytes[1], intra_offsets, intra_distance, inter_offsets, inter_distance,
-        )  # fmt: skip
-        checks = [(dense_table, dense.group)]
-        if self.expert_numels:
-            expert_table = (
-                segment_bytes[2], expert_size, self.expert_order, slot_bytes[2], expert_offsets, expert_distance,
-            )  # fmt: skip
-            checks.append((expert_table, expert.group))
-        if not _all_ranks_same(checks, dense.group):
+        if not _all_ranks_same(checks, self.dense.group):
             raise RuntimeError(
                 "gin_overlap: the recv pool layout (segment sizes / release order / offsets / predecessors) differs "
                 "between ranks (dense must match over the sharding group, expert over the moe_sharding group); "
                 "check the recv pool sizes and the bucket split on every rank"
             )
-        self.segment_bytes = segment_bytes
-        self.lower_bounds = lower_bounds
-        self.segment_slots = slot_bytes
-        # start of each segment: intra-node / inter-node in the dense recv window, expert in the expert recv window
-        self.base = [0, segment_bytes[0], 0]
-        self.offsets = (intra_offsets, inter_offsets, expert_offsets)
-        self.distance = (intra_distance, inter_distance, expert_distance)
-        self.dense_recv_bytes = segment_bytes[0] + segment_bytes[1]
-        self.expert_recv_bytes = segment_bytes[2]
+
+        def _extract_mesh_segments(plan, mesh_layout):
+            if mesh_layout is None:
+                return None
+            return {
+                key: plan.segments[key]
+                for key in ("row_send", "row_recv", "col_work", "col_recv")
+                if key in plan.segments
+            }
+
+        self.dense_recv_bytes = dense_plan.recv_bytes
+        self.dense_col_recv_bytes = dense_plan.col_recv_bytes
+        self.dense_mesh_segments = _extract_mesh_segments(
+            dense_plan, self.dense_mesh_layout
+        )
+        self.expert_recv_bytes = expert_plan.recv_bytes
+        self.expert_col_recv_bytes = expert_plan.col_recv_bytes
+        self.expert_mesh_segments = _extract_mesh_segments(
+            expert_plan, self.expert_mesh_layout
+        )
+
+        for kind, plan, mesh_segments in (
+            ("dense", dense_plan, self.dense_mesh_segments),
+            ("expert", expert_plan, self.expert_mesh_segments),
+        ):
+            kind_layout = self.kind_layouts[kind]
+            kind_layout.recv_bytes = plan.recv_bytes
+            kind_layout.col_recv_bytes = plan.col_recv_bytes
+            kind_layout.mesh_segments = mesh_segments
+
+        def _primary_and_totals(segments, direct_key, is_mesh):
+            primary = segments["row_recv" if is_mesh else direct_key]
+            row_send = segments.get("row_send")
+            extra_size = row_send.size if row_send is not None else 0
+            extra_bound = row_send.lower_bound if row_send is not None else 0
+            return (
+                primary,
+                primary.size + extra_size,
+                primary.lower_bound + extra_bound,
+            )
+
+        dense_intra = dense_plan.segments["intra"]
+        dense_inter, dense_inter_bytes, dense_inter_bound = _primary_and_totals(
+            dense_plan.segments, "inter", self.dense_mesh_layout is not None
+        )
+        expert_primary, expert_bytes, expert_bound = _primary_and_totals(
+            expert_plan.segments, "expert", self.expert_mesh_layout is not None
+        )
+        self.segment_bytes = [
+            dense_intra.size,
+            dense_inter_bytes,
+            expert_bytes,
+        ]
+        self.lower_bounds = [
+            dense_intra.lower_bound,
+            dense_inter_bound,
+            expert_bound,
+        ]
+        self.segment_slots = [
+            dense_intra.slot_bytes,
+            dense_inter.slot_bytes,
+            expert_primary.slot_bytes,
+        ]
+        self.base = [0, dense_inter.base, expert_primary.base]
+        self.offsets = (
+            dense_intra.offsets,
+            dense_inter.offsets,
+            expert_primary.offsets,
+        )
+        self.distance = (
+            dense_intra.distances,
+            dense_inter.distances,
+            expert_primary.distances,
+        )
 
     def with_order(self, dense_order, expert_order):
         """Returns a copy of this layout with updated release orders and
@@ -596,61 +1015,184 @@ class _Layout:
         intra_offsets, intra_distance = _recv_pool_ring(
             new_dense_order, self.segment_slots[0], self.segment_bytes[0]
         )
-        inter_offsets, inter_distance = _recv_pool_ring(
-            new_dense_order, self.segment_slots[1], self.segment_bytes[1]
+
+        def _recompute_group_ring(order, mesh_segments, segment_index):
+            if mesh_segments is None:
+                offsets, distances = _recv_pool_ring(
+                    order,
+                    self.segment_slots[segment_index],
+                    self.segment_bytes[segment_index],
+                )
+                return None, offsets, distances
+            updated = {}
+            for key, segment in mesh_segments.items():
+                offsets, distances = _recv_pool_ring(
+                    order, segment.slot_bytes, segment.size
+                )
+                updated[key] = replace(
+                    segment, offsets=offsets, distances=distances
+                )
+            row_recv = updated["row_recv"]
+            return updated, row_recv.offsets, row_recv.distances
+
+        new_dense_mesh_segments, inter_offsets, inter_distance = (
+            _recompute_group_ring(new_dense_order, self.dense_mesh_segments, 1)
         )
-        expert_offsets, expert_distance = _recv_pool_ring(
-            new_expert_order, self.segment_slots[2], self.segment_bytes[2]
+        new_expert_mesh_segments, expert_offsets, expert_distance = (
+            _recompute_group_ring(
+                new_expert_order, self.expert_mesh_segments, 2
+            )
         )
+
         reordered = copy.copy(self)
         reordered.dense_order = new_dense_order
         reordered.expert_order = new_expert_order
         reordered.offsets = (intra_offsets, inter_offsets, expert_offsets)
         reordered.distance = (intra_distance, inter_distance, expert_distance)
+        reordered.dense_mesh_segments = new_dense_mesh_segments
+        reordered.expert_mesh_segments = new_expert_mesh_segments
+        reordered.kind_layouts = {
+            "dense": replace(
+                self.kind_layouts["dense"],
+                order=new_dense_order,
+                mesh_segments=new_dense_mesh_segments,
+            ),
+            "expert": replace(
+                self.kind_layouts["expert"],
+                order=new_expert_order,
+                mesh_segments=new_expert_mesh_segments,
+            ),
+        }
         return reordered
 
     def _host_windows(self):
-        """Host window layout of both groups, each from 0, every area 256 B aligned (the counters need 8 B for the
-        u64 atomics; the window size is padded to 4096 B, kNCCLWindowAlignment, which AllocHostWindow also pads to).
-        dense group: signal (one counter per dense bucket at 8*idx, counting the inter-node puts) | credit_intra (16
-        counters, one per node-local sender) | credit_inter (one counter per node) | intra_arrive (16 counters per
-        dense bucket at intra_arrive + (idx*16 + l)*8, written by node-local sender l) | gather arrive (8 B per
-        dense bucket) | gather intra (16 counters per dense bucket).
-        expert group: signal (one counter per expert bucket at 8*idx) | credit_expert (one counter per group rank) |
-        gather arrive | gather intra, sized by the expert buckets."""
+        """Host window layout of both groups (areas 256 B aligned, total 4096 B
+        aligned).
+          - dense group: signal[nd] | credit_intra[16] | credit_inter[nodes|C]
+            | intra_arrive[16*nd] | gather_arrive[nd] | gather_intra[16*nd].
+          - expert group: signal[ne] | credit_expert[size|C] | gather_arrive[ne]
+            | gather_intra[16*ne].
+          - mesh2d col_group: col_signal[n] | credit_col[R] | gather_col[n].
+        """
         num_dense, num_expert = len(self.dense_numels), len(self.expert_numels)
-        credit_intra = _align(8 * num_dense, 256)
-        credit_inter = _align(credit_intra + 8 * 16, 256)
-        dense_credit_end = credit_inter + 8 * max(self.dense.num_nodes, 1)
-        intra_arrive = _align(dense_credit_end, 256)
-        gather_arrive = _align(intra_arrive + 8 * 16 * num_dense, 256)
-        gather_intra = _align(gather_arrive + 8 * max(num_dense, 1), 256)
-        self.intra_arrive = intra_arrive
+
+        def _advance_offsets(*sizes):
+            cursor, offsets = 0, []
+            for area_bytes in sizes:
+                cursor = _align(cursor + area_bytes, 256)
+                offsets.append(cursor)
+            return offsets
+
+        def _col_host_window(num_buckets, mesh_layout):
+            if mesh_layout is None:
+                return 0, 0, 0
+            credit_col, gather_col = _advance_offsets(
+                8 * num_buckets, 8 * mesh_layout.rows
+            )
+            col_host_bytes = _align(gather_col + 8 * max(num_buckets, 1), 4096)
+            return credit_col, gather_col, col_host_bytes
+
+        dense_credits = (
+            self.dense_mesh_layout.cols
+            if self.dense_mesh_layout is not None
+            else max(self.dense.num_nodes, 1)
+        )
+        (
+            credit_intra,
+            credit_inter,
+            self.intra_arrive,
+            gather_arrive,
+            gather_intra,
+        ) = _advance_offsets(
+            8 * num_dense,
+            8 * 16,
+            8 * dense_credits,
+            8 * 16 * num_dense,
+            8 * max(num_dense, 1),
+        )
         self.gather_dense = (gather_arrive, gather_intra)
         self.dense_host_bytes = _align(
             gather_intra + 8 * 16 * max(num_dense, 1), 4096
         )
-        expert_size = self.expert.size if num_expert else 0
-        credit_expert = _align(8 * num_expert, 256)
-        expert_credit_end = credit_expert + 8 * max(expert_size, 1)
-        expert_gather_arrive = _align(expert_credit_end, 256)
-        expert_gather_intra = _align(
-            expert_gather_arrive + 8 * max(num_expert, 1), 256
+        (
+            self.credit_dense_col,
+            self.gather_dense_col,
+            self.dense_col_host_bytes,
+        ) = _col_host_window(num_dense, self.dense_mesh_layout)
+
+        expert_credits = (
+            self.expert_mesh_layout.cols
+            if self.expert_mesh_layout is not None
+            else (self.expert.size if num_expert else 0)
+        )
+        credit_expert, expert_gather_arrive, expert_gather_intra = (
+            _advance_offsets(
+                8 * num_expert,
+                8 * max(expert_credits, 1),
+                8 * max(num_expert, 1),
+            )
         )
         self.gather_expert = (expert_gather_arrive, expert_gather_intra)
         self.expert_host_bytes = _align(
             expert_gather_intra + 8 * 16 * max(num_expert, 1), 4096
         )
+        (
+            self.credit_expert_col,
+            self.gather_expert_col,
+            self.expert_col_host_bytes,
+        ) = _col_host_window(num_expert, self.expert_mesh_layout)
         self.credit = (credit_intra, credit_inter, credit_expert)
 
+        dense_kind = self.kind_layouts["dense"]
+        dense_kind.host_bytes = self.dense_host_bytes
+        dense_kind.col_host_bytes = self.dense_col_host_bytes
+        dense_kind.credit_col_offset = self.credit_dense_col
+        dense_kind.gather_arrive_offset = gather_arrive
+        dense_kind.gather_intra_arrive_offset = gather_intra
+        dense_kind.gather_col_arrive_offset = self.gather_dense_col
+
+        expert_kind = self.kind_layouts["expert"]
+        expert_kind.host_bytes = self.expert_host_bytes
+        expert_kind.col_host_bytes = self.expert_col_host_bytes
+        expert_kind.credit_col_offset = self.credit_expert_col
+        expert_kind.gather_arrive_offset = expert_gather_arrive
+        expert_kind.gather_intra_arrive_offset = expert_gather_intra
+        expert_kind.gather_col_arrive_offset = self.gather_expert_col
+
     def bucket_table(self):
-        """One (kind, send_offset, signal_offset, shard_numel, arrive_offset, recv_offset_0, recv_offset_1,
-        depth_0, depth_1) per bucket, dense buckets first. depth -1 = no slot in that segment."""
-        rows = []
-        for i, numel in enumerate(self.dense_numels):
-            intra_distance = self.distance[0].get(i)
-            inter_distance = self.distance[1].get(i)
-            rows.append(
+        """One 9-tuple (direct) or 16-tuple (when mesh2d is enabled for dense
+        or expert) per bucket, dense buckets first. depth -1 = no slot in that
+        segment."""
+        use_mesh = (
+            self.dense_mesh_layout is not None
+            or self.expert_mesh_layout is not None
+        )
+
+        def _row_with_mesh(base_row, bucket_idx, mesh_segments):
+            if not use_mesh:
+                return base_row
+            if mesh_segments is None:
+                return (*base_row, 0, -1, 0, -1, 0, -1, 0)
+            row_send = mesh_segments.get("row_send")
+            col_work = mesh_segments["col_work"]
+            col_recv = mesh_segments["col_recv"]
+            return (
+                *base_row,
+                row_send.base + row_send.offsets.get(bucket_idx, 0)
+                if row_send is not None
+                else 0,
+                row_send.distances.get(bucket_idx, -1)
+                if row_send is not None
+                else -1,
+                col_work.base + col_work.offsets.get(bucket_idx, 0),
+                col_work.distances.get(bucket_idx, -1),
+                col_recv.base + col_recv.offsets.get(bucket_idx, 0),
+                col_recv.distances.get(bucket_idx, -1),
+                8 * bucket_idx,
+            )
+
+        rows = [
+            _row_with_mesh(
                 (
                     _LIB.DENSE_BUCKET,
                     self.dense_send[i],
@@ -659,13 +1201,16 @@ class _Layout:
                     self.intra_arrive + i * 16 * 8,
                     self.base[0] + self.offsets[0].get(i, 0),
                     self.base[1] + self.offsets[1].get(i, 0),
-                    -1 if intra_distance is None else intra_distance,
-                    -1 if inter_distance is None else inter_distance,
-                )
+                    self.distance[0].get(i, -1),
+                    self.distance[1].get(i, -1),
+                ),
+                i,
+                self.dense_mesh_segments,
             )
-        for i, numel in enumerate(self.expert_numels):
-            expert_distance = self.distance[2].get(i)
-            rows.append(
+            for i, numel in enumerate(self.dense_numels)
+        ]
+        rows.extend(
+            _row_with_mesh(
                 (
                     _LIB.EXPERT_BUCKET,
                     self.expert_send[i],
@@ -674,11 +1219,24 @@ class _Layout:
                     0,
                     self.base[2] + self.offsets[2].get(i, 0),
                     0,
-                    -1 if expert_distance is None else expert_distance,
+                    self.distance[2].get(i, -1),
                     -1,
-                )
+                ),
+                i,
+                self.expert_mesh_segments,
             )
+            for i, numel in enumerate(self.expert_numels)
+        )
         return rows
+
+    @staticmethod
+    def _fmt_slot(slot_list, seg_bytes):
+        nonzero = [size for size in slot_list if size > 0]
+        median_bytes = statistics.median(nonzero) if nonzero else 0
+        return (
+            f"median slot {median_bytes / 2**20:.1f} MiB, "
+            f"holds {int(seg_bytes // median_bytes) if median_bytes else 0}"
+        )
 
     def log(self, windows):
         names = (
@@ -686,54 +1244,640 @@ class _Layout:
             "dense inter-node segment",
             "expert segment",
         )
+        mesh_segments_by_idx = (
+            None,
+            self.dense_mesh_segments,
+            self.expert_mesh_segments,
+        )
         segment_texts = []
         for i in range(3):
-            slots = [x for x in self.segment_slots[i] if x > 0]
-            median_slot = statistics.median(slots) if slots else 0
-            slots_held = (
-                int(self.segment_bytes[i] // median_slot) if median_slot else 0
+            mesh_segments = mesh_segments_by_idx[i]
+            prefix = (
+                f"{names[i]} {self.segment_bytes[i] / 2**30:.3f} GiB "
+                f"({'auto' if self.auto_sized[i] else 'set'}, lower bound "
+                f"{self.lower_bounds[i] / 2**30:.3f}, "
             )
-            segment_texts.append(
-                f"{names[i]} {self.segment_bytes[i] / 2**30:.3f} GiB ({'auto' if self.auto_sized[i] else 'set'}, lower bound "
-                f"{self.lower_bounds[i] / 2**30:.3f}, median slot {median_slot / 2**20:.1f} MiB, holds {slots_held})"
+            if mesh_segments is not None:
+                mesh_row_keys = [
+                    key
+                    for key in ("row_send", "row_recv")
+                    if key in mesh_segments
+                ]
+                detail = ", ".join(
+                    f"{key} {mesh_segments[key].size / 2**30:.3f} GiB "
+                    f"({self._fmt_slot(mesh_segments[key].slot_bytes, mesh_segments[key].size)})"
+                    for key in mesh_row_keys
+                )
+            else:
+                detail = self._fmt_slot(
+                    self.segment_slots[i], self.segment_bytes[i]
+                )
+            segment_texts.append(f"{prefix}{detail})")
+        same_step_predecessors, _ = _layout_same_step_stats(self)
+        col_pool_texts = [
+            f"{kind_layout.kind} col_group recv {kind_layout.col_recv_bytes / 2**30:.3f} GiB "
+            f"(separate col_group window, additional to gin_overlap_{kind_layout.kind}_recv_pool_gb; "
+            f"total {kind_layout.kind} recv {(kind_layout.recv_bytes + kind_layout.col_recv_bytes) / 2**30:.3f} GiB)"
+            for kind_layout in (
+                self.kind_layouts["dense"],
+                self.kind_layouts["expert"],
             )
-        same_step_predecessors = [
-            count
-            for count, _ in (
-                _same_step_ring_stats(self.dense_order, self.distance[0]),
-                _same_step_ring_stats(self.dense_order, self.distance[1]),
-                _same_step_ring_stats(self.expert_order, self.distance[2]),
-            )
+            if kind_layout.col_recv_bytes > 0
         ]
+        col_pool_suffix = (
+            "; extra col_group recv pools: " + "; ".join(col_pool_texts)
+            if col_pool_texts
+            else ""
+        )
         if dist.get_rank() == 0:
             logger.info(
                 f"[gin_overlap] init: {len(self.dense_numels)} dense buckets (sharding group {self.dense.num_nodes} "
                 f"nodes x {self.dense.ranks_per_node}), {len(self.expert_numels)} expert buckets; recv pool: "
                 + "; ".join(segment_texts)
+                + col_pool_suffix
                 + f"; predecessors in the same step: intra-node {same_step_predecessors[0]} / inter-node "
                 f"{same_step_predecessors[1]} / expert {same_step_predecessors[2]}; windows {windows}"
             )  # fmt: skip
 
 
+def _gin_contexts(cfg=None):
+    """GIN context count hint requested for each device communicator
+    (configured by sharding_configs.gin_overlap_contexts, default
+    GIN_CONTEXTS=2). Must be an integer >= 1."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_contexts
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_contexts must be an "
+            f"integer >= 1, got {raw!r}"
+        )
+    if raw < 1:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_contexts must be >= 1, "
+            f"got {raw}"
+        )
+    return raw
+
+
+def _gin_connection_type(cfg=None):
+    """GIN connection topology for device communicators (configured by
+    sharding_configs.gin_overlap_connection_type, default 'rail'). Returns
+    'rail' or 'full'. Empty or whitespace-only strings fall back to 'rail'.
+    Under 'rail', dense uses NCCL_GIN_CONNECTION_RAIL and expert uses
+    NCCL_GIN_CONNECTION_RAIL when ranks_per_node == 1 or automatically switches
+    to NCCL_GIN_CONNECTION_FULL when ranks_per_node > 1. Under 'full', all
+    groups use NCCL_GIN_CONNECTION_FULL."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_connection_type
+    if not isinstance(raw, str):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_connection_type must be "
+            f"'rail' or 'full', got {raw!r}"
+        )
+    value = raw.strip().lower()
+    if value == "":
+        return "rail"
+    if value not in ("rail", "full"):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_connection_type must be "
+            f"'rail' or 'full', got {raw!r}"
+        )
+    return value
+
+
+def _gin_inter_algo(cfg=None):
+    """Inter-node reduce_scatter / gather strategy (configured by
+    sharding_configs.gin_overlap_inter_algo, default 'auto'): 'auto',
+    'direct', or 'mesh2d'. Empty or whitespace-only strings fall back to
+    'auto'."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_inter_algo
+    if not isinstance(raw, str):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_inter_algo must be "
+            f"'auto', 'direct', or 'mesh2d', got {raw!r}"
+        )
+    value = raw.strip().lower()
+    if value == "":
+        return "auto"
+    if value not in ("auto", "direct", "mesh2d"):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_inter_algo must be "
+            f"'auto', 'direct', or 'mesh2d', got {raw!r}"
+        )
+    return value
+
+
+def _gin_mesh_threshold(cfg=None):
+    """Node-count threshold above which inter_algo='auto' activates mesh2d
+    (configured by sharding_configs.gin_overlap_mesh_threshold, default
+    GIN_MESH_THRESHOLD=32). Must be an integer >= 1."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_mesh_threshold
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_threshold must be "
+            f"an integer >= 1, got {raw!r}"
+        )
+    if raw < 1:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_threshold must be "
+            f">= 1, got {raw}"
+        )
+    return raw
+
+
+def _gin_mesh_shape(cfg=None):
+    """Optional explicit RxC 2D-mesh shape override for the sharding (dense)
+    group (configured by sharding_configs.gin_overlap_mesh_shape, default '').
+    Returns (R, C) or None (automatic factorization). Applies only to sharding
+    (dense) when inter_algo != 'direct'; moe_sharding always uses automatic
+    factorization."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_mesh_shape
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape must be in "
+            f"'RxC' format (e.g. '2x4'), got {raw!r}"
+        )
+    stripped = raw.strip()
+    if stripped == "":
+        return None
+    parts = stripped.lower().split("x")
+    if len(parts) != 2:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape must be in "
+            f"'RxC' format (e.g. '2x4'), got {raw!r}"
+        )
+    try:
+        rows, cols = int(parts[0].strip()), int(parts[1].strip())
+    except ValueError as e:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape must contain "
+            f"integer dimensions 'RxC', got {raw!r}"
+        ) from e
+    if rows < 2 or cols < 2:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape requires "
+            f"R >= 2 and C >= 2, got {rows}x{cols}"
+        )
+    return (rows, cols)
+
+
+def _factor_mesh2d(num_nodes):
+    """Factors num_nodes into (R, C) with R * C == num_nodes and R >= 2,
+    C >= 2, picking a pair close to sqrt(num_nodes) while preferring C
+    divisible by 32 or 16 when within 5% of the minimum R + C (so contiguous
+    16/32-node blocks land in the same row; allows R > C when needed to align
+    C, breaking ties in favor of R <= C). Returns None if num_nodes < 4 or
+    prime."""
+    if num_nodes < 4:
+        return None
+    pairs = []
+    for r in range(2, math.isqrt(num_nodes) + 1):
+        if num_nodes % r == 0:
+            c = num_nodes // r
+            pairs.append((r, c))
+            if r != c:
+                pairs.append((c, r))
+    if not pairs:
+        return None
+    best_sum = min(r + c for r, c in pairs)
+    candidates = [p for p in pairs if p[0] + p[1] <= best_sum * 1.05]
+
+    def _score(pair):
+        r, c = pair
+        align_tier = 0 if c % 32 == 0 else (1 if c % 16 == 0 else 2)
+        return (align_tier, r + c, abs(c - r), 0 if r <= c else 1)
+
+    return min(candidates, key=_score)
+
+
+def _resolve_inter_strategy(
+    num_nodes,
+    ranks_per_node,
+    what,
+    inter_algo,
+    threshold,
+    mesh_shape=None,
+    is_expert=False,
+):
+    """Resolves ('direct', None) or ('mesh2d', (R, C)) for one group."""
+    if inter_algo == "direct":
+        if mesh_shape is not None and not is_expert and dist.get_rank() == 0:
+            logger.warning(
+                f"[gin_overlap] sharding_configs.gin_overlap_mesh_shape={mesh_shape[0]}x{mesh_shape[1]} "
+                "is ignored when inter_algo='direct'"
+            )
+        return "direct", None
+
+    if not is_expert and mesh_shape is not None:
+        r, c = mesh_shape
+        if r * c != num_nodes:
+            raise ValueError(
+                f"gin_overlap: sharding_configs.gin_overlap_mesh_shape={r}x{c} expects "
+                f"{r * c} nodes, but {what} group has {num_nodes} nodes"
+            )
+        return "mesh2d", (r, c)
+
+    if inter_algo == "auto" and num_nodes <= threshold:
+        return "direct", None
+    if is_expert and ranks_per_node > 1:
+        if dist.get_rank() == 0:
+            logger.warning(
+                f"[gin_overlap] {what} has ranks_per_node={ranks_per_node} "
+                "(> 1), which is unsupported by inter_algo=mesh2d; "
+                "falling back to inter_algo=direct"
+            )
+        return "direct", None
+
+    shape = _factor_mesh2d(num_nodes)
+    if shape is not None:
+        return "mesh2d", shape
+    if not is_expert and inter_algo == "mesh2d":
+        raise ValueError(
+            f"gin_overlap: inter_algo='mesh2d' cannot factor "
+            f"{what} num_nodes={num_nodes} into R x C (R >= 2, C >= 2)"
+        )
+    if dist.get_rank() == 0:
+        extra = "" if is_expert else f" (> threshold {threshold})"
+        logger.warning(
+            f"[gin_overlap] {what} num_nodes={num_nodes}{extra} cannot be "
+            "factored into a 2D mesh R x C (R >= 2, C >= 2); falling back "
+            "to inter_algo=direct, which incurs O(N) QPs and connection "
+            "memory growth at large node counts. Consider adjusting the "
+            "node count to a composite number to enable mesh2d."
+        )
+    return "direct", None
+
+
+def _mesh2d_subgroup_rank_tuples(rank_lists, mesh_layout, what):
+    """Returns ``(sorted_row_tuples, sorted_col_tuples)`` across all unique
+    sibling groups in ``rank_lists`` using ``mesh_layout``'s strided mapping."""
+    expected_len = mesh_layout.total_size
+    unique_rank_lists = sorted({tuple(r) for r in rank_lists})
+    row_rank_tuples = set()
+    col_rank_tuples = set()
+    for ranks in unique_rank_lists:
+        if len(ranks) != expected_len:
+            raise RuntimeError(
+                f"gin_overlap: sibling {what} group has "
+                f"{len(ranks)} ranks, expected {expected_len} for "
+                f"mesh {mesh_layout.rows}x{mesh_layout.cols} x "
+                f"{mesh_layout.ranks_per_node}"
+            )
+        for row in range(mesh_layout.rows):
+            row_rank_tuples.add(
+                tuple(ranks[idx] for idx in mesh_layout.row_member_indices(row))
+            )
+        for col in range(mesh_layout.cols):
+            for local_rank in range(mesh_layout.ranks_per_node):
+                col_rank_tuples.add(
+                    tuple(
+                        ranks[idx]
+                        for idx in mesh_layout.col_member_indices(
+                            col, local_rank
+                        )
+                    )
+                )
+    return sorted(row_rank_tuples), sorted(col_rank_tuples)
+
+
+def _create_mesh2d_new_groups(rank_lists, mesh_layout, what):
+    """Creates all unique row subgroups in wave 1 and all unique column
+    subgroups in wave 2 via ``dist.new_group()`` in deterministic global order.
+
+    Wave 1 creates all ``R`` row groups in parallel and wave 2 creates all
+    ``C * L`` column groups in parallel under
+    ``FLAGS_eager_communication_connection=1``, avoiding extra serialization
+    waves from lexicographically interleaving column groups ahead of row groups.
+
+    Passes ``nccl_config`` with ``num_rma_ctx=0`` when supported so these
+    GIN-only subgroups do not spawn Host RMA proxy threads or full-mesh RMA QPs."""
+    row_tuples, col_tuples = _mesh2d_subgroup_rank_tuples(
+        rank_lists, mesh_layout, what
+    )
+    nccl_config = dist.create_nccl_config({"num_rma_ctx": 0})
+    new_group_kwargs = (
+        {"nccl_config": nccl_config} if nccl_config is not None else {}
+    )
+    built = {}
+    for sub_ranks in (*row_tuples, *col_tuples):
+        built[sub_ranks] = dist.new_group(list(sub_ranks), **new_group_kwargs)
+    return built
+
+
+def _gather_mesh2d_world_siblings(
+    dense_layout, dense_mesh, expert_layout, expert_mesh, world_size
+):
+    """Symmetrically collects ``(dense_ranks, dense_mesh, expert_ranks,
+    expert_mesh)`` from every rank in the default world group via a single
+    ``dist.all_gather_object()`` call.
+
+    Must be invoked by ALL ranks in the world. Returns
+    ``(dense_by_mesh, expert_by_mesh)``, each mapping a ``(rows, cols)`` mesh
+    shape to its sorted unique list of sibling rank lists."""
+    local_info = (
+        list(dense_layout.group.ranks),
+        dense_mesh,
+        list(expert_layout.group.ranks) if expert_mesh is not None else None,
+        expert_mesh,
+    )
+    gathered = []
+    dist.all_gather_object(gathered, local_info)
+
+    dense_by_mesh, expert_by_mesh, covered = {}, {}, set()
+    for dense_ranks, d_mesh, expert_ranks, e_mesh in gathered:
+        dense_tuple = tuple(dense_ranks)
+        covered.update(dense_tuple)
+        if d_mesh is not None:
+            dense_by_mesh.setdefault(tuple(d_mesh), set()).add(dense_tuple)
+        if e_mesh is not None:
+            expert_by_mesh.setdefault(tuple(e_mesh), set()).add(
+                tuple(expert_ranks)
+            )
+
+    if len(covered) < world_size:
+        raise RuntimeError(
+            "gin_overlap: dist.all_gather_object() returned incomplete "
+            f"sibling rank lists covering {len(covered)}/{world_size} ranks; "
+            "creating mesh2d subgroups from incomplete sibling groups would "
+            "misalign dist.new_group() global group IDs"
+        )
+    return tuple(
+        {
+            mesh_key: [list(ranks) for ranks in sorted(rank_set)]
+            for mesh_key, rank_set in sorted(by_mesh.items())
+        }
+        for by_mesh in (dense_by_mesh, expert_by_mesh)
+    )
+
+
+def _build_mesh2d_subgroups(
+    group_layout,
+    mesh,
+    hcg,
+    is_expert=False,
+    sibling_rank_lists=None,
+):
+    """Partitions ``group_layout`` into ``(row_layout, col_layout)`` for an
+    ``R x C`` 2D node mesh without creating a device communicator on the full
+    group.
+
+    Uses pure 2-wave ``dist.new_group()`` creation across all sibling groups in
+    identical global order so TCPStore group IDs never collide under TP / EP /
+    PP: Wave 1 creates all unique row subgroups in parallel and Wave 2 creates
+    all unique column subgroups in parallel.
+
+    This helper never initiates an implicit world-level collective such as
+    ``dist.all_gather_object()``. Callers must either pass
+    ``sibling_rank_lists`` (collected symmetrically across the world) or supply
+    an ``hcg`` implementing ``_fsdp_comm_lists(is_expert=...)``; otherwise
+    single-global-group layouts use ``[list(my_ranks)]`` and partial groups
+    (``len(my_ranks) < world_size``) fail fast with ``RuntimeError``."""
+    kind = "expert" if is_expert else "dense"
+    mesh_layout = (
+        mesh
+        if isinstance(mesh, _Mesh2DLayout)
+        else _Mesh2DLayout(
+            rows=mesh[0],
+            cols=mesh[1],
+            ranks_per_node=group_layout.ranks_per_node,
+            col_major=_default_mesh2d_col_major(kind),
+        )
+    )
+    my_ranks = tuple(group_layout.group.ranks)
+    my_row = mesh_layout.row(group_layout.rank)
+    my_col = mesh_layout.col(group_layout.rank)
+    my_local = mesh_layout.local(group_layout.rank)
+    my_row_ranks = tuple(
+        my_ranks[idx] for idx in mesh_layout.row_member_indices(my_row)
+    )
+    my_col_ranks = tuple(
+        my_ranks[idx]
+        for idx in mesh_layout.col_member_indices(my_col, my_local)
+    )
+
+    if sibling_rank_lists is not None:
+        all_rank_lists = sibling_rank_lists
+    elif hcg is not None and hasattr(hcg, "_fsdp_comm_lists"):
+        all_rank_lists = hcg._fsdp_comm_lists(is_expert=is_expert)
+    else:
+        all_rank_lists = None
+
+    if not all_rank_lists or my_ranks not in {tuple(r) for r in all_rank_lists}:
+        world_size = dist.get_world_size()
+        if len(my_ranks) < world_size:
+            source = (
+                "sibling_rank_lists"
+                if sibling_rank_lists is not None
+                else "hcg._fsdp_comm_lists"
+            )
+            raise RuntimeError(
+                f"gin_overlap: cannot build mesh2d subgroups for "
+                f"{group_layout.what} because {source} did not provide "
+                f"sibling rank lists containing this group (group "
+                f"size={len(my_ranks)} < world_size={world_size}); creating "
+                "subgroups from only local ranks would misalign "
+                "dist.new_group() global group IDs across sibling groups"
+            )
+        all_rank_lists = [list(my_ranks)]
+
+    built = _create_mesh2d_new_groups(
+        all_rank_lists, mesh_layout, group_layout.what
+    )
+    row_layout = _GroupLayout(built[my_row_ranks], f"{group_layout.what}_row")
+    col_layout = _GroupLayout(built[my_col_ranks], f"{group_layout.what}_col")
+    if (
+        row_layout.size,
+        row_layout.ranks_per_node,
+        row_layout.node_index,
+        row_layout.rank_in_node,
+        col_layout.size,
+        col_layout.ranks_per_node,
+        col_layout.node_index,
+        col_layout.rank_in_node,
+    ) != (
+        mesh_layout.cols * mesh_layout.ranks_per_node,
+        mesh_layout.ranks_per_node,
+        my_col,
+        my_local,
+        mesh_layout.rows,
+        1,
+        my_row,
+        0,
+    ):
+        raise RuntimeError(
+            f"gin_overlap: mesh2d subgroup topology mismatch for "
+            f"{group_layout.what} ({mesh_layout.rows}x{mesh_layout.cols}): "
+            f"row_group=(size={row_layout.size}, rpn={row_layout.ranks_per_node}, "
+            f"node={row_layout.node_index}, local={row_layout.rank_in_node}), "
+            f"col_group=(size={col_layout.size}, rpn={col_layout.ranks_per_node}, "
+            f"node={col_layout.node_index}, local={col_layout.rank_in_node})"
+        )
+    return row_layout, col_layout
+
+
+def _validate_gin_connection_topology(layout, rail_only):
+    """Rejects communication group topologies that require cross-rail GIN puts
+    under rail-only mode:
+    - moe_sharding / moe_sharding_row: requires ranks_per_node == 1 (expert
+      puts and credits target all ranks in the group, including same-node
+      peers).
+    Matches C++ ValidateGinGroupRailTopology and NCCL ncclTeamRail semantics
+    (communicator-local ranks_per_node / lsa_size).
+    """
+    if layout is None or not rail_only:
+        return
+    if (
+        layout.what in ("moe_sharding", "moe_sharding_row")
+        and layout.ranks_per_node > 1
+    ):
+        raise RuntimeError(
+            f"gin_overlap: moe_sharding group has ranks_per_node={layout.ranks_per_node} "
+            f"(> 1, GPUs per node={layout.local_size}), which is unsupported under "
+            "NCCL_GIN_CONNECTION_RAIL (rail_only=True) because expert puts and credits "
+            "target all ranks in moe_sharding including non-rail peers. Ensure the "
+            "moe_sharding group has at most 1 member per node (ranks_per_node == 1) "
+            "or set sharding_configs.gin_overlap_connection_type='full'."
+        )
+
+
+def _resolve_group_rail_only(layout, connection_type, validate=True):
+    """Resolves whether a group uses NCCL_GIN_CONNECTION_RAIL (True) or
+    NCCL_GIN_CONNECTION_FULL (False). Returns None if layout is None."""
+    if layout is None:
+        return None
+    if connection_type == "full":
+        rail_only = False
+    elif connection_type == "rail":
+        rail_only = not (
+            layout.what in ("moe_sharding", "moe_sharding_row")
+            and layout.ranks_per_node > 1
+        )
+    else:
+        raise ValueError(
+            f"gin_overlap: invalid connection_type {connection_type!r}"
+        )
+    if validate:
+        _validate_gin_connection_topology(layout, rail_only)
+    return rail_only
+
+
+def _check_gin_config_consistent(
+    dense_layout,
+    expert_layout,
+    gin_contexts,
+    connection_type,
+    dense_rail_only,
+    expert_rail_only,
+    inter_algo="auto",
+    mesh_threshold=GIN_MESH_THRESHOLD,
+    mesh_shape=None,
+):
+    """Collective: verifies all ranks agree on GIN communicator and inter-node
+    strategy settings before _resolve_inter_strategy(), _Layout collectives, or
+    any ncclDevCommCreate call (mismatched gin_contexts deadlocks inside NCCL
+    GDAKI context creation; mismatched rail_only causes inconsistent
+    rankStride / barrier allocation; mismatched inter_algo / mesh_threshold /
+    mesh_shape causes local ValueError divergence or mismatched-shape
+    all_reduce deadlocks inside _Layout)."""
+    checks = [
+        (
+            (
+                gin_contexts,
+                connection_type,
+                dense_rail_only,
+                inter_algo,
+                mesh_threshold,
+                mesh_shape,
+            ),
+            dense_layout.group,
+        )
+    ]
+    if expert_layout is not None:
+        checks.append(
+            (
+                (
+                    gin_contexts,
+                    connection_type,
+                    expert_rail_only,
+                    inter_algo,
+                    mesh_threshold,
+                ),
+                expert_layout.group,
+            )
+        )
+    if not _all_ranks_same(checks, dense_layout.group):
+        raise RuntimeError(
+            "gin_overlap: GIN communicator settings "
+            f"(gin_contexts={gin_contexts}, "
+            f"connection_type={connection_type!r}, "
+            f"dense_rail_only={dense_rail_only}, "
+            f"expert_rail_only={expert_rail_only}, "
+            f"inter_algo={inter_algo!r}, "
+            f"mesh_threshold={mesh_threshold}, "
+            f"mesh_shape={mesh_shape!r}) differ between ranks "
+            "(dense must match over the sharding group, expert over the "
+            "moe_sharding group); ensure sharding_configs.gin_overlap_contexts, "
+            "sharding_configs.gin_overlap_connection_type, "
+            "sharding_configs.gin_overlap_inter_algo, "
+            "sharding_configs.gin_overlap_mesh_threshold, and "
+            "sharding_configs.gin_overlap_mesh_shape are set identically on "
+            "every rank"
+        )
+
+
 class _GroupWindows:
     """Windows of one group (collective over the group): send and recv windows from ncclMemAlloc, registered with
     register_comm_buffer and zeroed; the host window from alloc_host_window; then the device communicator, whose LSA
-    team must match the node layout."""
+    team must match the node layout. When `shared_send` is provided, reuses that already-allocated send tensor and
+    registers it on this group without allocating a second send buffer. When `verify_group` is provided, runs the
+    12-byte verification all_reduce on `verify_group` instead of `layout.group` so that GIN-only subgroups never run a
+    standard NCCL collective."""
 
-    def __init__(self, layout, send_bytes, recv_bytes, host_bytes):
+    def __init__(
+        self,
+        layout,
+        send_bytes,
+        recv_bytes,
+        host_bytes,
+        gin_contexts=None,
+        rail_only=None,
+        shared_send=None,
+        verify_group=None,
+    ):
         from paddle.distributed.collective import _nccl_symmetric_empty
+
+        if gin_contexts is None:
+            gin_contexts = _gin_contexts()
+        if rail_only is None:
+            rail_only = _resolve_group_rail_only(layout, _gin_connection_type())
+        else:
+            _validate_gin_connection_topology(layout, rail_only)
 
         pg = layout.group.process_group
         self.layout = layout
-        self.send = _nccl_symmetric_empty(
-            [max(send_bytes, 4096) // 4], paddle.float32
+
+        def _alloc_sym(nbytes):
+            buf = _nccl_symmetric_empty(
+                [max(nbytes, 4096) // 4], paddle.float32
+            )
+            buf.zero_()
+            return buf
+
+        self.send = (
+            shared_send if shared_send is not None else _alloc_sym(send_bytes)
         )
-        self.send.zero_()
         self.send_window = pg.register_comm_buffer(self.send)
-        self.recv = _nccl_symmetric_empty(
-            [max(recv_bytes, 4096) // 4], paddle.float32
-        )
-        self.recv.zero_()
+        self.recv = _alloc_sym(recv_bytes)
         self.recv_window = pg.register_comm_buffer(self.recv)
         paddle.device.synchronize()
         self.host_window, _, self.host_bytes = pg.alloc_host_window(host_bytes)
@@ -742,13 +1886,21 @@ class _GroupWindows:
                 f"gin_overlap: window registration of the {layout.what} group returned no window (the loaded NCCL "
                 "has no window API)"
             )
-        dev_comm = pg.get_or_create_dev_comm(GIN_CONTEXTS)
+        dev_comm = pg.get_or_create_dev_comm(gin_contexts, rail_only=rail_only)
+        actual_rail_only = bool(dev_comm.get("gin_rail_only", rail_only))
         dev_comm_usable = int(
             dev_comm["gin_context_count"] >= 1
             and dev_comm["lsa_size"] == layout.ranks_per_node
             and dev_comm["lsa_rank"] == layout.rank_in_node
+            and actual_rail_only == rail_only
         )
-        # MIN of [usable, -ranks_per_node, ranks_per_node]: all usable, and the max and min of ranks_per_node agree
+        # MIN of [usable, -ranks_per_node, ranks_per_node]: all usable, and the max and min of ranks_per_node agree.
+        # In mesh2d mode, run this check on the parent group (verify_group) rather than the newly created row/col
+        # subgroup so that GIN-only subgroups never execute a standard NCCL collective and therefore avoid activating
+        # lazy NCCL_RUNTIME_CONNECT collective channel buffers.
+        reduce_group = (
+            verify_group if verify_group is not None else layout.group
+        )
         usable_and_ranks_per_node = paddle.to_tensor(
             [dev_comm_usable, -layout.ranks_per_node, layout.ranks_per_node],
             dtype="int32",
@@ -756,18 +1908,26 @@ class _GroupWindows:
         dist.all_reduce(
             usable_and_ranks_per_node,
             op=dist.ReduceOp.MIN,
-            group=layout.group,
+            group=reduce_group,
         )
         if int(usable_and_ranks_per_node[0]) != 1 or int(
             -usable_and_ranks_per_node[1]
         ) != int(usable_and_ranks_per_node[2]):
             raise RuntimeError(
                 f"gin_overlap: the device communicator of the {layout.what} group is unusable, or its LSA team "
-                f"differs from the node layout (GIN contexts {dev_comm['gin_context_count']}, lsa_rank "
-                f"{dev_comm['lsa_rank']}, lsa_size {dev_comm['lsa_size']}; from the rank list rank_in_node "
-                f"{layout.rank_in_node}, ranks_per_node {layout.ranks_per_node}; GPUs per node {layout.local_size})"
+                f"differs from the node layout (GIN contexts {dev_comm['gin_context_count']}, gin_rail_only "
+                f"{actual_rail_only}, lsa_rank {dev_comm['lsa_rank']}, lsa_size {dev_comm['lsa_size']}; from the "
+                f"rank list rank_in_node {layout.rank_in_node}, ranks_per_node {layout.ranks_per_node}; GPUs per "
+                f"node {layout.local_size})"
             )
         self.gin_contexts = dev_comm["gin_context_count"]
+        self.gin_rail_only = actual_rail_only
+        self.connected_peers = (
+            layout.num_nodes if self.gin_rail_only else layout.size
+        )
+        # Each GIN context allocates one QP per connected peer plus one
+        # loopback QP for self.
+        self.est_gdaki_qps = (self.connected_peers + 1) * self.gin_contexts
 
     def handles(self):
         return (self.send_window, self.recv_window, self.host_window)
@@ -833,56 +1993,77 @@ def _alias_2d(b, window, offset, padded_numel):
 
 # ============================================================ Muon 2D gather table
 def _gather_table(layout, dense_2d, expert_2d, dense_index, expert_index):
-    """One (unified bucket index, owner group rank, arrive_offset, intra_arrive_offset) per Muon 2D bucket.
-    arrive_offset = inter-node arrival counter of the bucket on the owner, intra_arrive_offset = start of its 16
-    same-node arrival counters. Collective: the table must match over each group (crc)."""
+    """One 4-tuple (direct: unified bucket index, owner group rank,
+    arrive_offset, intra_arrive_offset) or 5-tuple (mesh2d: adds
+    col_arrive_offset) per Muon 2D bucket. Collective: the table must match
+    over each group (crc)."""
     num_dense = len(layout.dense_numels)
+    use_mesh_tuple = (
+        layout.dense_mesh_layout is not None
+        or layout.expert_mesh_layout is not None
+    )
     rows, bucket_tables = [], {"dense": [], "expert": []}
-    for kind, buckets, index, group_layout, (gather_arrive, gather_intra) in (
-        ("dense", dense_2d, dense_index, layout.dense, layout.gather_dense),
-        (
-            "expert",
-            expert_2d,
-            expert_index,
-            layout.expert,
-            layout.gather_expert,
-        ),
+    for kind_layout, buckets, index in (
+        (layout.kind_layouts["dense"], dense_2d, dense_index),
+        (layout.kind_layouts["expert"], expert_2d, expert_index),
     ):
+        kind = kind_layout.kind
+        group_layout = kind_layout.group_layout
+        is_mesh = kind_layout.mesh_layout is not None
         for bucket in buckets:
             kind_index = index[id(bucket)]
             _, padded_numel, owner = bucket._gin_owner_bucket
-            want = (layout.dense_numels if kind == "dense" else layout.expert_numels)[kind_index]  # fmt: skip
-            if padded_numel != want:
+            expected_numel = kind_layout.numels[kind_index]
+            if padded_numel != expected_numel:
                 raise RuntimeError(
-                    f"gin_overlap: 2D {kind} bucket {kind_index} has padded size {padded_numel}, the layout has {want}"
+                    f"gin_overlap: 2D {kind} bucket {kind_index} has padded "
+                    f"size {padded_numel}, the layout has {expected_numel}"
                 )
-            send = (layout.dense_send if kind == "dense" else layout.expert_send)[kind_index]  # fmt: skip
+            send_offset = kind_layout.send_offsets[kind_index]
             unified = kind_index if kind == "dense" else num_dense + kind_index
-            rows.append(
-                (
-                    unified,
-                    owner,
-                    gather_arrive + 8 * kind_index,
-                    gather_intra + kind_index * 16 * 8,
-                )
+            base_row = (
+                unified,
+                owner,
+                kind_layout.gather_arrive_offset + 8 * kind_index,
+                kind_layout.gather_intra_arrive_offset + kind_index * 16 * 8,
             )
+            if use_mesh_tuple:
+                col_arrive = (
+                    kind_layout.gather_col_arrive_offset + 8 * kind_index
+                    if is_mesh
+                    else 0
+                )
+                rows.append((*base_row, col_arrive))
+            else:
+                rows.append(base_row)
             bucket_tables[kind].append(
-                (kind_index, send, padded_numel // group_layout.size, owner)
+                (
+                    kind_index,
+                    send_offset,
+                    padded_numel // group_layout.size,
+                    owner,
+                )
             )
     checks = [
         (
-            (layout.gather_dense, num_dense, layout.dense.ranks_per_node, sorted(bucket_tables["dense"])),
-            layout.dense.group,
-        )
-    ]  # fmt: skip
-    if layout.expert_numels:
-        checks.append(
             (
-                (layout.gather_expert, len(layout.expert_numels), layout.expert.ranks_per_node,
-                 sorted(bucket_tables["expert"])),
-                layout.expert.group,
-            )
-        )  # fmt: skip
+                (
+                    kind_layout.gather_arrive_offset,
+                    kind_layout.gather_intra_arrive_offset,
+                ),
+                kind_layout.gather_col_arrive_offset,
+                len(kind_layout.numels),
+                kind_layout.group_layout.ranks_per_node,
+                sorted(bucket_tables[kind_layout.kind]),
+            ),
+            kind_layout.group_layout.group,
+        )
+        for kind_layout in (
+            layout.kind_layouts["dense"],
+            layout.kind_layouts["expert"],
+        )
+        if kind_layout.kind == "dense" or kind_layout.numels
+    ]
     if not _all_ranks_same(checks, layout.dense.group):
         raise RuntimeError(
             "gin_overlap: the 2D-bucket table (bucket / send offset / shard size / owner) or the gather counter "
@@ -945,6 +2126,202 @@ def _select_1d_2d(opt, world, moe_group, where):
     return expert_1d + expert_2d, dense_1d + dense_2d, expert_2d, dense_2d
 
 
+@dataclass(frozen=True)
+class _Mesh2DSiblingPlan:
+    """Result of symmetric world/PP sibling discovery before mesh2d
+    dist.new_group() creation."""
+
+    dense_by_mesh: dict | None = None
+    expert_by_mesh: dict | None = None
+    sync_expert_mesh_for_pp: tuple | None = None
+
+
+def _discover_mesh2d_siblings(
+    hcg,
+    layout,
+    inter_algo,
+    mesh_threshold,
+    mesh_shape,
+    pp_degree,
+    moe_group,
+):
+    """Symmetric sibling discovery across the world before mesh2d
+    dist.new_group() calls:
+    - Standard hcg with _fsdp_comm_lists uses a 4-byte PP MAX all_reduce on
+      heterogeneous PP stages (no world all_gather_object).
+    - Custom hcg without _fsdp_comm_lists runs one world all_gather_object()
+      when mesh2d is possible on partial groups."""
+    if inter_algo == "direct":
+        return _Mesh2DSiblingPlan()
+    dense_layout = layout.dense
+    dense_mesh = layout.dense_mesh
+    expert_layout = layout.expert
+    expert_mesh = layout.expert_mesh
+    if hcg is None or not hasattr(hcg, "_fsdp_comm_lists"):
+        world_size = dist.get_world_size()
+        local_size = dense_layout.local_size
+        world_nodes = (
+            world_size // local_size
+            if world_size % local_size == 0
+            else world_size
+        )
+        mesh2d_possible = world_nodes >= 4 and (
+            inter_algo == "mesh2d"
+            or mesh_shape is not None
+            or world_nodes > mesh_threshold
+        )
+        has_partial = dense_layout.size < world_size or (
+            moe_group is not None
+            and 4 <= getattr(moe_group, "nranks", 0) < world_size
+        )
+        if mesh2d_possible and has_partial:
+            dense_by_mesh, expert_by_mesh = _gather_mesh2d_world_siblings(
+                dense_layout, dense_mesh, expert_layout, expert_mesh, world_size
+            )
+            return _Mesh2DSiblingPlan(
+                dense_by_mesh=dense_by_mesh, expert_by_mesh=expert_by_mesh
+            )
+        return _Mesh2DSiblingPlan()
+
+    if (
+        pp_degree > 1
+        and moe_group is not None
+        and getattr(moe_group, "nranks", 1) >= 4
+    ):
+        probe_layout = expert_layout or _GroupLayout(moe_group, "moe_sharding")
+        probe_mesh = expert_mesh
+        if (
+            probe_mesh is None
+            and probe_layout.ranks_per_node == 1
+            and (
+                inter_algo == "mesh2d"
+                or probe_layout.num_nodes > mesh_threshold
+            )
+        ):
+            probe_mesh = _factor_mesh2d(probe_layout.num_nodes)
+        if probe_mesh is not None:
+            flag = paddle.to_tensor(
+                [int(expert_mesh is not None)], dtype="int32"
+            )
+            pp_group = (
+                hcg.get_pipe_parallel_group()
+                if hasattr(hcg, "get_pipe_parallel_group")
+                else None
+            )
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=pp_group)
+            if int(flag[0]) == 1 and expert_mesh is None:
+                return _Mesh2DSiblingPlan(sync_expert_mesh_for_pp=probe_mesh)
+    return _Mesh2DSiblingPlan()
+
+
+def _setup_mesh2d_subgroups(
+    kind_layout,
+    by_mesh,
+    hcg,
+    *,
+    sync_mesh_for_pp=None,
+):
+    """Creates mesh2d (row_layout, col_layout) for one kind while aligning
+    dist.new_group() calls across sibling groups and heterogeneous PP stages."""
+    is_expert = kind_layout.kind == "expert"
+    what = "moe_sharding" if is_expert else "sharding"
+    mesh_layout = kind_layout.mesh_layout
+    sibling_ranks_per_node = (
+        1 if is_expert else kind_layout.group_layout.ranks_per_node
+    )
+    sibling_col_major = (
+        mesh_layout.col_major
+        if mesh_layout is not None
+        else _default_mesh2d_col_major(kind_layout.kind)
+    )
+    row_layout, col_layout = None, None
+    if by_mesh is not None:
+        for mesh_key, rank_lists in by_mesh.items():
+            if mesh_layout is not None and mesh_key == mesh_layout.shape:
+                row_layout, col_layout = _build_mesh2d_subgroups(
+                    kind_layout.group_layout,
+                    mesh_layout,
+                    hcg,
+                    is_expert=is_expert,
+                    sibling_rank_lists=rank_lists,
+                )
+            else:
+                other_mesh_layout = _Mesh2DLayout(
+                    rows=mesh_key[0],
+                    cols=mesh_key[1],
+                    ranks_per_node=sibling_ranks_per_node,
+                    col_major=sibling_col_major,
+                )
+                _create_mesh2d_new_groups(rank_lists, other_mesh_layout, what)
+    elif mesh_layout is not None:
+        row_layout, col_layout = _build_mesh2d_subgroups(
+            kind_layout.group_layout,
+            mesh_layout,
+            hcg,
+            is_expert=is_expert,
+        )
+    elif sync_mesh_for_pp is not None:
+        comm_lists = hcg._fsdp_comm_lists(is_expert=is_expert)
+        if not comm_lists:
+            raise RuntimeError(
+                f"gin_overlap: cannot align {what} mesh2d subgroups across "
+                f"heterogeneous PP stages because "
+                f"hcg._fsdp_comm_lists(is_expert={is_expert}) returned no "
+                "sibling rank lists"
+            )
+        sync_mesh_layout = _Mesh2DLayout(
+            rows=sync_mesh_for_pp[0],
+            cols=sync_mesh_for_pp[1],
+            ranks_per_node=sibling_ranks_per_node,
+            col_major=sibling_col_major,
+        )
+        _create_mesh2d_new_groups(comm_lists, sync_mesh_layout, what)
+    if mesh_layout is not None and row_layout is None:
+        raise RuntimeError(
+            f"gin_overlap: mesh2d is enabled for {what} with shape "
+            f"{mesh_layout.rows}x{mesh_layout.cols}, but no matching sibling "
+            "subgroup was built"
+        )
+    return row_layout, col_layout
+
+
+def _init_group_windows(
+    kind_layout, row_layout, col_layout, *, gin_contexts, rail_only
+):
+    """Creates (windows, col_windows, sched_pg) for one group (direct or mesh2d)."""
+    group_layout = kind_layout.group_layout
+    if group_layout is None:
+        return None, None, None
+    window_kwargs = {"gin_contexts": gin_contexts, "rail_only": rail_only}
+    if kind_layout.mesh_layout is not None:
+        row_win = _GroupWindows(
+            row_layout,
+            kind_layout.send_bytes,
+            kind_layout.recv_bytes,
+            kind_layout.host_bytes,
+            verify_group=group_layout.group,
+            **window_kwargs,
+        )
+        col_win = _GroupWindows(
+            col_layout,
+            kind_layout.send_bytes,
+            kind_layout.col_recv_bytes,
+            kind_layout.col_host_bytes,
+            shared_send=row_win.send,
+            verify_group=group_layout.group,
+            **window_kwargs,
+        )
+        return row_win, col_win, row_layout.group.process_group
+    win = _GroupWindows(
+        group_layout,
+        kind_layout.send_bytes,
+        kind_layout.recv_bytes,
+        kind_layout.host_bytes,
+        **window_kwargs,
+    )
+    return win, None, group_layout.group.process_group
+
+
 def _hook_action():
     from paddle.distributed.fleet.utils.tensor_fusion_helper import HOOK_ACTION
 
@@ -1004,6 +2381,11 @@ def build_grad_comm_scheduler(opt):
         raise ValueError(
             f"sharding_configs.gin_overlap_timeout must be positive, got {cfg.gin_overlap_timeout}"
         )
+    gin_contexts = _gin_contexts(cfg)
+    connection_type = _gin_connection_type(cfg)
+    inter_algo = _gin_inter_algo(cfg)
+    mesh_threshold = _gin_mesh_threshold(cfg)
+    mesh_shape = _gin_mesh_shape(cfg)
     hcg = opt._hcg
     pp_degree = hcg.get_pipe_parallel_world_size()
     if pp_degree > 1:
@@ -1034,39 +2416,122 @@ def build_grad_comm_scheduler(opt):
         )
     dense_layout = _GroupLayout(world, "sharding")
     expert_layout = _GroupLayout(moe_group, "moe_sharding") if expert else None
+    dense_rail_only, expert_rail_only = (
+        _resolve_group_rail_only(lay, connection_type, validate=False)
+        for lay in (dense_layout, expert_layout)
+    )
+    _check_gin_config_consistent(
+        dense_layout,
+        expert_layout,
+        gin_contexts,
+        connection_type,
+        dense_rail_only,
+        expert_rail_only,
+        inter_algo=inter_algo,
+        mesh_threshold=mesh_threshold,
+        mesh_shape=mesh_shape,
+    )
+    for lay, rail in (
+        (dense_layout, dense_rail_only),
+        (expert_layout, expert_rail_only),
+    ):
+        _validate_gin_connection_topology(lay, rail)
+    dense_algo, dense_mesh = _resolve_inter_strategy(
+        dense_layout.num_nodes,
+        dense_layout.ranks_per_node,
+        "sharding",
+        inter_algo,
+        mesh_threshold,
+        mesh_shape=mesh_shape,
+        is_expert=False,
+    )
+    expert_algo, expert_mesh = (
+        _resolve_inter_strategy(
+            expert_layout.num_nodes,
+            expert_layout.ranks_per_node,
+            "moe_sharding",
+            inter_algo,
+            mesh_threshold,
+            mesh_shape=None,
+            is_expert=True,
+        )
+        if expert
+        else ("direct", None)
+    )
+    if (
+        mesh_shape is not None
+        and inter_algo != "direct"
+        and (
+            expert
+            or (moe_group is not None and getattr(moe_group, "nranks", 1) > 1)
+        )
+        and dist.get_rank() == 0
+    ):
+        logger.info(
+            f"[gin_overlap] sharding_configs.gin_overlap_mesh_shape={mesh_shape[0]}x{mesh_shape[1]} "
+            "applies only to the sharding (dense) group; moe_sharding uses "
+            "automatic 2D mesh factorization"
+        )
+
+    def _bucket_numels(buckets):
+        return [
+            b._gin_owner_bucket[1]
+            if getattr(b, "_gin_owner_bucket", None) is not None
+            else b.grad_storage._numel()
+            for b in buckets
+        ]
+
     order = (_release_order(opt, dense), _release_order(opt, expert))
     layout = _Layout(
         dense_layout,
         expert_layout,
-        [
-            b._gin_owner_bucket[1]
-            if getattr(b, "_gin_owner_bucket", None) is not None
-            else b.grad_storage._numel()
-            for b in dense
-        ],
-        [
-            b._gin_owner_bucket[1]
-            if getattr(b, "_gin_owner_bucket", None) is not None
-            else b.grad_storage._numel()
-            for b in expert
-        ],
+        _bucket_numels(dense),
+        _bucket_numels(expert),
         order,
         cfg,
+        dense_mesh=dense_mesh,
+        expert_mesh=expert_mesh,
     )
-    dense_windows = _GroupWindows(
-        dense_layout,
-        layout.dense_send_bytes,
-        layout.dense_recv_bytes,
-        layout.dense_host_bytes,
+
+    sibling_plan = _discover_mesh2d_siblings(
+        hcg,
+        layout,
+        inter_algo,
+        mesh_threshold,
+        mesh_shape,
+        pp_degree,
+        moe_group,
     )
-    expert_windows = None
-    if expert:
-        expert_windows = _GroupWindows(
-            expert_layout,
-            layout.expert_send_bytes,
-            layout.expert_recv_bytes,
-            layout.expert_host_bytes,
-        )
+
+    dense_kind_layout = layout.kind_layouts["dense"]
+    expert_kind_layout = layout.kind_layouts["expert"]
+
+    dense_row_layout, dense_col_layout = _setup_mesh2d_subgroups(
+        dense_kind_layout,
+        sibling_plan.dense_by_mesh,
+        hcg,
+    )
+    dense_windows, dense_col_windows, dense_sched_pg = _init_group_windows(
+        dense_kind_layout,
+        dense_row_layout,
+        dense_col_layout,
+        gin_contexts=gin_contexts,
+        rail_only=dense_rail_only,
+    )
+    expert_row_layout, expert_col_layout = _setup_mesh2d_subgroups(
+        expert_kind_layout,
+        sibling_plan.expert_by_mesh,
+        hcg,
+        sync_mesh_for_pp=sibling_plan.sync_expert_mesh_for_pp,
+    )
+    expert_windows, expert_col_windows, expert_sched_pg = _init_group_windows(
+        expert_kind_layout,
+        expert_row_layout,
+        expert_col_layout,
+        gin_contexts=gin_contexts,
+        rail_only=expert_rail_only,
+    )
+
     dense_index = {id(b): i for i, b in enumerate(dense)}
     expert_index = {id(b): i for i, b in enumerate(expert)}
     gather = _gather_table(
@@ -1089,23 +2554,41 @@ def build_grad_comm_scheduler(opt):
     paddle.device.synchronize()
 
     credit_intra, credit_inter, credit_expert = layout.credit
-    new_scheduler = GinGradCommScheduler(
-        dense_group=world.process_group,
-        expert_group=moe_group.process_group if expert else None,
-        dense_windows=dense_windows.handles(),
-        expert_windows=expert_windows.handles() if expert else (0, 0, 0),
-        buckets=layout.bucket_table(),
-        dense_order=layout.dense_order,
-        expert_order=[num_dense + i for i in layout.expert_order],
-        credit_intra_offset=credit_intra,
-        credit_inter_offset=credit_inter,
-        credit_expert_offset=credit_expert,
-        gather=gather,
-        num_window_marks=NUM_WINDOW_MARKS,
-        num_tail_marks=num_dense + len(expert) + TAIL_EXTRA_MARKS,
-    )
-    # keep the windows alive as long as the scheduler
+    sched_kwargs = {
+        "dense_group": dense_sched_pg,
+        "expert_group": expert_sched_pg,
+        "dense_windows": dense_windows.handles(),
+        "expert_windows": expert_windows.handles() if expert else (0, 0, 0),
+        "buckets": layout.bucket_table(),
+        "dense_order": layout.dense_order,
+        "expert_order": [num_dense + i for i in layout.expert_order],
+        "credit_intra_offset": credit_intra,
+        "credit_inter_offset": credit_inter,
+        "credit_expert_offset": credit_expert,
+        "gather": gather,
+        "num_window_marks": NUM_WINDOW_MARKS,
+        "num_tail_marks": num_dense + len(expert) + TAIL_EXTRA_MARKS,
+    }
+    for kind_layout, col_win in (
+        (dense_kind_layout, dense_col_windows),
+        (expert_kind_layout, expert_col_windows),
+    ):
+        if kind_layout.mesh_layout is not None:
+            prefix = kind_layout.kind
+            sched_kwargs.update(
+                {
+                    f"{prefix}_mesh_rows": kind_layout.mesh_layout.rows,
+                    f"{prefix}_mesh_cols": kind_layout.mesh_layout.cols,
+                    f"{prefix}_mesh_col_major": kind_layout.mesh_layout.col_major,
+                    f"{prefix}_col_group": col_win.layout.group.process_group,
+                    f"{prefix}_col_windows": col_win.handles(),
+                    f"credit_{prefix}_col_offset": kind_layout.credit_col_offset,
+                }
+            )
+    new_scheduler = GinGradCommScheduler(**sched_kwargs)
+    # keep the windows and sub-groups alive as long as the scheduler
     scheduler_state = (layout, dense_windows, expert_windows)
+    mesh_state = (dense_col_windows, expert_col_windows)
     order_recorder = []
 
     hook_kw = {"use_comm": True} if is_v2 else {}
@@ -1120,6 +2603,7 @@ def build_grad_comm_scheduler(opt):
             )
     opt._gin_scheduler = new_scheduler
     opt._gin_scheduler_state = scheduler_state
+    opt._gin_mesh_state = mesh_state
     opt._gin_buckets = dense + expert
     opt._gin_dynamic_order_state = {
         "recorder": order_recorder,
@@ -1129,14 +2613,66 @@ def build_grad_comm_scheduler(opt):
         "num_expert": len(expert),
     }
     dist.barrier(group=world)
-    windows = "; ".join(
-        f"{group_windows.layout.what} group send {group_windows.send._numel() * 4 / 2**30:.3f} + recv "
-        f"{group_windows.recv._numel() * 4 / 2**30:.3f} GiB, host {group_windows.host_bytes} B, GIN contexts "
-        f"{group_windows.gin_contexts}"
-        for group_windows in (dense_windows, expert_windows)
+    active_windows = [
+        group_windows
+        for group_windows in (
+            dense_windows,
+            dense_col_windows,
+            expert_windows,
+            expert_col_windows,
+        )
         if group_windows is not None
+    ]
+    total_est_qps = sum(gw.est_gdaki_qps for gw in active_windows)
+    windows = (
+        "; ".join(
+            f"{gw.layout.what} group send {gw.send._numel() * 4 / 2**30:.3f} + recv "
+            f"{gw.recv._numel() * 4 / 2**30:.3f} GiB, host {gw.host_bytes} B, "
+            f"connection={'RAIL' if gw.gin_rail_only else 'FULL'}, GIN contexts "
+            f"{gw.gin_contexts}, peers={gw.connected_peers}, "
+            f"est_gdaki_qps={gw.est_gdaki_qps}"
+            for gw in active_windows
+        )
+        + f"; total est_gdaki_qps_per_gpu={total_est_qps}"
     )
     layout.log(windows)
+    if (
+        dense_kind_layout.mesh_layout is not None
+        or expert_kind_layout.mesh_layout is not None
+    ) and dist.get_rank() == 0:
+        mesh_items = [
+            (dense_kind_layout, dense_algo, dense_windows, dense_col_windows)
+        ]
+        if expert:
+            mesh_items.append(
+                (
+                    expert_kind_layout,
+                    expert_algo,
+                    expert_windows,
+                    expert_col_windows,
+                )
+            )
+        parts = [
+            (
+                f"{kind_layout.kind} inter_algo=mesh2d "
+                f"({kind_layout.mesh_layout.rows}x{kind_layout.mesh_layout.cols}), "
+                f"row_group size={row_win.layout.size}, "
+                f"col_group size={col_win.layout.size}, "
+                f"gin_contexts={row_win.gin_contexts}, "
+                f"est_gdaki_qps={row_win.est_gdaki_qps + col_win.est_gdaki_qps}, "
+                f"row_recv={kind_layout.recv_bytes / 2**30:.3f} GiB, "
+                f"col_recv={kind_layout.col_recv_bytes / 2**30:.3f} GiB "
+                f"(extra on col_group, not deducted from gin_overlap_{kind_layout.kind}_recv_pool_gb)"
+                if kind_layout.mesh_layout is not None
+                else f"{kind_layout.kind} inter_algo={algo}"
+            )
+            for kind_layout, algo, row_win, col_win in mesh_items
+        ]
+        logger.info(
+            "[gin_overlap] init mesh2d: "
+            + "; ".join(parts)
+            + f"; total est_gdaki_qps_per_gpu={total_est_qps}"
+        )
     if gather and dist.get_rank() == 0:
         logger.info(
             f"[gin_overlap] init: {len(gather)} 2D buckets gathered to their owners (dense {len(dense_2d)} / "
@@ -1206,12 +2742,23 @@ def _same_step_ring_stats(order, distance):
     are cross-step dependencies and are excluded. Returns ``-1`` for
     ``same_step_min_depth`` when there are no same-step predecessors.
     """
-    same_step_depths = []
-    for pos, bucket in enumerate(order):
-        d = distance.get(bucket)
-        if d is not None and d <= pos:
-            same_step_depths.append(d)
+    same_step_depths = [
+        d
+        for pos, bucket in enumerate(order)
+        if (d := distance.get(bucket)) is not None and d <= pos
+    ]
     return len(same_step_depths), min(same_step_depths, default=-1)
+
+
+def _layout_same_step_stats(layout):
+    stats = [
+        _same_step_ring_stats(order, distance)
+        for order, distance in zip(
+            (layout.dense_order, layout.dense_order, layout.expert_order),
+            layout.distance,
+        )
+    ]
+    return [c for c, _ in stats], [d for _, d in stats]
 
 
 def _reconfigure_release_order(opt, state):
@@ -1296,44 +2843,20 @@ def _reconfigure_release_order(opt, state):
     )
 
     if world.rank == 0:
-        d_moved, d_inv = _order_diff_stats(
+        dense_moved, dense_inversions = _order_diff_stats(
             old_layout.dense_order, new_layout.dense_order
         )
-        e_moved, e_inv = _order_diff_stats(
+        expert_moved, expert_inversions = _order_diff_stats(
             old_layout.expert_order, new_layout.expert_order
         )
-        old_stats = [
-            _same_step_ring_stats(order, distance)
-            for order, distance in zip(
-                (
-                    old_layout.dense_order,
-                    old_layout.dense_order,
-                    old_layout.expert_order,
-                ),
-                old_layout.distance,
-            )
-        ]
-        new_stats = [
-            _same_step_ring_stats(order, distance)
-            for order, distance in zip(
-                (
-                    new_layout.dense_order,
-                    new_layout.dense_order,
-                    new_layout.expert_order,
-                ),
-                new_layout.distance,
-            )
-        ]
-        old_same_step = [count for count, _ in old_stats]
-        new_same_step = [count for count, _ in new_stats]
-        old_min_depth = [depth for _, depth in old_stats]
-        new_min_depth = [depth for _, depth in new_stats]
+        old_same_step, old_min_depth = _layout_same_step_stats(old_layout)
+        new_same_step, new_min_depth = _layout_same_step_stats(new_layout)
         logger.info(
             f"[gin_overlap] release order reconfigured after Step 1 "
             f"(global rank {dist.get_rank()}): "
-            f"dense moved={d_moved}/{num_dense} inversions_fixed={d_inv} "
+            f"dense moved={dense_moved}/{num_dense} inversions_fixed={dense_inversions} "
             f"old={old_layout.dense_order} -> new={new_layout.dense_order}; "
-            f"expert moved={e_moved}/{num_expert} inversions_fixed={e_inv} "
+            f"expert moved={expert_moved}/{num_expert} inversions_fixed={expert_inversions} "
             f"old={old_layout.expert_order} -> new={new_layout.expert_order}; "
             f"same-step predecessors (intra/inter/expert): "
             f"{old_same_step[0]}/{old_same_step[1]}/{old_same_step[2]} -> "
