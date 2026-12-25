@@ -176,8 +176,9 @@ std::vector<T> GetVectorFromTensor(const DenseTensor* x);
  *  non-blocking streams finish before the copy accesses device memory. No-op
  *  for blocking streams, non-GPU places, during CUDA/HIP Graph capture, or
  *  when the device context has not been initialized.
- *  \param place Target device place whose active GPU stream to synchronize. */
-PADDLE_API void SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place);
+ *  \param place Target device place whose active GPU stream to synchronize.
+ *  \return true iff a non-blocking stream was synchronized. */
+PADDLE_API bool SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place);
 
 /*! \brief Synchronize the legacy default GPU stream on `place` after a
  *  blocking host-to-device or device-to-device write when the active stream is

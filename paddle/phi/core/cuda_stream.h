@@ -46,7 +46,10 @@ class CUDAStream {
 
  public:
   PADDLE_API CUDAStream(const Place& place, const Stream& stream)
-      : place_(place), stream_(stream) {}
+      : place_(place),
+        stream_(stream),
+        non_blocking_(QueryStreamNonBlocking(
+            reinterpret_cast<gpuStream_t>(stream.id()))) {}
   PADDLE_API explicit CUDAStream(const Place& place,
                                  gpuStream_t external_raw_stream);
 
@@ -59,7 +62,14 @@ class CUDAStream {
 
   gpuStream_t raw_stream() const { return reinterpret_cast<gpuStream_t>(id()); }
 
+  bool is_non_blocking() const noexcept { return non_blocking_; }
+
+  // Must not be called concurrently with readers of raw_stream() or
+  // is_non_blocking().
   void set_raw_stream(gpuStream_t stream) {
+    if (stream == raw_stream()) {
+      return;
+    }
     if (owned_ && stream_.id() != 0) {
       backends::gpu::GPUDeviceGuard guard(place_.device);
 #ifdef PADDLE_WITH_HIP
@@ -69,6 +79,7 @@ class CUDAStream {
 #endif
     }
     stream_ = Stream(reinterpret_cast<StreamId>(stream));
+    non_blocking_ = QueryStreamNonBlocking(stream);
   }
 
   StreamId id() const { return stream_.id(); }
@@ -90,9 +101,12 @@ class CUDAStream {
   PADDLE_API ~CUDAStream();
 
  private:
+  PADDLE_API static bool QueryStreamNonBlocking(gpuStream_t stream) noexcept;
+
   Place place_;
   Stream stream_;
   bool owned_{false};  // whether the stream is created and owned by self
+  bool non_blocking_{false};
 };
 
 }  // namespace phi

@@ -18,6 +18,9 @@
 #include <vector>
 
 #include "paddle/phi/backends/context_pool.h"
+#ifdef PADDLE_WITH_CUDA
+#include "paddle/phi/backends/gpu/cuda/cuda_graph.h"
+#endif
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/core/cuda_stream.h"
@@ -223,16 +226,148 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
     phi::backends::gpu::GpuStreamSync(main_stream->raw_stream());
   }
 
-  // 6. Direct helper APIs & streamless GPUContext safety.
-  phi::SyncCurrentGPUStreamBeforeBlockingCopy(phi::CPUPlace());
+  // 6. Direct helper APIs, CUDAStream::is_non_blocking() cache & streamless
+  // GPUContext safety.
+  EXPECT_FALSE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(phi::CPUPlace()));
   phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(phi::CPUPlace());
 
+  EXPECT_TRUE(nb_stream.is_non_blocking());
+  phi::CUDAStream blk_stream(
+      gpu0, /*priority=*/0, phi::CUDAStream::StreamFlag::kDefaultFlag);
+  EXPECT_FALSE(blk_stream.is_non_blocking());
+
+  phi::CUDAStream ext_nb(gpu0, nb_stream.raw_stream());
+  phi::CUDAStream ext_blk(gpu0, blk_stream.raw_stream());
+  phi::CUDAStream ext_null(gpu0, static_cast<gpuStream_t>(nullptr));
+  EXPECT_TRUE(ext_nb.is_non_blocking());
+  EXPECT_FALSE(ext_blk.is_non_blocking());
+  EXPECT_FALSE(ext_null.is_non_blocking());
+
+  phi::CUDAStream mut_stream(
+      gpu0,
+      phi::Stream(reinterpret_cast<phi::StreamId>(blk_stream.raw_stream())));
+  EXPECT_FALSE(mut_stream.is_non_blocking());
+  mut_stream.set_raw_stream(nb_stream.raw_stream());
+  EXPECT_TRUE(mut_stream.is_non_blocking());
+  mut_stream.set_raw_stream(blk_stream.raw_stream());
+  EXPECT_FALSE(mut_stream.is_non_blocking());
+  mut_stream.set_raw_stream(nullptr);
+  EXPECT_FALSE(mut_stream.is_non_blocking());
+
+  ctx->SetCUDAStream(&blk_stream, /*clear=*/false);
+  EXPECT_FALSE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0));
+  ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
+  EXPECT_TRUE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0));
+  ctx->SetCUDAStream(main_stream, /*clear=*/false);
+
+  EXPECT_NE(ctx->cuda_stream_or_null(), nullptr);
   phi::GPUContext streamless_ctx(gpu0, /*init=*/false);
+  EXPECT_EQ(streamless_ctx.cuda_stream_or_null(), nullptr);
+  phi::GPUContext moved_src(gpu0, /*init=*/false);
+  phi::GPUContext moved_dst(std::move(moved_src));
+  EXPECT_EQ(moved_src.cuda_stream_or_null(), nullptr);
+  EXPECT_EQ(moved_dst.cuda_stream_or_null(), nullptr);
+
   streamless_ctx.SetHostAllocator(&ctx->GetHostAllocator());
   phi::DenseTensor h_uninit;
   EXPECT_NO_THROW(phi::Copy(
       streamless_ctx, d_mid, phi::CPUPlace(), /*blocking=*/true, &h_uninit));
   ASSERT_EQ(h_uninit.numel(), kNumel);
   EXPECT_FLOAT_EQ(h_uninit.data<float>()[0], main_is_blocking ? 21.5f : 13.5f);
+
+#ifdef PADDLE_WITH_CUDA
+  // 7. CUDA Graph capture must skip host stream sync and return false.
+  {
+    ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
+    phi::backends::gpu::CUDAGraph::BeginCapture(
+        gpu0, nb_stream.raw_stream(), cudaStreamCaptureModeRelaxed);
+    EXPECT_FALSE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0));
+    auto captured = phi::backends::gpu::CUDAGraph::EndCapture();
+    EXPECT_NE(captured, nullptr);
+    ctx->SetCUDAStream(main_stream, /*clear=*/false);
+  }
+#endif
+
+  // 8. Cross-GPU blocking D2D with non-blocking streams on both devices.
+  int device_count = 0;
+#ifdef PADDLE_WITH_HIP
+  ASSERT_EQ(hipGetDeviceCount(&device_count), hipSuccess);
+#else
+  ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+#endif
+  if (device_count >= 2) {
+    phi::backends::gpu::GPUDeviceGuard dev_restore(0);
+    phi::GPUPlace gpu1(1);
+    auto* ctx1 = static_cast<phi::GPUContext*>(
+        phi::DeviceContextPool::Instance().Get(gpu1));
+    ASSERT_NE(ctx1, nullptr);
+    phi::CUDAStream* main_stream1 = ctx1->cuda_stream();
+    struct StreamRestoreGuard {
+      phi::GPUContext* c0;
+      phi::CUDAStream* s0;
+      phi::GPUContext* c1;
+      phi::CUDAStream* s1;
+      ~StreamRestoreGuard() {
+        if (c1 && s1) c1->SetCUDAStream(s1, /*clear=*/false);
+        if (c0 && s0) c0->SetCUDAStream(s0, /*clear=*/false);
+      }
+    } restore_streams{ctx, main_stream, ctx1, main_stream1};
+
+    phi::CUDAStream nb_stream1(
+        gpu1, /*priority=*/0, phi::CUDAStream::StreamFlag::kStreamNonBlocking);
+
+    ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
+    ctx1->SetCUDAStream(&nb_stream1, /*clear=*/false);
+
+    // 8a. Cross-GPU blocking D2D gpu0 -> gpu1 (ctx1 on dst device).
+    {
+      phi::backends::gpu::GPUDeviceGuard g0(0);
+      LaunchDelayedFill(
+          d_src_ptr, kNumel, 55.5f, kSpinCycles, nb_stream.raw_stream());
+    }
+    phi::DenseTensor d_gpu1;
+    phi::Copy(*ctx1, d_src, gpu1, /*blocking=*/true, &d_gpu1);
+
+    phi::DenseTensor d_gpu1_out;
+    d_gpu1_out.Resize({kNumel});
+    {
+      phi::backends::gpu::GPUDeviceGuard g1(1);
+      float* d_gpu1_out_ptr = ctx1->Alloc<float>(&d_gpu1_out);
+      LaunchCopyPlusOne(d_gpu1.data<float>(),
+                        d_gpu1_out_ptr,
+                        kNumel,
+                        nb_stream1.raw_stream());
+    }
+    phi::DenseTensor h_gpu1_out;
+    phi::Copy(
+        *ctx1, d_gpu1_out, phi::CPUPlace(), /*blocking=*/true, &h_gpu1_out);
+    ASSERT_EQ(h_gpu1_out.numel(), kNumel);
+    for (int i = 0; i < kNumel; ++i) {
+      ASSERT_FLOAT_EQ(h_gpu1_out.data<float>()[i], 56.5f);
+    }
+
+    // 8b. Reverse cross-GPU blocking D2D gpu1 -> gpu0 (ctx on dst device).
+    {
+      phi::backends::gpu::GPUDeviceGuard g1(1);
+      LaunchDelayedFill(d_gpu1_out.data<float>(),
+                        kNumel,
+                        77.25f,
+                        kSpinCycles,
+                        nb_stream1.raw_stream());
+    }
+    phi::DenseTensor d_gpu0_back;
+    phi::Copy(*ctx, d_gpu1_out, gpu0, /*blocking=*/true, &d_gpu0_back);
+    {
+      phi::backends::gpu::GPUDeviceGuard g0(0);
+      LaunchCopyPlusOne(
+          d_gpu0_back.data<float>(), d_out_ptr, kNumel, nb_stream.raw_stream());
+    }
+    phi::DenseTensor h_gpu0_out;
+    phi::Copy(*ctx, d_out, phi::CPUPlace(), /*blocking=*/true, &h_gpu0_out);
+    ASSERT_EQ(h_gpu0_out.numel(), kNumel);
+    for (int i = 0; i < kNumel; ++i) {
+      ASSERT_FLOAT_EQ(h_gpu0_out.data<float>()[i], 78.25f);
+    }
+  }
 }
 #endif  // defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)

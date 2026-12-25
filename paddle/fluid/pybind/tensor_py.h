@@ -397,9 +397,11 @@ void TensorSetElement(DenseTensor *self, size_t offset, T elem) {
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
     auto p = self->place();
     T *a = self->mutable_data<T>(p);
-    phi::SyncCurrentGPUStreamBeforeBlockingCopy(p);
+    const bool synced_nb = phi::SyncCurrentGPUStreamBeforeBlockingCopy(p);
     paddle::memory::Copy(p, a + offset, CPUPlace(), &elem, sizeof(T), nullptr);
-    phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(p);
+    if (synced_nb) {
+      phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(p);
+    }
 #endif
   } else if (phi::is_custom_place(self->place())) {
 #if defined(PADDLE_WITH_CUSTOM_DEVICE)
@@ -503,9 +505,11 @@ void SetTensorFromPyArrayT(
 #else
       const gpuMemcpyKind kind = cudaMemcpyHostToDevice;
 #endif
-      phi::SyncCurrentGPUStreamBeforeBlockingCopy(place);
+      const bool synced_nb = phi::SyncCurrentGPUStreamBeforeBlockingCopy(place);
       paddle::platform::GpuMemcpySync(dst, array.data(), array.nbytes(), kind);
-      phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(place);
+      if (synced_nb) {
+        phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(place);
+      }
 
     } else if (phi::is_cuda_pinned_place(place)) {
       auto dst = self->mutable_data<T>(place);
