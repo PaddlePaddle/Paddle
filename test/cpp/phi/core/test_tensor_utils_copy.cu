@@ -213,8 +213,13 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
         d_src_ptr, kNumel, 21.5f, kSpinCycles * 2, main_stream->raw_stream());
     phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0);
     phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(gpu0);
-    phi::Copy(*ctx, d_src, gpu0, /*blocking=*/true, &d_mid);
     EXPECT_TRUE(IsStreamBusy(main_stream->raw_stream()));
+    phi::Copy(*ctx, d_src, gpu0, /*blocking=*/true, &d_mid);
+#ifndef PADDLE_WITH_HIP
+    // Per CUDA API Synchronization Behavior, cudaMemcpy(D2D) does not perform
+    // host-side synchronization, so main_stream remains busy on CUDA.
+    EXPECT_TRUE(IsStreamBusy(main_stream->raw_stream()));
+#endif
     phi::backends::gpu::GpuStreamSync(main_stream->raw_stream());
   }
 
