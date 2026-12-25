@@ -273,14 +273,28 @@ def ffn(src, encoder_layer, ffn_fc1_act="relu"):
         w1 = encoder_layer.linear1.weight.numpy()
         w2 = encoder_layer.linear2.weight.numpy()
         # fc1
-        x1 = fc(src, w1)
+        x1 = fc(src, w1) + encoder_layer.linear1.bias.numpy()
         x1 = relu(x1)
         # fc2
-        x2 = fc(x1, w2)
+        x2 = fc(x1, w2) + encoder_layer.linear2.bias.numpy()
         return x2
 
 
 class TestTransformer(unittest.TestCase):
+    def test_projection_bias(self):
+        with base.dygraph.guard(base.CPUPlace()):
+            attr = paddle.ParamAttr()
+            for bias_attr in (None, attr):
+                attention = MultiHeadAttention(8, 2, bias_attr=bias_attr)
+                for proj in (
+                    attention.q_proj,
+                    attention.k_proj,
+                    attention.v_proj,
+                    attention.out_proj,
+                ):
+                    np.testing.assert_array_equal(proj.bias.numpy(), 0)
+            self.assertIsNone(attr.initializer)
+
     def test_multi_head_attention(self):
         def multihead_attention_test_helper(self_attention, cache):
             paddle.seed(2020)

@@ -14,10 +14,12 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 import paddle
 from paddle import in_dynamic_mode
+from paddle.base.data_feeder import convert_dtype
 from paddle.utils.decorator_utils import (
     ParamAliasDecorator,
     param_one_alias,
@@ -25,6 +27,7 @@ from paddle.utils.decorator_utils import (
 )
 
 from .. import functional as F
+from ..initializer import Constant, Uniform
 from .layers import Layer
 
 if TYPE_CHECKING:
@@ -119,6 +122,21 @@ class Identity(Layer):
         return input
 
 
+def _default_bias_initializer(
+    fan_in: int, dtype: DTypeLike
+) -> Uniform | Constant:
+    # Paddle represents bfloat16 as uint16 in convert_dtype.
+    if fan_in <= 0 or convert_dtype(dtype) not in (
+        'float16',
+        'uint16',
+        'float32',
+        'float64',
+    ):
+        return Constant(0.0)
+    bound = 1.0 / math.sqrt(fan_in)
+    return Uniform(-bound, bound)
+
+
 class Linear(Layer):
     r"""
 
@@ -151,7 +169,8 @@ class Linear(Layer):
             If it is set to None or one kind of ParamAttr, a bias parameter will
             be created according to ParamAttr. For detailed information, please refer
             to paddle.ParamAttr. The default value is None and the bias will be
-            initialized to zero.
+            initialized from Uniform(-1/sqrt(in_features), 1/sqrt(in_features)).
+            If ``in_features`` is zero, the bias is initialized to zero.
         name (str|None, optional): Normally there is no need for user to set this parameter.
             For detailed information, please refer to :ref:`api_guide_Name` .
 
@@ -232,6 +251,9 @@ class Linear(Layer):
             attr=self._bias_attr,
             dtype=self._dtype,
             is_bias=True,
+            default_initializer=_default_bias_initializer(
+                in_features, self._dtype
+            ),
         )
         self.name = name
 
