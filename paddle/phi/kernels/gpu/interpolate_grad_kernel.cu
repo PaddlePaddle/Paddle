@@ -27,6 +27,7 @@
 #include "paddle/phi/kernels/funcs/interpolate_function.h"
 #include "paddle/phi/kernels/funcs/math_cuda_utils.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
+#include "paddle/common/flags.h"
 #include "paddle/phi/kernels/gpu/interpolate.cuh"
 #include "paddle/phi/kernels/primitive/datamover_primitives.h"
 
@@ -37,6 +38,10 @@
 
 COMMON_DECLARE_bool(use_accuracy_compatible_kernel);
 
+#if defined(PADDLE_WITH_CUDA) && !defined(PADDLE_WITH_HIP)
+#include "paddle/common/flags.h"
+COMMON_DECLARE_bool(cudnn_deterministic);
+#endif
 namespace phi {
 
 template <typename T>
@@ -1464,9 +1469,12 @@ static void Interpolate2DCUDABwd(
   if ("nearest" == interp_method) {
     if (data_layout == DataLayout::NCHW) {
       if constexpr (std::is_same<T, float>::value) {
+
         // The original FP32 mapping must represent every output index exactly.
         constexpr int64_t kMaxExactFloatIndex = int64_t{1} << 24;
-        if (!align_corners && ratio_h == 0.5f && ratio_w == 0.5f &&
+        if (FLAGS_cudnn_deterministic && !align_corners &&
+            ratio_h == 0.5f &&
+            ratio_w == 0.5f &&
             out_h <= kMaxExactFloatIndex && out_w <= kMaxExactFloatIndex &&
             out_h == 2 * static_cast<int64_t>(in_h) &&
             out_w == 2 * static_cast<int64_t>(in_w) &&
