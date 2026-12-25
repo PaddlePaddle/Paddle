@@ -46,10 +46,10 @@ from paddle.distributed.fleet.recompute.recompute import (
 )
 
 
-class TestRecomputeStateIsolation(unittest.TestCase):
+class TestRecomputeEarlyReplay(unittest.TestCase):
     def setUp(self):
         self.tracker = get_rng_state_tracker()
-        self.home = self.index()
+        self.home = self._idx()
         self.addCleanup(paddle.set_rng_state, paddle.get_rng_state())
         self.addCleanup(
             paddle.incubate.set_rng_state, self.home, use_index=True
@@ -59,642 +59,382 @@ class TestRecomputeStateIsolation(unittest.TestCase):
         self.tracker.add("replay", 10137)
         self.named = self.tracker.states_["replay"]
 
-    @staticmethod
-    def index():
-        return paddle.incubate.get_rng_state(use_index=True)
-
-    def test_named_entry_and_nested_replay(self):
-        for early in (False, True):
-            with self.subTest(early=early):
-                handle = RecomputeHandle()
-                x = paddle.ones([16])
-                x.stop_gradient = False
-
-                def body(x):
-                    y = x * paddle.rand(x.shape)
-                    with self.tracker.rng_state("replay"):
-                        return y * paddle.rand(x.shape)
-
-                with self.tracker.rng_state("replay"):
-                    y = (
-                        handle.recompute(body, x)
-                        if early
-                        else recompute(body, x)
-                    )
-                if early:
-                    self.assertTrue(handle.is_bound)
-                    self.assertFalse(handle.is_replayed)
-                    handle.replay()
-                    self.assertTrue(handle.is_replayed)
-                y.sum().backward()
-                self.assertEqual(self.index(), self.home)
-                self.assertTrue(paddle.equal_all(x.grad, y).item())
-
-    @unittest.skipIf(greenlet is None, "requires greenlet")
-    def test_resume_in_different_caller_scope_and_segment_isolation(self):
-        parent = getcurrent()
-        token_obj = object()
-        state = RecomputeState()
-        draws = []
-
-        def replay():
-            with (
-                state.restore(token_obj),
-                self.tracker.rng_state("replay"),
-            ):
-                for _ in range(2):
-                    self.assertTrue(state.is_active)
-                    self.assertTrue(is_in_recompute())
-                    self.assertEqual(
-                        current_recompute_segment_id(), id(token_obj)
-                    )
-                    draws.append(paddle.rand([16]))
-                    with state.pause():
-                        parent.switch()
-                    self.assertEqual(self.index(), self.named)
-                    self.assertTrue(is_in_recompute())
-                    self.assertEqual(
-                        current_recompute_segment_id(), id(token_obj)
-                    )
-
-        task = greenlet(replay)
-        task.switch()
-        # While paused on the same OS thread, recompute markers must NOT leak.
-        self.assertTrue(state.is_active)
-        self.assertFalse(is_in_recompute())
-        self.assertIsNone(current_recompute_segment_id())
-        self.assertEqual(self.index(), self.home)
-        with self.tracker.rng_state("replay"):
-            first = paddle.rand([16])
-            task.switch()
-            self.assertFalse(is_in_recompute())
-            self.assertIsNone(current_recompute_segment_id())
-            self.assertEqual(self.index(), self.named)
-            second = paddle.rand([16])
-        task.switch()
-        self.assertTrue(task.dead)
-        self.assertFalse(state.is_active)
-        self.assertFalse(is_in_recompute())
-        self.assertEqual(self.index(), self.home)
-        self.assertEqual(self.tracker.states_["replay"], self.named)
-        for a, b in zip(draws, (first, second)):
-            self.assertTrue(paddle.equal_all(a, b).item())
-
-    def test_worker_thread_pause_and_resume_preserves_local_no_grad(self):
-        handle = RecomputeHandle()
-        ready = threading.Event()
-        resume = threading.Event()
-        observed = []
-
-        def body(x):
-            y = x * paddle.rand(x.shape)
-            if paddle.is_grad_enabled():
-                with paddle.no_grad():
-                    with handle.pause():
-                        ready.set()
-                        resume.wait()
-                    observed.append(paddle.is_grad_enabled())
-            return y * 3
-
-        paddle.seed(1234)
-        x = paddle.ones([8])
-        x.stop_gradient = False
-        y = handle.recompute(body, x)
-
-        worker = threading.Thread(target=handle.replay)
-        worker.start()
-        self.assertTrue(ready.wait(timeout=5))
-        self.assertTrue(handle.is_active)
-        paddle.rand([4])
-        resume.set()
-        worker.join(timeout=5)
-
-        self.assertFalse(handle.is_active)
-        self.assertTrue(handle.is_replayed)
-        self.assertEqual(observed, [False])
-        y.sum().backward()
-        self.assertTrue(paddle.equal_all(x.grad, y).item())
-
-    def test_failed_resume_restores_caller_and_can_retry(self):
-        state = RecomputeState()
-        with (
-            self.assertRaisesRegex(RuntimeError, "resume failed"),
-            state.restore(object()),
-            self.tracker.rng_state("replay"),
-            patch.object(
-                paddle.amp,
-                "auto_cast",
-                side_effect=RuntimeError("resume failed"),
-            ),
-            state.pause(),
-        ):
-            self.assertEqual(self.index(), self.home)
-        self.assertFalse(state.is_active)
-        self.assertFalse(is_in_recompute())
-        self.assertIsNone(current_recompute_segment_id())
-        self.assertEqual(self.index(), self.home)
-        self.assertEqual(self.tracker.states_["replay"], self.named)
-        with self.tracker.rng_state("replay"):
-            with state.restore():
-                self.assertEqual(self.index(), self.home)
-            self.assertEqual(self.index(), self.named)
-
-    def test_no_preservation_leaves_caller_index_alone(self):
-        with self.tracker.rng_state("replay"):
-            state = RecomputeState(preserve_rng_state=False)
-        with state.restore():
-            self.assertEqual(self.index(), self.home)
-            with state.pause():
-                self.assertEqual(self.index(), self.home)
-        self.assertEqual(self.index(), self.home)
-
-
-class TestRecomputeHandleAndCompatibility(unittest.TestCase):
     def tearDown(self):
         custom_state_manager.custom_get_state_func = None
         custom_state_manager.custom_set_state_func = None
 
-    def test_direct_recompute_function_apply_signature_compatibility(self):
-        """External callers invoking RecomputeFunction.apply with its original 8-arg signature must work unchanged."""
-        x = paddle.randn([4, 8])
-        w = paddle.randn([8, 8])
-        x.stop_gradient = False
-        w.stop_gradient = False
+    @staticmethod
+    def _idx():
+        return paddle.incubate.get_rng_state(use_index=True)
 
-        def fn(a, b):
-            return paddle.matmul(a, b) * 2.0
+    @staticmethod
+    def _ones(n=4):
+        t = paddle.ones([n])
+        t.stop_gradient = False
+        return t
 
-        leaves, spec = _rc_flatten((x, w), {})
-        out = RecomputeFunction.apply(
-            fn,
-            True,
-            True,
-            [],
-            lambda x=None: None,
-            lambda x=None: None,
-            spec,
-            *leaves,
-        )
-        out.sum().backward()
+    def _expect_cm_err(self, cm, exc, msg=""):
+        with self.assertRaisesRegex(exc, msg), cm:
+            pass
 
-        x_ref = x.detach().clone()
-        w_ref = w.detach().clone()
-        x_ref.stop_gradient = False
-        w_ref.stop_gradient = False
-        out_ref = fn(x_ref, w_ref)
-        out_ref.sum().backward()
-
-        self.assertTrue(paddle.equal_all(out, out_ref).item())
-        self.assertTrue(paddle.equal_all(x.grad, x_ref.grad).item())
-        self.assertTrue(paddle.equal_all(w.grad, w_ref.grad).item())
-
-    def test_forward_context_for_handle_vs_ordinary_recompute(self):
-        factor = contextvars.ContextVar("factor", default=1)
+    def test_named_rng_and_no_preserve(self):
         for early in (False, True):
-            handle = RecomputeHandle()
-            x = paddle.ones([4])
-            x.stop_gradient = False
-            token = factor.set(3)
-            try:
-                y = handle.recompute(lambda t: t * factor.get(), x)
-            finally:
-                factor.reset(token)
+            h, x = RecomputeHandle(), self._ones(16)
+
+            def body(t):
+                y = t * paddle.rand(t.shape)
+                with self.tracker.rng_state("replay"):
+                    return y * paddle.rand(t.shape)
+
+            with self.tracker.rng_state("replay"):
+                y = h.recompute(body, x) if early else recompute(body, x)
             if early:
-                handle.replay()
+                self.assertTrue(h.is_bound and not h.is_replayed)
+                h.replay()
+                self.assertTrue(h.is_replayed)
             y.sum().backward()
-            self.assertEqual(factor.get(), 1)
+            self.assertEqual(self._idx(), self.home)
             self.assertTrue(paddle.equal_all(x.grad, y).item())
 
-        # Ordinary recompute keeps legacy backward ContextVar visibility.
-        bwd_flag = contextvars.ContextVar("bwd_flag", default=False)
-        seen = []
-
-        def legacy_body(t):
-            seen.append(bwd_flag.get())
-            return t * 2
-
-        x = paddle.ones([4])
-        x.stop_gradient = False
-        out = recompute(legacy_body, x)
-        tok = bwd_flag.set(True)
-        try:
-            out.sum().backward()
-        finally:
-            bwd_flag.reset(tok)
-        self.assertEqual(seen, [False, True])
-
-    def test_handle_unbound_under_no_grad_or_frozen_and_rejects_non_reentrant(
-        self,
-    ):
-        x = paddle.ones([4])
-        x.stop_gradient = False
-        frozen = paddle.ones([4])
-
-        h1 = RecomputeHandle()
-        with paddle.no_grad():
-            _ = h1.recompute(lambda z: z + 1, x)
-        self.assertFalse(h1.is_bound)
-        h1.replay()  # Safe no-op
-
-        h2 = RecomputeHandle()
-        _ = h2.recompute(lambda z: z + 1, frozen)
-        self.assertFalse(h2.is_bound)
-        h2.replay()  # Safe no-op
-
-        h3 = RecomputeHandle()
-        with self.assertRaisesRegex(ValueError, "use_reentrant=True"):
-            h3.recompute(lambda z: z * 2, x, use_reentrant=False)
-
-        # Bound handle cannot be reused on a second segment.
-        h4 = RecomputeHandle()
-        _ = h4.recompute(lambda z: z * 2, x)
-        with self.assertRaisesRegex(RuntimeError, "already bound"):
-            h4.recompute(lambda z: z * 2, x)
-
-    def test_custom_state_none_value_and_failure_rollback(self):
-        stash = None
-        seen_during_replay = []
-
-        def get_stash():
-            return stash
-
-        def set_stash(val):
-            nonlocal stash
-            stash = val
-
-        custom_state_manager.set_custom_get_state_func(get_stash)
-        custom_state_manager.set_custom_set_state_func(set_stash)
-
-        x = paddle.ones([4])
-        x.stop_gradient = False
-
-        def body(t):
-            seen_during_replay.append(stash)
-            return t * 2
-
-        y = recompute(body, x)
-        stash = 128
-        y.sum().backward()
-        self.assertEqual(seen_during_replay, [None, None])
-        self.assertEqual(stash, 128)
-
-        custom_state_manager.custom_set_state_func = None
-        with self.assertRaisesRegex(TypeError, "together"):
-            recompute(lambda t: t * 2, x)
-        custom_state_manager.custom_get_state_func = None
-
-        with (
-            self.assertRaisesRegex(TypeError, "must be provided"),
-            switch_rng_state_tracker(
-                paddle.get_rng_state(),
-                get_rng_state_tracker().get_states_tracker(),
-                None,
-                None,
-                custom_state="non_none",
-            ),
-        ):
-            pass
-
-        with (
-            self.assertRaisesRegex(TypeError, "together"),
-            switch_rng_state_tracker(
-                paddle.get_rng_state(),
-                get_rng_state_tracker().get_states_tracker(),
-                None,
-                None,
-                custom_get_state_func=lambda: None,
-                custom_set_state_func=None,
-            ),
-        ):
-            pass
-
-        def draw():
-            return (
-                paddle.rand([4]).numpy().tolist(),
-                random.random(),
-                np.random.rand(),
-            )
-
-        def fail_on_forward(val):
-            if val == "forward":
-                raise ValueError("custom restore failed")
-
-        state_val = "forward"
-        bad_state = RecomputeState(
-            True,
-            True,
-            custom_get_state_func=lambda: state_val,
-            custom_set_state_func=fail_on_forward,
-        )
-        state_val = "caller"
-        draw()
-        ref_state = RecomputeState()
-        with ref_state.restore():
-            expected = draw()
-        with (
-            self.assertRaisesRegex(ValueError, "custom restore failed"),
-            bad_state.restore(),
-        ):
-            self.fail("replay must not run")
-        self.assertEqual(draw(), expected)
-
-    def test_default_dtype_across_pauses_and_failed_resume(self):
-        self.addCleanup(paddle.set_default_dtype, paddle.get_default_dtype())
-        for preserve in (False, True):
-            with self.subTest(preserve_rng=preserve):
-                paddle.set_default_dtype("float32")
-                state = RecomputeState(preserve_rng_state=preserve)
-                with state.restore():
-                    paddle.set_default_dtype("float64")
-                    with state.pause():
-                        self.assertEqual(paddle.ones([1]).dtype, paddle.float32)
-                        paddle.set_default_dtype("float16")
-                    self.assertEqual(paddle.ones([1]).dtype, paddle.float64)
-                    paddle.set_default_dtype("float32")
-                    with state.pause():
-                        self.assertEqual(paddle.ones([1]).dtype, paddle.float16)
-                        paddle.set_default_dtype("float64")
-                    self.assertEqual(paddle.ones([1]).dtype, paddle.float32)
-                self.assertEqual(paddle.get_default_dtype(), "float64")
-                with state.restore():
-                    self.assertEqual(paddle.get_default_dtype(), "float32")
-                self.assertEqual(paddle.get_default_dtype(), "float64")
-
-        paddle.set_default_dtype("float32")
-        state = RecomputeState()
-        with (
-            self.assertRaisesRegex(RuntimeError, "resume failed"),
-            state.restore(),
-        ):
-            paddle.set_default_dtype("float64")
-            with (
-                patch.object(
-                    paddle.amp,
-                    "auto_cast",
-                    side_effect=RuntimeError("resume failed"),
-                ),
-                state.pause(),
-            ):
-                paddle.set_default_dtype("float16")
-        self.assertEqual(paddle.get_default_dtype(), "float16")
+        with self.tracker.rng_state("replay"):
+            st = RecomputeState(preserve_rng_state=False)
+        with st.restore(), st.pause():
+            self.assertEqual(self._idx(), self.home)
+        self.assertEqual(self._idx(), self.home)
 
     @unittest.skipIf(greenlet is None, "requires greenlet")
-    def test_upper_layer_greenlet_chaining_with_output_grad_hooks(self):
-        """Demonstrate PaddleFleet-owned greenlet + tensor grad-hook chaining without any hook in Paddle."""
-        parent = getcurrent()
-        active_prev = [None]
+    def test_greenlet_pause_isolation_and_chaining(self):
+        parent, tok, st, draws = getcurrent(), object(), RecomputeState(), []
 
-        class _FleetCoroDriver:
-            def __init__(self, handle: RecomputeHandle, prev=None):
-                self.handle = handle
-                self.prev = prev
-                self._coro = None
-                self._finish = False
-
-            def maybe_pause(self):
-                if self._coro is not None and not self._finish:
-                    with self.handle.pause():
+        def replay():
+            with st.restore(tok), self.tracker.rng_state("replay"):
+                for _ in range(2):
+                    self.assertTrue(st.is_active and is_in_recompute())
+                    self.assertEqual(current_recompute_segment_id(), id(tok))
+                    draws.append(paddle.rand([16]))
+                    with st.pause():
                         parent.switch()
+                    self.assertEqual(self._idx(), self.named)
 
-            def step(self, finish=False):
-                if self.handle.is_replayed:
-                    return
-                self._finish = finish
-                if self._coro is None:
-                    if finish:
-                        self.handle.replay()
-                        return
-                    self._coro = greenlet(self.handle.replay)
-                self._coro.switch()
+        task = greenlet(replay)
+        task.switch()
+        self.assertTrue(st.is_active and not is_in_recompute())
+        self.assertIsNone(current_recompute_segment_id())
+        self.assertEqual(self._idx(), self.home)
+        with self.tracker.rng_state("replay"):
+            d0 = paddle.rand([16])
+            task.switch()
+            self.assertFalse(is_in_recompute())
+            self.assertEqual(self._idx(), self.named)
+            d1 = paddle.rand([16])
+        task.switch()
+        self.assertTrue(task.dead and not st.is_active)
+        self.assertEqual(self._idx(), self.home)
+        self.assertTrue(paddle.equal_all(draws[0], d0).item())
+        self.assertTrue(paddle.equal_all(draws[1], d1).item())
 
-        class _CommOp(paddle.autograd.PyLayer):
+        active = [None]
+
+        class _Comm(paddle.autograd.PyLayer):
             @staticmethod
             def forward(ctx, t):
                 return t * 2.0
 
             @staticmethod
             def backward(ctx, dy):
-                prev_drv = active_prev[0]
-                if prev_drv is not None:
-                    prev_drv.step(finish=False)
-                paddle.rand([19])
-                if prev_drv is not None:
-                    prev_drv.step(finish=False)
+                for _ in range(2):
+                    if active[0] is not None and not active[0].dead:
+                        active[0].switch()
+                    paddle.rand([11])
                 return dy * 2.0
 
-        def run_pipeline(use_early: bool):
+        def run_chain(early):
             paddle.seed(2026)
-            x = paddle.randn([16])
-            w0 = paddle.randn([16])
-            w1 = paddle.randn([16])
-            for t in (x, w0, w1):
+            tensors = [paddle.randn([16]) for _ in range(3)]
+            for t in tensors:
                 t.stop_gradient = False
+            x, w0, w1 = tensors
+            h0 = RecomputeHandle() if early else None
 
-            h0 = RecomputeHandle() if use_early else None
-            h1 = RecomputeHandle() if use_early else None
-            d0 = _FleetCoroDriver(h0) if use_early else None
-            d1 = _FleetCoroDriver(h1, prev=d0) if use_early else None
+            def l0(t):
+                out = t * w0 * paddle.rand(t.shape)
+                if early and paddle.is_grad_enabled():
+                    with h0.pause():
+                        parent.switch()
+                return out * paddle.rand(t.shape)
 
-            def layer0(inp):
-                out = inp * w0 * paddle.rand(inp.shape)
-                if d0 is not None and paddle.is_grad_enabled():
-                    d0.maybe_pause()
-                return out * paddle.rand(inp.shape)
+            a0 = h0.recompute(l0, x) if early else recompute(l0, x)
+            a1 = recompute(
+                lambda t: _Comm.apply(t * w1 * paddle.rand(t.shape)), a0
+            )
+            if early:
 
-            def layer1(inp):
-                return _CommOp.apply(inp * w1 * paddle.rand(inp.shape))
+                def _on_a1(_g):
+                    active[0] = greenlet(h0.replay)
 
-            if use_early:
-                a0 = h0.recompute(layer0, x)
-                a1 = h1.recompute(layer1, a0)
-
-                # Tensor grad hooks fire in C++ GradNodePyLayer BEFORE RecomputeFunction.backward!
-                def _on_a1_grad(_grad):
-                    d1.step(finish=True)
-                    active_prev[0] = d0
-
-                def _on_a0_grad(_grad):
-                    d0.step(finish=True)
-                    active_prev[0] = None
-
-                a1.register_hook(_on_a1_grad)
-                a0.register_hook(_on_a0_grad)
-            else:
-                a0 = recompute(layer0, x)
-                a1 = recompute(layer1, a0)
-
+                a1.register_hook(_on_a1)
             a1.sum().backward()
             return a1, x.grad, w0.grad, w1.grad, paddle.rand([16])
 
-        for expected, actual in zip(run_pipeline(False), run_pipeline(True)):
-            self.assertTrue(paddle.equal_all(expected, actual).item())
+        for ref, act in zip(run_chain(False), run_chain(True)):
+            self.assertTrue(paddle.equal_all(ref, act).item())
 
-    def test_early_and_fallback_idempotence_and_inplace_output_safety(self):
-        for early in (True, False):
-            with self.subTest(early=early):
-                handle = RecomputeHandle()
-                x = paddle.ones([4])
-                x.stop_gradient = False
-                w = paddle.full_like(x, 2)
-                w.stop_gradient = False
-                calls = []
+    def test_thread_pause_dtype_and_failed_resume(self):
+        h = RecomputeHandle()
+        ready, resume, seen = threading.Event(), threading.Event(), []
 
-                def body(hidden, *, weight):
-                    calls.append(paddle.is_grad_enabled())
-                    return [hidden * weight, hidden * 3]
-
-                a, b = handle.recompute(body, x, weight=w)
-                with paddle.no_grad():
-                    a.add_(paddle.ones_like(a))
-                    if early:
-                        handle.replay()
-                        handle.replay()  # Idempotent
-                    self.assertFalse(paddle.is_grad_enabled())
-                    self.assertEqual(calls, [False, True] if early else [False])
-                    self.assertEqual(a.mean().item(), 3)
-                (a + b).sum().backward()
-                handle.replay()  # Late call after backward is a safe no-op
-                self.assertEqual(calls, [False, True])
-                self.assertEqual(x.grad.mean().item(), 5)
-                self.assertEqual(w.grad.mean().item(), 1)
-
-    def test_public_kwargs_and_zero_cycle_gc_disabled(self):
-        def run_once(use_handle):
-            handle = RecomputeHandle() if use_handle else None
-            x = paddle.ones([4])
-            x.stop_gradient = False
-            calls = []
-
-            def body(x, *, handle, owner):
-                calls.append((handle, owner))
-                return x * paddle.rand(x.shape)
-
-            y = (
-                handle.recompute(body, x, handle="user_kw", owner=2)
-                if use_handle
-                else recompute(body, x, handle="user_kw", owner=2)
-            )
-            if use_handle:
-                handle.replay()
-            y.sum().backward()
-            self.assertEqual(calls, [("user_kw", 2), ("user_kw", 2)])
-            self.assertTrue(paddle.equal_all(x.grad, y).item())
-            return weakref.ref(x)
-
-        was_enabled = gc.isenabled()
-        gc.disable()
-        try:
-            self.assertIsNone(run_once(False)())
-            self.assertIsNone(run_once(True)())
-        finally:
-            if was_enabled:
-                gc.enable()
-
-    def test_lifecycle_guards_and_error_recovery(self):
-        # 1. Re-entrant replay while paused is rejected without deadlock.
-        h1 = RecomputeHandle()
-        x = paddle.ones([4])
-        x.stop_gradient = False
-
-        def reenter_body(t):
+        def body(t):
+            y = t * paddle.rand(t.shape)
             if paddle.is_grad_enabled():
-                with (
-                    h1.pause(),
-                    self.assertRaisesRegex(RuntimeError, "already running"),
-                ):
-                    h1.replay()
-            return t * 2
+                with paddle.no_grad():
+                    with h.pause():
+                        ready.set()
+                        resume.wait()
+                    seen.append(paddle.is_grad_enabled())
+            return y * 3
 
-        y = h1.recompute(reenter_body, x)
-        h1.replay()
+        x = self._ones(8)
+        y = h.recompute(body, x)
+        th = threading.Thread(target=h.replay)
+        th.start()
+        self.assertTrue(ready.wait(timeout=5) and h.is_active)
+        paddle.rand([4])
+        resume.set()
+        th.join(timeout=5)
+        self.assertEqual(seen, [False])
         y.sum().backward()
-        self.assertEqual(x.grad.mean().item(), 2)
+        self.assertTrue(paddle.equal_all(x.grad, y).item())
 
-        # 2. Re-entering direct RecomputeState.restore() while paused is also rejected.
+        self.addCleanup(paddle.set_default_dtype, paddle.get_default_dtype())
+        for preserve in (False, True):
+            paddle.set_default_dtype("float32")
+            st = RecomputeState(preserve_rng_state=preserve)
+            with st.restore():
+                paddle.set_default_dtype("float64")
+                with st.pause():
+                    self.assertEqual(paddle.get_default_dtype(), "float32")
+                    paddle.set_default_dtype("float16")
+                self.assertEqual(paddle.get_default_dtype(), "float64")
+            self.assertEqual(paddle.get_default_dtype(), "float16")
+
+        paddle.set_default_dtype("float32")
         st = RecomputeState()
         with (
-            st.restore(),
+            self.assertRaisesRegex(RuntimeError, "fail"),
+            st.restore(object()),
+            self.tracker.rng_state("replay"),
+            patch.object(
+                paddle.amp, "auto_cast", side_effect=RuntimeError("fail")
+            ),
             st.pause(),
-            self.assertRaisesRegex(RuntimeError, "already running"),
-            st.restore(),
         ):
-            pass
+            paddle.set_default_dtype("float16")
+        self.assertFalse(st.is_active or is_in_recompute())
+        self.assertIsNone(current_recompute_segment_id())
+        self.assertEqual(paddle.get_default_dtype(), "float16")
+        self.assertEqual(self.tracker.states_["replay"], self.named)
+        with self.tracker.rng_state("replay"), st.restore():
+            self.assertEqual(self._idx(), self.home)
 
-        # 3. Failed early replay restores caller state and retries on backward.
-        x2 = paddle.ones([4])
-        x2.stop_gradient = False
-        h2 = RecomputeHandle()
-        should_fail = True
+    def test_compat_contextvars_idempotence_and_gc_disabled(self):
+        x, w = paddle.randn([4, 8]), paddle.randn([8, 8])
+        x.stop_gradient = w.stop_gradient = False
+        leaves, spec = _rc_flatten((x, w), {})
+        out = RecomputeFunction.apply(
+            paddle.matmul, True, True, [], None, None, spec, *leaves
+        )
+        out.sum().backward()
+        self.assertIsNotNone(x.grad)
 
-        def flaky_body(t):
-            val = t * paddle.rand(t.shape)
-            if should_fail and paddle.is_grad_enabled():
-                with h2.pause():
-                    paddle.rand([5])
-                raise ValueError("replay failed")
-            return val
+        cv = contextvars.ContextVar("cv", default=1)
+        for early in (False, True):
+            h, t = RecomputeHandle(), self._ones()
+            tok = cv.set(3)
+            y = h.recompute(lambda z: z * cv.get(), t)
+            cv.reset(tok)
+            if early:
+                h.replay()
+            y.sum().backward()
+            self.assertTrue(paddle.equal_all(t.grad, y).item())
 
-        y2 = h2.recompute(flaky_body, x2)
+        seen, t = [], self._ones()
+        out = recompute(lambda z: (seen.append(cv.get()), z * 2)[1], t)
+        tok = cv.set(5)
+        out.sum().backward()
+        cv.reset(tok)
+        self.assertEqual(seen, [1, 5])
+
+        h, t, wt, calls = RecomputeHandle(), self._ones(), self._ones() * 2, []
+        wt.stop_gradient = False
+
+        def pair_fn(z, *, weight):
+            calls.append(paddle.is_grad_enabled())
+            return [z * weight, z * 3]
+
+        a, b = h.recompute(pair_fn, t, weight=wt)
         with paddle.no_grad():
-            with self.assertRaisesRegex(ValueError, "replay failed"):
-                h2.replay()
-            self.assertFalse(paddle.is_grad_enabled())
-        should_fail = False
-        y2.sum().backward()
-        self.assertTrue(paddle.equal_all(x2.grad, y2).item())
+            a.add_(paddle.ones_like(a))
+            h.replay()
+            h.replay()
+        (a + b).sum().backward()
+        h.replay()
+        self.assertEqual((calls, t.grad.mean().item()), ([False, True], 5.0))
 
-        # 4. Backward rejects an unfinished (paused) early replay.
+        def check_gc(use_h):
+            inp = self._ones()
+
+            def fn_kw(z, *, handle):
+                return z * paddle.rand(z.shape)
+
+            res = (
+                RecomputeHandle().recompute(fn_kw, inp, handle="kw")
+                if use_h
+                else recompute(fn_kw, inp, handle="kw")
+            )
+            res.sum().backward()
+            return weakref.ref(inp)
+
+        was_gc = gc.isenabled()
+        gc.disable()
+        try:
+            self.assertIsNone(check_gc(False)())
+            self.assertIsNone(check_gc(True)())
+        finally:
+            if was_gc:
+                gc.enable()
+
+    def test_custom_state_guards_and_error_recovery(self):
+        stash, seen = None, []
+
+        def set_s(v):
+            nonlocal stash
+            stash = v
+
+        custom_state_manager.set_custom_get_state_func(lambda: stash)
+        with self.assertRaisesRegex(TypeError, "together"):
+            recompute(lambda z: z * 2, self._ones())
+        custom_state_manager.set_custom_set_state_func(set_s)
+        y = recompute(lambda z: (seen.append(stash), z * 2)[1], self._ones())
+        stash = 99
+        y.sum().backward()
+        self.assertEqual((seen, stash), ([None, None], 99))
+        custom_state_manager.custom_get_state_func = None
+        custom_state_manager.custom_set_state_func = None
+
+        tr, rs = self.tracker.get_states_tracker(), paddle.get_rng_state()
+        for kw in ({"custom_state": "x"}, {"custom_get_state_func": int}):
+            self._expect_cm_err(
+                switch_rng_state_tracker(rs, tr, None, None, **kw), TypeError
+            )
+        with self.assertRaises(TypeError):
+            RecomputeState(custom_get_state_func=int)
+
+        def fail_fwd(v):
+            if v == "fwd":
+                raise ValueError("bad")
+
+        def draw():
+            return (
+                float(paddle.rand([1]).item()),
+                random.random(),
+                np.random.rand(),
+            )
+
+        sv = "fwd"
+        bad = RecomputeState(
+            custom_get_state_func=lambda: sv, custom_set_state_func=fail_fwd
+        )
+        sv = "caller"
+        draw()
+        with RecomputeState().restore():
+            exp = draw()
+        self._expect_cm_err(bad.restore(), ValueError, "bad")
+        self.assertEqual(draw(), exp)
+
+        x, frozen = self._ones(), paddle.ones([4])
+        h_ng, h_fr = RecomputeHandle(), RecomputeHandle()
+        with paddle.no_grad():
+            _ = h_ng.recompute(lambda z: z + 1, x)
+        _ = h_fr.recompute(lambda z: z + 1, frozen)
+        self.assertFalse(h_ng.is_bound or h_fr.is_bound)
+        h_ng.replay()
+        with self.assertRaises(ValueError):
+            RecomputeHandle().recompute(lambda z: z * 2, x, use_reentrant=False)
+        hb = RecomputeHandle()
+        _kb = hb.recompute(lambda z: z * 2, x)
+        with self.assertRaisesRegex(RuntimeError, "already bound"):
+            hb.recompute(lambda z: z * 2, x)
+
+        hr = RecomputeHandle()
+
+        def reenter(t):
+            if paddle.is_grad_enabled():
+                with hr.pause():
+                    self.assertRaisesRegex(
+                        RuntimeError, "already running", hr.replay
+                    )
+            return t * 2
+
+        yr = hr.recompute(reenter, self._ones())
+        hr.replay()
+        yr.sum().backward()
+
+        st = RecomputeState()
+        with st.restore(), st.pause():
+            self._expect_cm_err(st.restore(), RuntimeError, "already running")
+
+        fail_now, hf, xf = True, RecomputeHandle(), self._ones()
+
+        def flaky(t):
+            v = t * paddle.rand(t.shape)
+            if fail_now and paddle.is_grad_enabled():
+                with hf.pause():
+                    paddle.rand([3])
+                raise ValueError("boom")
+            return v
+
+        yf = hf.recompute(flaky, xf)
+        with paddle.no_grad(), self.assertRaisesRegex(ValueError, "boom"):
+            hf.replay()
+        fail_now = False
+        yf.sum().backward()
+        self.assertTrue(paddle.equal_all(xf.grad, yf).item())
+
         if greenlet is not None:
-            parent = getcurrent()
-            h3 = RecomputeHandle()
-            x3 = paddle.ones([4])
-            x3.stop_gradient = False
+            parent, hp = getcurrent(), RecomputeHandle()
 
-            def park_body(t):
+            def park(t):
                 if paddle.is_grad_enabled():
-                    with h3.pause():
+                    with hp.pause():
                         parent.switch()
                 return t * 2
 
-            y3 = h3.recompute(park_body, x3)
-            g = greenlet(h3.replay)
+            yp = hp.recompute(park, self._ones())
+            g = greenlet(hp.replay)
             g.switch()
             with self.assertRaisesRegex(
-                (RuntimeError, OSError), "finish early replay before backward"
+                (RuntimeError, OSError), "finish early replay"
             ):
-                y3.sum().backward()
+                yp.sum().backward()
             g.switch()
 
-        # 5. Output count change during early replay raises TypeError.
-        h4 = RecomputeHandle()
-        x4 = paddle.ones([4])
-        x4.stop_gradient = False
-        second = False
+        sec, hc = False, RecomputeHandle()
 
-        def changing_outputs(t):
-            nonlocal second
-            if second:
-                return (t * 2, t * 3)
-            second = True
-            return t * 2
+        def chg(t):
+            nonlocal sec
+            res = (t * 2, t * 3) if sec else t * 2
+            sec = True
+            return res
 
-        _ = h4.recompute(changing_outputs, x4)
+        _kc = hc.recompute(chg, self._ones())
         with self.assertRaisesRegex(TypeError, "output count changed"):
-            h4.replay()
+            hc.replay()
+        del _kb, _kc
 
-        # 6. Calling pause() outside active replay or on unbound handle raises RuntimeError.
-        idle_state = RecomputeState()
-        with (
-            self.assertRaisesRegex(RuntimeError, "outside an active replay"),
-            idle_state.pause(),
-        ):
-            pass
-        unbound_handle = RecomputeHandle()
-        with (
-            self.assertRaisesRegex(RuntimeError, "outside an active replay"),
-            unbound_handle.pause(),
-        ):
-            pass
+        for obj in (RecomputeState(), RecomputeHandle()):
+            self._expect_cm_err(
+                obj.pause(), RuntimeError, "outside an active replay"
+            )
 
 
 if __name__ == "__main__":

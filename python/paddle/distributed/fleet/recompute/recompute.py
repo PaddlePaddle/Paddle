@@ -741,14 +741,9 @@ class RecomputeState:
     def _capture(
         self, *, grad_enabled: bool, entry_rng_index: list[int] | None = None
     ) -> _EnvSnapshot:
-        # NOTE recompute with restore RNG only support one scenario where one process for one cuda gpu.
-        # one process with multiple gpu and mix-gpu-cpu scenarios are not support
-        active_idx = None
-        fw_rng_state = None
-        fwd_rng_state_tracker = None
-        fwd_numpy_state = None
-        fwd_random_state = None
-        fwd_custom_state = None
+        # NOTE recompute with restore RNG supports one CUDA GPU per process.
+        active_idx = fw_rng_state = fwd_rng_state_tracker = None
+        fwd_numpy_state = fwd_random_state = fwd_custom_state = None
         if self.preserve_rng_state:
             active_idx = paddle.incubate.get_rng_state(use_index=True)
             if entry_rng_index is None:
@@ -911,17 +906,11 @@ class RecomputeState:
             self._enter_stack(new_stack, paused_env, segment)
 
     def run(
-        self,
-        fn: Callable[..., Any],
-        *args: Any,
-        segment: Any = None,
-        **kwargs: Any,
+        self, fn: Callable[..., Any], *args: Any, segment: Any = None, **kw: Any
     ) -> Any:
-        """Run ``fn`` inside ``restore(segment)`` (and saved forward ``ContextVar``s if enabled)."""
-
         def _call():
             with self.restore(segment=segment):
-                return fn(*args, **kwargs)
+                return fn(*args, **kw)
 
         if self._forward_context is not None:
             return self._forward_context.copy().run(_call)
