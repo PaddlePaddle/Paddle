@@ -78,6 +78,65 @@ class TestCumulativeTrapezoidBroadcast(TestCumulativeTrapezoidAPI):
         self.axis = 1
 
 
+class TestCumulativeTrapezoidLowerRankX(TestCumulativeTrapezoidAPI):
+    # x has fewer dimensions than y and is broadcast along the last axis
+    def set_args(self):
+        self.y = np.random.random((3, 2, 4)).astype('float32')
+        self.x = np.random.random((2, 4)).astype('float32')
+        self.dx = None
+        self.axis = -1
+
+    def get_output(self):
+        x = np.broadcast_to(
+            self.x.reshape((1,) * (self.y.ndim - self.x.ndim) + self.x.shape),
+            self.y.shape,
+        )
+        self.output = self.ref_api(y=self.y, x=x, dx=self.dx, axis=self.axis)
+
+
+class TestCumulativeTrapezoidSingletonDimX(TestCumulativeTrapezoidAPI):
+    # x has the same rank as y and broadcasts along a size-1 dimension
+    def set_args(self):
+        self.y = np.random.random((3, 2, 4)).astype('float32')
+        self.x = np.random.random((3, 1, 4)).astype('float32')
+        self.dx = None
+        self.axis = -1
+
+    def get_output(self):
+        x = np.broadcast_to(self.x, self.y.shape)
+        self.output = self.ref_api(y=self.y, x=x, dx=self.dx, axis=self.axis)
+
+
+class TestCumulativeTrapezoidLowerRankXAxis1(TestCumulativeTrapezoidAPI):
+    # lower-rank x broadcast along a middle axis (pads then diffs along axis=1)
+    def set_args(self):
+        self.y = np.random.random((3, 2, 4)).astype('float32')
+        self.x = np.random.random((2, 4)).astype('float32')
+        self.dx = None
+        self.axis = 1
+
+    def get_output(self):
+        x = np.broadcast_to(
+            self.x.reshape((1,) * (self.y.ndim - self.x.ndim) + self.x.shape),
+            self.y.shape,
+        )
+        self.output = self.ref_api(y=self.y, x=x, dx=self.dx, axis=self.axis)
+
+
+class TestCumulativeTrapezoidInvalidXAxisLength(unittest.TestCase):
+    def test_mismatch(self):
+        y = paddle.to_tensor(np.random.random((3, 3, 4)).astype('float32'))
+        x = paddle.to_tensor(np.random.random((2, 4)).astype('float32'))
+        with self.assertRaises(ValueError):
+            paddle.cumulative_trapezoid(y, x=x, axis=1)
+
+
+    def test_1d_mismatch(self):
+        y = paddle.to_tensor(np.random.random((3, 4)).astype('float32'))
+        x = paddle.to_tensor(np.random.random(2).astype('float32'))
+        with self.assertRaises(ValueError):
+            paddle.cumulative_trapezoid(y, x=x, axis=-1)
+
 class TestCumulativeTrapezoidAxis1(TestCumulativeTrapezoidAPI):
     def set_args(self):
         self.y = np.random.random((3, 3, 4)).astype('float32')
@@ -111,6 +170,48 @@ class TestCumulativeTrapezoidZeroSizeTensorCase2(TestCumulativeTrapezoidAPI):
         self.x = np.random.random((0, 3, 3)).astype('float32')
         self.dx = None
         self.axis = -1
+
+
+class TestCumulativeTrapezoidStaticUnknownAxis(unittest.TestCase):
+    def test_unknown_integration_axis(self):
+        # y has a known integration-axis length (2) while x stays dynamic
+        # ([-1]): the length check is skipped and the result stays correct.
+        paddle.enable_static()
+        with paddle.static.program_guard(
+            paddle.static.Program(), paddle.static.Program()
+        ):
+            y = paddle.static.data(
+                name='y_fixed_axis', shape=[2, 3, 4], dtype='float32'
+            )
+            x = paddle.static.data(
+                name='x_dynamic', shape=[-1, 3, 4], dtype='float32'
+            )
+            out = paddle.cumulative_trapezoid(y, x=x, axis=0)
+            exe = paddle.static.Executor(paddle.CPUPlace())
+            y_np = np.random.random((2, 3, 4)).astype('float32')
+            x_np = np.random.random((2, 3, 4)).astype('float32')
+            res = exe.run(
+                paddle.static.default_main_program(),
+                feed={'y_fixed_axis': y_np, 'x_dynamic': x_np},
+                fetch_list=[out],
+            )[0]
+        ref = cumulative_trapezoid(y=y_np, x=x_np, dx=None, axis=0)
+        np.testing.assert_allclose(res, ref, rtol=1e-05)
+
+    def test_known_shape_mismatch(self):
+        # Known static shapes take the validation branch and must raise.
+        paddle.enable_static()
+        with paddle.static.program_guard(
+            paddle.static.Program(), paddle.static.Program()
+        ):
+            y = paddle.static.data(
+                name='y_fixed', shape=[2, 3, 4], dtype='float32'
+            )
+            x = paddle.static.data(
+                name='x_fixed', shape=[1, 3, 4], dtype='float32'
+            )
+            with self.assertRaises(ValueError):
+                paddle.cumulative_trapezoid(y, x=x, axis=0)
 
 
 if __name__ == '__main__':
