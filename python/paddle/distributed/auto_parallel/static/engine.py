@@ -849,7 +849,7 @@ class Engine:
             # TODO(xxxx) Step 2.1 Entire Graph Completion in Pir.
             # dist_program = apply_completion_pass(dist_program)
             pass
-        elif self._strategy.auto_mode == "random" or "full_random":
+        elif self._strategy.auto_mode in ("random", "full_random"):
             # TODO(caozhou) Step 2.3 Basic Random / MCMC Algorithm for Fully Auto Parallel Search.
             # dist_program = apply_mcmc_parallel_search_pass(dist_program)
             pass

@@ -278,7 +278,7 @@ class Gloo:
             else:
                 rank = self._worker_num + self._role_id
         else:
-            ValueError(self._err_type)
+            raise ValueError(self._err_type)
 
         return rank, nodes
 
