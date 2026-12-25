@@ -17,6 +17,7 @@
 #if defined(PADDLE_WITH_CUDA)
 
 #include "paddle/phi/core/enforce.h"
+#include "paddle/phi/core/memory/allocation/dual_end_virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/memory_history_recorder.h"
 #include "paddle/phi/core/platform/cuda_device_guard.h"
 
@@ -30,10 +31,9 @@ class VMMAutoGrowthBestFitMultiPoolAllocationV2
     : public Allocation,
       public VMMRemapEventAllocation {
  public:
-  VMMAutoGrowthBestFitMultiPoolAllocationV2(
-      AllocationPtr underlying_allocation,
-      VMMAutoGrowthBestFitAllocatorV2* allocator,
-      PoolType pool_type)
+  VMMAutoGrowthBestFitMultiPoolAllocationV2(AllocationPtr underlying_allocation,
+                                            Allocator* allocator,
+                                            PoolType pool_type)
       : Allocation(
             underlying_allocation->ptr(),
             static_cast<Allocation*>(underlying_allocation.get())->base_ptr(),
@@ -49,7 +49,7 @@ class VMMAutoGrowthBestFitMultiPoolAllocationV2
     return std::move(underlying_allocation_);
   }
 
-  VMMAutoGrowthBestFitAllocatorV2* allocator() const { return allocator_; }
+  Allocator* allocator() const { return allocator_; }
   PoolType pool_type() const { return pool_type_; }
   bool SetVMMRemapEvent(gpuStream_t stream,
                         std::shared_ptr<CUDAEventGuard> event) override {
@@ -61,7 +61,7 @@ class VMMAutoGrowthBestFitMultiPoolAllocationV2
 
  private:
   AllocationPtr underlying_allocation_;
-  VMMAutoGrowthBestFitAllocatorV2* allocator_;
+  Allocator* allocator_;
   PoolType pool_type_;
   VMMRemapEventAllocation* remap_allocation_{nullptr};
 };
@@ -76,6 +76,21 @@ VMMAutoGrowthBestFitMultiPoolAllocatorV2::
         const GPUPlace& place)
     : small_allocator_(small_allocator),
       large_allocator_(large_allocator),
+      large_pool_allocator_(large_allocator),
+      small_allocation_threshold_(small_allocation_threshold),
+      place_(place) {}
+
+VMMAutoGrowthBestFitMultiPoolAllocatorV2::
+    VMMAutoGrowthBestFitMultiPoolAllocatorV2(
+        const std::shared_ptr<VMMAutoGrowthBestFitAllocatorV2>& small_allocator,
+        const std::shared_ptr<Allocator>& large_pool_allocator,
+        size_t small_allocation_threshold,
+        const GPUPlace& place)
+    : small_allocator_(small_allocator),
+      large_allocator_(
+          std::dynamic_pointer_cast<VMMAutoGrowthBestFitAllocatorV2>(
+              large_pool_allocator)),
+      large_pool_allocator_(large_pool_allocator),
       small_allocation_threshold_(small_allocation_threshold),
       place_(place) {}
 
@@ -125,19 +140,29 @@ size_t VMMAutoGrowthBestFitMultiPoolAllocatorV2::RemapForAllocation(
   }
   if (requested_size > 0) {
     const auto route = RouteAllocation(requested_size);
-    if (route.pool_type == PoolType::kSmall &&
-        small_allocation_threshold_ <= small_allocator_->handle_size()) {
-      // A free whole handle already fits any small request; partial handles
-      // cannot be remapped. Skip the scan and leave release to the caller.
+    if (route.pool_type == PoolType::kSmall) {
+      if (small_allocation_threshold_ <= small_allocator_->handle_size()) {
+        // A free whole handle already fits any small request; partial handles
+        // cannot be remapped. Skip the scan and leave release to the caller.
+        return 0;
+      }
+      return small_allocator_->RemapForAllocation(
+          place, requested_size, grow_oom, attempt_result);
+    }
+    if (!large_allocator_) {
+      // Custom large pool (e.g. dual-end pool) does not support V2 remap.
       return 0;
     }
-    return route.allocator->RemapForAllocation(
+    return large_allocator_->RemapForAllocation(
         place, requested_size, grow_oom, attempt_result);
   }
-  // Unbounded maintenance always compacts the large pool and includes the
-  // small pool when its routing threshold exceeds its handle size.
-  size_t remapped_bytes = large_allocator_->RemapForAllocation(
-      place, requested_size, grow_oom, attempt_result);
+  // Unbounded maintenance always compacts the large pool (when it supports V2
+  // remap) and includes the small pool when its routing threshold exceeds its
+  // handle size.
+  size_t remapped_bytes =
+      large_allocator_ ? large_allocator_->RemapForAllocation(
+                             place, requested_size, grow_oom, attempt_result)
+                       : 0;
   if (small_allocation_threshold_ > small_allocator_->handle_size()) {
     VMMRemapAttemptResult small_result;
     remapped_bytes += small_allocator_->RemapForAllocation(
@@ -182,16 +207,32 @@ void VMMAutoGrowthBestFitMultiPoolAllocatorV2::FreeImpl(
 
 void VMMAutoGrowthBestFitMultiPoolAllocatorV2::GetFreeBlockStats(
     size_t* total_free, size_t* max_free, size_t alloc_size) {
+  auto get_large_stats = [this](size_t* t, size_t* m) {
+    if (large_allocator_) {
+      large_allocator_->GetFreeBlockStats(t, m);
+    } else if (auto* dual = dynamic_cast<
+                   DualEndVirtualMemoryAutoGrowthBestFitAllocator*>(
+                   large_pool_allocator_.get())) {
+      dual->GetFreeBlockStats(t, m);
+    } else {
+      *t = 0;
+      *m = 0;
+    }
+  };
   if (alloc_size > 0) {
     // Route-aware query: return stats only for the target pool.
     const auto route = RouteAllocation(alloc_size);
-    route.allocator->GetFreeBlockStats(total_free, max_free);
+    if (route.pool_type == PoolType::kSmall) {
+      small_allocator_->GetFreeBlockStats(total_free, max_free);
+    } else {
+      get_large_stats(total_free, max_free);
+    }
     return;
   }
   // Legacy aggregate path (alloc_size == 0).
   size_t s_total = 0, s_max = 0, l_total = 0, l_max = 0;
   small_allocator_->GetFreeBlockStats(&s_total, &s_max);
-  large_allocator_->GetFreeBlockStats(&l_total, &l_max);
+  get_large_stats(&l_total, &l_max);
   *total_free = s_total + l_total;
   *max_free = std::max(s_max, l_max);
 }
@@ -201,12 +242,16 @@ bool VMMAutoGrowthBestFitMultiPoolAllocatorV2::SetBlockRemapEvent(
   if (small_allocator_->SetBlockRemapEvent(ptr, stream, event)) {
     return true;
   }
+  if (!large_allocator_) {
+    return false;
+  }
   return large_allocator_->SetBlockRemapEvent(ptr, stream, event);
 }
 
 bool VMMAutoGrowthBestFitMultiPoolAllocatorV2::PrepareBackingRelease() {
   const bool small_ready = small_allocator_->PrepareBackingRelease();
-  const bool large_ready = large_allocator_->PrepareBackingRelease();
+  const bool large_ready =
+      large_allocator_ ? large_allocator_->PrepareBackingRelease() : false;
   return small_ready || large_ready;
 }
 
@@ -214,7 +259,9 @@ uint64_t
 VMMAutoGrowthBestFitMultiPoolAllocatorV2::ReleaseAfterDeviceSynchronize(
     const Place& place) {
   return small_allocator_->ReleaseAfterDeviceSynchronize(place) +
-         large_allocator_->ReleaseAfterDeviceSynchronize(place);
+         (large_allocator_
+              ? large_allocator_->ReleaseAfterDeviceSynchronize(place)
+              : 0);
 }
 
 uint64_t VMMAutoGrowthBestFitMultiPoolAllocatorV2::ReleaseImpl(
@@ -233,7 +280,7 @@ VMMAutoGrowthBestFitMultiPoolAllocatorV2::RouteAllocation(size_t size) const {
   if (routed_size < small_allocation_threshold_) {
     return {PoolType::kSmall, small_allocator_.get()};
   }
-  return {PoolType::kLarge, large_allocator_.get()};
+  return {PoolType::kLarge, large_pool_allocator_.get()};
 }
 
 }  // namespace allocation
