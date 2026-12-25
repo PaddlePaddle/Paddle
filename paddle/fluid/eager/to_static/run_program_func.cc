@@ -29,7 +29,7 @@
 #include "paddle/pir/include/core/value.h"
 #include "paddle/pir/include/dialect/control_flow/ir/cf_type.h"
 COMMON_DECLARE_bool(enable_unique_name);
-COMMON_DECLARE_string(tensor_md5_checksum_output_path);
+COMMON_DECLARE_string(tensor_checksum_output_path);
 
 namespace egr::to_static {
 
@@ -390,9 +390,8 @@ std::vector<paddle::Tensor> run_program_ad_func(
     egr::SetTensorName(unique_api_name, "out", &out);
   }
   // Save the tensors checksum to file_path
-  if (!FLAGS_tensor_md5_checksum_output_path.empty()) {
-    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path,
-                                     out);
+  if (!FLAGS_tensor_checksum_output_path.empty()) {
+    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path, out);
   }
   if (VLOG_IS_ON(3) && FLAGS_enable_unique_name) {
     const char* INPUT_PRINT_TEMPLATE =

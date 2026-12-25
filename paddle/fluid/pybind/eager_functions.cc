@@ -77,7 +77,7 @@ typedef SSIZE_T ssize_t;
 COMMON_DECLARE_string(tensor_operants_mode);
 COMMON_DECLARE_bool(check_cuda_error);
 COMMON_DECLARE_bool(enable_unique_name);
-COMMON_DECLARE_string(tensor_md5_checksum_output_path);
+COMMON_DECLARE_string(tensor_checksum_output_path);
 COMMON_DECLARE_bool(enable_compact_mem);
 
 using egr::ConvertAllInputsToDistTensor;
@@ -778,9 +778,9 @@ PyObject* eager_api_run_custom_op(PyObject* self,
                 unique_api_name, "out_" + std::to_string(i), out_tensor);
           }
           // Save the tensors checksum to file_path
-          if (!FLAGS_tensor_md5_checksum_output_path.empty()) {
-            egr::SaveTensorMD5CheckSumToFile(
-                FLAGS_tensor_md5_checksum_output_path, *out_tensor);
+          if (!FLAGS_tensor_checksum_output_path.empty()) {
+            egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path,
+                                             *out_tensor);
           }
         }
       }
@@ -1628,6 +1628,37 @@ PyObject* eager__start_capture_backward_vlog_subgraph(PyObject* self,
   EAGER_CATCH_AND_THROW_RETURN_NULL
 }
 
+// tensor_xor_checksum(tensor, regions=1) -> list[int]
+// The checksum used by FLAGS_tensor_checksum_output_format=jsonl, callable
+// directly from Python (e.g. by OpGuard's tensor summary).
+PyObject* eager_api_tensor_xor_checksum(PyObject* self,
+                                        PyObject* args,
+                                        PyObject* kwargs) {
+  EAGER_TRY
+  auto tensor = CastPyArg2Tensor(PyTuple_GET_ITEM(args, 0), 0);
+  int regions = PyTuple_GET_SIZE(args) > 1
+                    ? CastPyArg2AttrInt(PyTuple_GET_ITEM(args, 1), 1)
+                    : 1;
+  std::vector<uint32_t> signature;
+  {
+    eager_gil_scoped_release guard;
+    EagerSetDeviceId();
+    signature = egr::GetTensorXorChecksumRegional(tensor, regions);
+  }
+  PyObject* result = PyList_New(static_cast<Py_ssize_t>(signature.size()));
+  if (result == nullptr) return nullptr;
+  for (size_t i = 0; i < signature.size(); ++i) {
+    PyObject* value = PyLong_FromUnsignedLong(signature[i]);
+    if (value == nullptr) {
+      Py_DECREF(result);
+      return nullptr;
+    }
+    PyList_SET_ITEM(result, static_cast<Py_ssize_t>(i), value);
+  }
+  return result;
+  EAGER_CATCH_AND_THROW_RETURN_NULL
+}
+
 PyMethodDef variable_functions[] = {  // NOLINT
     // TODO(jiabin): Remove scale when we have final state tests
     {"scale",
@@ -1728,6 +1759,10 @@ PyMethodDef variable_functions[] = {  // NOLINT
      nullptr},
     {"_stop_capture_backward_vlog_subgraph",
      (PyCFunction)(void (*)())eager__stop_capture_backward_vlog_subgraph,
+     METH_VARARGS,
+     nullptr},
+    {"tensor_xor_checksum",
+     (PyCFunction)(void (*)())eager_api_tensor_xor_checksum,
      METH_VARARGS,
      nullptr},
 /**sparse functions**/
