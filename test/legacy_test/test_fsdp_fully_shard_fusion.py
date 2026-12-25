@@ -1557,6 +1557,60 @@ class TestCpGradDiv(unittest.TestCase):
             self.assertEqual(group.grads_buffer.grad_div, 4)
 
 
+class _MergeUnit(paddle.nn.Layer):
+    def __init__(self):
+        super().__init__()
+        # 64 KiB main group and a 256 B no-decay group per unit.
+        self.weight = self.create_parameter([128, 128])
+        self.scale = self.create_parameter([64])
+        self.scale.no_weight_decay = True
+        self.expert = self.create_parameter([64])
+        self.expert.is_moe_param = True
+
+
+class TestMergeSmallGroups(unittest.TestCase):
+    """merge_small_groups_mb fuses small per-unit groups into a non-unit one."""
+
+    def _build(self, merge_small_groups_mb):
+        units = paddle.nn.LayerList([_MergeUnit() for _ in range(3)])
+        manager = _build_manager(
+            units,
+            _FakeHcg(sharding_nranks=2, cp_degree=1),
+            fsdp_unit_layers=["_MergeUnit"],
+            merge_small_groups_mb=merge_small_groups_mb,
+        )
+
+        def group_of(param):
+            return manager.buffer_groups[manager.param_to_buffer_id[param.name]]
+
+        return units, manager, group_of
+
+    def test_off_keeps_per_unit_groups(self):
+        units, manager, group_of = self._build(None)
+        self.assertEqual(len(manager.buffer_groups), 9)
+        for unit in units:
+            self.assertIsNotNone(group_of(unit.scale).fsdp_unit_id)
+
+    def test_small_dense_groups_merge_across_units(self):
+        units, manager, group_of = self._build(1 / 1024)  # 1 KiB
+        merged = group_of(units[0].scale)
+        self.assertIsNone(merged.fsdp_unit_id)
+        for unit in units:
+            self.assertIs(group_of(unit.scale), merged)
+            # Above the threshold: stays in its unit.
+            self.assertIsNotNone(group_of(unit.weight).fsdp_unit_id)
+            # Expert groups are never moved.
+            self.assertIsNotNone(group_of(unit.expert).fsdp_unit_id)
+        # 3 main + 3 expert groups + 1 merged group.
+        self.assertEqual(len(manager.buffer_groups), 7)
+        # Non-unit groups sort after the unit groups.
+        self.assertEqual(manager.buffer_groups[-1], merged)
+
+    def test_requires_keep_non_unit_gathered(self):
+        with self.assertRaisesRegex(ValueError, "keep_non_unit_gathered"):
+            fsf.FullyShardFusion(None, merge_small_groups_mb=64)
+
+
 class TestSpGradSumOverTp(unittest.TestCase):
     """Only sequence-parallel grads are summed over tp."""
 

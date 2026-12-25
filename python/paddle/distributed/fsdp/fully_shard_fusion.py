@@ -25,6 +25,7 @@ import paddle
 from paddle.autograd import PyLayer
 from paddle.base.framework import EagerParamBase, flag_guard
 from paddle.distributed import fleet
+from paddle.distributed.fleet.utils.log_util import logger
 from paddle.distributed.fleet.utils.sequence_parallel_utils import (
     is_sequence_parallel_parameter,
 )
@@ -515,9 +516,11 @@ class FSDPBufferManager:
         fp8_main_dtype=paddle.float32,
         hsdp_outer="no_shard",
         fsdp_module_groups=None,
+        merge_small_groups_mb=None,
     ):
         self.model = model
         self.grad_comm_dtype = grad_comm_dtype
+        self.merge_small_groups_mb = merge_small_groups_mb
         self._comm_streams = {}
         self.hcg = fleet.get_hybrid_communicate_group()
         dp_degree = self.hcg.get_data_parallel_world_size()
@@ -645,6 +648,11 @@ class FSDPBufferManager:
                 ),
             )
             keyed_params.setdefault(key, []).append(param)
+
+        if merge_small_groups_mb:
+            keyed_params = self._merge_small_unit_groups(
+                keyed_params, merge_small_groups_mb
+            )
 
         def sort_key(item):
             (
@@ -921,6 +929,58 @@ class FSDPBufferManager:
                 quantize_fp8_shard(group.params_buffer)
                 group.params_buffer.data_buffer._clear_data()
 
+    @staticmethod
+    def _merge_small_unit_groups(keyed_params, max_mb):
+        """Move small per-unit groups out of their unit.
+
+        Each unit (layer) may hold several small groups besides its main
+        buffer, e.g. fp32 1-D params or gate weights, and each group costs
+        one collective over the whole FSDP group per gather / reduce. A
+        trainable dense group whose params total at most ``max_mb`` MB gets
+        ``unit_id=None``, so the same-key groups of all units fuse into one
+        non-unit buffer: gathered once per step (keep_non_unit_gathered) and
+        reduce-scattered once at the end of backward.
+        """
+        max_bytes = max_mb * (1 << 20)
+        merged = OrderedDict()
+        moved_groups, moved_bytes = 0, 0
+        for key, params in keyed_params.items():
+            (
+                _,
+                trainable,
+                unit_id,
+                is_expert,
+                _,
+                _,
+                _,
+                _,
+                _,
+                hyperball_name,
+                _,
+                fp8_quantizer,
+                _,
+            ) = key
+            nbytes = sum(p._numel() * p.element_size() for p in params)
+            if (
+                unit_id is not None
+                and trainable
+                and not is_expert
+                and hyperball_name is None
+                and fp8_quantizer is None
+                and nbytes <= max_bytes
+            ):
+                key = (*key[:2], None, *key[3:])
+                moved_groups += 1
+                moved_bytes += nbytes
+            merged.setdefault(key, []).extend(params)
+        if paddle.distributed.get_rank() == 0:
+            logger.info(
+                f"FSDP merge_small_groups_mb={max_mb}: moved {moved_groups} "
+                f"per-unit groups ({moved_bytes / (1 << 20):.1f} MB) out of "
+                f"their units, {len(merged)} buffer groups after merging."
+            )
+        return merged
+
     def is_fsdp_unit(self, layer):
         if self._selected_unit_ids is not None:
             return id(layer) in self._selected_unit_ids
@@ -959,6 +1019,11 @@ class FSDPCommManager:
                 f"got {reshard_filter!r}"
             )
         self.buffer_manager = buffer_manager
+        # merge_small_groups_mb: a unit's params may span merged non-unit
+        # groups, so unit bookkeeping and prefetch follow its unit groups.
+        self._unit_gids_only = bool(
+            getattr(buffer_manager, "merge_small_groups_mb", None)
+        )
         self.enable_overlap = enable_overlap
         self.reshard_policy = reshard_policy
         self.reshard_filter = reshard_filter
@@ -1307,6 +1372,16 @@ class FSDPCommManager:
             gid = self.buffer_manager.param_to_buffer_id[param.name]
             if gid not in req_gids:
                 req_gids.append(gid)
+        unit_gids = req_gids
+        if self._unit_gids_only:
+            # Merged non-unit groups sort last; starting from them would
+            # misread the unit and skip prefetching the next units.
+            unit_gids = [
+                gid
+                for gid in req_gids
+                if self.buffer_manager.buffer_groups[gid].fsdp_unit_id
+                is not None
+            ] or req_gids
 
         if is_backward:
             # Record the params this gather made live. A group with nothing
@@ -1330,7 +1405,7 @@ class FSDPCommManager:
                 else:
                     self._bwd_pending[gid] = set(names)
             unit_id = self.buffer_manager.buffer_groups[
-                req_gids[0]
+                unit_gids[0]
             ].fsdp_unit_id
             if unit_id != self._last_backward_unit_id:
                 prev_unit_id = self._last_backward_unit_id
@@ -1365,7 +1440,7 @@ class FSDPCommManager:
         if self.enable_overlap:
             if self.prefetch_by_size:
                 targets, keep, limit = self._prefetch_plan(
-                    req_gids, is_backward
+                    unit_gids, is_backward
                 )
                 for gid in req_gids:
                     params_buffer = self._params_buffers[gid]
@@ -1446,7 +1521,7 @@ class FSDPCommManager:
                 self._issue_async_gather(next_gid)
         elif self.enable_overlap:
             keep = set(req_gids)
-            for next_gid in self._next_buffer_id(req_gids, is_backward):
+            for next_gid in self._next_buffer_id(unit_gids, is_backward):
                 next_params_buffer = self.buffer_manager.buffer_groups[
                     next_gid
                 ].params_buffer
@@ -2003,7 +2078,13 @@ class FullyShardFusion:
         keep_non_unit_gathered=False,
         hsdp_outer="no_shard",
         fsdp_module_groups=None,
+        merge_small_groups_mb=None,
     ):
+        if merge_small_groups_mb and not keep_non_unit_gathered:
+            raise ValueError(
+                "merge_small_groups_mb requires keep_non_unit_gathered=True; "
+                "otherwise every unit would gather the merged groups again."
+            )
         self.model = model
         self.mp_policy = mp_policy
         self.buffer_manager = FSDPBufferManager(
@@ -2016,6 +2097,7 @@ class FullyShardFusion:
             fp8_main_dtype=fp8_main_dtype,
             hsdp_outer=hsdp_outer,
             fsdp_module_groups=fsdp_module_groups,
+            merge_small_groups_mb=merge_small_groups_mb,
         )
         self.comm_manager = FSDPCommManager(
             self.buffer_manager,
