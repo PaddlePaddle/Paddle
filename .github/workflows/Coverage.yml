@@ -297,7 +297,7 @@ jobs:
           echo "can-skip=${can_skip}" >> "${GITHUB_OUTPUT}"
 
   test:
-    name: Coverage test (shard ${{ matrix.shard }})
+    name: Coverage shard ${{ matrix.shard }}
     needs: [build, build-docker, coverage_approval]
     if: >-
       needs.build.outputs.can-skip != 'true' &&
@@ -444,7 +444,12 @@ jobs:
           docker rm ${{ env.container_name }}
 
   collect:
-    name: Coverage collect
+    # The job name MUST stay "Coverage test": it is the name registered as the
+    # required status check in branch protection (from the single-job era), so
+    # naming the gate back re-attaches that check without touching repo
+    # settings. Shard jobs are named "Coverage shard N" so their check names
+    # can never collide with (or satisfy) this required check.
+    name: Coverage test
     needs: [clone, check-bypass, build, build-docker, coverage_approval, test]
     # This job is the stable-named aggregate gate for branch protection: make
     # "Coverage collect" the required check instead of the per-shard jobs
@@ -475,12 +480,13 @@ jobs:
 
       # The collect job only needs the ci/tools scripts, not the whole build
       # tree, so check out the repository instead of unpacking the multi-GB
-      # Paddle.tar.gz. The PR head sha keeps the scripts identical to what the
-      # shards ran.
+      # Paddle.tar.gz. refs/pull/N/merge is the same develop+PR content the
+      # shards tested; the PR head alone may miss scripts added to develop by
+      # other PRs (e.g. ci/coverage_collect.sh itself).
       - name: Checkout Paddle repo for collect scripts
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
           fetch-depth: 1
           persist-credentials: false
 
