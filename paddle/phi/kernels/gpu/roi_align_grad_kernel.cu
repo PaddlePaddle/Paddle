@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "paddle/phi/kernels/roi_align_grad_kernel.h"
+#include "paddle/phi/backends/gpu/gpu_info.h"
+#include "paddle/phi/kernels/roi_align_deterministic_tmp.h"
 
 #include "paddle/phi/backends/gpu/cuda/cuda_graph_with_memory_pool.h"
 #include "paddle/phi/backends/gpu/gpu_context.h"
@@ -395,6 +397,18 @@ void LaunchDeterministicRoiAlignBackward(
 
   DenseTensor keys_t, sorted_keys_t, positions_t, sorted_positions_t;
   DenseTensor source_bins_t, weights_t, starts_t, ends_t;
+  {
+    const int64_t total_device_bytes =
+        static_cast<int64_t>(
+            phi::backends::gpu::GetDeviceProperties(
+                dev_ctx.GetPlace().GetDeviceId())
+                .totalGlobalMem);
+    const std::string reason = CheckRoiAlignDeterministicItems(
+        items, sizeof(T), rois, total_device_bytes);
+    if (!reason.empty()) {
+      PADDLE_THROW(phi::errors::ResourceExhausted("%s", reason.c_str()));
+    }
+  }
   auto* keys = alloc_i64(&keys_t, items);
   auto* sorted_keys = alloc_i64(&sorted_keys_t, items);
   auto* positions = alloc_i64(&positions_t, items);
