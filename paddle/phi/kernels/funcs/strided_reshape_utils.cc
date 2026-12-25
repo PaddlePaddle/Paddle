@@ -24,6 +24,24 @@ bool ReshapeStride(const DDim& old_dims,
                    const DDim& new_dims,
                    DDim& new_stride) {  // NOLINT
   int64_t numel = product(old_dims);
+  if (old_dims.size() == 0) {
+    // A 0-D tensor has one element but an empty old_stride; accessing
+    // old_stride[old_stride.size() - 1] below would underflow. Build
+    // contiguous strides for the target shape directly (e.g. scalar -> [1]).
+    if (product(new_dims) != 1) {
+      return false;
+    }
+    new_stride = new_dims;
+    if (new_dims.size() == 0) {
+      return true;
+    }
+    new_stride[new_dims.size() - 1] = 1;
+    for (int i = new_dims.size() - 2; i >= 0; i--) {
+      new_stride[i] = new_stride[i + 1] *
+                      std::max(static_cast<int64_t>(1), new_dims[i + 1]);
+    }
+    return true;
+  }
   if (numel < 0) {
     std::array<int64_t, 2> tmp = {};
     tmp[0] = 1;
@@ -35,6 +53,9 @@ bool ReshapeStride(const DDim& old_dims,
       new_stride = old_stride;
     } else {
       new_stride = new_dims;
+      if (new_dims.size() == 0) {
+        return true;
+      }
       new_stride[new_dims.size() - 1] = 1;
       for (int i = new_dims.size() - 2; i >= 0; i--) {
         new_stride[i] = new_stride[i + 1] *
@@ -43,6 +64,9 @@ bool ReshapeStride(const DDim& old_dims,
     }
     return true;
   } else {
+    if (old_stride.size() != old_dims.size()) {
+      return false;
+    }
     int64_t old_numel = 1;
     int64_t new_numel = 1;
     int64_t old_stride_lastvalue = old_stride[old_stride.size() - 1];

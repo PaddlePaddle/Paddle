@@ -751,6 +751,25 @@ class TestReshapeAPI_ZeroDim(unittest.TestCase):
             self.assertEqual(out.shape, [])
             self.assertEqual(out.grad.shape, [])
 
+    def test_zero_dim_reshape_to_1d_issue_76947(self):
+        # Regression test for #76947: a 0-D tensor has empty old_stride;
+        # ReshapeStride must not access old_stride[-1] when building [1].
+        with paddle.base.dygraph.guard():
+            x = paddle.to_tensor(np.array(0, dtype=np.float16))
+            self.assertEqual(list(x.shape), [])
+
+            y = paddle.reshape(x, [-1])
+            self.assertEqual(list(y.shape), [1])
+            np.testing.assert_array_equal(
+                y.numpy(), np.array([0], dtype=np.float16)
+            )
+
+            z = paddle.flatten(x)
+            self.assertEqual(list(z.shape), [1])
+            np.testing.assert_array_equal(
+                z.numpy(), np.array([0], dtype=np.float16)
+            )
+
     def test_static(self):
         main_prog = base.Program()
         with base.program_guard(main_prog, base.Program()):
