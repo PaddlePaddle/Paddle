@@ -65,6 +65,9 @@ typedef SSIZE_T ssize_t;
 #include "paddle/phi/core/distributed/auto_parallel/reshard/reshard_function_registry.h"
 #include "paddle/phi/core/distributed/auto_parallel/reshard/reshard_utils.h"
 #include "paddle/phi/core/memory/allocation/mmap_allocator.h"
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+#include "paddle/phi/core/platform/cuda_device_guard.h"
+#endif
 #include "paddle/phi/core/tensor_utils.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
 #include "paddle/phi/kernels/funcs/strided_utils.h"
@@ -344,6 +347,9 @@ static PyObject* tensor_method_numpy(TensorObject* self,
           memory::Alloc(cpu_place, dense_tensor->Holder()->size());
       cpu_tensor.ResetHolder(std::shared_ptr<phi::Allocation>(
           tmp_allocation_ptr.release(), tmp_allocation_ptr.get_deleter()));
+      paddle::platform::CUDADeviceGuard dev_guard(
+          dense_tensor->place().GetDeviceId());
+      phi::SyncCurrentGPUStreamBeforeBlockingCopy(dense_tensor->place());
       paddle::platform::GpuMemcpySync(cpu_tensor.Holder()->ptr(),
                                       dense_tensor->Holder()->ptr(),
                                       dense_tensor->Holder()->size(),
@@ -360,6 +366,9 @@ static PyObject* tensor_method_numpy(TensorObject* self,
           memory::Alloc(cpu_place, dense_tensor.Holder()->size());
       cpu_tensor.ResetHolder(std::shared_ptr<phi::Allocation>(
           tmp_allocation_ptr.release(), tmp_allocation_ptr.get_deleter()));
+      paddle::platform::CUDADeviceGuard dev_guard(
+          dense_tensor.place().GetDeviceId());
+      phi::SyncCurrentGPUStreamBeforeBlockingCopy(dense_tensor.place());
       paddle::platform::GpuMemcpySync(cpu_tensor.Holder()->ptr(),
                                       dense_tensor.Holder()->ptr(),
                                       dense_tensor.Holder()->size(),
@@ -381,6 +390,9 @@ static PyObject* tensor_method_numpy(TensorObject* self,
           memory::Alloc(cpu_place, dense_tensor->Holder()->size());
       cpu_tensor.ResetHolder(std::shared_ptr<phi::Allocation>(
           tmp_allocation_ptr.release(), tmp_allocation_ptr.get_deleter()));
+      paddle::platform::CUDADeviceGuard dev_guard(
+          dense_tensor->place().GetDeviceId());
+      phi::SyncCurrentGPUStreamBeforeBlockingCopy(dense_tensor->place());
       paddle::platform::GpuMemcpySync(cpu_tensor.Holder()->ptr(),
                                       dense_tensor->Holder()->ptr(),
                                       dense_tensor->Holder()->size(),

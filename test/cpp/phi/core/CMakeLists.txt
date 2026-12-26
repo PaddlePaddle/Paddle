@@ -56,10 +56,18 @@ if(WITH_GPU)
     test_dim
     SRCS test_dim.cu
     DEPS phi common)
+  nv_test(
+    test_tensor_utils_copy
+    SRCS test_tensor_utils_copy.cu
+    DEPS phi common)
 elseif(WITH_ROCM)
   hip_test(
     test_dim
     SRCS test_dim.cu
+    DEPS phi common)
+  hip_test(
+    test_tensor_utils_copy
+    SRCS test_tensor_utils_copy.cu
     DEPS phi common)
 endif()
 

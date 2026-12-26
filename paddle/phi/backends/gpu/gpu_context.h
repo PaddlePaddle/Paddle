@@ -118,6 +118,9 @@ class PADDLE_API GPUContext : public DeviceContext,
   /*! \brief  Return CUDAStream in the device context. */
   CUDAStream* cuda_stream() const;
 
+  /*! \brief  Return CUDAStream in the device context, or nullptr if unset. */
+  CUDAStream* cuda_stream_or_null() const noexcept;
+
   /*! \brief  Return cudnn  handle in the device context. */
   dnnHandle_t cudnn_handle() const;
 
