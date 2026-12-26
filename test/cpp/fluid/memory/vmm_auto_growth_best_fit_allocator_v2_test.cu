@@ -1297,6 +1297,42 @@ TEST(VMMAutoGrowthBestFitAllocatorV2, ReplaceRangeTrimsBoundaryBlocks) {
   }
 }
 
+TEST(VMMAutoGrowthBestFitAllocatorV2, ReplaceRangeBeforeSearchHint) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  auto allocation = allocator.Allocate(handle_size * 3);
+  ASSERT_NE(allocation, nullptr);
+  auto* base = reinterpret_cast<uint8_t*>(allocation->ptr());
+  allocation.reset();
+  ASSERT_EQ(allocator.all_blocks().size(), 1UL);
+
+  // Release plans run in backing-base order, so a later range can lie before
+  // the hint returned for an earlier one.
+  auto hint = allocator.ReplaceRangeWithUnmappedFree(
+      base + handle_size * 2, handle_size, allocator.all_blocks_.begin());
+  ASSERT_EQ(hint->ptr_, base + handle_size * 2);
+  allocator.ReplaceRangeWithUnmappedFree(base, handle_size, hint);
+
+  ASSERT_EQ(allocator.all_blocks().size(), 3UL);
+  auto it = allocator.all_blocks().begin();
+  EXPECT_TRUE(it->IsUnmappedFree());
+  EXPECT_EQ(it->ptr_, base);
+  EXPECT_EQ(it->size_, handle_size);
+  ++it;
+  EXPECT_TRUE(it->IsMappedFree());
+  EXPECT_EQ(it->ptr_, base + handle_size);
+  EXPECT_EQ(it->size_, handle_size);
+  ++it;
+  EXPECT_TRUE(it->IsUnmappedFree());
+  EXPECT_EQ(it->ptr_, base + handle_size * 2);
+  EXPECT_EQ(it->size_, handle_size);
+  EXPECT_EQ(allocator.free_blocks_.size(), 1UL);
+  EXPECT_EQ(allocator.unmapped_free_blocks_.size(), 2UL);
+}
+
 TEST(VMMAutoGrowthBestFitAllocatorV2, ReleaseWaitsBeforeUnmappingBacking) {
   auto underlying = CreateUnderlyingAllocator();
   VMMAutoGrowthBestFitAllocatorV2 allocator(
@@ -2680,6 +2716,410 @@ TEST(VMMAutoGrowthBestFitAllocatorV2,
   ASSERT_NE(retry, nullptr);
   EXPECT_FALSE(
       RangesOverlap(retry->ptr(), retry->size(), base_ptr, 2UL * handle_size));
+}
+
+TEST(VMMAutoGrowthBestFitAllocatorV2,
+     UnderlyingAllocationRegistryFindsEarlierLongRange) {
+  constexpr uintptr_t kBase = 0x100000000ULL;
+  constexpr size_t kHandle = 2UL << 20;
+  VMMAutoGrowthBestFitAllocatorV2::UnderlyingAllocationRegistry registry;
+  auto add = [&registry](uintptr_t base, size_t size) {
+    DecoratedAllocationPtr owner(
+        new Allocation(reinterpret_cast<void*>(base), size, phi::GPUPlace()),
+        [](phi::Allocation* allocation) { delete allocation; });
+    registry.Add(&owner);
+    EXPECT_EQ(owner.get(), nullptr);
+  };
+
+  // Nested registrations left after a remap destination is placed inside an
+  // older backing's stale VA range: A=[0H,5H), D=[1H,2H).
+  add(kBase, 5 * kHandle);
+  add(kBase + kHandle, kHandle);
+  EXPECT_TRUE(
+      registry.Overlaps(reinterpret_cast<void*>(kBase + 3 * kHandle), kHandle));
+  EXPECT_FALSE(
+      registry.Overlaps(reinterpret_cast<void*>(kBase + 5 * kHandle), kHandle));
+}
+
+TEST(VMMAutoGrowthBestFitAllocatorV2,
+     TailHoleCoveredByNestedRegistryRangeIsKept) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  auto original = underlying->AppendWithBlock(5 * handle_size);
+  ASSERT_TRUE(original.HasAllocation());
+  const auto base = reinterpret_cast<VMMDevicePtr>(original.block.ptr_);
+  auto old_owner = original.TakeAllocation();
+  (void)original.TakeBlock();
+  allocator.underlying_allocations_.Add(&old_owner);
+
+  DecoratedAllocationPtr nested(
+      new Allocation(reinterpret_cast<void*>(base + handle_size),
+                     handle_size,
+                     phi::GPUPlace()),
+      [](phi::Allocation* allocation) { delete allocation; });
+  allocator.underlying_allocations_.Add(&nested);
+
+  allocator.all_blocks_.push_back(BlockV2::MakeUnmappedFreeBlock(
+      reinterpret_cast<void*>(base + 3 * handle_size),
+      2 * handle_size,
+      PoolType::kLarge));
+  EXPECT_EQ(allocator.ComputeTailOffset(), 5 * handle_size);
+  allocator.TrimTrailingUnmappedFreeBlocks();
+  EXPECT_EQ(allocator.all_blocks_.size(), 1UL);
+}
+
+TEST(VMMAutoGrowthBestFitAllocatorV2, RealNestedRemapTailKeepsHoleAndRelease) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  auto original = underlying->AppendWithBlock(5 * handle_size);
+  ASSERT_TRUE(original.HasAllocation());
+  const auto base = reinterpret_cast<VMMDevicePtr>(original.block.ptr_);
+  auto old_owner = original.TakeAllocation();
+  (void)original.TakeBlock();
+  allocator.underlying_allocations_.Add(&old_owner);
+
+  const uint8_t original_values[] = {0x10, 0x11, 0x12, 0x13, 0x14};
+  for (size_t i = 0; i < 5; ++i) {
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(base + i * handle_size),
+                         original_values[i],
+                         handle_size),
+              cudaSuccess);
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  // Model the post-remap state with real CUDA VMM handles: page 1 is an
+  // unmapped destination hole; page 3 is moved into it.
+  ASSERT_TRUE(underlying->UnmapMappedRangeForRemap(base + handle_size, 1));
+  auto source_pages = underlying->CollectRemapSourcePages(
+      {{base + 3 * handle_size, handle_size}}, handle_size);
+  auto target_pages = underlying->CollectUnmappedPages(
+      {{base + handle_size, handle_size}}, handle_size);
+  ASSERT_EQ(source_pages.size(), 1UL);
+  ASSERT_EQ(target_pages.size(), 1UL);
+  ASSERT_TRUE(underlying->MoveBackingPageForRemap(
+      source_pages.front(), target_pages.front(), source_pages.front().meta));
+  auto staged = underlying->CreateStagedRemapDestination(
+      base + handle_size, source_pages, 0, 1, PoolType::kLarge);
+  auto destination_owner =
+      underlying->AdoptRemapDestinationAllocation(staged.allocation);
+  allocator.underlying_allocations_.Add(&destination_owner);
+
+  ASSERT_TRUE(underlying->UnmapMappedRangeForRemap(base + 4 * handle_size, 1));
+  allocator.all_blocks_.push_back(
+      BlockV2::MakeMappedBlock(BlockType::kActive,
+                               reinterpret_cast<void*>(base),
+                               handle_size,
+                               PoolType::kLarge));
+  allocator.all_blocks_.push_back(
+      BlockV2::MakeMappedBlock(BlockType::kActive,
+                               reinterpret_cast<void*>(base + handle_size),
+                               handle_size,
+                               PoolType::kLarge));
+  allocator.all_blocks_.push_back(
+      BlockV2::MakeMappedBlock(BlockType::kActive,
+                               reinterpret_cast<void*>(base + 2 * handle_size),
+                               handle_size,
+                               PoolType::kLarge));
+  auto hole = allocator.all_blocks_.insert(
+      allocator.all_blocks_.end(),
+      BlockV2::MakeUnmappedFreeBlock(
+          reinterpret_cast<void*>(base + 3 * handle_size),
+          2 * handle_size,
+          PoolType::kLarge));
+  allocator.InsertUnmappedFreeBlock(hole);
+  allocator.RebuildFreeBlockIndex();
+
+  EXPECT_TRUE(allocator.underlying_allocations_.Overlaps(
+      reinterpret_cast<void*>(base + 3 * handle_size), 2 * handle_size));
+  allocator.TrimTrailingUnmappedFreeBlocks();
+  ASSERT_EQ(allocator.all_blocks_.size(), 4UL);
+  EXPECT_EQ(allocator.ComputeTailOffset(), 5 * handle_size);
+  underlying->SetTailOffset(allocator.ComputeTailOffset());
+
+  auto appended = allocator.Allocate(handle_size);
+  ASSERT_NE(appended, nullptr);
+  EXPECT_EQ(reinterpret_cast<VMMDevicePtr>(appended->ptr()),
+            base + 5 * handle_size);
+  ASSERT_EQ(cudaMemset(appended->ptr(), 0x7f, handle_size), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  auto read_byte = [](VMMDevicePtr va) {
+    uint8_t value = 0;
+    EXPECT_EQ(cudaMemcpy(&value,
+                         reinterpret_cast<void*>(va),
+                         sizeof(value),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return value;
+  };
+  EXPECT_EQ(read_byte(base), original_values[0]);
+  EXPECT_EQ(read_byte(base + handle_size), original_values[3]);
+  EXPECT_EQ(read_byte(base + 2 * handle_size), original_values[2]);
+  EXPECT_EQ(read_byte(base + 5 * handle_size), 0x7f);
+
+  appended.reset();
+  for (auto& block : allocator.all_blocks_) {
+    block.MarkFree();
+  }
+  allocator.RebuildFreeBlockIndex();
+  EXPECT_TRUE(allocator.PrepareBackingRelease());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_NO_THROW(allocator.ReleaseAfterDeviceSynchronize(phi::GPUPlace()));
+  EXPECT_TRUE(underlying->IsRangeUnmapped(base, 6 * handle_size));
+}
+
+TEST(VMMAutoGrowthBestFitAllocatorV2, RealNestedRemapHoleAllocationAndRelease) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  auto original = underlying->AppendWithBlock(5 * handle_size);
+  ASSERT_TRUE(original.HasAllocation());
+  const auto base = reinterpret_cast<VMMDevicePtr>(original.block.ptr_);
+  auto old_owner = original.TakeAllocation();
+  (void)original.TakeBlock();
+  allocator.underlying_allocations_.Add(&old_owner);
+
+  const uint8_t original_values[] = {0x20, 0x21, 0x22, 0x23, 0x24};
+  for (size_t i = 0; i < 5; ++i) {
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(base + i * handle_size),
+                         original_values[i],
+                         handle_size),
+              cudaSuccess);
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  ASSERT_TRUE(underlying->UnmapMappedRangeForRemap(base + handle_size, 1));
+  auto source_pages = underlying->CollectRemapSourcePages(
+      {{base + 3 * handle_size, handle_size}}, handle_size);
+  auto target_pages = underlying->CollectUnmappedPages(
+      {{base + handle_size, handle_size}}, handle_size);
+  ASSERT_EQ(source_pages.size(), 1UL);
+  ASSERT_EQ(target_pages.size(), 1UL);
+  ASSERT_TRUE(underlying->MoveBackingPageForRemap(
+      source_pages.front(), target_pages.front(), source_pages.front().meta));
+  auto staged = underlying->CreateStagedRemapDestination(
+      base + handle_size, source_pages, 0, 1, PoolType::kLarge);
+  auto destination_owner =
+      underlying->AdoptRemapDestinationAllocation(staged.allocation);
+  allocator.underlying_allocations_.Add(&destination_owner);
+
+  allocator.all_blocks_.push_back(
+      BlockV2::MakeMappedBlock(BlockType::kActive,
+                               reinterpret_cast<void*>(base),
+                               handle_size,
+                               PoolType::kLarge));
+  allocator.all_blocks_.push_back(
+      BlockV2::MakeMappedBlock(BlockType::kActive,
+                               reinterpret_cast<void*>(base + handle_size),
+                               handle_size,
+                               PoolType::kLarge));
+  allocator.all_blocks_.push_back(
+      BlockV2::MakeMappedBlock(BlockType::kActive,
+                               reinterpret_cast<void*>(base + 2 * handle_size),
+                               handle_size,
+                               PoolType::kLarge));
+  auto hole = allocator.all_blocks_.insert(
+      allocator.all_blocks_.end(),
+      BlockV2::MakeUnmappedFreeBlock(
+          reinterpret_cast<void*>(base + 3 * handle_size),
+          handle_size,
+          PoolType::kLarge));
+  allocator.InsertUnmappedFreeBlock(hole);
+  allocator.all_blocks_.push_back(
+      BlockV2::MakeMappedBlock(BlockType::kActive,
+                               reinterpret_cast<void*>(base + 4 * handle_size),
+                               handle_size,
+                               PoolType::kLarge));
+  allocator.RebuildFreeBlockIndex();
+
+  EXPECT_TRUE(allocator.underlying_allocations_.Overlaps(
+      reinterpret_cast<void*>(base + 3 * handle_size), handle_size));
+  EXPECT_EQ(allocator.AllocFromUnmappedFreeBlocks(handle_size), nullptr);
+  EXPECT_TRUE(underlying->IsRangeUnmapped(base + 3 * handle_size, handle_size));
+
+  auto check_byte = [](VMMDevicePtr va) {
+    uint8_t value = 0;
+    EXPECT_EQ(
+        cudaMemcpy(
+            &value, reinterpret_cast<void*>(va), 1, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    return value;
+  };
+  EXPECT_EQ(check_byte(base), original_values[0]);
+  EXPECT_EQ(check_byte(base + handle_size), original_values[3]);
+  EXPECT_EQ(check_byte(base + 2 * handle_size), original_values[2]);
+  EXPECT_EQ(check_byte(base + 4 * handle_size), original_values[4]);
+
+  for (auto& block : allocator.all_blocks_) {
+    block.MarkFree();
+  }
+  allocator.RebuildFreeBlockIndex();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_NO_THROW(allocator.ReleaseAfterDeviceSynchronize(phi::GPUPlace()));
+  EXPECT_TRUE(underlying->IsRangeUnmapped(base, 5 * handle_size));
+}
+
+TEST(VMMAutoGrowthBestFitAllocatorV2,
+     PartialStaleDestinationHolePreservesLiveOwner) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  auto original = underlying->AppendWithBlock(6 * handle_size);
+  ASSERT_TRUE(original.HasAllocation());
+  const auto base = reinterpret_cast<VMMDevicePtr>(original.block.ptr_);
+  auto owner = original.TakeAllocation();
+  (void)original.TakeBlock();
+
+  ASSERT_TRUE(underlying->UnmapMappedRangeForRemap(base + 4 * handle_size, 2));
+  auto sources = underlying->CollectRemapSourcePages({{base, 2 * handle_size}},
+                                                     2 * handle_size);
+  auto targets = underlying->CollectUnmappedPages(
+      {{base + 4 * handle_size, 2 * handle_size}}, 2 * handle_size);
+  ASSERT_EQ(sources.size(), 2UL);
+  ASSERT_EQ(targets.size(), 2UL);
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(underlying->MoveBackingPageForRemap(
+        sources[i], targets[i], sources[i].meta));
+  }
+  auto staged = underlying->CreateStagedRemapDestination(
+      base + 4 * handle_size, sources, 0, 2, PoolType::kLarge);
+  auto destination =
+      underlying->AdoptRemapDestinationAllocation(staged.allocation);
+  allocator.underlying_allocations_.Add(&destination);
+  ASSERT_TRUE(underlying->UnmapMappedRangeForRemap(base + 5 * handle_size, 1));
+
+  EXPECT_TRUE(allocator.PrepareDestinationRange(
+      reinterpret_cast<void*>(base + 5 * handle_size), handle_size));
+  EXPECT_TRUE(allocator.underlying_allocations_.HasBaseIf(
+      reinterpret_cast<void*>(base + 4 * handle_size),
+      [](const DecoratedAllocationPtr&) { return true; }));
+  EXPECT_TRUE(underlying->backing_map_.IsRangeMapped(base + 4 * handle_size,
+                                                     handle_size));
+  HandleLayout preserved_layout;
+  EXPECT_TRUE(underlying->allocation_layouts_.Lookup(
+      reinterpret_cast<void*>(base + 4 * handle_size), &preserved_layout));
+}
+
+TEST(VMMAutoGrowthBestFitAllocatorV2,
+     PartialStaleDestinationBaseHoleIsRejected) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  auto original = underlying->AppendWithBlock(6 * handle_size);
+  ASSERT_TRUE(original.HasAllocation());
+  const auto base = reinterpret_cast<VMMDevicePtr>(original.block.ptr_);
+  auto owner = original.TakeAllocation();
+  (void)original.TakeBlock();
+
+  ASSERT_TRUE(underlying->UnmapMappedRangeForRemap(base + 4 * handle_size, 2));
+  auto sources = underlying->CollectRemapSourcePages({{base, 2 * handle_size}},
+                                                     2 * handle_size);
+  auto targets = underlying->CollectUnmappedPages(
+      {{base + 4 * handle_size, 2 * handle_size}}, 2 * handle_size);
+  ASSERT_EQ(sources.size(), 2UL);
+  ASSERT_EQ(targets.size(), 2UL);
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(underlying->MoveBackingPageForRemap(
+        sources[i], targets[i], sources[i].meta));
+  }
+  auto staged = underlying->CreateStagedRemapDestination(
+      base + 4 * handle_size, sources, 0, 2, PoolType::kLarge);
+  auto destination =
+      underlying->AdoptRemapDestinationAllocation(staged.allocation);
+  allocator.underlying_allocations_.Add(&destination);
+  ASSERT_TRUE(underlying->UnmapMappedRangeForRemap(base + 4 * handle_size, 1));
+
+  EXPECT_FALSE(allocator.CanPrepareDestinationRange(
+      reinterpret_cast<void*>(base + 4 * handle_size), handle_size));
+  EXPECT_FALSE(allocator.PrepareDestinationRange(
+      reinterpret_cast<void*>(base + 4 * handle_size), handle_size));
+  EXPECT_TRUE(allocator.underlying_allocations_.HasBaseIf(
+      reinterpret_cast<void*>(base + 4 * handle_size),
+      [](const DecoratedAllocationPtr&) { return true; }));
+  EXPECT_TRUE(underlying->backing_map_.IsRangeMapped(base + 5 * handle_size,
+                                                     handle_size));
+}
+
+TEST(VMMAutoGrowthBestFitAllocatorV2,
+     PruneStaleBaseOwnerRemovesFullyStaleBacking) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  auto original = underlying->AppendWithBlock(2 * handle_size);
+  ASSERT_TRUE(original.HasAllocation());
+  const auto base = reinterpret_cast<VMMDevicePtr>(original.block.ptr_);
+  auto owner = original.TakeAllocation();
+  (void)original.TakeBlock();
+  allocator.underlying_allocations_.Add(&owner);
+  ASSERT_NE(allocator.underlying_allocations_.FindByAddress(base),
+            allocator.underlying_allocations_.end());
+
+  ASSERT_TRUE(underlying->UnmapMappedRangeForRemap(base, 2));
+  allocator.PruneStaleBaseOwner(reinterpret_cast<void*>(base));
+  EXPECT_EQ(allocator.underlying_allocations_.FindByAddress(base),
+            allocator.underlying_allocations_.end());
+}
+
+TEST(VMMAutoGrowthBestFitAllocatorV2,
+     PruneStaleBaseOwnerKeepsLiveRemainingHandles) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  auto original = underlying->AppendWithBlock(2 * handle_size);
+  ASSERT_TRUE(original.HasAllocation());
+  const auto base = reinterpret_cast<VMMDevicePtr>(original.block.ptr_);
+  auto owner = original.TakeAllocation();
+  (void)original.TakeBlock();
+  allocator.underlying_allocations_.Add(&owner);
+  ASSERT_TRUE(underlying->UnmapMappedRangeForRemap(base, 1));
+
+  allocator.PruneStaleBaseOwner(reinterpret_cast<void*>(base));
+  EXPECT_EQ(allocator.underlying_allocations_.FindByAddress(base),
+            allocator.underlying_allocations_.end());
+  auto remaining_it =
+      allocator.underlying_allocations_.FindByAddress(base + handle_size);
+  ASSERT_NE(remaining_it, allocator.underlying_allocations_.end());
+  EXPECT_EQ((*remaining_it)->size(), handle_size);
+}
+
+TEST(VMMAutoGrowthBestFitAllocatorV2,
+     ReleasePartialBackingSkipsMismatchedPlanSize) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  auto allocation = allocator.Allocate(2 * handle_size);
+  ASSERT_NE(allocation, nullptr);
+  const auto base = reinterpret_cast<VMMDevicePtr>(allocation->ptr());
+  allocation.reset();
+
+  VMMAutoGrowthBestFitAllocatorV2::PartialReleasePlan plan;
+  plan.allocation_base = base;
+  plan.allocation_size = 3 * handle_size;
+  plan.ranges.emplace_back(base, handle_size);
+  VMMAutoGrowthBestFitAllocatorV2::PartialReleasePlans plans{plan};
+  auto block_search_begin = allocator.all_blocks_.begin();
+  EXPECT_EQ(allocator.ReleasePartialBacking(plans, &block_search_begin), 0UL);
+  auto it = allocator.underlying_allocations_.FindByAddress(base);
+  ASSERT_NE(it, allocator.underlying_allocations_.end());
+  EXPECT_EQ((*it)->size(), 2 * handle_size);
 }
 
 }  // namespace allocation

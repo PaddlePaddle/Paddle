@@ -202,6 +202,17 @@ bool RangesOverlap(void* lhs_ptr,
   return lhs_end > rhs_begin && rhs_end > lhs_begin;
 }
 
+bool RangeContainedIn(void* outer_ptr,
+                      size_t outer_size,
+                      void* inner_ptr,
+                      size_t inner_size) {
+  const auto outer_begin = reinterpret_cast<uintptr_t>(outer_ptr);
+  const auto outer_end = outer_begin + outer_size;
+  const auto inner_begin = reinterpret_cast<uintptr_t>(inner_ptr);
+  return inner_begin >= outer_begin && inner_begin <= outer_end &&
+         inner_size <= outer_end - inner_begin;
+}
+
 size_t RangeOverlapBytes(void* lhs_ptr,
                          size_t lhs_size,
                          void* rhs_ptr,
@@ -233,8 +244,11 @@ bool VMMAutoGrowthBestFitAllocatorV2::UnderlyingAllocationRegistry::HasOverlap(
   auto* begin = reinterpret_cast<uint8_t*>(ptr);
   auto* end = begin + size;
   auto it = allocations_by_ptr_.lower_bound(begin);
-  if (it != allocations_by_ptr_.begin()) {
-    auto prev = std::prev(it);
+  // Registry ranges are allowed to overlap after remap retains a source
+  // backing. An older long range can therefore still cover begin even when
+  // the immediately preceding shorter range ends before begin.
+  for (auto prev = it; prev != allocations_by_ptr_.begin();) {
+    --prev;
     if (End(*prev->second) > begin) {
       return true;
     }
@@ -1018,6 +1032,41 @@ void VMMAutoGrowthBestFitAllocatorV2::TrackUnderlyingAllocationsOrRestore(
   underlying_allocations_.AddAllOrRestore(allocations);
 }
 
+void VMMAutoGrowthBestFitAllocatorV2::TrackRemainingAllocationsOrRestore(
+    std::vector<DecoratedAllocationPtr>* allocations) {
+  // A remap destination may cover the unmapped hole of an older backing that
+  // stays registered. Splitting the destination can start a run at that older
+  // backing's base, where the older backing only keeps a stale handle entry.
+  for (const auto& allocation : *allocations) {
+    PruneStaleBaseOwner(allocation->ptr());
+  }
+  TrackUnderlyingAllocationsOrRestore(allocations);
+}
+
+void VMMAutoGrowthBestFitAllocatorV2::PruneStaleBaseOwner(void* base) {
+  auto alloc_it = underlying_allocations_.FindByAddress(
+      reinterpret_cast<VMMDevicePtr>(base));
+  if (alloc_it == underlying_allocations_.end()) {
+    return;
+  }
+  auto allocation = underlying_allocations_.Take(alloc_it);
+  try {
+    underlying_allocator_->PruneStaleHandles(
+        &allocation,
+        [this](std::vector<DecoratedAllocationPtr>* remaining_allocations) {
+          TrackRemainingAllocationsOrRestore(remaining_allocations);
+        });
+  } catch (...) {
+    if (allocation != nullptr) {
+      underlying_allocations_.Add(&allocation);
+    }
+    throw;
+  }
+  if (allocation != nullptr) {
+    underlying_allocations_.Add(&allocation);
+  }
+}
+
 bool VMMAutoGrowthBestFitAllocatorV2::IsRemapDestinationAllocation(
     const DecoratedAllocationPtr& allocation) const {
   if (!underlying_allocator_->IsRemapDestinationAllocation(allocation->ptr())) {
@@ -1026,24 +1075,32 @@ bool VMMAutoGrowthBestFitAllocatorV2::IsRemapDestinationAllocation(
   return true;
 }
 
-bool VMMAutoGrowthBestFitAllocatorV2::IsDestinationBaseTaken(void* ptr) const {
+bool VMMAutoGrowthBestFitAllocatorV2::IsDestinationBaseTaken(
+    void* ptr, size_t size) const {
   // A backing whose leading pages were remapped away keeps its registry base
   // while that VA is unmapped. A destination at that VA would reuse the same
-  // base, causing an error.
+  // base, causing an error. A destination owner at ptr is only reusable when
+  // this target covers its full range and it can be erased below.
   return underlying_allocations_.HasBaseIf(
-      ptr, [this](const DecoratedAllocationPtr& allocation) {
-        return !IsRemapDestinationAllocation(allocation);
+      ptr, [this, ptr, size](const DecoratedAllocationPtr& allocation) {
+        return !IsRemapDestinationAllocation(allocation) ||
+               !RangeContainedIn(
+                   ptr, size, allocation->ptr(), allocation->size());
       });
 }
 
 bool VMMAutoGrowthBestFitAllocatorV2::CanPrepareDestinationRange(
     void* ptr, size_t size) const {
-  if (IsDestinationBaseTaken(ptr)) {
+  if (IsDestinationBaseTaken(ptr, size)) {
     return false;
   }
   if (underlying_allocations_.AllOverlapsSatisfy(
-          ptr, size, [this](const DecoratedAllocationPtr& allocation) {
-            return IsRemapDestinationAllocation(allocation);
+          ptr,
+          size,
+          [this, ptr, size](const DecoratedAllocationPtr& allocation) {
+            return IsRemapDestinationAllocation(allocation) &&
+                   RangeContainedIn(
+                       ptr, size, allocation->ptr(), allocation->size());
           })) {
     return true;
   }
@@ -1054,12 +1111,17 @@ bool VMMAutoGrowthBestFitAllocatorV2::CanPrepareDestinationRange(
 bool VMMAutoGrowthBestFitAllocatorV2::PrepareDestinationRange(void* ptr,
                                                               size_t size) {
   // Checked before EraseOverlapsIf so a rejected range releases nothing.
-  if (IsDestinationBaseTaken(ptr)) {
+  if (IsDestinationBaseTaken(ptr, size)) {
     return false;
   }
   const bool released_owned_overlaps = underlying_allocations_.EraseOverlapsIf(
-      ptr, size, [this](const DecoratedAllocationPtr& allocation) {
-        if (!IsRemapDestinationAllocation(allocation)) {
+      ptr, size, [this, ptr, size](const DecoratedAllocationPtr& allocation) {
+        // A destination allocation can retain stale entries for pages that
+        // were later moved away. Only erase an entire owner when this target
+        // covers all of its range; partial overlaps may still own live pages.
+        if (!IsRemapDestinationAllocation(allocation) ||
+            !RangeContainedIn(
+                ptr, size, allocation->ptr(), allocation->size())) {
           return false;
         }
         VLOG(4) << "VMM V2 remap destination preparation: releasing stale "
@@ -1105,7 +1167,7 @@ bool VMMAutoGrowthBestFitAllocatorV2::TryReleaseUnderlyingAllocation(
         &allocation,
         {{reinterpret_cast<VMMDevicePtr>(base), alloc_size}},
         [this](std::vector<DecoratedAllocationPtr>* remaining_allocations) {
-          TrackUnderlyingAllocationsOrRestore(remaining_allocations);
+          TrackRemainingAllocationsOrRestore(remaining_allocations);
         });
   } catch (...) {
     if (allocation != nullptr) {
@@ -1401,6 +1463,7 @@ VMMAutoGrowthBestFitAllocatorV2::CollectReleasePlans(
 
     PartialReleasePlan plan;
     plan.allocation_base = backing.first;
+    plan.allocation_size = backing.second;
     auto append_range = [&plan, &plans](VMMDevicePtr va, size_t size) {
       if (!plan.ranges.empty() &&
           plan.ranges.back().first + plan.ranges.back().second == va) {
@@ -1437,8 +1500,11 @@ uint64_t VMMAutoGrowthBestFitAllocatorV2::ReleasePartialBacking(
     const PartialReleasePlans& plans, BlockListIt* block_search_begin) {
   uint64_t released = 0;
   for (const auto& plan : plans) {
+    // Committing an earlier plan can rebuild owners, so the planned base may
+    // now belong to a different backing whose bounds do not cover the plan.
     auto alloc_it = underlying_allocations_.FindByAddress(plan.allocation_base);
-    if (alloc_it == underlying_allocations_.end()) {
+    if (alloc_it == underlying_allocations_.end() ||
+        (*alloc_it)->size() != plan.allocation_size) {
       continue;
     }
 
@@ -1449,7 +1515,7 @@ uint64_t VMMAutoGrowthBestFitAllocatorV2::ReleasePartialBacking(
           &allocation,
           plan.ranges,
           [this](std::vector<DecoratedAllocationPtr>* remaining_allocations) {
-            TrackUnderlyingAllocationsOrRestore(remaining_allocations);
+            TrackRemainingAllocationsOrRestore(remaining_allocations);
           });
     } catch (...) {
       if (allocation != nullptr) {
@@ -1699,7 +1765,13 @@ BlockListIt VMMAutoGrowthBestFitAllocatorV2::ReplaceRangeWithUnmappedFree(
     }
   };
 
+  // Release plans are ordered by backing base, but a remap destination can sit
+  // inside an older backing's VA range, so a later range may start before the
+  // hint. Skipping ahead would leave its FREE blocks over unmapped VA.
   auto it = search_begin;
+  while (it != all_blocks_.begin() && std::prev(it)->end_ptr() > base) {
+    --it;
+  }
   auto insert_pos = all_blocks_.end();
   while (it != all_blocks_.end()) {
     auto* bptr = it->begin_ptr();

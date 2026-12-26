@@ -135,6 +135,7 @@ class VMMAutoGrowthBestFitAllocatorV2 : public Allocator {
   struct CompactContext;
   struct PartialReleasePlan {
     VMMDevicePtr allocation_base{0};
+    size_t allocation_size{0};
     UnderlyingRanges ranges;
   };
   using PartialReleasePlans = std::vector<PartialReleasePlan>;
@@ -217,9 +218,13 @@ class VMMAutoGrowthBestFitAllocatorV2 : public Allocator {
   void TrackUnderlyingAllocation(DecoratedAllocationPtr* allocation);
   void TrackUnderlyingAllocationsOrRestore(
       std::vector<DecoratedAllocationPtr>* allocations);
+  // Commit sink for backings rebuilt by a partial release.
+  void TrackRemainingAllocationsOrRestore(
+      std::vector<DecoratedAllocationPtr>* allocations);
+  void PruneStaleBaseOwner(void* base);
   bool IsRemapDestinationAllocation(
       const DecoratedAllocationPtr& allocation) const;
-  bool IsDestinationBaseTaken(void* ptr) const;
+  bool IsDestinationBaseTaken(void* ptr, size_t size) const;
   bool CanPrepareDestinationRange(void* ptr, size_t size) const;
   bool PrepareDestinationRange(void* ptr, size_t size);
   bool TryReleaseUnderlyingAllocation(

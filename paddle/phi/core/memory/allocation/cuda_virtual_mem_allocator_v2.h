@@ -226,6 +226,12 @@ class CUDAVirtualMemAllocatorV2 : public Allocator {
       DecoratedAllocationPtr* allocation,
       const std::vector<std::pair<VMMDevicePtr, size_t>>& ranges,
       const CommitRemainingAllocationsFn& commit_remaining_allocations);
+  // Drops handle entries whose handle is no longer mapped at their recorded VA
+  // and transfers the remaining handle runs to new tracked allocations. Leaves
+  // *allocation untouched when it has no stale entry.
+  void PruneStaleHandles(
+      DecoratedAllocationPtr* allocation,
+      const CommitRemainingAllocationsFn& commit_remaining_allocations);
   // Metadata-only lookup. This does not pin backing or create export FDs.
   bool CollectIPCParts(VMMDevicePtr ptr,
                        size_t size,
@@ -307,6 +313,11 @@ class CUDAVirtualMemAllocatorV2 : public Allocator {
                                   bool include_remap_owned = false);
   void RestoreUnmappedHandles(const HandleLayout& layout);
   uint64_t ReleaseUnmappedHandles(const HandleLayout& layout);
+  PartialReleaseResult ReleaseOrPruneHandleRanges(
+      DecoratedAllocationPtr* allocation,
+      const std::vector<std::pair<VMMDevicePtr, size_t>>& ranges,
+      const CommitRemainingAllocationsFn& commit_remaining_allocations,
+      bool prune_stale_only);
 
   GPUPlace place_;
   size_t handle_size_;

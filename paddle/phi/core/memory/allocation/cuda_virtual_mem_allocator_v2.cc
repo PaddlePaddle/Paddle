@@ -1236,6 +1236,27 @@ CUDAVirtualMemAllocatorV2::ReleaseFreeHandleRanges(
     DecoratedAllocationPtr* allocation,
     const std::vector<std::pair<VMMDevicePtr, size_t>>& ranges,
     const CommitRemainingAllocationsFn& commit_remaining_allocations) {
+  return ReleaseOrPruneHandleRanges(allocation,
+                                    ranges,
+                                    commit_remaining_allocations,
+                                    /*prune_stale_only=*/false);
+}
+
+void CUDAVirtualMemAllocatorV2::PruneStaleHandles(
+    DecoratedAllocationPtr* allocation,
+    const CommitRemainingAllocationsFn& commit_remaining_allocations) {
+  ReleaseOrPruneHandleRanges(allocation,
+                             {},
+                             commit_remaining_allocations,
+                             /*prune_stale_only=*/true);
+}
+
+CUDAVirtualMemAllocatorV2::PartialReleaseResult
+CUDAVirtualMemAllocatorV2::ReleaseOrPruneHandleRanges(
+    DecoratedAllocationPtr* allocation,
+    const std::vector<std::pair<VMMDevicePtr, size_t>>& ranges,
+    const CommitRemainingAllocationsFn& commit_remaining_allocations,
+    bool prune_stale_only) {
   PADDLE_ENFORCE_NOT_NULL(
       allocation,
       common::errors::InvalidArgument(
@@ -1246,7 +1267,7 @@ CUDAVirtualMemAllocatorV2::ReleaseFreeHandleRanges(
           "Partial VMM backing release requires a live allocation."));
 
   PartialReleaseResult result;
-  if (ranges.empty()) {
+  if (ranges.empty() && !prune_stale_only) {
     return result;
   }
 
