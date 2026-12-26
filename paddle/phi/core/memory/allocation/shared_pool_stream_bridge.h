@@ -1,0 +1,167 @@
+// Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+#if defined(PADDLE_WITH_CUDA)
+
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+
+#include "paddle/phi/common/place.h"
+#include "paddle/phi/core/memory/allocation/allocator.h"
+#include "paddle/phi/core/platform/device/gpu/gpu_types.h"
+
+namespace paddle {
+namespace memory {
+namespace allocation {
+
+// Coordinates N CUDA streams sharing one underlying GPU memory pool without
+// duplicating physical reservations. Freed blocks return immediately to the
+// underlying pool; cross-stream reuse is synchronized lazily via address-range
+// dirty intervals backed by a fixed per-stream CUDA event ring.
+class PADDLE_API SharedPoolStreamBridge
+    : public std::enable_shared_from_this<SharedPoolStreamBridge> {
+ public:
+  class Port;
+
+  struct Stats {
+    size_t attached_streams{0};
+    size_t dirty_interval_count{0};
+    uint64_t total_allocs{0};
+    uint64_t total_frees{0};
+    uint64_t cross_stream_waits{0};
+  };
+
+  class PADDLE_API Port : public Allocator,
+                          public std::enable_shared_from_this<Port> {
+   public:
+    struct StreamState;
+    bool IsAllocThreadSafe() const override { return true; }
+    void Accept(AllocatorVisitor* v) override {
+      bridge_->underlying_->Accept(v);
+    }
+    const std::shared_ptr<Allocator>& GetUnderLyingAllocator() const {
+      return bridge_->underlying_;
+    }
+    const std::shared_ptr<SharedPoolStreamBridge>& bridge() const {
+      return bridge_;
+    }
+
+   protected:
+    phi::Allocation* AllocateImpl(size_t size) override;
+    void FreeImpl(phi::Allocation* allocation) override;
+    uint64_t ReleaseImpl(const Place& place) override;
+    size_t CompactImpl(const Place& place) override;
+
+   private:
+    friend class SharedPoolStreamBridge;
+    Port(std::shared_ptr<SharedPoolStreamBridge> bridge,
+         std::shared_ptr<StreamState> state);
+    void PinLiveAlloc();
+    std::shared_ptr<Port> UnpinLiveAlloc();
+
+    std::shared_ptr<SharedPoolStreamBridge> bridge_;
+    std::shared_ptr<StreamState> state_;
+    std::atomic<size_t> live_allocs_{0};
+    std::mutex pin_mu_;
+    std::shared_ptr<Port> self_pin_;
+  };
+
+  static std::shared_ptr<SharedPoolStreamBridge> Create(
+      std::shared_ptr<Allocator> underlying,
+      const GPUPlace& place,
+      gpuStream_t primary_stream);
+
+  ~SharedPoolStreamBridge();
+  SharedPoolStreamBridge(const SharedPoolStreamBridge&) = delete;
+  SharedPoolStreamBridge& operator=(const SharedPoolStreamBridge&) = delete;
+
+  std::shared_ptr<Allocator> primary_port();
+  std::shared_ptr<Allocator> AttachStream(gpuStream_t stream);
+  bool DetachStream(gpuStream_t stream);
+  bool HasStream(gpuStream_t stream) const {
+    std::shared_lock<std::shared_mutex> g(attach_mu_);
+    return stream_states_.find(stream) != stream_states_.end();
+  }
+  size_t attached_stream_count() const {
+    std::shared_lock<std::shared_mutex> g(attach_mu_);
+    return active_port_count_;
+  }
+  void DrainAllStreams() {
+    std::unique_lock<std::shared_mutex> g(attach_mu_);
+    DrainAllStreamsLocked();
+  }
+  Stats CollectStats() const;
+
+ private:
+  struct DirtyInterval {
+    uintptr_t end{0};
+    uint64_t owner_uid{0};
+    Port::StreamState* owner_state{nullptr};
+    uint64_t seq{0};
+  };
+  using IntervalMap = std::map<uintptr_t, DirtyInterval>;
+
+  SharedPoolStreamBridge(std::shared_ptr<Allocator> underlying,
+                         const GPUPlace& place);
+  // Lock order (acyclic): attach_mu_ -> underlying_->spinlock_
+  // -> state_mu_ (try_lock inside FindCleanOffsetCallback).
+  std::shared_ptr<Port> GetOrCreatePortLocked(
+      const std::shared_ptr<Port::StreamState>& state);
+  phi::Allocation* AllocateForPort(Port* port, size_t size);
+  void FreeForPort(Port* port, phi::Allocation* allocation);
+  bool DrainAllStreamsLocked();
+  static size_t FindCleanOffsetCallback(void* ctx,
+                                        void* ptr,
+                                        size_t block_size,
+                                        size_t alloc_size,
+                                        size_t alignment);
+  uint64_t RecordEventLocked(Port::StreamState* st);
+  bool AdvanceStreamWatermarkLocked(Port::StreamState* st);
+  void CutIntervalsLocked(uintptr_t start, uintptr_t end);
+  void ConsumeOverlapsAndWaitLocked(uintptr_t start,
+                                    uintptr_t end,
+                                    Port::StreamState* consumer);
+  void EraseDirtyIntervalsLocked(uint64_t owner_uid_filter);
+
+  std::shared_ptr<Allocator> underlying_;
+  GPUPlace place_;
+  mutable std::shared_mutex attach_mu_;
+  size_t active_port_count_{0};
+  uint64_t next_stream_uid_{1};
+  std::shared_ptr<Port::StreamState> primary_state_;
+  std::unordered_map<gpuStream_t, std::shared_ptr<Port::StreamState>>
+      stream_states_;
+  mutable std::mutex state_mu_;
+  size_t gc_next_threshold_{256};
+  IntervalMap dirty_intervals_;
+  std::atomic<size_t> total_dirty_intervals_{0};
+  std::atomic<int64_t> peer_poll_countdown_{0};
+  Stats stats_{};
+};
+
+}  // namespace allocation
+}  // namespace memory
+}  // namespace paddle
+
+#endif

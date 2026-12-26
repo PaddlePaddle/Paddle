@@ -30,6 +30,10 @@ if(WITH_GPU OR WITH_ROCM)
     thread_local_allocator.cc)
 endif()
 
+if(WITH_GPU)
+  list(APPEND ALLOCATOR_SRCS shared_pool_stream_bridge.cc)
+endif()
+
 if(WITH_GPU AND CUDA_VERSION VERSION_GREATER_EQUAL 10.2)
   list(
     APPEND
