@@ -23,7 +23,9 @@
 #include <limits>
 
 #include "glog/logging.h"
+#include "paddle/common/macros.h"
 #include "paddle/phi/core/enforce.h"
+#include "paddle/phi/core/memory/allocation/free_block_preference.h"
 #include "paddle/phi/core/memory/allocation/free_block_remap_compactor.h"
 #include "paddle/phi/core/platform/cuda_device_guard.h"
 #include "paddle/phi/core/platform/device/gpu/gpu_info.h"
@@ -348,6 +350,9 @@ phi::Allocation* VMMAutoGrowthBestFitAllocatorV2::AllocateImpl(size_t size) {
   const size_t requested_size = AlignedSize(size, alignment_);
   if (auto* allocation = AllocFromFreeBlocks(requested_size)) {
     return allocation;
+  }
+  if (UNLIKELY(GetThreadLocalFreeBlockPreference().no_grow)) {
+    return nullptr;
   }
   if (auto* allocation = AllocFromUnmappedFreeBlocks(requested_size)) {
     return allocation;
@@ -908,10 +913,51 @@ phi::Allocation* VMMAutoGrowthBestFitAllocatorV2::AllocFromFreeBlocks(
     return nullptr;
   }
 
+  const auto& pref = GetThreadLocalFreeBlockPreference();
+  const auto choice = SelectFreeBlock(
+      &free_blocks_,
+      it,
+      size,
+      alignment_,
+      pref,
+      [this](const decltype(it)& cand) {
+        return CanIndexFreeBlock(*cand->second);
+      },
+      [size](const decltype(it)& cand) { return cand->second->size_ > size; },
+      [](const decltype(it)& cand) { return cand->second->ptr_; },
+      [](const decltype(it)& cand) { return cand->second->size_; });
+  if (!choice.found) {
+    return nullptr;
+  }
+  it = choice.it;
+
   auto block_it = it->second;
   EraseFreeBlock(block_it);
 
   if (block_it->size_ > size) {
+    if (choice.offset > 0) {
+      const size_t offset = choice.offset;
+      const size_t suffix_size = block_it->size_ - offset - size;
+      BlockV2 alloc_block = block_it->MakeMappedActiveSubBlock(offset, size);
+      BlockV2 suffix_block;
+      if (suffix_size > 0) {
+        suffix_block =
+            block_it->MakeMappedFreeSubBlock(offset + size, suffix_size);
+      }
+      block_it->TrimToPrefix(offset);
+      InsertFreeBlock(block_it);
+      auto alloc_it =
+          all_blocks_.insert(std::next(block_it), std::move(alloc_block));
+      if (suffix_size > 0) {
+        auto suffix_it =
+            all_blocks_.insert(std::next(alloc_it), std::move(suffix_block));
+        InsertFreeBlock(suffix_it);
+      }
+      return new VMMAutoGrowthBestFitBlockAllocationV2(  // NOLINT
+          alloc_it,
+          place_,
+          this);  // NOLINT
+    }
     const size_t remaining_size = block_it->size_ - size;
     BlockV2 remaining_block =
         block_it->MakeMappedFreeSubBlock(size, remaining_size);
