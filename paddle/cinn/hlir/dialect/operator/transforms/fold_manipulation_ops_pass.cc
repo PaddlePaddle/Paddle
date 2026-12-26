@@ -176,12 +176,12 @@ class FoldManipulationOpsPass : public pir::PatternRewritePass {
   pir::RewritePatternSet InitializePatterns(pir::IrContext* context) override {
     pir::RewritePatternSet ps(context);
 
-    // remove out_shape equal in_shape ops
+    // Remove ops whose output shape equals the input shape.
+    // Keep assign to preserve independent storage for clone and CSE outputs.
     ps.Add<RemoveUnchangedOpPattern<cinn::dialect::ReshapeOp>>(context);
     ps.Add<RemoveUnchangedOpPattern<paddle::dialect::ReshapeOp>>(context);
     ps.Add<RemoveUnchangedOpPattern<cinn::dialect::BroadcastOp>>(context);
     ps.Add<RemoveUnchangedOpPattern<paddle::dialect::ExpandOp>>(context);
-    ps.Add<RemoveUnchangedOpPattern<paddle::dialect::AssignOp>>(context);
     ps.Add<RemoveUnchangedOpPattern<cinn::dialect::ConcatOp>>(context);
     ps.Add<RemoveUnchangedOpPattern<paddle::dialect::CastOp, true>>(context);
 
