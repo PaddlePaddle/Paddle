@@ -271,5 +271,9 @@ if(WITH_GPU)
       free_block_preference_test
       SRCS free_block_preference_test.cu
       DEPS phi common)
+    nv_test(
+      shared_pool_stream_bridge_test
+      SRCS shared_pool_stream_bridge_test.cu
+      DEPS phi common)
   endif()
 endif()
