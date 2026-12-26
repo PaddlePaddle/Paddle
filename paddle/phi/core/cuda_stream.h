@@ -14,6 +14,8 @@ limitations under the License. */
 
 #pragma once
 
+#include <atomic>
+
 #include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/common/place.h"
 #include "paddle/phi/core/stream.h"
@@ -48,8 +50,8 @@ class CUDAStream {
   PADDLE_API CUDAStream(const Place& place, const Stream& stream)
       : place_(place),
         stream_(stream),
-        non_blocking_(QueryStreamNonBlocking(
-            reinterpret_cast<gpuStream_t>(stream.id()))) {}
+        non_blocking_state_(stream.id() == 0 ? NonBlockingState::kBlocking
+                                             : NonBlockingState::kUnknown) {}
   PADDLE_API explicit CUDAStream(const Place& place,
                                  gpuStream_t external_raw_stream);
 
@@ -62,7 +64,18 @@ class CUDAStream {
 
   gpuStream_t raw_stream() const { return reinterpret_cast<gpuStream_t>(id()); }
 
-  bool is_non_blocking() const noexcept { return non_blocking_; }
+  bool is_non_blocking() const noexcept {
+    auto state = static_cast<NonBlockingState>(
+        non_blocking_state_.value.load(std::memory_order_relaxed));
+    if (UNLIKELY(state == NonBlockingState::kUnknown)) {
+      state = QueryStreamNonBlockingState(raw_stream());
+      if (LIKELY(state != NonBlockingState::kUnknown)) {
+        non_blocking_state_.value.store(static_cast<uint8_t>(state),
+                                        std::memory_order_relaxed);
+      }
+    }
+    return state == NonBlockingState::kNonBlocking;
+  }
 
   // Must not be called concurrently with readers of raw_stream() or
   // is_non_blocking().
@@ -79,7 +92,10 @@ class CUDAStream {
 #endif
     }
     stream_ = Stream(reinterpret_cast<StreamId>(stream));
-    non_blocking_ = QueryStreamNonBlocking(stream);
+    non_blocking_state_.value.store(
+        static_cast<uint8_t>(stream == nullptr ? NonBlockingState::kBlocking
+                                               : NonBlockingState::kUnknown),
+        std::memory_order_relaxed);
   }
 
   StreamId id() const { return stream_.id(); }
@@ -101,12 +117,35 @@ class CUDAStream {
   PADDLE_API ~CUDAStream();
 
  private:
-  PADDLE_API static bool QueryStreamNonBlocking(gpuStream_t stream) noexcept;
+  enum class NonBlockingState : uint8_t {
+    kUnknown = 0,
+    kBlocking = 1,
+    kNonBlocking = 2,
+  };
+
+  struct AtomicNonBlockingState {
+    std::atomic<uint8_t> value{
+        static_cast<uint8_t>(NonBlockingState::kUnknown)};
+    AtomicNonBlockingState() = default;
+    explicit AtomicNonBlockingState(NonBlockingState s) noexcept
+        : value(static_cast<uint8_t>(s)) {}
+    AtomicNonBlockingState(const AtomicNonBlockingState& other) noexcept
+        : value(other.value.load(std::memory_order_relaxed)) {}
+    AtomicNonBlockingState& operator=(
+        const AtomicNonBlockingState& other) noexcept {
+      value.store(other.value.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+      return *this;
+    }
+  };
+
+  PADDLE_API static NonBlockingState QueryStreamNonBlockingState(
+      gpuStream_t stream) noexcept;
 
   Place place_;
   Stream stream_;
   bool owned_{false};  // whether the stream is created and owned by self
-  bool non_blocking_{false};
+  mutable AtomicNonBlockingState non_blocking_state_;
 };
 
 }  // namespace phi

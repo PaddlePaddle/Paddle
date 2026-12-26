@@ -28,29 +28,23 @@ namespace phi {
 
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 
-bool CUDAStream::QueryStreamNonBlocking(gpuStream_t stream) noexcept {
-  if (stream == nullptr) {
-    return false;
-  }
+CUDAStream::NonBlockingState CUDAStream::QueryStreamNonBlockingState(
+    gpuStream_t stream) noexcept {
   unsigned int flags = 0;
 #ifdef PADDLE_WITH_HIP
-  const hipError_t err = hipStreamGetFlags(stream, &flags);
-  if (err != hipSuccess) {
-    (void)hipGetLastError();
-    LOG(WARNING) << "hipStreamGetFlags failed for stream " << stream << " ("
-                 << hipGetErrorString(err) << "); assuming blocking stream.";
-    return false;
+  if (hipStreamGetFlags(stream, &flags) == hipSuccess) {
+    return (flags & hipStreamNonBlocking) != 0 ? NonBlockingState::kNonBlocking
+                                               : NonBlockingState::kBlocking;
   }
-  return (flags & hipStreamNonBlocking) != 0;
+  (void)hipGetLastError();
+  return NonBlockingState::kUnknown;
 #else
-  const cudaError_t err = cudaStreamGetFlags(stream, &flags);
-  if (err != cudaSuccess) {
-    (void)cudaGetLastError();
-    LOG(WARNING) << "cudaStreamGetFlags failed for stream " << stream << " ("
-                 << cudaGetErrorString(err) << "); assuming blocking stream.";
-    return false;
+  if (cudaStreamGetFlags(stream, &flags) == cudaSuccess) {
+    return (flags & cudaStreamNonBlocking) != 0 ? NonBlockingState::kNonBlocking
+                                                : NonBlockingState::kBlocking;
   }
-  return (flags & cudaStreamNonBlocking) != 0;
+  (void)cudaGetLastError();
+  return NonBlockingState::kUnknown;
 #endif
 }
 
@@ -91,7 +85,11 @@ CUDAStream::CUDAStream(const Place& place,
            << ", flag = " << static_cast<unsigned int>(flag);
   stream_ = Stream(reinterpret_cast<StreamId>(stream));
   owned_ = true;
-  non_blocking_ = (flag == StreamFlag::kStreamNonBlocking);
+  non_blocking_state_.value.store(
+      static_cast<uint8_t>(flag == StreamFlag::kStreamNonBlocking
+                               ? NonBlockingState::kNonBlocking
+                               : NonBlockingState::kBlocking),
+      std::memory_order_relaxed);
 }
 
 CUDAStream::CUDAStream(const Place& place, gpuStream_t external_raw_stream) {
@@ -101,7 +99,11 @@ CUDAStream::CUDAStream(const Place& place, gpuStream_t external_raw_stream) {
   stream_ = Stream(reinterpret_cast<StreamId>(external_raw_stream));
 
   owned_ = false;
-  non_blocking_ = QueryStreamNonBlocking(external_raw_stream);
+  non_blocking_state_.value.store(
+      static_cast<uint8_t>(external_raw_stream == nullptr
+                               ? NonBlockingState::kBlocking
+                               : NonBlockingState::kUnknown),
+      std::memory_order_relaxed);
 
   VLOG(10) << "Create CUDAStream from external stream " << external_raw_stream
            << " on device " << place_.device;

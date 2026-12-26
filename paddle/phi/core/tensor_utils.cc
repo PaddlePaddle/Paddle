@@ -56,51 +56,7 @@ inline bool ShouldSyncNonBlockingStream(const CUDAStream* cuda_stream) {
          !backends::gpu::CUDAGraph::IsThisThreadCapturing();
 }
 
-const CUDAStream* TryGetActiveCUDAStream(const Place& place) {
-  if (!is_gpu_place(place)) {
-    return nullptr;
-  }
-  if (!DeviceContextPool::IsInitialized()) {
-    VLOG(4) << "Skip blocking-copy stream sync on " << place
-            << ": DeviceContextPool is not initialized.";
-    return nullptr;
-  }
-  const auto& ctx_map = DeviceContextPool::Instance().device_contexts();
-  auto it = ctx_map.find(place);
-  if (it == ctx_map.end() || !it->second.valid()) {
-    VLOG(4) << "Skip blocking-copy stream sync on " << place
-            << ": no DeviceContext entry in DeviceContextPool.";
-    return nullptr;
-  }
-  const auto status = it->second.wait_for(std::chrono::seconds(0));
-  if (status != std::future_status::ready) {
-    if (status == std::future_status::deferred) {
-      VLOG(4) << "Skip blocking-copy stream sync on " << place
-              << ": DeviceContext is deferred (not yet materialized).";
-    } else {
-      LOG(WARNING) << "Skip blocking-copy stream sync on " << place
-                   << ": DeviceContext initialization is still in progress.";
-    }
-    return nullptr;
-  }
-  const auto& ctx_ptr = it->second.get();
-  if (!ctx_ptr) {
-    VLOG(4) << "Skip blocking-copy stream sync on " << place
-            << ": DeviceContext pointer is null.";
-    return nullptr;
-  }
-  if (auto* gpu_ctx = dynamic_cast<GPUContext*>(ctx_ptr.get())) {
-    return gpu_ctx->cuda_stream_or_null();
-  }
-  VLOG(4) << "Skip blocking-copy stream sync on " << place
-          << ": DeviceContext is not a GPUContext.";
-  return nullptr;
-}
-
-}  // namespace
-
-bool SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place) {
-  const auto* cuda_stream = TryGetActiveCUDAStream(place);
+inline bool SyncNonBlockingStream(const CUDAStream* cuda_stream) {
   if (UNLIKELY(ShouldSyncNonBlockingStream(cuda_stream))) {
     backends::gpu::GpuStreamSync(cuda_stream->raw_stream());
     return true;
@@ -108,9 +64,29 @@ bool SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place) {
   return false;
 }
 
+const CUDAStream* TryGetActiveCUDAStream(const Place& place) {
+  if (!is_gpu_place(place) || !DeviceContextPool::IsInitialized()) {
+    return nullptr;
+  }
+  const auto& ctx_map = DeviceContextPool::Instance().device_contexts();
+  auto it = ctx_map.find(place);
+  if (it == ctx_map.end() || !it->second.valid() ||
+      it->second.wait_for(std::chrono::seconds(0)) !=
+          std::future_status::ready) {
+    return nullptr;
+  }
+  auto* gpu_ctx = dynamic_cast<GPUContext*>(it->second.get().get());
+  return gpu_ctx != nullptr ? gpu_ctx->cuda_stream_or_null() : nullptr;
+}
+
+}  // namespace
+
+bool SyncCurrentGPUStreamBeforeBlockingCopy(const Place& place) {
+  return SyncNonBlockingStream(TryGetActiveCUDAStream(place));
+}
+
 void SyncLegacyGPUStreamAfterBlockingDeviceWrite(const Place& place) {
-  const auto* cuda_stream = TryGetActiveCUDAStream(place);
-  if (UNLIKELY(ShouldSyncNonBlockingStream(cuda_stream))) {
+  if (UNLIKELY(ShouldSyncNonBlockingStream(TryGetActiveCUDAStream(place)))) {
     backends::gpu::GPUDeviceGuard dev_guard(place.GetDeviceId());
     backends::gpu::GpuStreamSync(nullptr);
   }
@@ -232,12 +208,8 @@ void Copy(const Context& dev_ctx,
         blocking ? nullptr
                  : reinterpret_cast<const phi::GPUContext&>(dev_ctx).stream();
     if (blocking) {
-      const auto* cuda_stream =
-          reinterpret_cast<const phi::GPUContext&>(dev_ctx)
-              .cuda_stream_or_null();
-      if (UNLIKELY(ShouldSyncNonBlockingStream(cuda_stream))) {
-        backends::gpu::GpuStreamSync(cuda_stream->raw_stream());
-      }
+      SyncNonBlockingStream(reinterpret_cast<const phi::GPUContext&>(dev_ctx)
+                                .cuda_stream_or_null());
     }
     memory_utils::Copy(
         dst_cpu_place, dst_ptr, src_gpu_place, src_ptr, size, stream);
@@ -271,31 +243,15 @@ void Copy(const Context& dev_ctx,
         backends::gpu::RestoreHostMemIfCapturingCUDAGraph(
             const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(src_ptr)),
             size);
-    if (blocking) {
-      const auto* cuda_stream =
-          reinterpret_cast<const phi::GPUContext&>(dev_ctx)
-              .cuda_stream_or_null();
-      if (UNLIKELY(ShouldSyncNonBlockingStream(cuda_stream))) {
-        backends::gpu::GpuStreamSync(cuda_stream->raw_stream());
-        memory_utils::Copy(dst_gpu_place,
-                           dst_ptr,
-                           src_cpu_place,
-                           stable_src_ptr,
-                           size,
-                           stream);
-        backends::gpu::GPUDeviceGuard dev_guard(dst_gpu_place.GetDeviceId());
-        backends::gpu::GpuStreamSync(nullptr);
-      } else {
-        memory_utils::Copy(dst_gpu_place,
-                           dst_ptr,
-                           src_cpu_place,
-                           stable_src_ptr,
-                           size,
-                           stream);
-      }
-    } else {
-      memory_utils::Copy(
-          dst_gpu_place, dst_ptr, src_cpu_place, stable_src_ptr, size, stream);
+    const bool synced_nb =
+        blocking &&
+        SyncNonBlockingStream(reinterpret_cast<const phi::GPUContext&>(dev_ctx)
+                                  .cuda_stream_or_null());
+    memory_utils::Copy(
+        dst_gpu_place, dst_ptr, src_cpu_place, stable_src_ptr, size, stream);
+    if (UNLIKELY(synced_nb)) {
+      backends::gpu::GPUDeviceGuard dev_guard(dst_gpu_place.GetDeviceId());
+      backends::gpu::GpuStreamSync(nullptr);
     }
   } else if (src_place.GetType() == AllocationType::GPU &&  // NOLINT
              dst_place.GetType() == AllocationType::GPU) {
@@ -340,33 +296,15 @@ void Copy(const Context& dev_ctx,
       }
     } else {
       if (ctx_place.GetDeviceId() == src_place.GetDeviceId()) {
-        bool dst_non_blocking = false;
-        if (blocking) {
-          const auto* src_stream =
-              reinterpret_cast<const phi::GPUContext&>(dev_ctx)
-                  .cuda_stream_or_null();
-          if (UNLIKELY(ShouldSyncNonBlockingStream(src_stream))) {
-            backends::gpu::GpuStreamSync(src_stream->raw_stream());
-          }
-          dst_non_blocking =
-              SyncCurrentGPUStreamBeforeBlockingCopy(dst_gpu_place);
-        }
         memory_utils::Copy(
             dst_gpu_place, dst_ptr, src_gpu_place, src_ptr, size, stream);
         phi::DeviceContextPool::Instance().Get(src.place())->Wait();
-        if (UNLIKELY(dst_non_blocking)) {
-          SyncLegacyGPUStreamAfterBlockingDeviceWrite(dst_gpu_place);
-        }
       } else if (ctx_place.GetDeviceId() == dst_place.GetDeviceId()) {
         phi::DeviceContextPool::Instance().Get(src.place())->Wait();
-        const auto* dst_stream =
-            blocking ? reinterpret_cast<const phi::GPUContext&>(dev_ctx)
-                           .cuda_stream_or_null()
-                     : nullptr;
-        const bool dst_non_blocking = ShouldSyncNonBlockingStream(dst_stream);
-        if (UNLIKELY(dst_non_blocking)) {
-          backends::gpu::GpuStreamSync(dst_stream->raw_stream());
-        }
+        const bool dst_non_blocking =
+            blocking && SyncNonBlockingStream(
+                            reinterpret_cast<const phi::GPUContext&>(dev_ctx)
+                                .cuda_stream_or_null());
         memory_utils::Copy(
             dst_gpu_place, dst_ptr, src_gpu_place, src_ptr, size, stream);
         phi::DeviceContextPool::Instance().Get(dst_place)->Wait();
@@ -402,12 +340,8 @@ void Copy(const Context& dev_ctx,
         blocking ? nullptr
                  : reinterpret_cast<const phi::GPUContext&>(dev_ctx).stream();
     if (blocking) {
-      const auto* cuda_stream =
-          reinterpret_cast<const phi::GPUContext&>(dev_ctx)
-              .cuda_stream_or_null();
-      if (UNLIKELY(ShouldSyncNonBlockingStream(cuda_stream))) {
-        backends::gpu::GpuStreamSync(cuda_stream->raw_stream());
-      }
+      SyncNonBlockingStream(reinterpret_cast<const phi::GPUContext&>(dev_ctx)
+                                .cuda_stream_or_null());
     }
     memory_utils::Copy(
         dst_cuda_pinned_place, dst_ptr, src_gpu_place, src_ptr, size, stream);

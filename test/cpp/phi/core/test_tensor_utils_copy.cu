@@ -226,10 +226,26 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
     phi::backends::gpu::GpuStreamSync(main_stream->raw_stream());
   }
 
-  // 6. Direct helper APIs, CUDAStream::is_non_blocking() cache & streamless
-  // GPUContext safety.
+  // 6. Direct helper APIs, CUDAStream::is_non_blocking() lazy cache, pinned
+  // blocking D2H, & streamless GPUContext safety.
   EXPECT_FALSE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(phi::CPUPlace()));
+  EXPECT_FALSE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(phi::GPUPlace(999)));
   phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(phi::CPUPlace());
+
+  // 6a. Blocking GPU -> GPUPinned copy on non-blocking stream.
+  {
+    ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
+    LaunchDelayedFill(
+        d_src_ptr, kNumel, 19.75f, kSpinCycles, nb_stream.raw_stream());
+    phi::DenseTensor pinned_dst;
+    phi::Copy(
+        *ctx, d_src, phi::GPUPinnedPlace(), /*blocking=*/true, &pinned_dst);
+    ASSERT_EQ(pinned_dst.numel(), kNumel);
+    for (int i = 0; i < kNumel; ++i) {
+      ASSERT_FLOAT_EQ(pinned_dst.data<float>()[i], 19.75f);
+    }
+    ctx->SetCUDAStream(main_stream, /*clear=*/false);
+  }
 
   EXPECT_TRUE(nb_stream.is_non_blocking());
   phi::CUDAStream blk_stream(
@@ -239,13 +255,23 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
   phi::CUDAStream ext_nb(gpu0, nb_stream.raw_stream());
   phi::CUDAStream ext_blk(gpu0, blk_stream.raw_stream());
   phi::CUDAStream ext_null(gpu0, static_cast<gpuStream_t>(nullptr));
+  phi::CUDAStream ext_zero_stream(gpu0, phi::Stream(0));
   EXPECT_TRUE(ext_nb.is_non_blocking());
   EXPECT_FALSE(ext_blk.is_non_blocking());
   EXPECT_FALSE(ext_null.is_non_blocking());
+  EXPECT_FALSE(ext_zero_stream.is_non_blocking());
+
+  // Copy construction and assignment preserve cached non-blocking state.
+  phi::CUDAStream copied_nb(ext_nb);
+  EXPECT_TRUE(copied_nb.is_non_blocking());
+  copied_nb = ext_blk;
+  EXPECT_FALSE(copied_nb.is_non_blocking());
 
   phi::CUDAStream mut_stream(
       gpu0,
       phi::Stream(reinterpret_cast<phi::StreamId>(blk_stream.raw_stream())));
+  EXPECT_FALSE(mut_stream.is_non_blocking());
+  mut_stream.set_raw_stream(blk_stream.raw_stream());  // same-stream no-op
   EXPECT_FALSE(mut_stream.is_non_blocking());
   mut_stream.set_raw_stream(nb_stream.raw_stream());
   EXPECT_TRUE(mut_stream.is_non_blocking());
@@ -254,10 +280,27 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
   mut_stream.set_raw_stream(nullptr);
   EXPECT_FALSE(mut_stream.is_non_blocking());
 
+  // Restoring a destroyed stream handle via set_raw_stream must not crash
+  // (lazy flag query defers driver access until is_non_blocking() is needed).
+  {
+    gpuStream_t doomed = nullptr;
+#ifdef PADDLE_WITH_HIP
+    ASSERT_EQ(hipStreamCreate(&doomed), hipSuccess);
+    ASSERT_EQ(hipStreamDestroy(doomed), hipSuccess);
+#else
+    ASSERT_EQ(cudaStreamCreate(&doomed), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(doomed), cudaSuccess);
+#endif
+    phi::CUDAStream restore_target(gpu0, static_cast<gpuStream_t>(nullptr));
+    restore_target.set_raw_stream(doomed);
+    restore_target.set_raw_stream(nullptr);
+  }
+
   ctx->SetCUDAStream(&blk_stream, /*clear=*/false);
   EXPECT_FALSE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0));
   ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
   EXPECT_TRUE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0));
+  phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(gpu0);
   ctx->SetCUDAStream(main_stream, /*clear=*/false);
 
   EXPECT_NE(ctx->cuda_stream_or_null(), nullptr);
@@ -302,6 +345,9 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
         phi::DeviceContextPool::Instance().Get(gpu1));
     ASSERT_NE(ctx1, nullptr);
     phi::CUDAStream* main_stream1 = ctx1->cuda_stream();
+    phi::CUDAStream nb_stream1(
+        gpu1, /*priority=*/0, phi::CUDAStream::StreamFlag::kStreamNonBlocking);
+
     struct StreamRestoreGuard {
       phi::GPUContext* c0;
       phi::CUDAStream* s0;
@@ -312,9 +358,6 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
         if (c0 && s0) c0->SetCUDAStream(s0, /*clear=*/false);
       }
     } restore_streams{ctx, main_stream, ctx1, main_stream1};
-
-    phi::CUDAStream nb_stream1(
-        gpu1, /*priority=*/0, phi::CUDAStream::StreamFlag::kStreamNonBlocking);
 
     ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
     ctx1->SetCUDAStream(&nb_stream1, /*clear=*/false);
