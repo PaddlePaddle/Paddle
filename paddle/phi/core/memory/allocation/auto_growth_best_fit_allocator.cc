@@ -24,6 +24,7 @@
 #include "paddle/phi/api/profiler/event_tracing.h"
 #include "paddle/phi/backends/device_manager.h"
 #include "paddle/phi/core/memory/allocation/aligned_allocator.h"
+#include "paddle/phi/core/memory/allocation/free_block_preference.h"
 
 PHI_DEFINE_EXPORTED_READONLY_bool(
     free_idle_chunk,
@@ -195,8 +196,20 @@ phi::Allocation *AutoGrowthBestFitAllocator::AllocateImpl(
   bool is_small = is_small_free_block(size);
   auto &free_blocks = is_small ? small_free_blocks_ : large_free_blocks_;
   auto iter = free_blocks.lower_bound(std::make_pair(size, nullptr));
+  const auto &pref = GetThreadLocalFreeBlockPreference();
+  const auto choice = SelectFreeBlock(
+      &free_blocks,
+      iter,
+      size,
+      alignment_,
+      pref,
+      [](const decltype(iter) &) { return true; },
+      [size](const decltype(iter) &cand) { return cand->second->size_ > size; },
+      [](const decltype(iter) &cand) { return cand->second->ptr_; },
+      [](const decltype(iter) &cand) { return cand->second->size_; });
   BlockIt block_it;
-  if (iter != free_blocks.end()) {
+  if (choice.found) {
+    iter = choice.it;
     block_it = iter->second;
     free_blocks.erase(iter);
     auto *chunk = block_it->chunk_;
@@ -206,7 +219,7 @@ phi::Allocation *AutoGrowthBestFitAllocator::AllocateImpl(
     if (remaining_size == 0) {
       block_it->is_free_ = false;
       block_it->is_small_ = is_small;
-    } else {
+    } else if (pref.find_clean_offset_fn == nullptr) {
       auto remaining_free_block = chunk->blocks_.insert(
           block_it,
           Block(block_it->ptr_, remaining_size, true, is_small, chunk));
@@ -217,8 +230,32 @@ phi::Allocation *AutoGrowthBestFitAllocator::AllocateImpl(
       block_it->size_ = size;
       block_it->is_free_ = false;
       block_it->is_small_ = is_small;
+    } else {
+      const size_t offset = choice.offset;
+      const size_t suffix_size = remaining_size - offset;
+      if (offset > 0) {
+        auto prefix_free = chunk->blocks_.insert(
+            block_it, Block(block_it->ptr_, offset, true, is_small, chunk));
+        free_blocks.emplace(std::make_pair(offset, block_it->ptr_),
+                            prefix_free);
+        block_it->ptr_ = reinterpret_cast<uint8_t *>(block_it->ptr_) + offset;
+      }
+      if (suffix_size > 0) {
+        void *suffix_ptr = reinterpret_cast<uint8_t *>(block_it->ptr_) + size;
+        auto suffix_free = chunk->blocks_.insert(
+            std::next(block_it),
+            Block(suffix_ptr, suffix_size, true, is_small, chunk));
+        free_blocks.emplace(std::make_pair(suffix_size, suffix_ptr),
+                            suffix_free);
+      }
+      block_it->size_ = size;
+      block_it->is_free_ = false;
+      block_it->is_small_ = is_small;
     }
   } else {
+    if (UNLIKELY(pref.no_grow)) {
+      return nullptr;
+    }
     if (FLAGS_dump_chunk_info) {
       std::cout << "MemDbg memory not enough growth chunk, need size = " << size
                 << std::endl;

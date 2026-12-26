@@ -14,9 +14,25 @@
 
 #include "paddle/phi/core/memory/allocation/allocator.h"
 #include "paddle/phi/backends/gpu/gpu_info.h"
+#include "paddle/phi/core/memory/allocation/free_block_preference.h"
 #include "paddle/phi/core/memory/stats.h"
 
 namespace paddle::memory::allocation {
+
+FreeBlockPreference& GetThreadLocalFreeBlockPreference() {
+  thread_local FreeBlockPreference pref{};
+  return pref;
+}
+
+ScopedFreeBlockPreference::ScopedFreeBlockPreference(
+    const FreeBlockPreference& pref)
+    : prev_(GetThreadLocalFreeBlockPreference()) {
+  GetThreadLocalFreeBlockPreference() = pref;
+}
+
+ScopedFreeBlockPreference::~ScopedFreeBlockPreference() {
+  GetThreadLocalFreeBlockPreference() = prev_;
+}
 
 void Allocator::FreeImpl(phi::Allocation* allocation) {
   static_cast<Allocation*>(allocation)
