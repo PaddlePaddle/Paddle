@@ -203,6 +203,9 @@ class PADDLE_API Allocator : public phi::Allocator {
   // in our design.
   AllocationPtr Allocate(size_t size) override {
     auto* ptr = AllocateImpl(size);
+    if (UNLIKELY(ptr == nullptr)) {
+      return AllocationPtr(nullptr, AllocationDeleter);
+    }
     static_cast<Allocation*>(ptr)->RegisterDecoratedAllocator(this);
     return FillValue(AllocationPtr(ptr, AllocationDeleter));
   }
@@ -268,6 +271,9 @@ class PADDLE_API MultiScalePoolAllocator : public Allocator {
   AllocationPtr Allocate(size_t size) override {
     auto allocation = IsSmallRequest(size) ? small_allocator_->Allocate(size)
                                            : large_allocator_->Allocate(size);
+    if (UNLIKELY(allocation == nullptr)) {
+      return allocation;
+    }
     static_cast<Allocation*>(allocation.get())
         ->RegisterDecoratedAllocator(this);
     if (FLAGS_record_alloc_event) {

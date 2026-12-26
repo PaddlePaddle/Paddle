@@ -17,9 +17,11 @@
 #include <mutex>
 #include "glog/logging.h"
 #include "paddle/common/flags.h"
+#include "paddle/common/macros.h"
 #include "paddle/phi/common/memory_utils.h"
 #include "paddle/phi/core/memory/allocation/aligned_allocator.h"
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator.h"
+#include "paddle/phi/core/memory/allocation/free_block_preference.h"
 
 PHI_DEFINE_EXPORTED_uint64(
     vmm_small_pool_size_in_mb,
@@ -86,6 +88,9 @@ phi::Allocation *VirtualMemoryAutoGrowthBestFitAllocator::AllocateImpl(
   auto result = AllocFromFreeBlocks(size);
 
   if (!result) {
+    if (UNLIKELY(GetThreadLocalFreeBlockPreference().no_grow)) {
+      return nullptr;
+    }
     ExtendOrCompact(size);
     result = AllocFromFreeBlocks(size);
   }
@@ -359,9 +364,58 @@ phi::Allocation *VirtualMemoryAutoGrowthBestFitAllocator::AllocFromFreeBlocks(
     size_t size) {
   auto iter = free_blocks_.lower_bound(std::make_pair(size, nullptr));
   if (iter != free_blocks_.end()) {
+    const auto &pref = GetThreadLocalFreeBlockPreference();
+    const auto choice = SelectFreeBlock(
+        &free_blocks_,
+        iter,
+        size,
+        alignment_,
+        pref,
+        [](const decltype(iter) &) { return true; },
+        [&](const decltype(iter) &cand) {
+          return NeedSplit(cand->second->size_, alignment_, size);
+        },
+        [](const decltype(iter) &cand) { return cand->second->ptr_; },
+        [](const decltype(iter) &cand) { return cand->second->size_; });
+    if (!choice.found) {
+      return nullptr;
+    }
+    iter = choice.it;
     std::list<Block>::iterator block_it = iter->second;
     free_blocks_.erase(iter);
     if (NeedSplit(block_it->size_, alignment_, size)) {
+      if (choice.offset > 0) {
+        const size_t offset = choice.offset;
+        const size_t suffix_size = block_it->size_ - offset - size;
+        void *alloc_ptr = reinterpret_cast<uint8_t *>(block_it->ptr_) + offset;
+        std::vector<BlockPart> prefix_parts =
+            SliceBlockPartsForRange(block_it->parts_, 0, offset);
+        std::vector<BlockPart> alloc_parts =
+            SliceBlockPartsForRange(block_it->parts_, offset, size);
+        std::vector<BlockPart> suffix_parts;
+        if (suffix_size > 0) {
+          suffix_parts = SliceBlockPartsForRange(
+              block_it->parts_, offset + size, suffix_size);
+        }
+
+        block_it->size_ = offset;
+        block_it->is_free_ = true;
+        block_it->parts_.swap(prefix_parts);
+        free_blocks_.emplace(std::make_pair(offset, block_it->ptr_), block_it);
+
+        auto alloc_block = all_blocks_.insert(std::next(block_it),
+                                              Block(alloc_ptr, size, false));
+        alloc_block->parts_ = std::move(alloc_parts);
+        if (suffix_size > 0) {
+          void *suffix_ptr = reinterpret_cast<uint8_t *>(alloc_ptr) + size;
+          auto suffix_block = all_blocks_.insert(
+              std::next(alloc_block), Block(suffix_ptr, suffix_size, true));
+          suffix_block->parts_ = std::move(suffix_parts);
+          free_blocks_.emplace(std::make_pair(suffix_size, suffix_ptr),
+                               suffix_block);
+        }
+        return new BlockAllocation(alloc_block, place_);  // NOLINT
+      }
       void *remaining_ptr = reinterpret_cast<uint8_t *>(block_it->ptr_) + size;
       size_t remaining_size = block_it->size_ - size;
 

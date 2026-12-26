@@ -87,6 +87,9 @@ phi::Allocation* VMMAutoGrowthBestFitMultiPoolAllocatorV2::AllocateImpl(
       common::errors::NotFound("No VMM pool allocator found for pool %d.",
                                static_cast<int>(route.pool_type)));
   auto allocation = route.allocator->Allocate(size);
+  if (UNLIKELY(allocation == nullptr)) {
+    return nullptr;
+  }
   auto* wrapped_allocation =
       new VMMAutoGrowthBestFitMultiPoolAllocationV2(  // NOLINT
           std::move(allocation),
