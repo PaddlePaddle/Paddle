@@ -47,11 +47,7 @@ class CUDAStream {
   };
 
  public:
-  PADDLE_API CUDAStream(const Place& place, const Stream& stream)
-      : place_(place),
-        stream_(stream),
-        non_blocking_state_(stream.id() == 0 ? NonBlockingState::kBlocking
-                                             : NonBlockingState::kUnknown) {}
+  PADDLE_API CUDAStream(const Place& place, const Stream& stream);
   PADDLE_API explicit CUDAStream(const Place& place,
                                  gpuStream_t external_raw_stream);
 
@@ -64,39 +60,14 @@ class CUDAStream {
 
   gpuStream_t raw_stream() const { return reinterpret_cast<gpuStream_t>(id()); }
 
-  bool is_non_blocking() const noexcept {
-    auto state = static_cast<NonBlockingState>(
-        non_blocking_state_.value.load(std::memory_order_relaxed));
-    if (UNLIKELY(state == NonBlockingState::kUnknown)) {
-      state = QueryStreamNonBlockingState(raw_stream());
-      if (LIKELY(state != NonBlockingState::kUnknown)) {
-        non_blocking_state_.value.store(static_cast<uint8_t>(state),
-                                        std::memory_order_relaxed);
-      }
-    }
-    return state == NonBlockingState::kNonBlocking;
-  }
+  /*! \brief Return whether this stream was created with the non-blocking flag.
+   *  External streams resolve and cache the flag lazily on first query. */
+  PADDLE_API bool is_non_blocking() const noexcept;
 
-  // Must not be called concurrently with readers of raw_stream() or
-  // is_non_blocking().
-  void set_raw_stream(gpuStream_t stream) {
-    if (stream == raw_stream()) {
-      return;
-    }
-    if (owned_ && stream_.id() != 0) {
-      backends::gpu::GPUDeviceGuard guard(place_.device);
-#ifdef PADDLE_WITH_HIP
-      PADDLE_ENFORCE_GPU_SUCCESS(hipStreamDestroy(raw_stream()));
-#else
-      PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamDestroy(raw_stream()));
-#endif
-    }
-    stream_ = Stream(reinterpret_cast<StreamId>(stream));
-    non_blocking_state_.value.store(
-        static_cast<uint8_t>(stream == nullptr ? NonBlockingState::kBlocking
-                                               : NonBlockingState::kUnknown),
-        std::memory_order_relaxed);
-  }
+  /*! \brief Replace the underlying raw GPU stream handle. Must not be called
+   *  concurrently with readers of raw_stream() or is_non_blocking().
+   *  \param stream New raw GPU stream handle (may be nullptr). */
+  PADDLE_API void set_raw_stream(gpuStream_t stream);
 
   StreamId id() const { return stream_.id(); }
 
@@ -117,18 +88,9 @@ class CUDAStream {
   PADDLE_API ~CUDAStream();
 
  private:
-  enum class NonBlockingState : uint8_t {
-    kUnknown = 0,
-    kBlocking = 1,
-    kNonBlocking = 2,
-  };
-
   struct AtomicNonBlockingState {
-    std::atomic<uint8_t> value{
-        static_cast<uint8_t>(NonBlockingState::kUnknown)};
+    std::atomic<uint8_t> value{0};
     AtomicNonBlockingState() = default;
-    explicit AtomicNonBlockingState(NonBlockingState s) noexcept
-        : value(static_cast<uint8_t>(s)) {}
     AtomicNonBlockingState(const AtomicNonBlockingState& other) noexcept
         : value(other.value.load(std::memory_order_relaxed)) {}
     AtomicNonBlockingState& operator=(
@@ -138,9 +100,6 @@ class CUDAStream {
       return *this;
     }
   };
-
-  PADDLE_API static NonBlockingState QueryStreamNonBlockingState(
-      gpuStream_t stream) noexcept;
 
   Place place_;
   Stream stream_;

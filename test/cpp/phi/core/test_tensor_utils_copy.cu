@@ -296,11 +296,30 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
     restore_target.set_raw_stream(nullptr);
   }
 
+  // Replacing an owned stream via set_raw_stream(nullptr) destroys the owned
+  // stream cleanly and resets non-blocking state to blocking.
+  {
+    phi::CUDAStream owned_tmp(
+        gpu0, /*priority=*/0, phi::CUDAStream::StreamFlag::kStreamNonBlocking);
+    EXPECT_TRUE(owned_tmp.is_non_blocking());
+    owned_tmp.set_raw_stream(nullptr);
+    EXPECT_FALSE(owned_tmp.is_non_blocking());
+  }
+
   ctx->SetCUDAStream(&blk_stream, /*clear=*/false);
   EXPECT_FALSE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0));
   ctx->SetCUDAStream(&nb_stream, /*clear=*/false);
   EXPECT_TRUE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0));
   phi::SyncLegacyGPUStreamAfterBlockingDeviceWrite(gpu0);
+
+  // Exercise lazy kUnknown -> kNonBlocking / kBlocking resolution through
+  // phi::SyncCurrentGPUStreamBeforeBlockingCopy (inside tensor_utils.cc).
+  phi::CUDAStream lazy_ext_nb(gpu0, nb_stream.raw_stream());
+  ctx->SetCUDAStream(&lazy_ext_nb, /*clear=*/false);
+  EXPECT_TRUE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0));
+  phi::CUDAStream lazy_ext_blk(gpu0, blk_stream.raw_stream());
+  ctx->SetCUDAStream(&lazy_ext_blk, /*clear=*/false);
+  EXPECT_FALSE(phi::SyncCurrentGPUStreamBeforeBlockingCopy(gpu0));
   ctx->SetCUDAStream(main_stream, /*clear=*/false);
 
   EXPECT_NE(ctx->cuda_stream_or_null(), nullptr);
@@ -317,6 +336,17 @@ TEST(TensorUtilsBlockingCopy, NonBlockingStreamSync) {
       streamless_ctx, d_mid, phi::CPUPlace(), /*blocking=*/true, &h_uninit));
   ASSERT_EQ(h_uninit.numel(), kNumel);
   EXPECT_FLOAT_EQ(h_uninit.data<float>()[0], main_is_blocking ? 21.5f : 13.5f);
+
+  // Exercise GPUContext::SetStream on an initially streamless GPUContext
+  // (constructs CUDAStream(place, Stream) and exercises set_raw_stream on
+  // same-stream no-op, stream switch, and nullptr).
+  streamless_ctx.SetStream(nb_stream.raw_stream());
+  ASSERT_NE(streamless_ctx.cuda_stream_or_null(), nullptr);
+  EXPECT_TRUE(streamless_ctx.cuda_stream_or_null()->is_non_blocking());
+  streamless_ctx.SetStream(blk_stream.raw_stream());
+  EXPECT_FALSE(streamless_ctx.cuda_stream_or_null()->is_non_blocking());
+  streamless_ctx.SetStream(nullptr);
+  EXPECT_FALSE(streamless_ctx.cuda_stream_or_null()->is_non_blocking());
 
 #ifdef PADDLE_WITH_CUDA
   // 7. CUDA Graph capture must skip host stream sync and return false.
