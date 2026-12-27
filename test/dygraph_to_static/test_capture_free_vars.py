@@ -89,6 +89,57 @@ def recursive_call(x):
     return x * recursive_call(x - 1)
 
 
+_RECURSIVE_STEP = 1
+
+
+def recursive_call_with_global(x):
+    if x <= 1:
+        return 1
+    return x * recursive_call_with_global(x - _RECURSIVE_STEP)
+
+
+def transform(*, tensor):
+    return tensor + 1
+
+
+class SameNameGlobalCallLayer(paddle.nn.Layer):
+    def transform(self, x):
+        return transform(tensor=x)
+
+    def forward(self, x):
+        return self.transform(x)
+
+
+def create_closure_same_name_global_layer(bias):
+    class ClosureSameNameGlobalCallLayer(paddle.nn.Layer):
+        def transform(self, x):
+            return transform(tensor=x) + bias
+
+        def forward(self, x):
+            return self.transform(x)
+
+    return ClosureSameNameGlobalCallLayer()
+
+
+class SameNameBuiltinCallLayer(paddle.nn.Layer):
+    def abs(self, x):
+        return abs(x)
+
+    def forward(self, x):
+        return self.abs(x)
+
+
+class NestedSameNameGlobalCallLayer(paddle.nn.Layer):
+    def transform(self, x):
+        def helper(y):
+            return transform(tensor=y)
+
+        return helper(x)
+
+    def forward(self, x):
+        return self.transform(x)
+
+
 class CheckDy2StWithDygraphMixin:
     def check_fn(self, fn, *inputs):
         dyres = fn(*inputs)
@@ -105,6 +156,26 @@ class TestClosure(Dy2StTestBase, CheckDy2StWithDygraphMixin):
         simple_closure = create_simple_closure()
         x = paddle.to_tensor(1.0)
         self.check_fn(simple_closure, x)
+
+    def test_method_calls_same_name_global_function(self):
+        model = SameNameGlobalCallLayer()
+        x = paddle.to_tensor([1.0])
+        self.check_fn(model, x)
+
+    def test_closure_method_calls_same_name_global_function(self):
+        model = create_closure_same_name_global_layer(2.0)
+        x = paddle.to_tensor([1.0])
+        self.check_fn(model, x)
+
+    def test_method_calls_same_name_builtin_function(self):
+        model = SameNameBuiltinCallLayer()
+        x = paddle.to_tensor([-3.0])
+        self.check_fn(model, x)
+
+    def test_nested_helper_calls_same_name_global_function(self):
+        model = NestedSameNameGlobalCallLayer()
+        x = paddle.to_tensor([1.0])
+        self.check_fn(model, x)
 
 
 class TestSuperCall(Dy2StTestBase, CheckDy2StWithDygraphMixin):
@@ -133,6 +204,10 @@ class TestRecursiveCall(Dy2StTestBase, CheckDy2StWithDygraphMixin):
     def test_recursive_call(self):
         x = 5
         self.check_fn(recursive_call, x)
+
+    def test_recursive_call_with_global(self):
+        x = 5
+        self.check_fn(recursive_call_with_global, x)
 
 
 if __name__ == '__main__':
