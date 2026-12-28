@@ -1275,6 +1275,102 @@ class TestGinOverlapProfiler(unittest.TestCase):
             pos_by_idx = {b["gin_idx"]: b["order_pos"] for b in meta["buffers"]}
             self.assertEqual(pos_by_idx, {1: 0, 0: 1})
 
+    def test_mesh2d_cpp_profile_ops_and_windows_compatible(self):
+        # Mesh2D C++ step profile adds row_sum (5-tuple) and col_put (4-tuple)
+        # and folds mesh2d releases into window released counts.
+        sched = _FakeScheduler(num_buckets=1)
+        sched.set_profiling(True)
+        mesh_cpp = sched.get_step_profile()
+        mesh_cpp["dense_num_nodes"] = 8
+        mesh_cpp["buckets"] = [
+            {
+                "b": 0,
+                "kind": 0,
+                "shard_bytes": 1024,
+                "total_bytes": 16384,
+                "is_2d": False,
+                "is_owner": False,
+                "ready_ms": 5.0,
+                "ops": {
+                    "intra_copy": (5.5, 6.0, 0, 0),
+                    "intra_sum": (6.1, 6.4, 0, 1, 16),
+                    "put": (6.5, 7.0, 0, 2),
+                    "row_sum": (7.1, 7.5, 0, 3, 64),
+                    "col_put": (7.6, 8.1, 0, 4),
+                    "final_sum": (8.2, 8.6, 0, 5, 64),
+                },
+            }
+        ]
+        mesh_cpp["windows"] = [
+            {
+                "w": 0,
+                "gpu_ms": 5.4,
+                "ops_mask": 1 | 4 | 16,
+                "intra_blocks": 0,
+                "final_blocks": 0,
+                "released": [1, 0, 0, 0, 0, 0, 0],
+                "blockers": [-1, 8, 7, 8, 8, 8],
+            },
+            {
+                "w": 1,
+                "gpu_ms": 7.0,
+                "ops_mask": 2 | 8,
+                "intra_blocks": 16,
+                "final_blocks": 64,
+                "released": [0, 0, 0, 0, 1, 0, 0],
+                "blockers": [8, -1, 8, 8, 12, 8],
+            },
+            {
+                "w": 2,
+                "gpu_ms": 7.5,
+                "ops_mask": 1 | 4 | 16,
+                "intra_blocks": 0,
+                "final_blocks": 0,
+                "released": [0, 0, 1, 0, 0, 0, 0],
+                "blockers": [-1, 8, -1, 8, 8, 8],
+            },
+        ]
+        ev = gin_profiler._HostEvent()
+        ev.record()
+        step_state = {
+            "step": 1,
+            "gin_mode": True,
+            "anchor_ev": ev,
+            "anchor_wall": 0.0,
+            "anchor_is_prev_sync": False,
+            "ev": {"rg_enter": ev, "rg_exit": ev},
+            "wall": {"rg_enter": 0.0, "rg_exit": 0.01},
+            "fwd_spans": [],
+            "bwd_spans": [(ev, ev)],
+            "deepep_bwd": [],
+            "opt_update_spans": [],
+            "sync_2d_spans": [],
+            "sync_1d_spans": [],
+            "sync_2d_bytes_override": None,
+            "fallback_2d_cnt": 0,
+            "fallback_2d_bytes": 0,
+            "fallback_1d_cnt": 0,
+            "fallback_1d_bytes": 0,
+            "gin_cpp_profile": mesh_cpp,
+        }
+        rec = gin_profiler._finalize_record(step_state)
+        s = rec["gin_summary"]
+        self.assertEqual(
+            (
+                s["n_buckets"],
+                s["n_late"],
+                s["n_comm_releases"],
+                s["n_empty_comm_releases"],
+                s["n_sm_releases"],
+                s["n_empty_sm_releases"],
+                rec["bytes"]["gin_total_bytes"],
+            ),
+            (1, 0, 2, 0, 1, 0, 16384),
+        )
+        ops = rec["gin_cpp_profile"]["buckets"][0]["ops"]
+        self.assertIn("row_sum", ops)
+        self.assertIn("col_put", ops)
+
 
 if __name__ == "__main__":
     unittest.main()
