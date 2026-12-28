@@ -423,6 +423,7 @@ DenseTensor PerformDiagonalAndReduction(
     const DenseTensor& tensor,
     const std::string& equ,
     const LabelMap& label2perm,
+    const LabelMap& post_diag_perm,
     const std::vector<char>& all_labels,
     const std::vector<int64_t>& broadcast_shape,
     const LabelMap& label2type) {
@@ -461,8 +462,6 @@ DenseTensor PerformDiagonalAndReduction(
     --cur;
   }
   // reduction
-  LabelMap post_diag_perm(-1);
-  InferLabelPerm(unique_labels(equ), &post_diag_perm);
   auto indices = GetLabelIndexByType<int64_t>(
       all_labels, label2type, post_diag_perm, LabelType::Reduction);
   VLOG(5) << "call PerformDiagonalAndReduction: with axis: "
@@ -539,16 +538,17 @@ DenseTensor PerformContraction(
       trans_t.ShareBufferWith(*(cache[operand_idx]));
       VLOG(5) << "Cache Used!";
     } else {
+      LabelMap post_diag_perm(-1);
+      InferLabelPerm(unique_labels(input_strs[operand_idx]), &post_diag_perm);
       auto reduct_t =
           PerformDiagonalAndReduction<T, Context>(dev_ctx,
                                                   t,
                                                   input_strs[operand_idx],
                                                   perm,
+                                                  post_diag_perm,
                                                   all_labels,
                                                   broadcast_shapes[operand_idx],
                                                   label2type);
-      LabelMap post_diag_perm(-1);
-      InferLabelPerm(unique_labels(input_strs[operand_idx]), &post_diag_perm);
       trans_t = PerformTranspose<T, Context>(
           dev_ctx, reduct_t, post_diag_perm, reordered_all_labels, label2type);
       if (cache[operand_idx] != nullptr) {
@@ -583,6 +583,7 @@ DenseTensor PerformContraction(
                                                       t,
                                                       input_strs[operand_idx],
                                                       perm,
+                                                      post_diag_perm,
                                                       all_labels,
                                                       broadcast_shapes_restore,
                                                       label2type);

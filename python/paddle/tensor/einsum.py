@@ -28,7 +28,7 @@ from ..base.data_feeder import check_type, check_variable_and_dtype
 from ..base.framework import in_dynamic_or_pir_mode
 from ..base.layer_helper import LayerHelper
 from .linalg import diagonal, matmul, transpose
-from .manipulation import reshape, squeeze, unsqueeze
+from .manipulation import moveaxis, reshape, squeeze, unsqueeze
 from .math import (
     multiply,
     sum as paddle_sum,
@@ -188,7 +188,7 @@ def build_view(in_labels: str, out_labels: str) -> list[int]:
 
 
 def build_global_view(
-    nop_labels: Sequence[str], rhs: str | None, n_bcast_dims: int
+    nop_labels: Sequence[str], rhs: str, n_bcast_dims: int
 ) -> tuple[str, list[list[int]], int, list[Tensor | int]]:
     '''
     Build the global view, which is a layout of all dimension labels
@@ -228,13 +228,8 @@ def build_global_view(
         else:
             count[-1] += 1
 
-    if rhs is not None:
-        validate_rhs(rhs, labels, n_bcast_dims)
-        g_labels_out = rhs.replace('...', '.' * n_bcast_dims)
-    else:
-        g_labels_out = '.' * n_bcast_dims + ''.join(
-            l for l, c in zip(labels, count) if c == 1
-        )
+    validate_rhs(rhs, labels, n_bcast_dims)
+    g_labels_out = rhs.replace('...', '.' * n_bcast_dims)
 
     for i in range(len(count))[::-1]:
         if labels[i] in g_labels_out:
@@ -337,14 +332,7 @@ def diagonalize(labels: str, operand: Tensor) -> tuple[str, Tensor]:
                 f"corresponds to mismatched dimensions {dim_first} and {dim_dup}."
             )
         operand = diagonal(operand, 0, first_idx, dup_idx)
-        new_rank = len(label_list) - 1
-        if first_idx != new_rank - 1:
-            perm = [
-                *range(first_idx),
-                new_rank - 1,
-                *range(first_idx, new_rank - 1),
-            ]
-            operand = transpose(operand, perm)
+        operand = moveaxis(operand, -1, first_idx)
         label_list.pop(dup_idx)
 
     return ''.join(label_list), operand
@@ -1152,12 +1140,7 @@ def einsum(equation: str, *operands: Tensor) -> Tensor | None:
     # Infer implicit output labels before diagonalizing so repeated labels
     # within a single operand remain counted as dummy (summed) labels.
     if rhs is None:
-        concat = ''.join(nop_labels).replace('.', '')
-        counts = collections.Counter(concat)
-        bcast_prefix = '...' if any('.' in s for s in nop_labels) else ''
-        rhs = bcast_prefix + ''.join(
-            label for label in sorted(counts) if counts[label] == 1
-        )
+        rhs = rhs_inference(lhs)
 
     # Diagonalize the operands which have duplicate labels
     nop_labels, operands = list(zip(*map(diagonalize, nop_labels, operands)))
