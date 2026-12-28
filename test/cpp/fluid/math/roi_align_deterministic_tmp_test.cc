@@ -14,6 +14,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "paddle/phi/kernels/roi_align_deterministic_tmp.h"
 
 TEST(RoiAlignDeterministicTmpTest, ItemBytesFollowsDtype) {
@@ -42,4 +44,44 @@ TEST(RoiAlignDeterministicTmpTest, RejectsBeyondDeviceCapacity) {
   // 1e8 fp32 contributions need about 4.4 GB, above a 1 GB device.
   EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
       100000000, 4, 1, int64_t{1} << 30).empty());
+}
+
+TEST(RoiAlignDeterministicTmpTest, CountsPixelsWorkspace) {
+  // Few RoIs but many pixels: starts/ends dominate the fixed footprint.
+  const int64_t pixels = 1 << 28;  // 16 bytes each -> 4 GiB
+  EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
+      256, 4, 1, int64_t{2} << 30, 0, 0, pixels)
+                   .empty());
+  EXPECT_TRUE(phi::CheckRoiAlignDeterministicItems(
+      256, 4, 1, int64_t{8} << 30, 0, 0, pixels)
+                  .empty());
+}
+
+TEST(RoiAlignDeterministicTmpTest, SortWorkspaceOverflowsCapacity) {
+  EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
+      1 << 20, 4, 64, int64_t{1} << 30, 1 << 20, int64_t{1} << 30)
+                   .empty());
+}
+
+TEST(RoiAlignDeterministicTmpTest, RejectsMultiplicationOverflow) {
+  // items close to INT64_MAX must be rejected before the multiplication.
+  const int64_t huge = std::numeric_limits<int64_t>::max() / 8;
+  EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
+      huge, 4, 1, int64_t{8} << 30, 0, 0, 0)
+                   .empty());
+}
+
+TEST(RoiAlignDeterministicTmpTest, RejectsAdditionOverflow) {
+  // The fixed workspaces alone nearly fill int64, the addition must be
+  // rejected before it overflows.
+  const int64_t near_max = std::numeric_limits<int64_t>::max() - 1024;
+  EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
+      1024, 4, 1, int64_t{8} << 30, near_max, 0, 0)
+                   .empty());
+  EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
+      1024, 4, 1, int64_t{8} << 30, 0, near_max, 0)
+                   .empty());
+  EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
+      1024, 4, 1, int64_t{8} << 30, 0, 0, near_max / 16)
+                   .empty());
 }

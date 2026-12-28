@@ -47,23 +47,42 @@ inline std::string CheckRoiAlignDeterministicItems(
     int64_t item_size,
     int64_t rois,
     int64_t total_device_bytes,
-    int64_t cub_workspace_bytes = 0) {
+    int64_t cub_scan_bytes,
+    int64_t cub_sort_bytes,
+    int64_t pixels) {
   if (items <= 0) return "";
   if (items > RoiAlignDeterministicLimits::kMaxItems) {
     return "deterministic roi_align backward needs " + std::to_string(items) +
            " contributions, exceeding the int32 index range of " +
            std::to_string(RoiAlignDeterministicLimits::kMaxItems);
   }
-  const int64_t item_bytes =
-      RoiAlignDeterministicItemBytes(items, item_size);
-  if (item_bytes / items <
-      RoiAlignDeterministicLimits::kBytesPerItemIndex + item_size) {
+  if (rois > RoiAlignDeterministicLimits::kMaxItems || pixels < 0 ||
+      rois < 0) {
+    return "deterministic roi_align backward got an invalid RoI or pixel "
+           "count";
+  }
+  const int64_t per_item =
+      RoiAlignDeterministicLimits::kBytesPerItemIndex + item_size;
+  const int64_t max_bytes = std::numeric_limits<int64_t>::max();
+  // Fixed-size workspaces: counts/offsets and starts/ends, both 16 bytes per
+  // RoI or per pixel, plus the CUB scan and the CUB radix sort workspaces,
+  // which are alive at the same time as the per-contribution arrays.
+  const int64_t fixed_bytes = rois * RoiAlignDeterministicLimits::kBytesPerRoi +
+                              pixels * RoiAlignDeterministicLimits::kBytesPerRoi +
+                              cub_scan_bytes + cub_sort_bytes;
+  if (rois > (max_bytes - pixels * RoiAlignDeterministicLimits::kBytesPerRoi) /
+                  RoiAlignDeterministicLimits::kBytesPerRoi) {
     return "deterministic roi_align backward temporary size overflows int64";
   }
-  const int64_t roi_bytes =
-      rois * RoiAlignDeterministicLimits::kBytesPerRoi;
-  const int64_t needed = item_bytes + roi_bytes + cub_workspace_bytes;
-  if (needed < item_bytes || needed - cub_workspace_bytes > needed) {
+  if (cub_scan_bytes > max_bytes - cub_sort_bytes ||
+      fixed_bytes < cub_scan_bytes) {
+    return "deterministic roi_align backward temporary size overflows int64";
+  }
+  if (items > (max_bytes - fixed_bytes) / per_item) {
+    return "deterministic roi_align backward temporary size overflows int64";
+  }
+  const int64_t needed = items * per_item + fixed_bytes;
+  if (needed < items) {
     return "deterministic roi_align backward temporary size overflows int64";
   }
   if (total_device_bytes > 0 && needed > total_device_bytes) {

@@ -305,8 +305,16 @@ void LaunchDeterministicRoiAlignBackward(
             phi::backends::gpu::GetDeviceProperties(
                 dev_ctx.GetPlace().GetDeviceId())
                 .totalGlobalMem);
+    size_t sort_bytes = 0;
+    PADDLE_ENFORCE_GPU_SUCCESS(cub::DeviceRadixSort::SortPairs(
+        nullptr, sort_bytes, static_cast<int64_t*>(nullptr),
+        static_cast<int64_t*>(nullptr), static_cast<int64_t*>(nullptr),
+        static_cast<int64_t*>(nullptr), items, 0, 64, stream));
+    const int64_t pixels = dx->numel() / channels;
     const std::string reason = CheckRoiAlignDeterministicItems(
-        items, sizeof(T), rois, total_device_bytes, scan_bytes);
+        items, sizeof(T), rois, total_device_bytes,
+        static_cast<int64_t>(scan_bytes), static_cast<int64_t>(sort_bytes),
+        pixels);
     if (!reason.empty()) {
       PADDLE_THROW(phi::errors::ResourceExhausted("%s", reason.c_str()));
     }
