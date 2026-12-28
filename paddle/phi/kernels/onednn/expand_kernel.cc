@@ -47,24 +47,32 @@ void ExpandKernel(const Context& dev_ctx,
           "the rank of the input tensor (%d).",
           out_new_dims.size(),
           x_vec_dims.size()));
-  bool has_zero_size = false;
-
-  for (size_t i = 0; i < out_new_dims.size(); ++i) {
-    out_new_dims[i] = out_new_dims[i] >= 0 ? out_new_dims[i] : x_vec_dims[i];
-  }
-
-  if (x_vec_dims.size() != out_new_dims.size()) {
+  const size_t diff = out_new_dims.size() - x_vec_dims.size();
+  if (diff > 0) {
     x_vec_dims = GetExtendedXDims(x_vec_dims, out_new_dims.size());  // NOLINT
   }
 
-  for (size_t i = 0; i < x_vec_dims.size(); ++i) {
-    PADDLE_ENFORCE_GE(
-        out_new_dims[i],
-        0,
-        common::errors::InvalidArgument(
-            "The expanded size (%d) for non-existing dimensions must be "
-            "positive for expand_v2 op.",
-            out_new_dims[i]));
+  bool has_zero_size = false;
+  for (size_t i = 0; i < out_new_dims.size(); ++i) {
+    if (i < diff) {
+      PADDLE_ENFORCE_GE(
+          out_new_dims[i],
+          0,
+          common::errors::InvalidArgument(
+              "The expanded size (%d) for non-existing dimensions must be "
+              "positive for expand_v2 op.",
+              out_new_dims[i]));
+    } else if (out_new_dims[i] == -1) {
+      out_new_dims[i] = x_vec_dims[i];
+    } else {
+      PADDLE_ENFORCE_GE(
+          out_new_dims[i],
+          0,
+          common::errors::InvalidArgument(
+              "The expanded size (%d) for non-existing dimensions must be "
+              "positive for expand_v2 op.",
+              out_new_dims[i]));
+    }
 
     PADDLE_ENFORCE_GE(
         x_vec_dims[i],

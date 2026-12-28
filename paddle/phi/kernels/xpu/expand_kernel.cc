@@ -80,24 +80,7 @@ void ExpandKernel(const Context& dev_ctx,
     }
   }
 
-  auto rank = x.dims().size();
-  PADDLE_ENFORCE_GE(
-      rank,
-      0,
-      common::errors::InvalidArgument(
-          "The rank of the input 'X' for expand_v2_npu op must be positive, "
-          "but the value received is %d.",
-          rank));
   auto shape_size = final_expand_shape.size();
-  PADDLE_ENFORCE_GE(
-      shape_size,
-      rank,
-      common::errors::InvalidArgument(
-          "The number (%d) of elements of 'shape' for expand_v2_npu op must "
-          "be "
-          "greater than or equal to the rank (%d) of the input 'X'.",
-          shape_size,
-          rank));
 
   DDim out_dims = make_ddim(final_expand_shape);
   out->Resize(out_dims);
