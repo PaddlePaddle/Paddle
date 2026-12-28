@@ -345,23 +345,21 @@ void WarprnntKernel(const Context& dev_ctx,
           B_i64,
           label_lengths.dims()[0]));
 
-  const int* input_lengths_cpu_data = nullptr;
-  DenseTensor input_lengths_cpu;
-  if (input_lengths.place().GetType() != AllocationType::CPU) {
-    Copy(dev_ctx, input_lengths, CPUPlace(), true, &input_lengths_cpu);
-    input_lengths_cpu_data = input_lengths_cpu.data<int>();
-  } else {
-    input_lengths_cpu_data = input_lengths.data<int>();
-  }
+  auto host_lengths = [&](const DenseTensor& t, DenseTensor* buf) -> const int* {
+    if (t.place().GetType() != AllocationType::CPU) {
+      Copy(dev_ctx, t, CPUPlace(), true, buf);
+      return buf->data<int>();
+    }
+    return t.data<int>();
+  };
 
-  const int* label_lengths_cpu_data = nullptr;
+  DenseTensor input_lengths_cpu;
+  const int* input_lengths_cpu_data =
+      host_lengths(input_lengths, &input_lengths_cpu);
+
   DenseTensor label_lengths_cpu;
-  if (label_lengths.place().GetType() != AllocationType::CPU) {
-    Copy(dev_ctx, label_lengths, CPUPlace(), true, &label_lengths_cpu);
-    label_lengths_cpu_data = label_lengths_cpu.data<int>();
-  } else {
-    label_lengths_cpu_data = label_lengths.data<int>();
-  }
+  const int* label_lengths_cpu_data =
+      host_lengths(label_lengths, &label_lengths_cpu);
 
   for (int64_t i = 0; i < B_i64; ++i) {
     const int64_t input_len = static_cast<int64_t>(input_lengths_cpu_data[i]);

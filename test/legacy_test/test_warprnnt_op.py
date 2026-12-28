@@ -524,6 +524,24 @@ class TestWarpRNNTInvalidLengths(unittest.TestCase):
                 valid_in_len = paddle.to_tensor([1], dtype='int32')
                 valid_lbl_len = paddle.to_tensor([1], dtype='int32')
 
+                # Valid boundary case: input_len == Tmax, label_len == Lmax == Umax - 1.
+                valid_loss = paddle.nn.functional.rnnt_loss(
+                    acts,
+                    labels,
+                    valid_in_len,
+                    valid_lbl_len,
+                    reduction='none',
+                )
+                self.assertEqual(list(valid_loss.shape), [1])
+                self.assertTrue(np.all(np.isfinite(valid_loss.numpy())))
+
+                # Label batch size mismatch (label.dims()[0] != B).
+                bad_batch_labels = paddle.to_tensor([[1], [1]], dtype='int32')
+                with self.assertRaises(ValueError):
+                    paddle.nn.functional.rnnt_loss(
+                        acts, bad_batch_labels, valid_in_len, valid_lbl_len
+                    )
+
                 for bad_in_len in [[3], [0], [-1], [1, 1]]:
                     in_len = paddle.to_tensor(bad_in_len, dtype='int32')
                     with self.assertRaises(ValueError):
@@ -537,6 +555,15 @@ class TestWarpRNNTInvalidLengths(unittest.TestCase):
                         paddle.nn.functional.rnnt_loss(
                             acts, labels, valid_in_len, lbl_len
                         )
+
+                # Lmax >= Umax so label_len == Umax passes label_len <= Lmax
+                # and directly exercises the label_len < Umax check.
+                wide_labels = paddle.to_tensor([[1, 1, 1]], dtype='int32')
+                umax_lbl_len = paddle.to_tensor([2], dtype='int32')
+                with self.assertRaises(ValueError):
+                    paddle.nn.functional.rnnt_loss(
+                        acts, wide_labels, valid_in_len, umax_lbl_len
+                    )
 
 
 if __name__ == "__main__":
