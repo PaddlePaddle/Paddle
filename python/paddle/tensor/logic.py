@@ -28,7 +28,6 @@ from paddle._C_ops import (  # noqa: F401
     bitwise_or_,
     bitwise_xor,
     bitwise_xor_,
-    greater_than,
     isclose,
     logical_and,
     logical_not,
@@ -68,6 +67,8 @@ def _promote_compare_dtypes(x, y):
     if not (hasattr(x, "dtype") and hasattr(y, "dtype")):
         return x, y
     if x.dtype == y.dtype:
+        return x, y
+    if paddle.is_complex(x) or paddle.is_complex(y):
         return x, y
     if paddle.is_floating_point(x) and not paddle.is_floating_point(y):
         return x, y.astype(x.dtype)
@@ -436,6 +437,92 @@ def greater_equal_(x: Tensor, y: Tensor, name: str | None = None) -> Tensor:
         )
     if in_dynamic_mode():
         return _C_ops.greater_equal_(x, y)
+
+
+@param_two_alias(["x", "input"], ["y", "other"])
+def greater_than(
+    x: Tensor, y: Tensor, name: str | None = None, *, out: Tensor | None = None
+) -> Tensor:
+    """
+    Returns the truth value of :math:`x > y` elementwise, which is equivalent function to the overloaded operator `>`.
+
+    Note:
+        The output has no gradient.
+
+    Args:
+        x (Tensor): First input to compare which is N-D tensor. The input data type should be bool, bfloat16, float16, float32, float64, uint8, int8, int16, int32, int64, complex64, complex128.
+            Alias: ``input``.
+        y (Tensor): Second input to compare which is N-D tensor. The input data type should be bool, bfloat16, float16, float32, float64, uint8, int8, int16, int32, int64, complex64, complex128.
+            Alias: ``other``.
+        name (str|None, optional): The default value is None.  Normally there is no need for
+            user to set this property.  For more information, please refer to :ref:`api_guide_Name`.
+        out (Tensor, optional): The output tensor. If set, the result will be stored in this tensor. Default is None.
+    Returns:
+        Tensor: The output shape is same as input :attr:`x`. The output data type is bool.
+
+    Examples:
+        .. code-block:: pycon
+
+            >>> import paddle
+
+            >>> x = paddle.to_tensor([1, 2, 3])
+            >>> y = paddle.to_tensor([1, 3, 2])
+            >>> result1 = paddle.greater_than(x, y)
+            >>> print(result1)
+            Tensor(shape=[3], dtype=bool, place=Place(cpu), stop_gradient=True,
+            [False, False, True ])
+    """
+    if in_dynamic_or_pir_mode():
+        x, y = _promote_compare_dtypes(x, y)
+        return _C_ops.greater_than(x, y, out=out)
+    else:
+        check_variable_and_dtype(
+            x,
+            "x",
+            [
+                "bool",
+                "float16",
+                "float32",
+                "float64",
+                "uint8",
+                "int8",
+                "int16",
+                "int32",
+                "int64",
+                "uint16",
+                "complex64",
+                "complex128",
+            ],
+            "greater_than",
+        )
+        check_variable_and_dtype(
+            y,
+            "y",
+            [
+                "bool",
+                "float16",
+                "float32",
+                "float64",
+                "uint8",
+                "int8",
+                "int16",
+                "int32",
+                "int64",
+                "uint16",
+                "complex64",
+                "complex128",
+            ],
+            "greater_than",
+        )
+        helper = LayerHelper("greater_than", **locals())
+        out = helper.create_variable_for_type_inference(dtype='bool')
+        out.stop_gradient = True
+        helper.append_op(
+            type='greater_than',
+            inputs={'X': [x], 'Y': [y]},
+            outputs={'Out': [out]},
+        )
+        return out
 
 
 @inplace_apis_in_dygraph_only

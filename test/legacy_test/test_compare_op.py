@@ -728,9 +728,13 @@ class TestCompareMixedDtypePromotion(unittest.TestCase):
         (paddle.equal, numpy.equal),
         (paddle.not_equal, numpy.not_equal),
         (paddle.greater_equal, numpy.greater_equal),
+        (paddle.greater_than, numpy.greater),
         (paddle.less_equal, numpy.less_equal),
         (paddle.less_than, numpy.less_than),
     ]
+
+    def setUp(self):
+        paddle.disable_static()
 
     def _check(self, int_dtype, float_dtype):
         x = numpy.array([[1, 2], [3, 4]], dtype=int_dtype)
@@ -753,6 +757,18 @@ class TestCompareMixedDtypePromotion(unittest.TestCase):
         y = numpy.array([1, 2, 4], dtype=numpy.int32)
         for api, np_api in self.OPS:
             out = api(paddle.to_tensor(x), paddle.to_tensor(y))
+            np.testing.assert_array_equal(out.numpy(), np_api(x, y))
+
+    def test_float_complex_unchanged(self):
+        x = numpy.array([1.0, 2.0], dtype=numpy.float32)
+        y = numpy.array([1.0 + 2.0j, 2.0], dtype=numpy.complex64)
+        tx = paddle.to_tensor(x)
+        ty = paddle.to_tensor(y)
+        for api, np_api in [
+            (paddle.equal, numpy.equal),
+            (paddle.not_equal, numpy.not_equal),
+        ]:
+            out = api(tx, ty)
             np.testing.assert_array_equal(out.numpy(), np_api(x, y))
 
 
