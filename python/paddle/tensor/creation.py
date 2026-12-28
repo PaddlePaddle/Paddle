@@ -933,6 +933,29 @@ def _to_tensor_non_static(
         )
 
 
+_LEGACY_STATIC_ASSIGN_DTYPES = [
+    'float16',
+    'uint16',
+    'float32',
+    'float64',
+    'int16',
+    'int32',
+    'int64',
+    'uint8',
+    'int8',
+    'bool',
+    'complex64',
+    'complex128',
+]
+
+
+def _can_use_legacy_static_assign(dtype: DTypeLike) -> bool:
+    try:
+        return convert_dtype(dtype) in _LEGACY_STATIC_ASSIGN_DTYPES
+    except TypeError:
+        return False
+
+
 def _to_tensor_static(
     data: TensorLike,
     dtype: DTypeLike | None = None,
@@ -944,8 +967,12 @@ def _to_tensor_static(
             != convert_nptype_to_datatype_or_vartype(data.dtype)
         ):
             output = paddle.cast(data, dtype)
-        else:
+        elif in_dynamic_or_pir_mode() or _can_use_legacy_static_assign(
+            data.dtype
+        ):
             output = assign(data)
+        else:
+            output = data
 
     else:
         if isinstance(data, np.number):  # Special case for numpy scalars
@@ -3481,20 +3508,7 @@ def assign(x: TensorLike, output: paddle.Tensor | None = None) -> paddle.Tensor:
             check_dtype(
                 input.dtype,
                 'input',
-                [
-                    'float16',
-                    'uint16',
-                    'float32',
-                    'float64',
-                    'int16',
-                    'int32',
-                    'int64',
-                    'uint8',
-                    'int8',
-                    'bool',
-                    'complex64',
-                    'complex128',
-                ],
+                _LEGACY_STATIC_ASSIGN_DTYPES,
                 'assign',
                 '(When the type of input in assign is Variable.)',
             )

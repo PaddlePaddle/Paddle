@@ -296,6 +296,45 @@ class TestToTensorNoStorageAlias(Dy2StTestBase):
                 x_static.grad.numpy(), x_eager.grad.numpy()
             )
 
+    def test_legacy_static_non_pir_assign_dtype_fallback(self):
+        with paddle.pir_utils.OldIrGuard():
+            main_prog = paddle.static.Program()
+            startup_prog = paddle.static.Program()
+            with paddle.static.program_guard(main_prog, startup_prog):
+                block = main_prog.global_block()
+                x_fp32 = block.create_var(
+                    name="x_fp32",
+                    shape=[2],
+                    dtype=core.VarDesc.VarType.FP32,
+                )
+                x_fp32.stop_gradient = False
+                out_fp32 = paddle.to_tensor(x_fp32, stop_gradient=True)
+                self.assertNotEqual(out_fp32.name, x_fp32.name)
+                self.assertEqual(out_fp32.dtype, x_fp32.dtype)
+                self.assertFalse(x_fp32.stop_gradient)
+                self.assertTrue(out_fp32.stop_gradient)
+
+                for idx, vartype in enumerate(
+                    (
+                        core.VarDesc.VarType.FP8_E4M3FN,
+                        core.VarDesc.VarType.FP8_E5M2,
+                        core.VarDesc.VarType.UINT32,
+                        core.VarDesc.VarType.UINT64,
+                    )
+                ):
+                    var = block.create_var(
+                        name=f"x_legacy_unsupported_{idx}",
+                        shape=[2],
+                        dtype=vartype,
+                    )
+                    out_default = paddle.to_tensor(var)
+                    self.assertIs(out_default, var)
+                    self.assertEqual(out_default.dtype, vartype)
+
+                    out_same = paddle.to_tensor(var, dtype=vartype)
+                    self.assertIs(out_same, var)
+                    self.assertEqual(out_same.dtype, vartype)
+
 
 if __name__ == '__main__':
     unittest.main()
