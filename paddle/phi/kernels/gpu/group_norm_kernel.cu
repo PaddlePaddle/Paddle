@@ -224,9 +224,9 @@ __global__ void groupNormNDHWCSumSingerChannelKernel(
   int64_t ci = static_cast<int64_t>(blockIdx.x) *
                    static_cast<int64_t>(params.cPerBlock) +
                static_cast<int64_t>(threadIdx.x);
-  if (ci >= params.c) {
-    return;
-  }
+  const bool active =
+      (ci < params.c &&
+       static_cast<int64_t>(threadIdx.x) < params.cPerBlock);
   // The first activation loaded by that block.
   int64_t dhwBegin = static_cast<int64_t>(blockIdx.y) * params.dhwPerBlock;
   // The last activation loaded by that block.
@@ -236,27 +236,30 @@ __global__ void groupNormNDHWCSumSingerChannelKernel(
   float sum = 0.F;
   float sumSq = 0.F;
 
-  for (int64_t dhwi = dhwBegin; dhwi < dhwEnd; ++dhwi) {
-    // The offset.
-    int64_t offset = ni * params.dhwc + dhwi * params.c + ci;
-    float src_data = *reinterpret_cast<float const*>(&params.srcX[offset]);
-    if (params.srcR != nullptr) {
-      int64_t g_offset = params.y_same_with_x ? offset : ci;
-      UpdateSum<T, 1>(
-          &params.srcX[offset], &params.srcR[g_offset], &sum, &sumSq);
-    } else {
-      UpdateSum<T, 1>(&params.srcX[offset], &sum, &sumSq);
+  if (active) {
+    for (int64_t dhwi = dhwBegin; dhwi < dhwEnd; ++dhwi) {
+      // The offset.
+      int64_t offset = ni * params.dhwc + dhwi * params.c + ci;
+      if (params.srcR != nullptr) {
+        int64_t g_offset = params.y_same_with_x ? offset : ci;
+        UpdateSum<T, 1>(
+            &params.srcX[offset], &params.srcR[g_offset], &sum, &sumSq);
+      } else {
+        UpdateSum<T, 1>(&params.srcX[offset], &sum, &sumSq);
+      }
     }
-  }
 
-  smem[threadIdx.x] = make_float2(sum, sumSq);
+    smem[threadIdx.x] = make_float2(sum, sumSq);
+  }
 
   __syncthreads();
 
-  float2 sums = smem[threadIdx.x];
-  atomicAdd(&params.redBuffer[(2 * ni + 0) * params.groups + ci],
-            sums.x * params.invDHWC);
-  atomicAdd(&params.redBuffer[(2 * ni + 1) * params.groups + ci], sums.y);
+  if (active) {
+    float2 sums = smem[threadIdx.x];
+    atomicAdd(&params.redBuffer[(2 * ni + 0) * params.groups + ci],
+              sums.x * params.invDHWC);
+    atomicAdd(&params.redBuffer[(2 * ni + 1) * params.groups + ci], sums.y);
+  }
 }
 
 template <typename T, int THREADS_PER_BLOCK, int THREADS_PER_CHANNEL>
@@ -272,55 +275,63 @@ __global__ void groupNormNDHWCSumKernel(const GroupNormNDHWCParams<T> params) {
   // The instance in the batch.
   int32_t ni = blockIdx.z;
   // The channel loaded by that thread (2 channels per thread for F16x2).
+  const int64_t local_c =
+      static_cast<int64_t>(threadIdx.x) * THREADS_PER_CHANNEL;
   int64_t ci = static_cast<int64_t>(blockIdx.x) *
                    static_cast<int64_t>(params.cPerBlock) +
-               static_cast<int64_t>(threadIdx.x) * THREADS_PER_CHANNEL;
-  if (ci >= params.c || threadIdx.x * THREADS_PER_CHANNEL >= params.cPerBlock) {
-    return;
-  }
-  int32_t gj = ci / params.cPerGroup;
-  int32_t cj = ci % params.cPerGroup;
-  int64_t dhwBegin = static_cast<int64_t>(blockIdx.y) * params.dhwPerBlock;
-  // The last activation loaded by that block.
-  int64_t dhwEnd = min(dhwBegin + params.dhwPerBlock, params.dhw);
+               local_c;
+  const bool active = (ci < params.c && local_c < params.cPerBlock);
+  int32_t gj = 0;
+  int32_t cj = 0;
+  int32_t gi = 0;
+  int flag = 0;
 
   // The sums.
   float sum = 0.F;
   float sumSq = 0.F;
 
-  for (int64_t dhwi = dhwBegin; dhwi < dhwEnd; ++dhwi) {
-    // The offset.
-    int64_t offset = ni * params.dhwc + dhwi * params.c + ci;
-    float src_data = *reinterpret_cast<float const*>(&params.srcX[offset]);
-    if (params.srcR != nullptr) {
-      int64_t g_offset =
-          params.y_same_with_x ? offset : gj * params.cPerGroup + cj;
-      UpdateSum<T, THREADS_PER_CHANNEL>(
-          &params.srcX[offset], &params.srcR[g_offset], &sum, &sumSq);
-    } else {
-      UpdateSum<T, THREADS_PER_CHANNEL>(&params.srcX[offset], &sum, &sumSq);
+  if (active) {
+    gj = static_cast<int32_t>(ci / params.cPerGroup);
+    cj = static_cast<int32_t>(ci % params.cPerGroup);
+    gi = gj -
+         static_cast<int32_t>(static_cast<int64_t>(blockIdx.x) *
+                              params.cPerBlock / params.cPerGroup);
+    int64_t dhwBegin = static_cast<int64_t>(blockIdx.y) * params.dhwPerBlock;
+    // The last activation loaded by that block.
+    int64_t dhwEnd = min(dhwBegin + params.dhwPerBlock, params.dhw);
+
+    for (int64_t dhwi = dhwBegin; dhwi < dhwEnd; ++dhwi) {
+      // The offset.
+      int64_t offset = ni * params.dhwc + dhwi * params.c + ci;
+      if (params.srcR != nullptr) {
+        int64_t g_offset =
+            params.y_same_with_x ? offset : gj * params.cPerGroup + cj;
+        UpdateSum<T, THREADS_PER_CHANNEL>(
+            &params.srcX[offset], &params.srcR[g_offset], &sum, &sumSq);
+      } else {
+        UpdateSum<T, THREADS_PER_CHANNEL>(&params.srcX[offset], &sum, &sumSq);
+      }
     }
+
+    flag = (cj == 0 || threadIdx.x == 0) ? 1 : 0;
   }
 
-  // The group that thread works on and the channel in the group (modulus).
-  int32_t gi =
-      ci / params.cPerGroup - blockIdx.x * params.cPerBlock / params.cPerGroup;
-  int flag = (cj == 0 || threadIdx.x == 0) ? 1 : 0;
   GroupSums inp{flag, sum, sumSq};
   GroupSums out;
   BlockScan(tempStorage).InclusiveScan(inp, out, GroupSumsOp());
 
-  if (cj == params.cPerGroup - THREADS_PER_CHANNEL ||
-      threadIdx.x * THREADS_PER_CHANNEL ==
-          params.cPerBlock - THREADS_PER_CHANNEL) {
+  const bool is_group_end =
+      active &&
+      (cj == params.cPerGroup - THREADS_PER_CHANNEL ||
+       local_c == params.cPerBlock - THREADS_PER_CHANNEL);
+
+  if (is_group_end) {
     smem[gi] = make_float2(out.sum, out.sumSq);
   }
 
   __syncthreads();
 
-  if (cj == params.cPerGroup - THREADS_PER_CHANNEL ||
-      threadIdx.x * THREADS_PER_CHANNEL ==
-          params.cPerBlock - THREADS_PER_CHANNEL) {
+  if (is_group_end) {
     float2 sums = smem[gi];
     atomicAdd(&params.redBuffer[(2 * ni + 0) * params.groups + gj],
               sums.x * params.invDHWC);
@@ -626,15 +637,19 @@ __global__ void groupNormNDHWCScaleKernel(
   // The instance in the batch.
   int32_t ni = blockIdx.z;
   // The channel loaded by that thread (2 channels per thread for F16x2).
+  const int64_t local_c =
+      static_cast<int64_t>(threadIdx.x) * THREADS_PER_CHANNEL;
   int64_t ci = static_cast<int64_t>(blockIdx.x) *
                    static_cast<int64_t>(params.cPerBlock) +
-               static_cast<int64_t>(threadIdx.x) * THREADS_PER_CHANNEL;
+               local_c;
 
-  // The group that thread works on and the channel in the group (modulus).
-  int32_t gi = ci / params.cPerGroup;
-  int32_t gj = ci % params.cPerGroup;
+  if (ci >= params.c || local_c >= params.cPerBlock) {
+    return;
+  }
 
-  if (ci >= params.c || gi >= params.groups) {
+  // The group that thread works on.
+  int32_t gi = static_cast<int32_t>(ci / params.cPerGroup);
+  if (gi >= params.groups) {
     return;
   }
 

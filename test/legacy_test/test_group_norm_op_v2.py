@@ -1005,5 +1005,93 @@ class TestGroupNormAPIV2_Param_Static(unittest.TestCase):
                     )
 
 
+class TestGroupNormNHWCSumCollectiveBarrier(unittest.TestCase):
+    @unittest.skipUnless(core.is_compiled_with_cuda(), "Requires CUDA")
+    def test_c_per_block_480_and_tail_blocks_dygraph(self):
+        # Covers cPerBlock == 480 (threads 240..255 inactive in <256, 2>),
+        # partial tail blocks (ci >= c), and single-channel tail blocks.
+        cases = [
+            (2, 4, 4, 960, 32),
+            (1, 2, 4, 1920, 32),
+            (2, 3, 3, 192, 32),
+            (2, 3, 3, 192, 192),
+        ]
+        np.random.seed(2026)
+        with base.dygraph.guard(base.CUDAPlace(0)):
+            for n, h, w, c, groups in cases:
+                with self.subTest(shape=(n, h, w, c), groups=groups):
+                    x_np = np.random.randn(n, h, w, c).astype("float32")
+                    scale_np = np.ones((c,), dtype="float32")
+                    bias_np = np.zeros((c,), dtype="float32")
+                    ref = group_norm_naive_for_general_dimension(
+                        x_np,
+                        scale_np,
+                        bias_np,
+                        epsilon=1e-5,
+                        groups=groups,
+                        channel_last=True,
+                    )
+                    x = paddle.to_tensor(x_np.astype("float16"))
+                    weight = paddle.ones([c], dtype="float16")
+                    bias = paddle.zeros([c], dtype="float16")
+                    out = paddle.nn.functional.group_norm(
+                        x,
+                        num_groups=groups,
+                        epsilon=1e-5,
+                        weight=weight,
+                        bias=bias,
+                        data_format="NHWC",
+                    )
+                    np.testing.assert_allclose(
+                        out.numpy().astype("float32"),
+                        ref,
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+
+    @unittest.skipUnless(core.is_compiled_with_cuda(), "Requires CUDA")
+    def test_c_per_block_480_static(self):
+        np.random.seed(2026)
+        n, h, w, c, groups = 2, 2, 4, 960, 32
+        x_np = np.random.randn(n, h, w, c).astype("float32")
+        scale_np = np.ones((c,), dtype="float32")
+        bias_np = np.zeros((c,), dtype="float32")
+        ref = group_norm_naive_for_general_dimension(
+            x_np,
+            scale_np,
+            bias_np,
+            epsilon=1e-5,
+            groups=groups,
+            channel_last=True,
+        )
+        with static_guard():
+            main = base.Program()
+            start = base.Program()
+            with base.program_guard(main, start):
+                x = paddle.static.data(
+                    name="x", shape=[n, h, w, c], dtype="float16"
+                )
+                weight = paddle.ones([c], dtype="float16")
+                bias = paddle.zeros([c], dtype="float16")
+                out = paddle.nn.functional.group_norm(
+                    x,
+                    num_groups=groups,
+                    epsilon=1e-5,
+                    weight=weight,
+                    bias=bias,
+                    data_format="NHWC",
+                )
+            exe = base.Executor(base.CUDAPlace(0))
+            exe.run(start)
+            (res,) = exe.run(
+                main,
+                feed={"x": x_np.astype("float16")},
+                fetch_list=[out],
+            )
+            np.testing.assert_allclose(
+                res.astype("float32"), ref, rtol=1e-2, atol=1e-2
+            )
+
+
 if __name__ == '__main__':
     unittest.main()
