@@ -73,15 +73,15 @@ __global__ void ValidateWeightedSampleInputsKernel(const T* col_ptr,
       static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x);
   if (i >= n) return;
   int64_t node = static_cast<int64_t>(input_nodes[i]);
-  if (node < 0 || node >= len_col_ptr - 1) {
-    atomicMax(err_code, 1);
-    return;
-  }
-  int64_t begin = static_cast<int64_t>(col_ptr[node]);
-  int64_t end = static_cast<int64_t>(col_ptr[node + 1]);
-  if (begin < 0 || begin > end || end > row_size || end > weight_size ||
-      (return_eids && end > eids_size)) {
-    atomicMax(err_code, 2);
+  int code = CheckWeightedSampleNodeAndCsc<T>(col_ptr,
+                                              node,
+                                              len_col_ptr,
+                                              row_size,
+                                              weight_size,
+                                              eids_size,
+                                              return_eids);
+  if (code != kWeightedSampleOk) {
+    atomicMax(err_code, code);
   }
 }
 
@@ -434,20 +434,10 @@ void WeightedSampleNeighborsKernel(const Context& dev_ctx,
                                               dev_ctx.stream()));
     PADDLE_ENFORCE_GPU_SUCCESS(hipStreamSynchronize(dev_ctx.stream()));
 #endif
-    PADDLE_ENFORCE_NE(
-        err_code,
-        1,
-        common::errors::InvalidArgument(
-            "Each element of Input(input_nodes) must be in [0, %d).",
-            len_col_ptr > 0 ? len_col_ptr - 1 : 0));
-    PADDLE_ENFORCE_EQ(
-        err_code,
-        0,
-        common::errors::InvalidArgument(
-            "Inconsistent CSC metadata in weighted_sample_neighbors: "
-            "colptr offsets must satisfy 0 <= colptr[node] <= "
-            "colptr[node + 1] <= min(row.numel(), edge_weight.numel()) "
-            "(and <= eids.numel() when return_eids is true)."));
+    if (err_code != kWeightedSampleOk) {
+      ThrowWeightedSampleInputError(
+          err_code, len_col_ptr, row_size, weight_size, eids_size);
+    }
   }
 
   thread_local std::random_device rd;

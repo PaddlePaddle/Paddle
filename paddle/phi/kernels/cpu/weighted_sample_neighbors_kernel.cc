@@ -247,63 +247,27 @@ void WeightedSampleNeighborsKernel(const Context& dev_ctx,
   const int64_t bs_i64 = x.numel();
   for (int64_t i = 0; i < bs_i64; ++i) {
     const int64_t node = static_cast<int64_t>(x_data[i]);
-    PADDLE_ENFORCE_GE(
-        node,
-        0,
-        common::errors::InvalidArgument(
-            "Each element of Input(input_nodes) must be >= 0, "
-            "but received %d at index %d.",
-            node,
-            i));
-    PADDLE_ENFORCE_LT(
-        node,
-        len_col_ptr - 1,
-        common::errors::InvalidArgument(
-            "Each element of Input(input_nodes) must be less than "
-            "colptr.numel() - 1 (%d), but received %d at index %d.",
-            len_col_ptr - 1,
-            node,
-            i));
-    const int64_t begin = static_cast<int64_t>(col_ptr_data[node]);
-    const int64_t end = static_cast<int64_t>(col_ptr_data[node + 1]);
-    PADDLE_ENFORCE_GE(
-        begin,
-        0,
-        common::errors::InvalidArgument(
-            "CSC colptr[%d] must be >= 0, but received %d.", node, begin));
-    PADDLE_ENFORCE_LE(
-        begin,
-        end,
-        common::errors::InvalidArgument(
-            "CSC colptr must be non-decreasing at node %d, "
-            "but received colptr[%d] = %d > colptr[%d] = %d.",
-            node,
-            node,
-            begin,
-            node + 1,
-            end));
-    PADDLE_ENFORCE_LE(end,
-                      row_size,
-                      common::errors::InvalidArgument(
-                          "CSC colptr[%d] (%d) exceeds row size (%d).",
-                          node + 1,
-                          end,
-                          row_size));
-    PADDLE_ENFORCE_LE(end,
-                      weight_size,
-                      common::errors::InvalidArgument(
-                          "CSC colptr[%d] (%d) exceeds edge_weight size (%d).",
-                          node + 1,
-                          end,
-                          weight_size));
-    if (return_eids) {
-      PADDLE_ENFORCE_LE(end,
-                        eids_size,
-                        common::errors::InvalidArgument(
-                            "CSC colptr[%d] (%d) exceeds eids size (%d).",
-                            node + 1,
-                            end,
-                            eids_size));
+    int64_t begin = -1;
+    int64_t end = -1;
+    const int err_code = CheckWeightedSampleNodeAndCsc<T>(col_ptr_data,
+                                                          node,
+                                                          len_col_ptr,
+                                                          row_size,
+                                                          weight_size,
+                                                          eids_size,
+                                                          return_eids,
+                                                          &begin,
+                                                          &end);
+    if (err_code != kWeightedSampleOk) {
+      ThrowWeightedSampleInputError(err_code,
+                                    len_col_ptr,
+                                    row_size,
+                                    weight_size,
+                                    eids_size,
+                                    i,
+                                    node,
+                                    begin,
+                                    end);
     }
   }
   int bs = static_cast<int>(bs_i64);
