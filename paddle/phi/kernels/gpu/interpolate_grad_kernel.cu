@@ -126,6 +126,7 @@ __global__ void KeLinearInterpBw(T* in,
   }
 }
 
+#ifdef PADDLE_WITH_CUDA
 // Each input pixel owns its four output gradients in the 2x mapping.
 __global__ void KeNearestNeighborInterp2xNCHWBw(
     const float* out_grad,
@@ -149,6 +150,7 @@ __global__ void KeNearestNeighborInterp2xNCHWBw(
         out_grad[bottom + 1];
   }
 }
+#endif
 
 template <typename T, typename MT, typename IndexType>
 __global__ void KeNearestNeighborInterpNCHWBw(T* in,
@@ -1466,13 +1468,12 @@ static void Interpolate2DCUDABwd(
 
   if ("nearest" == interp_method) {
     if (data_layout == DataLayout::NCHW) {
+#ifdef PADDLE_WITH_CUDA
       if constexpr (std::is_same<T, float>::value) {
-
         // The original FP32 mapping must represent every output index exactly.
         constexpr int64_t kMaxExactFloatIndex = int64_t{1} << 24;
         if (FLAGS_cudnn_deterministic && !align_corners &&
-            ratio_h == 0.5f &&
-            ratio_w == 0.5f &&
+            ratio_h == 0.5f && ratio_w == 0.5f &&
             out_h <= kMaxExactFloatIndex && out_w <= kMaxExactFloatIndex &&
             out_h == 2 * static_cast<int64_t>(in_h) &&
             out_w == 2 * static_cast<int64_t>(in_w) &&
@@ -1488,6 +1489,7 @@ static void Interpolate2DCUDABwd(
           return;
         }
       }
+#endif
       // get launch 3D config
       int64_t nc = n * c;
       backends::gpu::GpuLaunchConfig config_3d =
