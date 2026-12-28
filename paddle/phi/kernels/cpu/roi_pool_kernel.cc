@@ -18,6 +18,7 @@
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/empty_kernel.h"
 #include "paddle/phi/kernels/full_kernel.h"
+#include "paddle/phi/kernels/funcs/roi_pool_utils.h"
 
 namespace phi {
 
@@ -57,19 +58,12 @@ void RoiPoolKernel(const Context& dev_ctx,
   int boxes_batch_size;
   if (boxes_num) {
     boxes_batch_size = static_cast<int>(boxes_num->numel());
-    PADDLE_ENFORCE_EQ(
-        boxes_batch_size,
-        batch_size,
-        common::errors::InvalidArgument("The boxes_batch_size and imgs "
-                                        "batch_size must be the same."));
-    auto* boxes_num_data = boxes_num->data<int>();
-    int start = 0;
-    for (int n = 0; n < boxes_batch_size; ++n) {
-      for (int i = start; i < start + boxes_num_data[n]; ++i) {
-        box_batch_id_data[i] = n;
-      }
-      start += boxes_num_data[n];
-    }
+    funcs::FillRoIPoolBatchIdFromBoxesNum(
+        boxes_num->data<int>(),
+        boxes_num->numel(),
+        static_cast<int64_t>(batch_size),
+        static_cast<int64_t>(rois_num),
+        box_batch_id_data);
   } else {
     auto boxes_lod = boxes.lod().back();
     boxes_batch_size = static_cast<int>(boxes_lod.size() - 1);

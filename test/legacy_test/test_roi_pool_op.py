@@ -293,5 +293,30 @@ class TestROIPoolInLodOp_ZeroSize(TestROIPoolOp):
             self.check_grad_with_place(get_device_place(), ['X'], 'Out')
 
 
+class TestROIPoolInvalidBoxesNum(unittest.TestCase):
+    def test_negative_and_mismatch_boxes_num(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.base.core.is_compiled_with_cuda()
+            and paddle.base.core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.base.CUDAPlace(0))
+        for place in places:
+            with paddle.base.dygraph.guard(place):
+                x = paddle.ones([1, 1, 2, 2], dtype='float32')
+                boxes = paddle.to_tensor(
+                    [[0.0, 0.0, 1.0, 1.0]], dtype='float32'
+                )
+                for invalid_counts in [[-1], [304138], [2], [0]]:
+                    boxes_num = paddle.to_tensor(invalid_counts, dtype='int32')
+                    with self.assertRaises(ValueError):
+                        paddle.vision.ops.roi_pool(
+                            x=x,
+                            boxes=boxes,
+                            boxes_num=boxes_num,
+                            output_size=1,
+                        )
+
+
 if __name__ == '__main__':
     unittest.main()
