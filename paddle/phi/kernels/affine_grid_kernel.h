@@ -14,9 +14,55 @@
 
 #pragma once
 
+#include <cstdint>
+#include <vector>
+
+#include "paddle/common/enforce.h"
 #include "paddle/phi/common/int_array.h"
 
 namespace phi {
+
+inline void ValidateAffineGridSpatialDims(
+    const std::vector<int64_t>& size_attr, bool is_5d) {
+  if (is_5d) {
+    PADDLE_ENFORCE_GT(
+        size_attr[2],
+        0,
+        common::errors::InvalidArgument(
+            "The depth dimension of 'output_shape' in AffineGridOp must be "
+            "greater than 0, but received %d.",
+            size_attr[2]));
+    PADDLE_ENFORCE_GT(
+        size_attr[3],
+        0,
+        common::errors::InvalidArgument(
+            "The height dimension of 'output_shape' in AffineGridOp must be "
+            "greater than 0, but received %d.",
+            size_attr[3]));
+    PADDLE_ENFORCE_GT(
+        size_attr[4],
+        0,
+        common::errors::InvalidArgument(
+            "The width dimension of 'output_shape' in AffineGridOp must be "
+            "greater than 0, but received %d.",
+            size_attr[4]));
+  } else {
+    PADDLE_ENFORCE_GT(
+        size_attr[2],
+        0,
+        common::errors::InvalidArgument(
+            "The height dimension of 'output_shape' in AffineGridOp must be "
+            "greater than 0, but received %d.",
+            size_attr[2]));
+    PADDLE_ENFORCE_GT(
+        size_attr[3],
+        0,
+        common::errors::InvalidArgument(
+            "The width dimension of 'output_shape' in AffineGridOp must be "
+            "greater than 0, but received %d.",
+            size_attr[3]));
+  }
+}
 
 template <typename T, typename Context>
 void AffineGridKernel(const Context& dev_ctx,

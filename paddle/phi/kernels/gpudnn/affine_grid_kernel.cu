@@ -45,25 +45,12 @@ void AffineGridCudnnKernel(const Context& dev_ctx,
   int64_t n = theta->dims()[0];
 
   auto& size_attr = outputShape.GetData();
+  ValidateAffineGridSpatialDims(size_attr, false);
   int h_size_data[4] = {0};
   h_size_data[0] = n;
   h_size_data[1] = size_attr[1];
   h_size_data[2] = size_attr[2];
   h_size_data[3] = size_attr[3];
-  PADDLE_ENFORCE_GT(
-      h_size_data[2],
-      0,
-      common::errors::InvalidArgument(
-          "The height dimension of 'output_shape' in AffineGridOp must be "
-          "greater than 0, but received %d.",
-          h_size_data[2]));
-  PADDLE_ENFORCE_GT(
-      h_size_data[3],
-      0,
-      common::errors::InvalidArgument(
-          "The width dimension of 'output_shape' in AffineGridOp must be "
-          "greater than 0, but received %d.",
-          h_size_data[3]));
   output->Resize({n, h_size_data[2], h_size_data[3], 2});
   T* output_data = dev_ctx.template Alloc<T>(output);
   if (input.numel() == 0) {
