@@ -28,7 +28,11 @@ struct RoiAlignDeterministicLimits {
   // Contributions are indexed with int32 by the CUDA sort.
   static constexpr int64_t kMaxItems =
       static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-  static constexpr int64_t kBytesPerItemIndex = 5 * sizeof(int64_t);
+  // keys, sorted keys, positions, sorted positions and source bins, plus
+  // one weight of the input dtype, per contribution.
+  static constexpr int64_t kNumIndexArrays = 5;
+  static constexpr int64_t kBytesPerItemIndex =
+      kNumIndexArrays * sizeof(int64_t);
   // RoI counts/offsets, sized by the RoI number rather than the contributions.
   static constexpr int64_t kBytesPerRoi = 2 * sizeof(int64_t);
 };
@@ -36,7 +40,11 @@ struct RoiAlignDeterministicLimits {
 // Temporary bytes of the per-contribution arrays, excluding the CUB scan and
 // sort workspaces, which the kernel queries from CUB itself.
 inline int64_t RoiAlignDeterministicItemBytes(int64_t items, int64_t item_size) {
-  return items * (RoiAlignDeterministicLimits::kBytesPerItemIndex + item_size);
+  const int64_t per_item =
+      RoiAlignDeterministicLimits::kBytesPerItemIndex + item_size;
+  return items > 0 && items <= (std::numeric_limits<int64_t>::max() / per_item)
+             ? items * per_item
+             : std::numeric_limits<int64_t>::max();
 }
 
 // Returns an empty string when the request is safe, otherwise the reason.
@@ -56,35 +64,35 @@ inline std::string CheckRoiAlignDeterministicItems(
            " contributions, exceeding the int32 index range of " +
            std::to_string(RoiAlignDeterministicLimits::kMaxItems);
   }
-  if (rois > RoiAlignDeterministicLimits::kMaxItems || pixels < 0 ||
-      rois < 0) {
-    return "deterministic roi_align backward got an invalid RoI or pixel "
-           "count";
-  }
+  const int64_t max_bytes = std::numeric_limits<int64_t>::max();
+  const int64_t bytes_per_roi = RoiAlignDeterministicLimits::kBytesPerRoi;
   const int64_t per_item =
       RoiAlignDeterministicLimits::kBytesPerItemIndex + item_size;
-  const int64_t max_bytes = std::numeric_limits<int64_t>::max();
-  // Fixed-size workspaces: counts/offsets and starts/ends, both 16 bytes per
-  // RoI or per pixel, plus the CUB scan and the CUB radix sort workspaces,
-  // which are alive at the same time as the per-contribution arrays.
-  const int64_t fixed_bytes = rois * RoiAlignDeterministicLimits::kBytesPerRoi +
-                              pixels * RoiAlignDeterministicLimits::kBytesPerRoi +
-                              cub_scan_bytes + cub_sort_bytes;
-  if (rois > (max_bytes - pixels * RoiAlignDeterministicLimits::kBytesPerRoi) /
-                  RoiAlignDeterministicLimits::kBytesPerRoi) {
+  // Reject negative or oversized counts before any arithmetic.
+  if (rois < 0 || rois > RoiAlignDeterministicLimits::kMaxItems) {
+    return "deterministic roi_align backward got an invalid RoI count";
+  }
+  if (pixels < 0 || pixels > max_bytes / bytes_per_roi) {
+    return "deterministic roi_align backward got an invalid pixel count";
+  }
+  if (rois > (max_bytes - pixels * bytes_per_roi) / bytes_per_roi) {
     return "deterministic roi_align backward temporary size overflows int64";
   }
-  if (cub_scan_bytes > max_bytes - cub_sort_bytes ||
-      fixed_bytes < cub_scan_bytes) {
+  if (cub_scan_bytes < 0 || cub_sort_bytes < 0 ||
+      cub_scan_bytes > max_bytes - cub_sort_bytes) {
     return "deterministic roi_align backward temporary size overflows int64";
   }
+  const int64_t pixel_bytes = pixels * bytes_per_roi;
+  const int64_t cub_bytes = cub_scan_bytes + cub_sort_bytes;
+  if (rois * bytes_per_roi > max_bytes - pixel_bytes ||
+      cub_bytes > max_bytes - pixel_bytes - rois * bytes_per_roi) {
+    return "deterministic roi_align backward temporary size overflows int64";
+  }
+  const int64_t fixed_bytes = rois * bytes_per_roi + pixel_bytes + cub_bytes;
   if (items > (max_bytes - fixed_bytes) / per_item) {
     return "deterministic roi_align backward temporary size overflows int64";
   }
   const int64_t needed = items * per_item + fixed_bytes;
-  if (needed < items) {
-    return "deterministic roi_align backward temporary size overflows int64";
-  }
   if (total_device_bytes > 0 && needed > total_device_bytes) {
     return "deterministic roi_align backward needs " + std::to_string(needed) +
            " bytes of temporary memory, more than the device total capacity of " +

@@ -157,8 +157,6 @@ __global__ void EmitRoiAlignContributions(
                                 sampling_ratio, aligned);
     const int64_t ph = (i % bins) / pooled_width;
     const int64_t pw = i % pooled_width;
-    const T roi_ymin = s.ymin, roi_xmin = s.xmin;
-    const T bin_size_h = s.bin_h, bin_size_w = s.bin_w;
     const int roi_bin_grid_h = s.grid_h, roi_bin_grid_w = s.grid_w;
     int64_t slot = start +
         (i % bins) * int64_t{4} * roi_bin_grid_h * roi_bin_grid_w;
@@ -258,11 +256,14 @@ void LaunchDeterministicRoiAlignBackward(
       capture_status,
       cudaStreamCaptureStatusNone,
       common::errors::Unimplemented(
-          "Deterministic RoiAlign backward does not support CUDA Graph capture."));
+          "Deterministic RoiAlign backward does not support CUDA Graph "
+          "capture: a replayed graph cannot guarantee the accumulation "
+          "order of atomicAdd, so the deterministic path keeps failing "
+          "explicitly instead of silently falling back."));
 
   const int64_t rois = boxes.dims()[0];
-  // The inclusive scan over rois accumulates in int64, so the RoI count
-  // must stay inside the int32 range the kernels index with.
+  // The contributions are sorted with the int32 CUB radix sort interface,
+  // so the RoI count must stay inside the range that interface indexes.
   PADDLE_ENFORCE_LE(
       rois, std::numeric_limits<int>::max(),
       common::errors::InvalidArgument("Too many RoIs for the CUDA prefix sum."));

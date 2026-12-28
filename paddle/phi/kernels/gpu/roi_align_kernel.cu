@@ -101,8 +101,6 @@ __global__ void GPURoiAlignForward(const IndexType nthreads,
     auto roi = GetRoiAlignSampling<T>(offset_input_rois, spatial_scale,
                                       pooled_height, pooled_width,
                                       sampling_ratio, continuous_coordinate);
-    const T roi_ymin = roi.ymin, roi_xmin = roi.xmin;
-    const T bin_size_h = roi.bin_h, bin_size_w = roi.bin_w;
     const int roi_bin_grid_h = roi.grid_h, roi_bin_grid_w = roi.grid_w;
 
     const T* offset_input_data =
@@ -111,13 +109,9 @@ __global__ void GPURoiAlignForward(const IndexType nthreads,
     const T count = max(roi_bin_grid_h * roi_bin_grid_w, 1);
     T output_val = 0;
     for (int iy = 0; iy < roi_bin_grid_h; iy++) {
-      const T y = roi_ymin + ph * bin_size_h +
-                  static_cast<T>(iy + .5f) * bin_size_h /
-                      static_cast<T>(roi_bin_grid_h);
       for (int ix = 0; ix < roi_bin_grid_w; ix++) {
-        const T x = roi_xmin + pw * bin_size_w +
-                    static_cast<T>(ix + .5f) * bin_size_w /
-                        static_cast<T>(roi_bin_grid_w);
+        T y = 0, x = 0;
+        RoiAlignSamplePosition<T, IndexType>(roi, ph, pw, iy, ix, &y, &x);
         T val = BilinearInterpolate<T, IndexType>(
             offset_input_data, height, width, y, x);
         output_val += val;

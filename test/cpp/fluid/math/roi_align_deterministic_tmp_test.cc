@@ -26,24 +26,27 @@ TEST(RoiAlignDeterministicTmpTest, ItemBytesFollowsDtype) {
 
 TEST(RoiAlignDeterministicTmpTest, AcceptsNormalCapacity) {
   EXPECT_TRUE(phi::CheckRoiAlignDeterministicItems(
-        256, 4, 2, int64_t{8} << 30, 4096)
+        256, 4, 2, int64_t{8} << 30, 4096, 8192, 0)
         .empty());
   EXPECT_TRUE(
-      phi::CheckRoiAlignDeterministicItems(1 << 20, 4, 512, int64_t{8} << 30).empty());
+      phi::CheckRoiAlignDeterministicItems(
+        1 << 20, 4, 512, int64_t{8} << 30, 1 << 20, 1 << 20, 1 << 20)
+        .empty());
 }
 
 TEST(RoiAlignDeterministicTmpTest, RejectsIndexRangeOverflow) {
   const int64_t too_many =
       static_cast<int64_t>(phi::RoiAlignDeterministicLimits::kMaxItems) + 1;
   EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
-      too_many, 4, 1, int64_t{8} << 30, 0)
+      too_many, 4, 1, int64_t{8} << 30, 0, 0, 0)
       .empty());
 }
 
 TEST(RoiAlignDeterministicTmpTest, RejectsBeyondDeviceCapacity) {
   // 1e8 fp32 contributions need about 4.4 GB, above a 1 GB device.
   EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
-      100000000, 4, 1, int64_t{1} << 30).empty());
+      100000000, 4, 1, int64_t{1} << 30, 1 << 20, 1 << 20, 0)
+                   .empty());
 }
 
 TEST(RoiAlignDeterministicTmpTest, CountsPixelsWorkspace) {
@@ -59,7 +62,7 @@ TEST(RoiAlignDeterministicTmpTest, CountsPixelsWorkspace) {
 
 TEST(RoiAlignDeterministicTmpTest, SortWorkspaceOverflowsCapacity) {
   EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
-      1 << 20, 4, 64, int64_t{1} << 30, 1 << 20, int64_t{1} << 30)
+      1 << 20, 4, 64, int64_t{1} << 30, 1 << 20, int64_t{1} << 30, 0)
                    .empty());
 }
 
