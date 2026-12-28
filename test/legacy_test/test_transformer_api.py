@@ -1086,5 +1086,61 @@ class TestPirMultiHeadAttention(unittest.TestCase):
         np.testing.assert_allclose(out1, out2)
 
 
+class TestMultiHeadAttentionRankValidation(unittest.TestCase):
+    """Regression tests for #79994: MultiHeadAttention requires 3-D sequence inputs."""
+
+    def test_rejects_non_3d_inputs_and_preserves_3d_behavior(self):
+        with base.dygraph.guard(base.CPUPlace()):
+            layer = MultiHeadAttention(embed_dim=1, num_heads=1)
+            q3 = paddle.ones([1, 1, 1])
+            out_3d = layer(q3)
+            self.assertEqual(list(out_3d.shape), [1, 1, 1])
+
+            static_cache = layer.gen_cache(
+                q3, q3, type=MultiHeadAttention.StaticCache
+            )
+            out_sc, ret_sc = layer(q3, None, None, cache=static_cache)
+            self.assertEqual(list(out_sc.shape), [1, 1, 1])
+            self.assertIs(ret_sc, static_cache)
+
+            for bad_shape in (
+                [],
+                [1],
+                [1, 1],
+                [1, 1, 1, 1],
+                [2, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+            ):
+                with self.assertRaisesRegex(ValueError, "must be a 3-D tensor"):
+                    layer(paddle.ones(bad_shape))
+
+            with self.assertRaisesRegex(
+                ValueError, "`key`.*must be a 3-D tensor"
+            ):
+                layer(q3, paddle.ones([1, 1, 1, 1]), q3)
+            with self.assertRaisesRegex(
+                ValueError, "`value`.*must be a 3-D tensor"
+            ):
+                layer(q3, q3, paddle.ones([1, 1, 1, 1]))
+
+    def test_pir_dynamic_shape_rank_validation(self):
+        with static_guard(), paddle.pir_utils.IrGuard():
+            startup = paddle.static.Program()
+            main = paddle.static.Program()
+            with paddle.static.program_guard(main, startup):
+                layer = MultiHeadAttention(embed_dim=1, num_heads=1)
+                q_dyn = paddle.static.data(
+                    name="q_dyn", shape=[-1, -1, 1], dtype="float32"
+                )
+                out = layer(q_dyn)
+                self.assertEqual(list(out.shape), [-1, -1, 1])
+
+                q_bad = paddle.static.data(
+                    name="q_bad", shape=[-1, -1, 1, 1], dtype="float32"
+                )
+                with self.assertRaisesRegex(ValueError, "must be a 3-D tensor"):
+                    layer(q_bad)
+
+
 if __name__ == "__main__":
     unittest.main()

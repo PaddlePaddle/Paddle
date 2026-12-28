@@ -255,14 +255,14 @@ class MultiHeadAttention(Layer):
 
         Parameters:
             query (Tensor): The queries for multi-head attention. It is a
-                tensor with shape `[batch_size, query_length, embed_dim]`. The
+                3-D tensor with shape `[batch_size, query_length, embed_dim]`. The
                 data type should be float32 or float64.
             key (Tensor): The keys for multi-head attention. It is
-                a tensor with shape `[batch_size, key_length, kdim]`. The
+                a 3-D tensor with shape `[batch_size, key_length, kdim]`. The
                 data type should be float32 or float64. If None, use `query` as
                 `key`.
             value (Tensor): The values for multi-head attention. It
-                is a tensor with shape `[batch_size, value_length, vdim]`.
+                is a 3-D tensor with shape `[batch_size, value_length, vdim]`.
                 The data type should be float32 or float64. If None, use `query` as
                 `value`.
             cache (MultiHeadAttention.Cache|MultiHeadAttention.StaticCache|None, optional):
@@ -284,6 +284,13 @@ class MultiHeadAttention(Layer):
                 and `[batch_size, n_head, sequence_length, d_value]` separately, \
                 and their data types are same as inputs.
         """
+        if len(query.shape) != 3:
+            raise ValueError(
+                "The input `query` of MultiHeadAttention must be a 3-D tensor "
+                "with shape [batch_size, query_length, embed_dim], "
+                f"but received {len(query.shape)}-D tensor with shape "
+                f"{list(query.shape)}."
+            )
         q = self.q_proj(query)
         q = tensor.reshape(x=q, shape=[0, 0, self.num_heads, self.head_dim])
         q = tensor.transpose(x=q, perm=[0, 2, 1, 3])
@@ -314,10 +321,10 @@ class MultiHeadAttention(Layer):
         to construct cache for inference.
 
         Parameters:
-            key (Tensor): The keys for multi-head attention. It is a tensor
+            key (Tensor): The keys for multi-head attention. It is a 3-D tensor
                 with shape `[batch_size, sequence_length, kdim]`. The data type
                 should be float32 or float64.
-            value (Tensor): The values for multi-head attention. It is a tensor
+            value (Tensor): The values for multi-head attention. It is a 3-D tensor
                 with shape `[batch_size, sequence_length, vdim]`. The data type
                 should be float32 or float64.
 
@@ -326,6 +333,20 @@ class MultiHeadAttention(Layer):
             both are `[batch_size, num_heads, sequence_length, embed_dim // num_heads]`,
             and their data types are same as inputs.
         """
+        if len(key.shape) != 3:
+            raise ValueError(
+                "The input `key` of MultiHeadAttention must be a 3-D tensor "
+                "with shape [batch_size, key_length, kdim], "
+                f"but received {len(key.shape)}-D tensor with shape "
+                f"{list(key.shape)}."
+            )
+        if len(value.shape) != 3:
+            raise ValueError(
+                "The input `value` of MultiHeadAttention must be a 3-D tensor "
+                "with shape [batch_size, value_length, vdim], "
+                f"but received {len(value.shape)}-D tensor with shape "
+                f"{list(value.shape)}."
+            )
         k = self.k_proj(key)
         v = self.v_proj(value)
         k = tensor.reshape(x=k, shape=[0, 0, self.num_heads, self.head_dim])
@@ -476,14 +497,14 @@ class MultiHeadAttention(Layer):
 
         Parameters:
             query (Tensor): The queries for multi-head attention. It is a
-                tensor with shape `[batch_size, query_length, embed_dim]`. The
+                3-D tensor with shape `[batch_size, query_length, embed_dim]`. The
                 data type should be float32 or float64.
             key (Tensor|None, optional): The keys for multi-head attention. It is
-                a tensor with shape `[batch_size, key_length, kdim]`. The
+                a 3-D tensor with shape `[batch_size, key_length, kdim]`. The
                 data type should be float32 or float64. If None, use `query` as
                 `key`. Default None.
             value (Tensor|None, optional): The values for multi-head attention. It
-                is a tensor with shape `[batch_size, value_length, vdim]`.
+                is a 3-D tensor with shape `[batch_size, value_length, vdim]`.
                 The data type should be float32 or float64. If None, use `query` as
                 `value`. Default None.
             attn_mask (Tensor|None, optional): A tensor used in multi-head attention
