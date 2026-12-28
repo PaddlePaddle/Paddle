@@ -2915,8 +2915,24 @@ void MaxPoolWithIndexInferMeta(const MetaTensor& x,
 
   std::vector<int64_t> output_shape({x_dims[0], x_dims[1]});
   if (adaptive) {
-    output_shape.insert(
-        output_shape.end(), kernel_size_.begin(), kernel_size_.end());
+    for (int i = 0; i < static_cast<int>(kernel_size_.size()); ++i) {
+      int64_t out_dim = kernel_size_[i] == -1
+                            ? x_dims[i + 2]
+                            : static_cast<int64_t>(kernel_size_[i]);
+      if (!config.is_runtime && out_dim == -1) {
+        output_shape.push_back(out_dim);
+        continue;
+      }
+      PADDLE_ENFORCE_GT(
+          out_dim,
+          0,
+          errors::InvalidArgument(
+              "In adaptive max pooling, output_size elements must be "
+              "greater than 0, but received output_size[%d] = %lld.",
+              i,
+              static_cast<long long>(out_dim)));
+      output_shape.push_back(out_dim);
+    }
   } else {
     for (int i = 0; i < static_cast<int>(kernel_size_.size()); ++i) {
       if ((!config.is_runtime) && (x_dims[i + 2] < 0)) {

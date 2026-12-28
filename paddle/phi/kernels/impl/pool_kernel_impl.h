@@ -226,6 +226,50 @@ void MaxPoolWithIndexRawKernel(const Context& dev_ctx,
                                bool adaptive,
                                DenseTensor* out,
                                DenseTensor* mask) {
+  if (adaptive) {
+    PADDLE_ENFORCE_EQ(
+        static_cast<size_t>(x.dims().size()),
+        kernel_size.size() + 2,
+        errors::InvalidArgument(
+            "In adaptive max pooling, expected input rank %zu, but received "
+            "%d.",
+            kernel_size.size() + 2,
+            x.dims().size()));
+    for (int i = 0; i < static_cast<int>(kernel_size.size()); ++i) {
+      int64_t out_dim = kernel_size[i] == -1
+                            ? x.dims()[i + 2]
+                            : static_cast<int64_t>(kernel_size[i]);
+      PADDLE_ENFORCE_GT(
+          out_dim,
+          0,
+          errors::InvalidArgument(
+              "In adaptive max pooling, output_size elements must be greater "
+              "than 0, but received output_size[%d] = %lld.",
+              i,
+              static_cast<long long>(out_dim)));
+    }
+    if (out) {
+      PADDLE_ENFORCE_EQ(
+          static_cast<size_t>(out->dims().size()),
+          kernel_size.size() + 2,
+          errors::InvalidArgument(
+              "In adaptive max pooling, expected output rank %zu, but "
+              "received %d.",
+              kernel_size.size() + 2,
+              out->dims().size()));
+      for (int i = 0; i < static_cast<int>(kernel_size.size()); ++i) {
+        PADDLE_ENFORCE_GT(
+            out->dims()[i + 2],
+            0,
+            errors::InvalidArgument(
+                "In adaptive max pooling, output spatial dims must be greater "
+                "than 0, but received out->dims()[%d] = %lld.",
+                i + 2,
+                static_cast<long long>(out->dims()[i + 2])));
+      }
+    }
+  }
+
   if (x.numel() == 0) {
     if (out) {
       Full<T1, Context>(dev_ctx, out->dims(), NAN, out);
@@ -236,10 +280,26 @@ void MaxPoolWithIndexRawKernel(const Context& dev_ctx,
     return;
   }
 
+  if (out && out->numel() == 0) {
+    dev_ctx.template Alloc<T1>(out);
+    if (mask) {
+      dev_ctx.template Alloc<T2>(mask);
+    }
+    return;
+  }
+
   std::vector<int64_t> paddings_(paddings.begin(), paddings.end());
   std::vector<int64_t> kernel_size_(kernel_size.begin(), kernel_size.end());
   std::vector<int64_t> strides_(strides.begin(), strides.end());
   std::vector<int64_t> dilations_(dilations.begin(), dilations.end());
+
+  if (adaptive) {
+    for (int i = 0; i < static_cast<int>(kernel_size_.size()); ++i) {
+      if (kernel_size_[i] == -1) {
+        kernel_size_[i] = x.dims()[i + 2];
+      }
+    }
+  }
 
   if (global_pooling) {
     for (size_t i = 0; i < kernel_size_.size(); ++i) {

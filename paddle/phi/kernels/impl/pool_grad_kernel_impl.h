@@ -171,7 +171,7 @@ void PoolGradRawKernel(const Context& dev_ctx,
 
 template <typename Context, typename T1, typename T2 = int>
 void MaxPoolWithIndexGradRawKernel(const Context& dev_ctx,
-                                   const DenseTensor& x UNUSED,
+                                   const DenseTensor& x,
                                    const DenseTensor& mask,
                                    const DenseTensor& dout,
                                    const std::vector<int>& kernel_size,
@@ -181,6 +181,46 @@ void MaxPoolWithIndexGradRawKernel(const Context& dev_ctx,
                                    bool global_pooling,
                                    bool adaptive,
                                    DenseTensor* dx) {
+  if (adaptive) {
+    PADDLE_ENFORCE_EQ(
+        static_cast<size_t>(x.dims().size()),
+        kernel_size.size() + 2,
+        errors::InvalidArgument(
+            "In adaptive max pooling backward, expected input rank %zu, but "
+            "received %d.",
+            kernel_size.size() + 2,
+            x.dims().size()));
+    PADDLE_ENFORCE_EQ(
+        static_cast<size_t>(dout.dims().size()),
+        kernel_size.size() + 2,
+        errors::InvalidArgument(
+            "In adaptive max pooling backward, expected dout rank %zu, but "
+            "received %d.",
+            kernel_size.size() + 2,
+            dout.dims().size()));
+    for (int i = 0; i < static_cast<int>(kernel_size.size()); ++i) {
+      int64_t out_dim = kernel_size[i] == -1
+                            ? x.dims()[i + 2]
+                            : static_cast<int64_t>(kernel_size[i]);
+      PADDLE_ENFORCE_GT(
+          out_dim,
+          0,
+          errors::InvalidArgument(
+              "In adaptive max pooling backward, output_size elements must be "
+              "greater than 0, but received output_size[%d] = %lld.",
+              i,
+              static_cast<long long>(out_dim)));
+      PADDLE_ENFORCE_GT(
+          dout.dims()[i + 2],
+          0,
+          errors::InvalidArgument(
+              "In adaptive max pooling backward, output spatial dims must be "
+              "greater than 0, but received dout.dims()[%d] = %lld.",
+              i + 2,
+              static_cast<long long>(dout.dims()[i + 2])));
+    }
+  }
+
   if (dx && dx->numel() == 0) {
     dev_ctx.template Alloc<T1>(dx);
     return;
@@ -190,7 +230,15 @@ void MaxPoolWithIndexGradRawKernel(const Context& dev_ctx,
   std::vector<int64_t> strides_(strides.begin(), strides.end());
   std::vector<int64_t> dilations_(dilations.begin(), dilations.end());
 
-  if (global_pooling) {
+  if (adaptive) {
+    for (int i = 0; i < static_cast<int>(kernel_size_.size()); ++i) {
+      if (kernel_size_[i] == -1) {
+        kernel_size_[i] = x.dims()[i + 2];
+      }
+    }
+  }
+
+  if (global_pooling && dx) {
     for (size_t i = 0; i < kernel_size_.size(); ++i) {
       paddings_[i] = 0;
       kernel_size_[i] = static_cast<int>(dx->dims()[i + 2]);
@@ -200,6 +248,9 @@ void MaxPoolWithIndexGradRawKernel(const Context& dev_ctx,
   if (dx) {
     dev_ctx.template Alloc<T1>(dx);
     funcs::set_constant(dev_ctx, dx, static_cast<T1>(0));
+    if (dout.numel() == 0) {
+      return;
+    }
 
     switch (kernel_size_.size()) {
       case 2: {

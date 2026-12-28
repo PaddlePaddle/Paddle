@@ -243,5 +243,84 @@ class TestPool1D_API_ZeroSize(unittest.TestCase):
             self.check_grad(place)
 
 
+class TestAdaptiveMaxPool1DInvalidOutputSize(unittest.TestCase):
+    def test_dygraph_invalid_and_valid_output_size(self):
+        x_np = np.array([[[1.0, 4.0, 2.0, 3.0]]], dtype="float32")
+        w_np = np.array([[[2.0, 5.0]]], dtype="float32")
+        expected_out = np.array([[[4.0, 3.0]]], dtype="float32")
+        expected_mask = np.array([[[1, 3]]], dtype="int32")
+        expected_grad = np.array([[[0.0, 2.0, 0.0, 5.0]]], dtype="float32")
+
+        for place in get_places():
+            with base.dygraph.guard(place):
+                x = paddle.to_tensor(x_np, stop_gradient=False)
+                out, mask = F.adaptive_max_pool1d(
+                    x, output_size=2, return_mask=True
+                )
+                np.testing.assert_allclose(out.numpy(), expected_out)
+                np.testing.assert_array_equal(mask.numpy(), expected_mask)
+                (out * paddle.to_tensor(w_np)).sum().backward()
+                np.testing.assert_allclose(x.grad.numpy(), expected_grad)
+
+                for bad_size in (0, [0], [-2]):
+                    with self.assertRaises(ValueError):
+                        F.adaptive_max_pool1d(x, output_size=bad_size)
+                    with self.assertRaises(ValueError):
+                        F.adaptive_max_pool1d(
+                            x, output_size=bad_size, return_mask=True
+                        )
+
+                empty_x = paddle.zeros([0, 1, 2], dtype="float32")
+                out_empty = F.adaptive_max_pool1d(empty_x, output_size=1)
+                self.assertEqual(list(out_empty.shape), [0, 1, 1])
+                for bad_size in (0, -2):
+                    with self.assertRaises(ValueError):
+                        F.adaptive_max_pool1d(empty_x, output_size=bad_size)
+
+    def test_static_invalid_and_dynamic_spatial_dim(self):
+        x_np = np.array([[[1.0, 4.0, 2.0, 3.0]]], dtype="float32")
+        w_np = np.array([[[2.0, 5.0]]], dtype="float32")
+        expected_out = np.array([[[4.0, 3.0]]], dtype="float32")
+        expected_mask = np.array([[[1, 3]]], dtype="int32")
+        expected_grad = np.array([[[0.0, 2.0, 0.0, 5.0]]], dtype="float32")
+
+        for place in get_places():
+            with (
+                paddle_static_guard(),
+                base.program_guard(base.Program(), base.Program()),
+            ):
+                x = paddle.static.data(
+                    name="x", shape=[-1, 1, -1], dtype="float32"
+                )
+                for bad_size in (0, -2):
+                    with self.assertRaises(ValueError):
+                        F.adaptive_max_pool1d(x, output_size=bad_size)
+
+            with (
+                paddle_static_guard(),
+                base.program_guard(base.Program(), base.Program()),
+            ):
+                x = paddle.static.data(
+                    name="x", shape=[-1, 1, -1], dtype="float32"
+                )
+                x.stop_gradient = False
+                w = paddle.static.data(
+                    name="w", shape=[-1, 1, 2], dtype="float32"
+                )
+                out, mask = F.adaptive_max_pool1d(
+                    x, output_size=2, return_mask=True
+                )
+                grad_x = paddle.static.gradients(paddle.sum(out * w), [x])[0]
+                exe = base.Executor(place)
+                res_out, res_mask, res_grad = exe.run(
+                    base.default_main_program(),
+                    feed={"x": x_np, "w": w_np},
+                    fetch_list=[out, mask, grad_x],
+                )
+                np.testing.assert_allclose(res_out, expected_out)
+                np.testing.assert_array_equal(res_mask, expected_mask)
+                np.testing.assert_allclose(res_grad, expected_grad)
+
+
 if __name__ == '__main__':
     unittest.main()

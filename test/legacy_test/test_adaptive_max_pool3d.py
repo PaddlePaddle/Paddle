@@ -15,7 +15,13 @@
 import unittest
 
 import numpy as np
-from op_test import check_out_dtype, get_device_place, is_custom_device
+from op_test import (
+    check_out_dtype,
+    get_device_place,
+    get_places,
+    is_custom_device,
+    paddle_static_guard,
+)
 
 import paddle
 import paddle.nn.functional as F
@@ -438,6 +444,181 @@ class TestAdaptiveMaxPool3D_ZeroSize(unittest.TestCase):
             loss = paddle.sum(out_1)
             loss.backward()
             np.testing.assert_allclose(x.grad.shape, x.shape)
+
+
+class TestAdaptiveMaxPool3DInvalidOutputSize(unittest.TestCase):
+    def test_dygraph_invalid_and_valid_output_size(self):
+        x_np = np.array(
+            [
+                [
+                    [
+                        [[1.0, 8.0, 3.0, 4.0], [5.0, 2.0, 7.0, 6.0]],
+                        [[9.0, 10.0, 15.0, 12.0], [13.0, 14.0, 11.0, 16.0]],
+                    ]
+                ]
+            ],
+            dtype="float32",
+        )
+        w_np = np.arange(1.0, 9.0, dtype="float32").reshape([1, 1, 2, 1, 4])
+        expected_out = np.array(
+            [[[[[5.0, 8.0, 7.0, 6.0]], [[13.0, 14.0, 15.0, 16.0]]]]],
+            dtype="float32",
+        )
+        expected_mask = np.array(
+            [[[[[4, 1, 6, 7]], [[12, 13, 10, 15]]]]], dtype="int32"
+        )
+        expected_grad = np.array(
+            [
+                [
+                    [
+                        [[0.0, 2.0, 0.0, 0.0], [1.0, 0.0, 3.0, 4.0]],
+                        [[0.0, 0.0, 7.0, 0.0], [5.0, 6.0, 0.0, 8.0]],
+                    ]
+                ]
+            ],
+            dtype="float32",
+        )
+
+        for place in get_places():
+            with base.dygraph.guard(place):
+                x = paddle.to_tensor(x_np, stop_gradient=False)
+                out, mask = F.adaptive_max_pool3d(
+                    x, output_size=[None, 1, None], return_mask=True
+                )
+                np.testing.assert_allclose(out.numpy(), expected_out)
+                np.testing.assert_array_equal(mask.numpy(), expected_mask)
+                (out * paddle.to_tensor(w_np)).sum().backward()
+                np.testing.assert_allclose(x.grad.numpy(), expected_grad)
+
+                for bad_size in (
+                    0,
+                    [0, 1, 1],
+                    [1, 0, 1],
+                    [1, 1, 0],
+                    [-2, 1, 1],
+                    [1, -2, 1],
+                    [1, 1, -2],
+                ):
+                    with self.assertRaises(ValueError):
+                        F.adaptive_max_pool3d(x, output_size=bad_size)
+                    with self.assertRaises(ValueError):
+                        F.adaptive_max_pool3d(
+                            x, output_size=bad_size, return_mask=True
+                        )
+
+                empty_x = paddle.zeros([0, 1, 2, 2, 2], dtype="float32")
+                out_empty = F.adaptive_max_pool3d(
+                    empty_x, output_size=[1, 1, 1]
+                )
+                self.assertEqual(list(out_empty.shape), [0, 1, 1, 1, 1])
+                with self.assertRaises(ValueError):
+                    F.adaptive_max_pool3d(empty_x, output_size=[0, 1, 1])
+
+    def test_static_dynamic_spatial_dim_and_invalid_output_size(self):
+        x_np = np.array(
+            [
+                [
+                    [
+                        [[1.0, 8.0, 3.0, 4.0], [5.0, 2.0, 7.0, 6.0]],
+                        [[9.0, 10.0, 15.0, 12.0], [13.0, 14.0, 11.0, 16.0]],
+                    ]
+                ]
+            ],
+            dtype="float32",
+        )
+        w_np = np.arange(1.0, 9.0, dtype="float32").reshape([1, 1, 2, 1, 4])
+        expected_out = np.array(
+            [[[[[5.0, 8.0, 7.0, 6.0]], [[13.0, 14.0, 15.0, 16.0]]]]],
+            dtype="float32",
+        )
+        expected_mask = np.array(
+            [[[[[4, 1, 6, 7]], [[12, 13, 10, 15]]]]], dtype="int32"
+        )
+        expected_grad = np.array(
+            [
+                [
+                    [
+                        [[0.0, 2.0, 0.0, 0.0], [1.0, 0.0, 3.0, 4.0]],
+                        [[0.0, 0.0, 7.0, 0.0], [5.0, 6.0, 0.0, 8.0]],
+                    ]
+                ]
+            ],
+            dtype="float32",
+        )
+
+        x_np_alt = np.array(
+            [[[[[6.0, 2.0, 4.0], [1.0, 9.0, 3.0]]]]], dtype="float32"
+        )
+        w_np_alt = np.array([[[[[2.0, 3.0, 4.0]]]]], dtype="float32")
+        expected_out_alt = np.array([[[[[6.0, 9.0, 4.0]]]]], dtype="float32")
+        expected_mask_alt = np.array([[[[[0, 4, 2]]]]], dtype="int32")
+        expected_grad_alt = np.array(
+            [[[[[2.0, 0.0, 4.0], [0.0, 3.0, 0.0]]]]], dtype="float32"
+        )
+
+        for place in get_places():
+            with (
+                paddle_static_guard(),
+                base.program_guard(base.Program(), base.Program()),
+            ):
+                x = paddle.static.data(
+                    name="x", shape=[-1, 1, -1, 2, -1], dtype="float32"
+                )
+                for bad_size in (
+                    [0, 1, 1],
+                    [1, 0, 1],
+                    [1, 1, 0],
+                    [-2, 1, 1],
+                    [1, -2, 1],
+                    [1, 1, -2],
+                ):
+                    with self.assertRaises(ValueError):
+                        F.adaptive_max_pool3d(x, output_size=bad_size)
+
+            with (
+                paddle_static_guard(),
+                base.program_guard(base.Program(), base.Program()),
+            ):
+                x = paddle.static.data(
+                    name="x", shape=[-1, 1, -1, 2, -1], dtype="float32"
+                )
+                x.stop_gradient = False
+                w = paddle.static.data(
+                    name="w", shape=[-1, 1, -1, 1, -1], dtype="float32"
+                )
+                out, mask = F.adaptive_max_pool3d(
+                    x, output_size=[None, 1, None], return_mask=True
+                )
+                grad_x = paddle.static.gradients(paddle.sum(out * w), [x])[0]
+                exe = base.Executor(place)
+
+                res_out, res_mask, res_grad = exe.run(
+                    base.default_main_program(),
+                    feed={"x": x_np, "w": w_np},
+                    fetch_list=[out, mask, grad_x],
+                )
+                np.testing.assert_allclose(res_out, expected_out)
+                np.testing.assert_array_equal(res_mask, expected_mask)
+                np.testing.assert_allclose(res_grad, expected_grad)
+
+                res_out_alt, res_mask_alt, res_grad_alt = exe.run(
+                    base.default_main_program(),
+                    feed={"x": x_np_alt, "w": w_np_alt},
+                    fetch_list=[out, mask, grad_x],
+                )
+                np.testing.assert_allclose(res_out_alt, expected_out_alt)
+                np.testing.assert_array_equal(res_mask_alt, expected_mask_alt)
+                np.testing.assert_allclose(res_grad_alt, expected_grad_alt)
+
+                with self.assertRaises(ValueError):
+                    exe.run(
+                        base.default_main_program(),
+                        feed={
+                            "x": np.zeros([1, 1, 0, 2, 3], dtype="float32"),
+                            "w": np.zeros([1, 1, 0, 1, 3], dtype="float32"),
+                        },
+                        fetch_list=[out],
+                    )
 
 
 if __name__ == '__main__':
