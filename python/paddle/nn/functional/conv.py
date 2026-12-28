@@ -275,7 +275,16 @@ def _conv_nd(
             return pre_bias
 
     if in_dynamic_or_pir_mode() and op_type == "depthwise_conv2d":
-        if use_accuracy_compatible and is_compiled_with_cuda():
+        use_gpu_depthwise_bias = (
+            use_accuracy_compatible
+            and is_compiled_with_cuda()
+            and (
+                x.place.is_gpu_place()
+                if in_dynamic_mode()
+                else paddle.device.get_device().startswith("gpu")
+            )
+        )
+        if use_gpu_depthwise_bias:
             return _C_ops.depthwise_conv2d_bias(
                 x,
                 weight,
