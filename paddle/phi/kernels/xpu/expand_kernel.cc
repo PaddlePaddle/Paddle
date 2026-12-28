@@ -29,6 +29,14 @@ void ExpandKernel(const Context& dev_ctx,
   auto numel = x.numel();
   auto expand_shape = shape.GetData();
   auto vec_in_dims = vectorize<int64_t>(in_dims);
+  PADDLE_ENFORCE_GE(
+      expand_shape.size(),
+      vec_in_dims.size(),
+      common::errors::InvalidArgument(
+          "The rank of the target shape (%d) must be greater than or equal to "
+          "the rank of the input tensor (%d).",
+          expand_shape.size(),
+          vec_in_dims.size()));
   auto diff = expand_shape.size() - vec_in_dims.size();
   vec_in_dims.insert(vec_in_dims.begin(), diff, 1);
   auto final_expand_shape = vec_in_dims;

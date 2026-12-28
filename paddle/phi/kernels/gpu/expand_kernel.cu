@@ -34,15 +34,15 @@ void ExpandKernel(const Context& dev_ctx,
     return;
   }
   auto vec_in_dims = vectorize<int64_t>(in_dims);
-  auto diff = expand_shape.size() - vec_in_dims.size();
   PADDLE_ENFORCE_GE(
-      diff,
-      0,
+      expand_shape.size(),
+      vec_in_dims.size(),
       common::errors::InvalidArgument(
           "The rank of the target shape (%d) must be greater than or equal to "
           "the rank of the input tensor (%d).",
           expand_shape.size(),
           vec_in_dims.size()));
+  auto diff = expand_shape.size() - vec_in_dims.size();
   vec_in_dims.insert(vec_in_dims.begin(), diff, 1);
   auto out_shape = vec_in_dims;
   bool has_zero_dim = false;

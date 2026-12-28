@@ -39,6 +39,14 @@ void ExpandKernel(const Context& dev_ctx,
   auto x_vec_dims = vectorize(x.dims());
 
   auto out_new_dims = shape.GetData();
+  PADDLE_ENFORCE_GE(
+      out_new_dims.size(),
+      x_vec_dims.size(),
+      common::errors::InvalidArgument(
+          "The rank of the target shape (%d) must be greater than or equal to "
+          "the rank of the input tensor (%d).",
+          out_new_dims.size(),
+          x_vec_dims.size()));
   bool has_zero_size = false;
 
   for (size_t i = 0; i < out_new_dims.size(); ++i) {
