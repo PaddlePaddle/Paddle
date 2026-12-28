@@ -1828,40 +1828,79 @@ template <typename LabelT>
 __global__ void CheckHardLabelBoundsKernel(const LabelT* labels,
                                            const int64_t numel,
                                            const int64_t axis_dim,
-                                           const int ignore_index) {
+                                           const int ignore_index,
+                                           int* invalid_flag,
+                                           int64_t* invalid_label) {
   const int64_t stride =
       static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
   for (int64_t i =
            static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < numel;
        i += stride) {
-    auto lbl = static_cast<int64_t>(labels[i]);
-    PADDLE_ENFORCE((lbl >= 0 && lbl < axis_dim) || lbl == ignore_index,
-                   "The value of label expected >= 0 and < %lld, or == %d, "
-                   "but got %lld. Please check label value.",
-                   static_cast<long long>(axis_dim),  // NOLINT
-                   ignore_index,
-                   static_cast<long long>(lbl));  // NOLINT
+    const auto lbl = static_cast<int64_t>(labels[i]);
+    if ((lbl < 0 || lbl >= axis_dim) && lbl != ignore_index) {
+      if (atomicCAS(invalid_flag, 0, 1) == 0) {
+        *invalid_label = lbl;
+      }
+      return;
+    }
   }
 }
 
 template <typename LabelT>
-static void ValidateHardLabelBounds(const GPUContext& dev_ctx,
-                                    const DenseTensor& label,
-                                    const int64_t axis_dim,
-                                    const int ignore_index) {
-  const int64_t numel = label.numel();
-  if (numel <= 0) {
+static void ValidateSingleClassHardLabels(const GPUContext& dev_ctx,
+                                          const DenseTensor& label,
+                                          const int64_t axis_dim,
+                                          const int ignore_index) {
+  if constexpr (!std::is_integral_v<LabelT>) {
     return;
+  } else {
+    const int64_t numel = label.numel();
+    if (numel <= 0) {
+      return;
+    }
+    DenseTensor invalid_flag_dev;
+    invalid_flag_dev.Resize({1});
+    dev_ctx.template Alloc<int>(&invalid_flag_dev);
+    funcs::SetConstant<GPUContext, int>()(dev_ctx, &invalid_flag_dev, 0);
+
+    DenseTensor invalid_label_dev;
+    invalid_label_dev.Resize({1});
+    dev_ctx.template Alloc<int64_t>(&invalid_label_dev);
+
+    constexpr int kThreads = 256;
+    constexpr int64_t kMaxGridDim = 65535;
+    const int64_t blocks_64 = (numel + kThreads - 1) / kThreads;
+    const uint32_t blocks =
+        static_cast<uint32_t>(std::min<int64_t>(blocks_64, kMaxGridDim));
+    CheckHardLabelBoundsKernel<LabelT>
+        <<<blocks, kThreads, 0, dev_ctx.stream()>>>(
+            label.data<LabelT>(),
+            numel,
+            axis_dim,
+            ignore_index,
+            invalid_flag_dev.data<int>(),
+            invalid_label_dev.data<int64_t>());
+
+    // Read back the 4-byte flag on dev_ctx.stream() so out-of-range labels
+    // raise a catchable OutOfRange exception on host instead of poisoning the
+    // GPU context with a device-side trap.
+    DenseTensor invalid_flag_cpu;
+    Copy(dev_ctx, invalid_flag_dev, CPUPlace(), false, &invalid_flag_cpu);
+    dev_ctx.Wait();
+    if (invalid_flag_cpu.data<int>()[0] != 0) {
+      DenseTensor invalid_label_cpu;
+      Copy(dev_ctx, invalid_label_dev, CPUPlace(), false, &invalid_label_cpu);
+      dev_ctx.Wait();
+      const int64_t bad_lbl = invalid_label_cpu.data<int64_t>()[0];
+      PADDLE_THROW(common::errors::OutOfRange(
+          "The value of label expected >= 0 and < %lld, or == %d, "
+          "but got %lld. Please check label value.",
+          static_cast<long long>(axis_dim),  // NOLINT
+          ignore_index,
+          static_cast<long long>(bad_lbl)));  // NOLINT
+    }
   }
-  constexpr int kThreads = 256;
-  constexpr int64_t kMaxGridDim = 65535;
-  const int64_t blocks_64 = (numel + kThreads - 1) / kThreads;
-  const uint32_t blocks =
-      static_cast<uint32_t>(std::min<int64_t>(blocks_64, kMaxGridDim));
-  CheckHardLabelBoundsKernel<LabelT>
-      <<<blocks, kThreads, 0, dev_ctx.stream()>>>(
-          label.data<LabelT>(), numel, axis_dim, ignore_index);
 }
 
 template <typename T, typename LabelT>
@@ -1905,12 +1944,8 @@ void CrossEntropyWithSoftmaxCUDAKernel(const GPUContext& dev_ctx,
     funcs::SetConstant<GPUContext, T> set_constant;
     set_constant(dev_ctx, loss, static_cast<T>(0));
     if (axis_dim == 1) {
-      if constexpr (std::is_integral_v<LabelT>) {
-        if (!soft_label) {
-          ValidateHardLabelBounds<LabelT>(
-              dev_ctx, labels, axis_dim, ignore_index);
-        }
-      }
+      ValidateSingleClassHardLabels<LabelT>(
+          dev_ctx, labels, axis_dim, ignore_index);
       set_constant(dev_ctx, softmax_out, static_cast<T>(1));
       return;
     }
@@ -1991,11 +2026,8 @@ void CrossEntropyWithSoftmaxCUDAKernel(const GPUContext& dev_ctx,
   const int64_t d = funcs::SizeFromAxis(axis_v, logits.dims());
 
   if (axis_dim == 1) {
-    if constexpr (std::is_integral_v<LabelT>) {
-      if (!soft_label) {
-        ValidateHardLabelBounds<LabelT>(dev_ctx, label, axis_dim, ignore_index);
-      }
-    }
+    ValidateSingleClassHardLabels<LabelT>(
+        dev_ctx, label, axis_dim, ignore_index);
     auto* softmax_data = dev_ctx.template Alloc<T>(softmax);
     auto* loss_data = dev_ctx.template Alloc<T>(loss);
 

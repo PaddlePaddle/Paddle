@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import subprocess
-import sys
 import unittest
 
 import numpy as np
@@ -1075,33 +1073,26 @@ class TestSoftmaxWithCrossEntropySingleClassHardLabelBounds(unittest.TestCase):
                     )
 
     def test_out_of_range_single_class_labels_gpu(self):
-        if not core.is_compiled_with_cuda():
+        if not (
+            core.is_compiled_with_cuda() and core.get_cuda_device_count() > 0
+        ):
             return
-        # Run in subprocesses so CUDA device-side assertions do not poison
-        # the parent test runner's CUDA context.
-        for bad_label, use_softmax in ((3, True), (-1, True), (3, False)):
-            script = (
-                "import paddle\n"
-                "paddle.set_device('gpu:0')\n"
-                "logits = paddle.to_tensor([[1.0]], dtype='float32')\n"
-                f"labels = paddle.to_tensor([[{bad_label}]], dtype='int64')\n"
-                "paddle._C_ops.cross_entropy_with_softmax("
-                f"logits, labels, False, {use_softmax}, True, -100, -1)\n"
-                "paddle.device.synchronize()\n"
+        with paddle.base.dygraph.guard(paddle.CUDAPlace(0)):
+            logits = paddle.to_tensor([[1.0]], dtype="float32")
+            for bad_label, use_softmax in ((3, True), (-1, True), (3, False)):
+                labels = paddle.to_tensor([[bad_label]], dtype="int64")
+                with self.assertRaisesRegex(
+                    IndexError, "The value of label expected"
+                ):
+                    paddle._C_ops.cross_entropy_with_softmax(
+                        logits, labels, False, use_softmax, True, -100, -1
+                    )
+            # Verify GPU context remains healthy after catching OutOfRange.
+            valid_labels = paddle.to_tensor([[0]], dtype="int64")
+            _, loss = paddle._C_ops.cross_entropy_with_softmax(
+                logits, valid_labels, False, True, True, -100, -1
             )
-            proc = subprocess.run(
-                [sys.executable, "-c", script],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(
-                proc.returncode,
-                0,
-                msg=(
-                    f"Expected GPU out-of-range failure for label={bad_label}, "
-                    f"use_softmax={use_softmax}, got rc=0"
-                ),
-            )
+            np.testing.assert_allclose(loss.numpy(), np.array([[0.0]]))
 
 
 if __name__ == "__main__":
