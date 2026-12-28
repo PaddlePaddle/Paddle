@@ -1610,6 +1610,162 @@ class TestMergeSmallGroups(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "keep_non_unit_gathered"):
             fsf.FullyShardFusion(None, merge_small_groups_mb=64)
 
+    def _build_comm_manager(self, comm_unit_size=None, num_units=4):
+        issued, waited = [], []
+        groups, param_to_gid = [], {}
+        unit_main = []
+        for u in range(num_units):
+            p = paddle.create_parameter([10], "float32")
+            param_to_gid[p.name] = u
+            unit_main.append(p)
+            groups.append(
+                types.SimpleNamespace(
+                    fsdp_unit_id=u,
+                    is_expert_param=False,
+                    params=[p],
+                    grads_buffer=None,
+                    params_buffer=_GatherParamsBuffer(
+                        u, [p], True, issued, waited
+                    ),
+                )
+            )
+        # Merged non-unit group sorts last, with one small param per unit.
+        merged_gid = num_units
+        merged_params = [
+            paddle.create_parameter([2], "float32") for _ in range(num_units)
+        ]
+        for p in merged_params:
+            param_to_gid[p.name] = merged_gid
+        groups.append(
+            types.SimpleNamespace(
+                fsdp_unit_id=None,
+                is_expert_param=False,
+                params=merged_params,
+                grads_buffer=None,
+                params_buffer=_GatherParamsBuffer(
+                    merged_gid, merged_params, True, issued, waited
+                ),
+            )
+        )
+        bm = types.SimpleNamespace(
+            buffer_groups=groups,
+            param_to_buffer_id=param_to_gid,
+            merge_small_groups_mb=64,
+        )
+        cm = fsf.FSDPCommManager(
+            bm,
+            keep_non_unit_gathered=True,
+            comm_unit_size=comm_unit_size,
+        )
+        return cm, groups, unit_main, merged_params, issued, waited
+
+    def test_comm_manager_unit_gids_by_layer(self):
+        cm, groups, unit_main, merged_params, issued, waited = (
+            self._build_comm_manager(comm_unit_size=None, num_units=5)
+        )
+        self.assertTrue(cm._unit_gids_only)
+        merged_gid = len(groups) - 1
+
+        with mock.patch.object(
+            cm, "_next_buffer_id", wraps=cm._next_buffer_id
+        ) as spy_next:
+            # Put the merged non-unit param first so req_gids = [merged_gid, u].
+            for u in range(5):
+                params = [merged_params[u], unit_main[u]]
+                cm.all_gather_params(params, is_backward=False)
+                self.assertEqual(spy_next.call_args[0], ([u], False))
+                if u == 0:
+                    # Prefetched unit 1 from unit gid 0, not from merged_gid.
+                    self.assertEqual(
+                        groups[1].params_buffer.status, fsf.BufferState.SYNCING
+                    )
+                    self.assertEqual(issued, [merged_gid, 0, 1])
+                cm.shard_params(params)
+                self.assertEqual(
+                    groups[merged_gid].params_buffer.status,
+                    fsf.BufferState.USING,
+                )
+
+            # Backward walks units in reverse: unit_id must come from
+            # unit_gids[0] (not merged_gid with fsdp_unit_id=None), and
+            # prefetch must start from [u].
+            for u in reversed(range(5)):
+                params = [merged_params[u], unit_main[u]]
+                cm.all_gather_params(params, is_backward=True)
+                self.assertEqual(cm._last_backward_unit_id, u)
+                self.assertEqual(spy_next.call_args[0], ([u], True))
+                if u < 4:
+                    # Entering unit u released the drained unit u + 1.
+                    self.assertEqual(
+                        groups[u + 1].params_buffer.status,
+                        fsf.BufferState.FREED,
+                    )
+                if u == 1:
+                    # Unit 0 was evicted in forward, so backward prefetches it.
+                    self.assertEqual(
+                        groups[0].params_buffer.status, fsf.BufferState.SYNCING
+                    )
+                cm.shard_params(params, is_backward=True)
+                cm._bwd_pending[u].clear()
+
+        # Pure non-unit gather falls back to req_gids without failing.
+        cm.all_gather_params([merged_params[0]], is_backward=True)
+        self.assertIsNone(cm._last_backward_unit_id)
+        self.assertEqual(
+            groups[merged_gid].params_buffer.status, fsf.BufferState.USING
+        )
+
+    def test_comm_manager_unit_gids_by_size(self):
+        # 10 elements/unit; comm_unit_size=20 holds current + 1 prefetched unit.
+        cm, groups, unit_main, merged_params, issued, waited = (
+            self._build_comm_manager(comm_unit_size=20, num_units=4)
+        )
+        self.assertTrue(cm._unit_gids_only)
+        merged_gid = len(groups) - 1
+
+        with mock.patch.object(
+            cm, "_prefetch_plan", wraps=cm._prefetch_plan
+        ) as spy_plan:
+            for u in range(4):
+                params = [merged_params[u], unit_main[u]]
+                cm.all_gather_params(params, is_backward=False)
+                self.assertEqual(spy_plan.call_args[0], ([u], False))
+                if u == 0:
+                    self.assertEqual(
+                        groups[1].params_buffer.status, fsf.BufferState.SYNCING
+                    )
+                    self.assertEqual(issued, [merged_gid, 0, 1])
+                    # Resident non-unit buffer is excluded from gathered_numel.
+                    self.assertEqual(cm.gathered_numel, 20)
+                cm.shard_params(params)
+
+            for u in reversed(range(4)):
+                params = [merged_params[u], unit_main[u]]
+                cm.all_gather_params(params, is_backward=True)
+                self.assertEqual(cm._last_backward_unit_id, u)
+                self.assertEqual(spy_plan.call_args[0], ([u], True))
+                if u < 3:
+                    self.assertEqual(
+                        groups[u + 1].params_buffer.status,
+                        fsf.BufferState.FREED,
+                    )
+                if u == 2:
+                    # Unit 1 is READY/SYNCING; unit 1 bwd will prefetch unit 0.
+                    self.assertIn(
+                        groups[1].params_buffer.status,
+                        (fsf.BufferState.READY, fsf.BufferState.SYNCING),
+                    )
+                if u == 1:
+                    self.assertEqual(
+                        groups[0].params_buffer.status, fsf.BufferState.SYNCING
+                    )
+                cm.shard_params(params, is_backward=True)
+                cm._bwd_pending[u].clear()
+
+        cm.reset_params_buffer_status()
+        self.assertEqual(cm.gathered_numel, 0)
+        self.assertEqual(sorted(issued), sorted(waited))
+
 
 class TestSpGradSumOverTp(unittest.TestCase):
     """Only sequence-parallel grads are summed over tp."""
