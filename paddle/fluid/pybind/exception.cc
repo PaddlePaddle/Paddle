@@ -14,6 +14,9 @@ limitations under the License. */
 
 #include "paddle/fluid/pybind/exception.h"
 
+#include <new>
+#include <stdexcept>
+
 #include "paddle/common/exception.h"
 #include "paddle/phi/core/memory/allocation/allocator.h"
 namespace paddle::pybind {
@@ -136,6 +139,26 @@ void ThrowExceptionToPython(std::exception_ptr p) {
     }
   } catch (const common::PD_Exception& e) {
     PyErr_SetString(PyExc_OSError, e.what());
+  } catch (pybind11::error_already_set& e) {
+    e.restore();
+    if (!PyErr_Occurred()) {
+      PyErr_SetString(PyExc_RuntimeError, e.what());
+    }
+  } catch (const pybind11::builtin_exception& e) {
+    e.set_error();
+    if (!PyErr_Occurred()) {
+      PyErr_SetString(PyExc_RuntimeError, e.what());
+    }
+  } catch (const std::invalid_argument& e) {
+    PyErr_SetString(PyExc_ValueError, e.what());
+  } catch (const std::out_of_range& e) {
+    PyErr_SetString(PyExc_IndexError, e.what());
+  } catch (const std::bad_alloc& e) {
+    PyErr_SetString(PyExc_MemoryError, e.what());
+  } catch (const std::exception& e) {
+    PyErr_SetString(PyExc_RuntimeError, e.what());
+  } catch (...) {
+    PyErr_SetString(PyExc_RuntimeError, "Caught an unknown C++ exception.");
   }
 }
 }  // namespace paddle::pybind
