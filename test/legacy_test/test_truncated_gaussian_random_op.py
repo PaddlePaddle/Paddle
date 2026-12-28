@@ -36,11 +36,21 @@ def normal_pdf(x):
     return math.exp(-(x**2) / 2) / math.sqrt(2 * math.pi)
 
 
+def _normal_interval_prob(alpha, beta):
+    """Numerically stable probability mass Phi(beta) - Phi(alpha)."""
+    sqrt2 = math.sqrt(2.0)
+    if alpha >= 0.5:
+        return 0.5 * (math.erfc(alpha / sqrt2) - math.erfc(beta / sqrt2))
+    if beta <= -0.5:
+        return 0.5 * (math.erfc(-beta / sqrt2) - math.erfc(-alpha / sqrt2))
+    return 0.5 * (math.erf(beta / sqrt2) - math.erf(alpha / sqrt2))
+
+
 def truncated_normal_mean(mean, std, a, b):
     '''Reference: https://en.wikipedia.org/wiki/Truncated_normal_distribution'''
     alpha = (a - mean) / std
     beta = (b - mean) / std
-    z = normal_cdf(beta) - normal_cdf(alpha)
+    z = _normal_interval_prob(alpha, beta)
     return mean + (normal_pdf(alpha) - normal_pdf(beta)) / z * std
 
 
@@ -48,7 +58,7 @@ def truncated_normal_var(mean, std, a, b):
     '''Reference: https://en.wikipedia.org/wiki/Truncated_normal_distribution'''
     alpha = (a - mean) / std
     beta = (b - mean) / std
-    z = normal_cdf(beta) - normal_cdf(alpha)
+    z = _normal_interval_prob(alpha, beta)
     return std**2 * (
         1
         - (beta * normal_pdf(beta) - alpha * normal_pdf(alpha)) / z
@@ -330,25 +340,6 @@ class TestTruncatedGaussianRandomNoStreamReuse(unittest.TestCase):
             )
 
 
-def _stable_truncated_normal_stats(mean, std, a, b):
-    alpha = (a - mean) / std
-    beta = (b - mean) / std
-    sqrt2 = math.sqrt(2.0)
-    if alpha >= 0.5:
-        z = 0.5 * (math.erfc(alpha / sqrt2) - math.erfc(beta / sqrt2))
-    elif beta <= -0.5:
-        z = 0.5 * (math.erfc(-beta / sqrt2) - math.erfc(-alpha / sqrt2))
-    else:
-        z = 0.5 * (math.erf(beta / sqrt2) - math.erf(alpha / sqrt2))
-    pa = normal_pdf(alpha)
-    pb = normal_pdf(beta)
-    m = mean + (pa - pb) / z * std
-    v = (std**2) * (
-        1.0 - (beta * pb - alpha * pa) / z - ((pa - pb) / z) ** 2
-    )
-    return m, v
-
-
 @unittest.skipIf(
     not core.is_compiled_with_cuda(),
     "core is not compiled with CUDA",
@@ -368,7 +359,8 @@ class TestTruncatedGaussianRandomOpFp64Precision(unittest.TestCase):
             ),
             f"GPU seeded float64 samples on [{a}, {b}] lost double precision.",
         )
-        ref_mean, ref_var = _stable_truncated_normal_stats(0.0, 1.0, a, b)
+        ref_mean = truncated_normal_mean(0.0, 1.0, a, b)
+        ref_var = truncated_normal_var(0.0, 1.0, a, b)
         np.testing.assert_allclose(np.mean(vals), ref_mean, atol=mean_atol)
         np.testing.assert_allclose(np.var(vals), ref_var, atol=var_atol)
 

@@ -41,11 +41,18 @@ namespace phi {
 // keeps the number of template instantiations small.
 constexpr int kTruncatedNormalMaxVecSize = 4;
 
-// Legacy generator, only used when the op carries a non-zero `seed` attribute.
-// It keeps the historical inverse-CDF behavior so that graphs pinning an op
-// seed keep reproducing the same values.
+// Op-seeded generator, used when the op carries a non-zero `seed` attribute.
+// For MT == float (float32 / float16 / bfloat16), it preserves the legacy
+// single-precision inverse-CDF behavior bit-for-bit so graphs pinning an op
+// seed keep reproducing the same values. For MT == double (float64), it
+// intentionally uses full double-precision complementary erfc/erfcinv and
+// Rayleigh tail sampling so extreme tails do not collapse; seeded float64
+// draws remain deterministic within a release but differ from the legacy
+// truncated-float32 formula.
 template <typename T, typename MT>
 struct GPUTruncatedNormal {
+  static constexpr double kSqrt2 = 1.4142135623730950488016887242097;
+
   enum class TailMode : int {
     kCentral = 0,
     kRightTail = 1,
@@ -53,6 +60,15 @@ struct GPUTruncatedNormal {
     kRightTailFallback = 3,
     kLeftTailFallback = 4,
   };
+
+  __host__ __device__ static MT SampleRayleighTailFallback(MT a_pos,
+                                                           MT b_pos,
+                                                           MT u) {
+    MT delta = static_cast<MT>(-0.5) * (b_pos - a_pos) * (b_pos + a_pos);
+    return std::sqrt(a_pos * a_pos -
+                     static_cast<MT>(2.0) *
+                         std::log1p(u * std::expm1(delta)));
+  }
 
   MT mean, std, a, b;
   MT a_normal_cdf;
@@ -90,7 +106,6 @@ struct GPUTruncatedNormal {
       b_normal_cdf =
           static_cast<MT>((1.0 + erff((b - mean) / std / sqrtf(2.0f))) / 2.0);
     } else {
-      constexpr double kSqrt2 = 1.4142135623730950488016887242097;
       a_norm = (a - mean) / std;
       b_norm = (b - mean) / std;
       if (a_norm >= static_cast<MT>(0.5)) {
@@ -133,7 +148,6 @@ struct GPUTruncatedNormal {
       if (a >= b) {
         return static_cast<T>(a);
       }
-      constexpr double kSqrt2 = 1.4142135623730950488016887242097;
       MT z = static_cast<MT>(0.0);
       switch (tail_mode) {
         case TailMode::kRightTail: {
@@ -147,22 +161,12 @@ struct GPUTruncatedNormal {
           break;
         }
         case TailMode::kRightTailFallback: {
-          MT delta =
-              static_cast<MT>(-0.5) * (b_norm - a_norm) * (b_norm + a_norm);
-          z = std::sqrt(a_norm * a_norm -
-                        static_cast<MT>(2.0) *
-                            std::log1p(value * std::expm1(delta)));
+          z = SampleRayleighTailFallback(a_norm, b_norm, value);
           break;
         }
         case TailMode::kLeftTailFallback: {
-          MT a_pos = -b_norm;
-          MT b_pos = -a_norm;
-          MT u_rev = static_cast<MT>(1.0) - value;
-          MT delta =
-              static_cast<MT>(-0.5) * (b_pos - a_pos) * (b_pos + a_pos);
-          z = -std::sqrt(a_pos * a_pos -
-                         static_cast<MT>(2.0) *
-                             std::log1p(u_rev * std::expm1(delta)));
+          z = -SampleRayleighTailFallback(
+              -b_norm, -a_norm, static_cast<MT>(1.0) - value);
           break;
         }
         case TailMode::kCentral:
@@ -629,7 +633,8 @@ void TruncatedGaussianRandomKernel(const Context& dev_ctx,
   }
 
   if (seed != 0) {
-    // use OP seed, keeping the legacy inverse-CDF sampling
+    // use OP seed (legacy inverse-CDF for float/fp16/bf16; high-precision
+    // tail-stable inverse-CDF for float64)
     thrust::counting_iterator<int64_t> index_sequence_begin(0);
     thrust::transform(index_sequence_begin,
                       index_sequence_begin + size,
