@@ -317,6 +317,35 @@ class TestHypotOverflowAndEdgeCases(unittest.TestCase):
                     res[0], expected_large, rtol=1e-12, atol=0.0
                 )
 
+    def test_int_default_dtype_float16_and_zero_d_scalar(self):
+        orig_dtype = paddle.get_default_dtype()
+        try:
+            paddle.set_default_dtype("float16")
+            for place in get_places():
+                with base.dygraph.guard(place):
+                    x_int = paddle.to_tensor([2000000000], dtype="int32")
+                    y_int = paddle.to_tensor([2000000000], dtype="int32")
+                    res = paddle.hypot(x_int, y_int)
+                    self.assertEqual(res.dtype, paddle.float32)
+                    self.assertTrue(np.all(np.isfinite(res.numpy())))
+                    np.testing.assert_allclose(
+                        res.numpy(),
+                        np.hypot(
+                            np.array([2000000000], dtype=np.float32),
+                            np.array([2000000000], dtype=np.float32),
+                        ),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+
+                    sx = paddle.to_tensor(3.0, dtype="float32")
+                    sy = paddle.to_tensor(4.0, dtype="float32")
+                    sres = paddle.hypot(sx, sy)
+                    self.assertEqual(list(sres.shape), [])
+                    np.testing.assert_allclose(sres.numpy(), 5.0, rtol=1e-5)
+        finally:
+            paddle.set_default_dtype(orig_dtype)
+
 
 if __name__ == "__main__":
     unittest.main()
