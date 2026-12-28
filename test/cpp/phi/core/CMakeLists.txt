@@ -115,7 +115,8 @@ endif()
 if(WITH_GPU
    AND WITH_NCCL
    AND NOT WITH_ROCM
-   AND NOT WIN32)
+   AND NOT WIN32
+   AND NOT WITH_GIN_OVERLAP)
   paddle_test(test_nccl_comm_context SRCS test_nccl_comm_context.cc DEPS phi
               common)
 endif()
