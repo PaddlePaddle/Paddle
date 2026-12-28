@@ -545,6 +545,35 @@ class TestInstanceNormOp_ZeroSize(OpTest):
         self.bias = np.random.random(self.scale_shape).astype(np.float32)
 
 
+class TestInstanceNormMomentumNoRunningStats(unittest.TestCase):
+    """Regression test for #80009: momentum does not mutate running stats in dynamic mode."""
+
+    def test_momentum_does_not_update_running_stats(self):
+        for place in get_places():
+            with base.dygraph.guard(place):
+                x = paddle.arange(4, dtype='float32').reshape([1, 1, 2, 2])
+                outputs = []
+                for momentum in [0.0, 1.0]:
+                    mean = paddle.zeros([1], dtype='float32')
+                    variance = paddle.ones([1], dtype='float32')
+                    out = paddle.nn.functional.instance_norm(
+                        x,
+                        running_mean=mean,
+                        running_var=variance,
+                        momentum=momentum,
+                    )
+                    self.assertIsNotNone(out)
+                    self.assertEqual(list(out.shape), [1, 1, 2, 2])
+                    np.testing.assert_array_equal(
+                        mean.numpy(), np.zeros([1], dtype='float32')
+                    )
+                    np.testing.assert_array_equal(
+                        variance.numpy(), np.ones([1], dtype='float32')
+                    )
+                    outputs.append(out.numpy())
+                np.testing.assert_array_equal(outputs[0], outputs[1])
+
+
 if __name__ == '__main__':
     paddle.enable_static()
     unittest.main()
