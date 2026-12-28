@@ -84,10 +84,12 @@ class FakeProcessGroup:
     def __init__(self, nranks, lsa_size, lsa_rank, window_handle=7):
         self.nranks = nranks
         self.dev_comm = {
-            "gin_context_count": 8,
+            "gin_context_count": None,
             "lsa_size": lsa_size,
             "lsa_rank": lsa_rank,
+            "gin_rail_only": None,
         }
+        self.dev_comm_calls = []
         self.window_handle = window_handle
         self.registered = []
         self.gathered_numels = []
@@ -99,8 +101,14 @@ class FakeProcessGroup:
     def alloc_host_window(self, nbytes):
         return self.window_handle, 0, gcs._align(nbytes, 4096)
 
-    def get_or_create_dev_comm(self, gin_contexts):
-        return self.dev_comm
+    def get_or_create_dev_comm(self, gin_contexts, rail_only=False):
+        self.dev_comm_calls.append((gin_contexts, rail_only))
+        info = dict(self.dev_comm)
+        if info["gin_context_count"] is None:
+            info["gin_context_count"] = gin_contexts
+        if info["gin_rail_only"] is None:
+            info["gin_rail_only"] = rail_only
+        return info
 
     def all_gather(self, send, recv):
         # sync_params gathers in place (send is a slice of recv): read it before any row is written
@@ -669,7 +677,7 @@ class TestAllRanksSame(unittest.TestCase):
 
 
 # The layout used by the _Layout tests, with PADDLE_LOCAL_SIZE=2:
-#   sharding group 4 ranks = 2 nodes x 2, moe_sharding group 2 ranks on one node.
+#   sharding group 4 ranks = 2 nodes x 2, moe_sharding group 2 ranks = 2 nodes x 1.
 #   dense buckets 1024 / 512 / 1536 fp32 -> shards 256 / 128 / 384 -> intra-node and inter-node slots 8 B x shard =
 #   2048 / 1024 / 3072 B; expert buckets 128 / 64 -> shards 64 / 32 -> slots 512 / 256 B. Every lower bound rounds
 #   up to 4096 B. Dense pool 8192 B -> 4096 + 4096; expert pool 4096 B.
@@ -687,7 +695,7 @@ class LayoutTestCase(SingleProcessTestCase):
     def setUp(self):
         super().setUp()
         self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
-        self.moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 2], rank=1, group_id=2, ranks_per_node=1)
         self.dense_layout = gcs._GroupLayout(self.world, "sharding")
         self.expert_layout = gcs._GroupLayout(self.moe_group, "moe_sharding")
 
@@ -881,6 +889,15 @@ class TestLayout(LayoutTestCase):
 
 
 class TestGroupWindows(LayoutTestCase):
+    def setUp(self):
+        super().setUp()
+        self.config = sharding_config()
+        patcher = mock.patch.object(
+            gcs, "_sharding_configs", lambda: self.config
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_windows_are_allocated_registered_and_checked(self):
         windows = gcs._GroupWindows(self.dense_layout, 12288, 100, 4000)
         self.assertEqual(
@@ -889,9 +906,17 @@ class TestGroupWindows(LayoutTestCase):
         self.assertEqual(
             self.world.process_group.registered, [windows.send, windows.recv]
         )
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, True)])
         self.assertEqual(
-            (windows.handles(), windows.host_bytes, windows.gin_contexts),
-            ((7, 7, 7), 4096, 8),
+            (
+                windows.handles(),
+                windows.host_bytes,
+                windows.gin_contexts,
+                windows.gin_rail_only,
+                windows.connected_peers,
+                windows.est_gdaki_qps,
+            ),
+            ((7, 7, 7), 4096, 2, True, 2, 6),
         )
 
     def test_unusable_windows_raise(self):
@@ -905,6 +930,7 @@ class TestGroupWindows(LayoutTestCase):
             ("lsa_size", 4),
             ("lsa_rank", 0),
             ("gin_context_count", 0),
+            ("gin_rail_only", False),
         ):
             with self.subTest(key):
                 saved = process_group.dev_comm[key]
@@ -1196,6 +1222,7 @@ def sharding_config(**overrides):
         "accumulate_steps": 1,
         "gin_overlap_dense_recv_pool_gb": POOL_CONFIG.gin_overlap_dense_recv_pool_gb,
         "gin_overlap_expert_recv_pool_gb": POOL_CONFIG.gin_overlap_expert_recv_pool_gb,
+        "gin_overlap_contexts": 2,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -1295,7 +1322,7 @@ class BuildTestCase(LayoutTestCase):
             self.moe_group,
             act=HOOK_ACTION.REDUCE,
             grad_storage=numbered_grad_storage(63),
-            _dst=1,
+            _dst=2,
         )
         expert_2d_param.main_grad = expert_2d.grad_storage
         opt = muon_opt(
@@ -1368,12 +1395,22 @@ class TestBuildGradCommScheduler(BuildTestCase):
                 )
                 p = b._params[0]
                 self.assertEqual(p.backward_hooks, [("hook", b, p.name, True)])
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, True)])
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls, [(2, True)]
+        )
         info = " ".join(call[0][0] for call in gcs.logger.info.call_args_list)
         self.assertIn(
-            "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, GIN contexts 8",
+            "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
             info,
         )
-        self.assertIn("moe_sharding group send", info)
+        self.assertIn(
+            "moe_sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
+            info,
+        )
+        self.assertIn("total est_gdaki_qps_per_gpu=12", info)
 
     def test_v2_dense_only_without_expert_parallelism(self):
         opt = self.v2_opt(
@@ -1550,6 +1587,300 @@ class TestBuildGradCommScheduler(BuildTestCase):
         self.assertIsNone(gcs.scheduler)
 
 
+class TestGinContextsAndRailMode(BuildTestCase):
+    def test_proto_defaults_on_distributed_strategy(self):
+        strategy = paddle.distributed.fleet.DistributedStrategy()
+        cfg = strategy.hybrid_configs["sharding_configs"]
+        self.assertEqual(cfg.gin_overlap_contexts, 2)
+        self.assertEqual(gcs._gin_contexts(cfg), 2)
+        cfg.gin_overlap_contexts = 8
+        self.assertEqual(gcs._gin_contexts(cfg), 8)
+
+    def test_gin_contexts_default_and_config_overrides(self):
+        self.assertEqual(gcs.GIN_CONTEXTS, 2)
+        self.assertEqual(gcs._gin_contexts(), 2)
+        for value in (1, 2, 4, 8):
+            with self.subTest(value=value):
+                cfg = sharding_config(gin_overlap_contexts=value)
+                self.assertEqual(gcs._gin_contexts(cfg), value)
+        for bad in (0, -1, -8, True, False, 2.5, "4", None):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(
+                    ValueError, r"sharding_configs\.gin_overlap_contexts"
+                ),
+            ):
+                gcs._gin_contexts(sharding_config(gin_overlap_contexts=bad))
+        # Environment variables are ignored; strategy config is the sole source.
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONTEXTS": "4", "GIN_CONTEXTS": "8"}
+        ):
+            self.assertEqual(gcs._gin_contexts(), 2)
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONTEXTS": "0", "GIN_CONTEXTS": "0"}
+        ):
+            self.assertEqual(gcs._gin_contexts(), 2)
+
+    def test_build_gin_contexts_passed_to_both_groups(self):
+        for case, overrides, expected_ctx, expected_total_qps in (
+            ("default ctx=2", {}, 2, 12),
+            ("contexts=1", {"gin_overlap_contexts": 1}, 1, 6),
+            ("contexts=4", {"gin_overlap_contexts": 4}, 4, 24),
+            ("contexts=8", {"gin_overlap_contexts": 8}, 8, 48),
+        ):
+            with self.subTest(case):
+                gcs.scheduler = None
+                self.config = sharding_config(**overrides)
+                self.world = FakeGroup(
+                    range(4), rank=1, group_id=1, ranks_per_node=2
+                )
+                self.moe_group = FakeGroup(
+                    [0, 2], rank=1, group_id=2, ranks_per_node=1
+                )
+                gcs.logger.info.reset_mock()
+                gcs.build_grad_comm_scheduler(self.v2_opt())
+                self.assertEqual(
+                    self.world.process_group.dev_comm_calls,
+                    [(expected_ctx, True)],
+                )
+                self.assertEqual(
+                    self.moe_group.process_group.dev_comm_calls,
+                    [(expected_ctx, True)],
+                )
+                info = " ".join(
+                    call[0][0] for call in gcs.logger.info.call_args_list
+                )
+                self.assertIn(
+                    f"connection=RAIL, GIN contexts {expected_ctx}",
+                    info,
+                )
+                self.assertIn(
+                    f"total est_gdaki_qps_per_gpu={expected_total_qps}", info
+                )
+
+    def test_moe_sharding_rail_and_auto_full(self):
+        # moe_sharding with ranks_per_node=1 uses RAIL.
+        expert_rpn1_group = FakeGroup(
+            [0, 2], rank=1, group_id=2, ranks_per_node=1
+        )
+        expert_rpn1_layout = gcs._GroupLayout(expert_rpn1_group, "moe_sharding")
+        win_rpn1 = gcs._GroupWindows(expert_rpn1_layout, 4096, 4096, 4096)
+        self.assertTrue(win_rpn1.gin_rail_only)
+        self.assertEqual(win_rpn1.connected_peers, 2)
+        self.assertEqual(win_rpn1.est_gdaki_qps, 6)
+        self.assertEqual(
+            expert_rpn1_group.process_group.dev_comm_calls, [(2, True)]
+        )
+
+        # Dense stays RAIL while moe_sharding with ranks_per_node=2
+        # automatically switches to FULL.
+        self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
+        gcs.logger.info.reset_mock()
+        built = gcs.build_grad_comm_scheduler(self.v2_opt())
+        self.assertIsInstance(built, RecordingScheduler)
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, True)])
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls, [(2, False)]
+        )
+        info = " ".join(call[0][0] for call in gcs.logger.info.call_args_list)
+        self.assertIn(
+            "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
+            info,
+        )
+        self.assertIn(
+            "moe_sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=FULL, GIN contexts 2, peers=2, est_gdaki_qps=6",
+            info,
+        )
+        self.assertIn("total est_gdaki_qps_per_gpu=12", info)
+
+        # Direct _GroupWindows also auto-selects FULL for moe_sharding with
+        # ranks_per_node > 1.
+        expert_layout = gcs._GroupLayout(self.moe_group, "moe_sharding")
+        win = gcs._GroupWindows(expert_layout, 4096, 4096, 4096)
+        self.assertFalse(win.gin_rail_only)
+        self.assertEqual(win.connected_peers, 2)
+        self.assertEqual(win.est_gdaki_qps, 6)
+
+    def test_rail_mode_uses_communicator_ranks_per_node_not_global_mod(self):
+        # Consistent with NCCL ncclTeamRail (which partitions rails by
+        # comm_rank % lsa_size rather than global_rank % PADDLE_LOCAL_SIZE),
+        # non-uniform global_rank % local_size layouts with uniform
+        # communicator ranks_per_node use rail mode.
+        cases = (
+            (
+                "moe rpn=1 different global mod",
+                "2",
+                list(range(4)),
+                2,
+                [0, 3],
+                1,
+                [256],
+                [64],
+            ),
+            (
+                "dense rpn=1 different global mod",
+                "8",
+                [0, 9, 18, 27, 36, 45, 54, 63],
+                1,
+                None,
+                None,
+                [256],
+                [],
+            ),
+            (
+                "dense rpn=3 different global mod",
+                "8",
+                [0, 3, 6, 9, 12, 15],
+                3,
+                None,
+                None,
+                [240],
+                [],
+            ),
+            (
+                "dense rpn=1 rail=2",
+                "8",
+                [2, 10, 18, 26],
+                1,
+                None,
+                None,
+                [256],
+                [],
+            ),
+            (
+                "dense rpn=4 rails=(0,2,4,6)",
+                "8",
+                [0, 2, 4, 6, 8, 10, 12, 14],
+                4,
+                None,
+                None,
+                [256],
+                [],
+            ),
+        )
+        for (
+            case,
+            local_size,
+            world_ranks,
+            world_rpn,
+            moe_ranks,
+            moe_rpn,
+            dense_numels,
+            expert_numels,
+        ) in cases:
+            with (
+                self.subTest(case),
+                mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": local_size}),
+            ):
+                gcs.scheduler = None
+                self.world = FakeGroup(
+                    world_ranks, rank=0, group_id=1, ranks_per_node=world_rpn
+                )
+                moe = (
+                    FakeGroup(
+                        moe_ranks, rank=0, group_id=2, ranks_per_node=moe_rpn
+                    )
+                    if moe_ranks is not None
+                    else None
+                )
+                opt = self.v2_opt(
+                    dense_numels=dense_numels,
+                    expert_numels=expert_numels,
+                    hcg=FakeHcg(self.world, moe),
+                )
+                built = gcs.build_grad_comm_scheduler(opt)
+                self.assertIsInstance(built, RecordingScheduler)
+                self.assertEqual(
+                    self.world.process_group.dev_comm_calls, [(2, True)]
+                )
+                if moe is not None:
+                    self.assertEqual(
+                        moe.process_group.dev_comm_calls, [(2, True)]
+                    )
+
+    def test_mismatched_gin_contexts_across_ranks_raises_before_dev_comm(self):
+        # Verifies that differing sharding_configs.gin_overlap_contexts across
+        # ranks fails via _all_ranks_same BEFORE any get_or_create_dev_comm()
+        # call (preventing NCCL GDAKI allToAll deadlocks).
+        cases = (
+            ("mismatched gin_contexts on dense", [0, 2], 1, [4, 2]),
+            ("mismatched gin_contexts on expert", [0, 2], 1, [2, 4]),
+            ("mismatched gin_contexts dense only", None, None, [4]),
+        )
+        for case, moe_ranks, moe_rpn, peer_contexts in cases:
+            with self.subTest(case):
+                gcs.scheduler = None
+                self.config = sharding_config()
+                self.world = FakeGroup(
+                    range(4), rank=1, group_id=1, ranks_per_node=2
+                )
+                if moe_ranks is not None:
+                    self.moe_group = FakeGroup(
+                        moe_ranks, rank=1, group_id=2, ranks_per_node=moe_rpn
+                    )
+                    opt = self.v2_opt()
+                else:
+                    opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
+                with (
+                    mock.patch.object(
+                        gcs.dist,
+                        "all_reduce",
+                        two_rank_max_all_reduce(peer_contexts),
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        r"gin_contexts .* differs between ranks.*"
+                        r"sharding_configs\.gin_overlap_contexts",
+                    ),
+                ):
+                    gcs.build_grad_comm_scheduler(opt)
+                self.assertEqual(self.world.process_group.dev_comm_calls, [])
+                if moe_ranks is not None:
+                    self.assertEqual(
+                        self.moe_group.process_group.dev_comm_calls, []
+                    )
+                self.assertIsNone(gcs.scheduler)
+
+        # Matching gin_contexts across ranks pass _check_gin_config_consistent.
+        dense_layout = gcs._GroupLayout(
+            FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2),
+            "sharding",
+        )
+        expert_layout = gcs._GroupLayout(
+            FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1),
+            "moe_sharding",
+        )
+        with mock.patch.object(
+            gcs.dist,
+            "all_reduce",
+            two_rank_max_all_reduce([2, 2]),
+        ):
+            gcs._check_gin_config_consistent(dense_layout, expert_layout, 2)
+        with mock.patch.object(
+            gcs.dist,
+            "all_reduce",
+            two_rank_max_all_reduce([2]),
+        ):
+            gcs._check_gin_config_consistent(dense_layout, None, 2)
+
+    def test_invalid_config_raises_before_dev_comm(self):
+        for overrides in (
+            {"gin_overlap_contexts": 0},
+            {"gin_overlap_contexts": -1},
+        ):
+            with self.subTest(overrides=overrides):
+                self.config = sharding_config(**overrides)
+                with self.assertRaises(ValueError):
+                    gcs.build_grad_comm_scheduler(self.v2_opt())
+                self.assertEqual(self.world.process_group.dev_comm_calls, [])
+                self.assertEqual(
+                    self.moe_group.process_group.dev_comm_calls, []
+                )
+
+
 class TestShardingConfigs(unittest.TestCase):
     def test_read_from_the_fleet_strategy(self):
         config = sharding_config()
@@ -1712,7 +2043,7 @@ class TestDynamicReleaseOrder(BuildTestCase):
 
     def test_rank0_logs_reconfigure_summary_and_matching_skip(self):
         self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
-        self.moe_group = FakeGroup([0, 1], rank=0, group_id=2, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1)
 
         opt = self.v2_opt()
         gcs.build_grad_comm_scheduler(opt)

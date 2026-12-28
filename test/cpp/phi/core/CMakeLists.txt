@@ -120,6 +120,15 @@ if(NOT WIN32)
   paddle_test(test_c_tcp_store SRCS test_tcp_store.cc DEPS phi common)
 endif()
 
+if(WITH_GPU
+   AND WITH_NCCL
+   AND NOT WITH_ROCM
+   AND NOT WIN32
+   AND NOT WITH_GIN_OVERLAP)
+  paddle_test(test_nccl_comm_context SRCS test_nccl_comm_context.cc DEPS phi
+              common)
+endif()
+
 if(WITH_XPU)
   paddle_test(data_type_transform_test_xpu SRCS data_type_transform_test_xpu.cc)
 endif()
