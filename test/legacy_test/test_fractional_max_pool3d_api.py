@@ -763,5 +763,28 @@ class TestFractionalMaxPool3DAPI_ZeroSize(unittest.TestCase):
             np.testing.assert_allclose(x.grad.shape, x.shape)
 
 
+class TestFractionalMaxPool3dInvalidOutputSize(unittest.TestCase):
+    def test_non_positive_output_size(self):
+        places = [paddle.CPUPlace()]
+        if (
+            core.is_compiled_with_cuda()
+            and core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.CUDAPlace(0))
+        for place in places:
+            with base.dygraph.guard(place):
+                x = paddle.ones([1, 1, 2, 2, 2], dtype='float32')
+                for output_size in [
+                    [1, 1, 0],
+                    [1, 0, 1],
+                    [0, 1, 1],
+                    [1, 1, -1],
+                ]:
+                    with self.assertRaises(ValueError):
+                        paddle.nn.functional.fractional_max_pool3d(
+                            x, output_size
+                        )
+
+
 if __name__ == '__main__':
     unittest.main()
