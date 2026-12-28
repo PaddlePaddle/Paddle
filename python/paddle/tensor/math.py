@@ -7074,6 +7074,71 @@ def copysign_(x: Tensor, y: Tensor, name: str | None = None) -> Tensor:
     return _C_ops.copysign_(x, y)
 
 
+def _hypot_impl(x: Tensor, y: Tensor) -> Tensor:
+    integral_dtypes = (
+        paddle.bool,
+        paddle.uint8,
+        paddle.int8,
+        paddle.int16,
+        paddle.int32,
+        paddle.int64,
+        core.DataType.BOOL,
+        core.DataType.UINT8,
+        core.DataType.INT8,
+        core.DataType.INT16,
+        core.DataType.INT32,
+        core.DataType.INT64,
+        core.VarDesc.VarType.BOOL,
+        core.VarDesc.VarType.UINT8,
+        core.VarDesc.VarType.INT8,
+        core.VarDesc.VarType.INT16,
+        core.VarDesc.VarType.INT32,
+        core.VarDesc.VarType.INT64,
+    )
+    x_is_int = x.dtype in integral_dtypes
+    y_is_int = y.dtype in integral_dtypes
+    if x_is_int and y_is_int:
+        default_dtype = paddle.get_default_dtype()
+        x = x.astype(default_dtype)
+        y = y.astype(default_dtype)
+    elif x_is_int:
+        x = x.astype(y.dtype)
+    elif y_is_int:
+        y = y.astype(x.dtype)
+    elif x.dtype != y.dtype:
+        float64_dtypes = (
+            paddle.float64,
+            core.DataType.FLOAT64,
+            core.VarDesc.VarType.FP64,
+        )
+        common_dtype = (
+            'float64'
+            if (x.dtype in float64_dtypes or y.dtype in float64_dtypes)
+            else 'float32'
+        )
+        x = x.astype(common_dtype)
+        y = y.astype(common_dtype)
+
+    abs_x = paddle.abs(x)
+    abs_y = paddle.abs(y)
+    max_val = paddle.maximum(abs_x, abs_y)
+    min_val = paddle.minimum(abs_x, abs_y)
+
+    is_inf = paddle.logical_or(paddle.isinf(abs_x), paddle.isinf(abs_y))
+    zeros = paddle.zeros_like(max_val)
+    ones = paddle.ones_like(max_val)
+    is_zero = paddle.equal(max_val, zeros)
+    is_zero_or_inf = paddle.logical_or(is_zero, is_inf)
+
+    safe_max = paddle.where(is_zero_or_inf, ones, max_val)
+    safe_min = paddle.where(is_zero_or_inf, zeros, min_val)
+    ratio = safe_min / safe_max
+    ret = max_val * paddle.sqrt(ones + ratio * ratio)
+    ret = paddle.where(is_zero, zeros, ret)
+    ret = paddle.where(is_inf, paddle.full_like(ret, float('inf')), ret)
+    return ret
+
+
 @param_two_alias(["x", "input"], ["y", "other"])
 def hypot(
     x: Tensor,
@@ -7120,7 +7185,7 @@ def hypot(
     if not isinstance(y, (paddle.Tensor, Variable, paddle.pir.Value)):
         raise TypeError(f"y must be tensor type, but got {type(y)}")
 
-    ret = (paddle.pow(x, 2) + paddle.pow(y, 2)).sqrt()
+    ret = _hypot_impl(x, y)
     if out is not None:
         paddle.assign(ret, out)
         return out
@@ -7132,6 +7197,7 @@ def hypot(
 def hypot_(x: Tensor, y: Tensor, name: str | None = None) -> Tensor:
     r"""
     Inplace version of ``hypot`` API, the output Tensor will be inplaced with input ``x``.
+    The input ``x`` must have a floating-point data type (float16, bfloat16, float32, or float64).
     Alias Support:
     The parameter name ``input`` can be used as an alias for ``x``,
     and ``other`` can be used as an alias for ``y``.
@@ -7142,8 +7208,39 @@ def hypot_(x: Tensor, y: Tensor, name: str | None = None) -> Tensor:
     if not isinstance(y, (paddle.Tensor, Variable)):
         raise TypeError(f"y must be tensor type, but got {type(y)}")
 
-    out = x.pow_(2).add_(y.pow(2)).sqrt_()
-    return out
+    floating_dtypes = (
+        paddle.float16,
+        paddle.bfloat16,
+        paddle.float32,
+        paddle.float64,
+        core.DataType.FLOAT16,
+        core.DataType.BFLOAT16,
+        core.DataType.FLOAT32,
+        core.DataType.FLOAT64,
+        core.VarDesc.VarType.FP16,
+        core.VarDesc.VarType.BF16,
+        core.VarDesc.VarType.FP32,
+        core.VarDesc.VarType.FP64,
+    )
+    if x.dtype not in floating_dtypes:
+        raise TypeError(
+            "Inplace hypot_ only supports floating-point dtype for x "
+            "(float16, bfloat16, float32, float64), "
+            f"but received {x.dtype}."
+        )
+
+    out_shape = broadcast_shape(x.shape, y.shape)
+    if out_shape != list(x.shape):
+        raise ValueError(
+            f"The shape of broadcast output {out_shape} is different from "
+            f"that of inplace tensor {x.shape} in the Inplace operation."
+        )
+
+    ret = _hypot_impl(x, y)
+    if ret.dtype != x.dtype:
+        ret = ret.astype(x.dtype)
+    paddle.assign(ret, x)
+    return x
 
 
 @param_one_alias(['x', 'input'])
