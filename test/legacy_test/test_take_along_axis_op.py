@@ -828,6 +828,26 @@ class TestTakeAlongAxisUInt8(TestTakeAlongAxisOp):
         pass
 
 
+class TestTakeAlongAxisInvalidIndexDtype(unittest.TestCase):
+    def setUp(self):
+        self.places = [paddle.CPUPlace()]
+        if core.is_compiled_with_cuda():
+            self.places.append(paddle.CUDAPlace(0))
+
+    def test_float_index_raises(self):
+        for place in self.places:
+            with paddle.base.dygraph.guard(place):
+                x = paddle.to_tensor(
+                    np.arange(6, dtype=np.float32).reshape(2, 3), place=place
+                )
+                for idx_dtype in ('float32', 'float64'):
+                    idx = paddle.to_tensor(
+                        np.zeros((2, 1), dtype=idx_dtype), place=place
+                    )
+                    with self.assertRaises(ValueError):
+                        paddle.take_along_axis(x, idx, axis=1)
+
+
 if __name__ == "__main__":
     paddle.enable_static()
     unittest.main()

@@ -598,5 +598,30 @@ class TestAdaptiveLogSoftmaxWithLossAPI_ZeroSize(unittest.TestCase):
             np.testing.assert_allclose(np.array([]), out[0].numpy())
 
 
+class TestAdaptiveLogSoftmaxWithLossFloatLabelError(unittest.TestCase):
+    def setUp(self):
+        self.places = [paddle.CPUPlace()]
+        if paddle.base.core.is_compiled_with_cuda():
+            self.places.append(paddle.CUDAPlace(0))
+
+    def test_float_label_raises_value_error(self):
+        for place in self.places:
+            with paddle.base.dygraph.guard(place):
+                x = paddle.ones([2, 4], dtype='float32')
+                label = paddle.to_tensor([0.0, 1.0], dtype='float32')
+                head_weight = paddle.ones([4, 3], dtype='float32')
+                tail_weights = [
+                    [
+                        paddle.ones([4, 2], dtype='float32'),
+                        paddle.ones([2, 2], dtype='float32'),
+                    ]
+                ]
+                cutoffs = [2, 4]
+                with self.assertRaises(ValueError):
+                    paddle.nn.functional.adaptive_log_softmax_with_loss(
+                        x, label, head_weight, tail_weights, cutoffs
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
