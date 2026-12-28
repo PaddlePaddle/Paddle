@@ -327,13 +327,23 @@ class TestToTensorNoStorageAlias(Dy2StTestBase):
                         shape=[2],
                         dtype=vartype,
                     )
+                    var.stop_gradient = False
                     out_default = paddle.to_tensor(var)
                     self.assertIs(out_default, var)
                     self.assertEqual(out_default.dtype, vartype)
+                    self.assertFalse(var.stop_gradient)
 
-                    out_same = paddle.to_tensor(var, dtype=vartype)
+                    out_same = paddle.to_tensor(
+                        var, dtype=vartype, stop_gradient=True
+                    )
                     self.assertIs(out_same, var)
                     self.assertEqual(out_same.dtype, vartype)
+                    self.assertFalse(var.stop_gradient)
+
+                    var.stop_gradient = True
+                    out_grad = paddle.to_tensor(var, stop_gradient=False)
+                    self.assertIs(out_grad, var)
+                    self.assertTrue(var.stop_gradient)
 
 
 if __name__ == '__main__':

@@ -961,6 +961,7 @@ def _to_tensor_static(
     dtype: DTypeLike | None = None,
     stop_gradient: bool = True,
 ) -> paddle.Tensor:
+    should_set_stop_gradient = True
     if isinstance(data, (Variable, paddle.pir.Value)):
         if dtype is not None and (
             convert_nptype_to_datatype_or_vartype(dtype)
@@ -972,7 +973,10 @@ def _to_tensor_static(
         ):
             output = assign(data)
         else:
+            # Legacy non-PIR assign does not support this dtype; return data
+            # without mutating the caller's stop_gradient attribute.
             output = data
+            should_set_stop_gradient = False
 
     else:
         if isinstance(data, np.number):  # Special case for numpy scalars
@@ -1032,7 +1036,8 @@ def _to_tensor_static(
         if convert_dtype(output.dtype) != target_dtype:
             output = paddle.cast(output, target_dtype)
 
-    output.stop_gradient = stop_gradient
+    if should_set_stop_gradient:
+        output.stop_gradient = stop_gradient
 
     return output
 
@@ -1049,6 +1054,10 @@ def tensor(
     which can be scalar, tuple, list, numpy\.ndarray, paddle\.Tensor.
 
     If the ``data`` is already a Tensor, copy will be performed and return a new tensor.
+    In legacy non-PIR static graph mode, ``Variable`` inputs whose dtype is not
+    supported by legacy ``assign`` (such as ``float8_e4m3fn``, ``float8_e5m2``,
+    ``uint32``, or ``uint64``) are returned directly without copying or
+    modifying their ``stop_gradient`` attribute.
     If you only want to change stop_gradient property, please call ``Tensor.stop_gradient = stop_gradient`` directly.
 
     .. code-block:: text
@@ -1163,6 +1172,10 @@ def to_tensor(
     which can be scalar, tuple, list, numpy\.ndarray, paddle\.Tensor.
 
     If the ``data`` is already a Tensor, copy will be performed and return a new tensor.
+    In legacy non-PIR static graph mode, ``Variable`` inputs whose dtype is not
+    supported by legacy ``assign`` (such as ``float8_e4m3fn``, ``float8_e5m2``,
+    ``uint32``, or ``uint64``) are returned directly without copying or
+    modifying their ``stop_gradient`` attribute.
     If you only want to change stop_gradient property, please call ``Tensor.stop_gradient = stop_gradient`` directly.
 
     .. note::
