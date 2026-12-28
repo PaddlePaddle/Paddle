@@ -19,7 +19,6 @@ limitations under the License. */
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -220,8 +219,7 @@ class ScalarBase {
     }
 
     // Fallback for non-C LC_NUMERIC locales where '.' is not the decimal
-    // separator: substitute locale decimal_point so strtod preserves exact
-    // subnormal, signed-zero, underflow, and overflow semantics.
+    // separator: substitute locale decimal_point and re-parse with strtod.
     const std::lconv* lc = std::localeconv();
     const size_t dot_pos = trimmed.find('.');
     if (dot_pos != std::string::npos && lc != nullptr &&
@@ -242,10 +240,7 @@ class ScalarBase {
     }
 
     errno = saved_errno;
-    data_.f64 = 0.0;
-    std::istringstream ss(trimmed);
-    ss.imbue(std::locale::classic());
-    ss >> data_.f64;
+    PD_THROW("Invalid string value for Scalar: `", str_value, "`.");
   }
 
   // The Tensor must have one dim

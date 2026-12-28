@@ -213,7 +213,8 @@ TEST(Scalar, StringParsing) {
       std::string("1.0\0abc", 7),
   };
   for (const auto& bad : invalid_inputs) {
-    ASSERT_THROW(paddle::experimental::Scalar(bad), ::common::PD_Exception);
+    ASSERT_THROW(static_cast<void>(paddle::experimental::Scalar(bad)),
+                 ::common::PD_Exception);
   }
 }
 }  // namespace tests
