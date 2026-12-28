@@ -96,6 +96,9 @@ void LaunchIndexPutCudaKernel(const Context& dev_ctx,
 
   int64_t is_single_val_tensor = (value.numel() == 1) ? 0 : INT64_MAX;
   const int64_t numel = indices[0]->numel();
+  if (numel == 0) {
+    return;
+  }
   Allocator::AllocationPtr holder;
   auto pd_indices =
       funcs::GetDevicePointerArray<int64_t, Context>(dev_ctx, indices, &holder);
@@ -122,20 +125,17 @@ void IndexPutKernel(const Context& dev_ctx,
                     const DenseTensor& value,
                     bool accumulate,
                     DenseTensor* out) {
-  if (out && out->numel() == 0) {
-    dev_ctx.template Alloc<T>(out);
-    return;
-  }
   PADDLE_ENFORCE_EQ(
       x.dtype(),
       value.dtype(),
       common::errors::InvalidArgument(
           "The data type of tensor value must be same to the data type "
           "of tensor x."));
-  PADDLE_ENFORCE_EQ(
-      indices.empty(),
-      false,
-      common::errors::InvalidArgument("Indices cannot be empty."));
+  funcs::ValidateIndexPutIndicesCount(x.dims(), indices);
+  if (out && out->numel() == 0) {
+    dev_ctx.template Alloc<T>(out);
+    return;
+  }
   std::vector<DenseTensor> tmp_args;
   std::vector<const DenseTensor*> int_indices_v =
       funcs::DealWithBoolIndices<T, Context>(dev_ctx, indices, &tmp_args);
@@ -145,6 +145,13 @@ void IndexPutKernel(const Context& dev_ctx,
     }
     return;
   }
+  PADDLE_ENFORCE_LE(
+      int_indices_v.size(),
+      static_cast<size_t>(x.dims().size()),
+      common::errors::InvalidArgument(
+          "Too many indices for tensor of dimension %d (got %zu).",
+          x.dims().size(),
+          int_indices_v.size()));
   auto bd_dim = funcs::BroadCastTensorsDims(int_indices_v);
 
   std::vector<int64_t> res_dim_v(vectorize(bd_dim));
@@ -169,6 +176,7 @@ void IndexPutKernel(const Context& dev_ctx,
                                      &res_dim_v);
 
   if (value.numel() != 1) {
+    funcs::ValidateIndexPutValueBroadcast(value.dims(), res_dim_v);
     tmp_value_v.emplace_back(DenseTensor(value.dtype()).Resize(res_dim_v));
     ExpandKernel<T, Context>(
         dev_ctx, value, IntArray(res_dim_v), &tmp_value_v[0]);
@@ -201,6 +209,9 @@ void IndexPutKernel(const Context& dev_ctx,
     dev_ctx.template Alloc<T>(out);
     if (!is_initialized) {
       Copy(dev_ctx, x, dev_ctx.GetPlace(), false, out);
+    }
+    if (res_indices_v[0]->numel() == 0) {
+      return;
     }
     // The helper builds the linear index against the axes the indices address.
     // The single index here covers the whole 1-D destination, so the indexed

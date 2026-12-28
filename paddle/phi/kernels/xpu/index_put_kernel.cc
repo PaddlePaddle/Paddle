@@ -73,6 +73,8 @@ void IndexPutKernel(const Context& dev_ctx,
                         x_shape.begin() + int_indices_v.size(),
                         x_shape.end());
 
+  funcs::ValidateIndexPutValueBroadcast(value_shape, value_shape_bd);
+
   DenseTensor value_bd(value.dtype());
 
   if (value_shape != value_shape_bd) {

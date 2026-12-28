@@ -79,6 +79,16 @@ void LaunchIndexPutGradKernel(const Context& dev_ctx,
                               bool accumulate,
                               DenseTensor* value_grad,
                               DenseTensor* x_grad) {
+  const int64_t numel = indices[0]->numel();
+  if (numel == 0) {
+    if (x_grad) {
+      Copy(dev_ctx, out_grad, dev_ctx.GetPlace(), false, x_grad);
+    }
+    if (value_grad) {
+      Full<T, Context>(dev_ctx, value_grad->dims(), 0.0f, value_grad);
+    }
+    return;
+  }
   std::array<const int64_t*, 7> pd_indices = {};
   for (size_t i = 0; i < indices.size(); ++i) {
     pd_indices[i] = indices[i]->data<int64_t>();
@@ -90,7 +100,6 @@ void LaunchIndexPutGradKernel(const Context& dev_ctx,
       T* x_grad_data = x_grad->data<T>();
 
       auto x_grad_dims = x_grad->dims();
-      const int64_t numel = indices[0]->numel();
       auto x_grad_stride = common::stride(x_grad_dims);
 
       set_zero_kernel<T>(
@@ -99,7 +108,6 @@ void LaunchIndexPutGradKernel(const Context& dev_ctx,
   }
 
   const auto& out_grad_dims = out_grad.dims();
-  const int64_t numel = indices[0]->numel();
   auto out_grad_stride = common::stride(out_grad_dims);
 
   if (value_grad) {
@@ -181,20 +189,23 @@ void IndexPutGradKernel(const Context& dev_ctx,
                         bool accumulate,
                         DenseTensor* x_grad,
                         DenseTensor* value_grad) {
-  if (out_grad.numel() == 0) {
-    dev_ctx.template Alloc<T>(x_grad);
-    // Fill value_grad with 0.
-    if (value_grad) {
-      Full<T, Context>(dev_ctx, value_grad->dims(), 0, value_grad);
-    }
-    return;
-  }
   PADDLE_ENFORCE_EQ(
       x.dtype(),
       value.dtype(),
       common::errors::InvalidArgument(
           "The data type of tensor value must be same to the data type "
           "of tensor x."));
+  funcs::ValidateIndexPutIndicesCount(x.dims(), indices);
+  if (out_grad.numel() == 0) {
+    if (x_grad) {
+      dev_ctx.template Alloc<T>(x_grad);
+    }
+    // Fill value_grad with 0.
+    if (value_grad) {
+      Full<T, Context>(dev_ctx, value_grad->dims(), 0, value_grad);
+    }
+    return;
+  }
   std::vector<DenseTensor> tmp_args;
   std::vector<const DenseTensor*> int_indices_v =
       funcs::DealWithBoolIndices<T, Context>(dev_ctx, indices, &tmp_args);
@@ -207,6 +218,13 @@ void IndexPutGradKernel(const Context& dev_ctx,
     }
     return;
   }
+  PADDLE_ENFORCE_LE(
+      int_indices_v.size(),
+      static_cast<size_t>(x.dims().size()),
+      common::errors::InvalidArgument(
+          "Too many indices for tensor of dimension %d (got %zu).",
+          x.dims().size(),
+          int_indices_v.size()));
   auto bd_dim = funcs::BroadCastTensorsDims(int_indices_v);
 
   std::vector<int64_t> res_dim_v(vectorize(bd_dim));
