@@ -15,8 +15,10 @@
 #include "paddle/phi/kernels/index_fill_kernel.h"
 
 #include "paddle/phi/backends/cpu/cpu_context.h"
+#include "paddle/phi/common/data_type.h"
 #include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
+#include "paddle/phi/kernels/funcs/index_fill_host_util.h"
 
 namespace phi {
 
@@ -95,8 +97,12 @@ void LaunchIndexFillKernel(const Context& dev_ctx,
     }
 
     ptr_index = &index_int64;
-  } else {
+  } else if (index.dtype() == DataType::INT64) {
     ptr_index = &index;
+  } else {
+    PADDLE_THROW(common::errors::InvalidArgument(
+        "The dtype of index must be int32 or int64, but received %s.",
+        DataTypeToString(index.dtype())));
   }
 
   const int64_t* index_data = ptr_index->data<int64_t>();
@@ -118,28 +124,7 @@ void LaunchIndexFillKernel(const Context& dev_ctx,
     inner_size *= x_dims[i];
   }
 
-  for (int64_t i = 0; i < index_size; ++i) {
-    int64_t idx = index_data[i];
-    if (idx < 0) {
-      idx += axis_size;
-    }
-    PADDLE_ENFORCE_GE(
-        idx,
-        0,
-        common::errors::InvalidArgument(
-            "The index %d is out of bounds for axis %d with size %d.",
-            index_data[i],
-            axis,
-            axis_size));
-    PADDLE_ENFORCE_LT(
-        idx,
-        axis_size,
-        common::errors::InvalidArgument(
-            "The index %d is out of bounds for axis %d with size %d.",
-            index_data[i],
-            axis,
-            axis_size));
-  }
+  funcs::ValidateIndexFillBounds(index_data, index_size, axis_size, axis);
 
   index_fill_kernel<T>(index_data,
                        index_size,

@@ -133,6 +133,9 @@ void LaunchIndexFillGradCudaKernel(const Context& dev_ctx,
     inner_size *= out_grad_dims[i];
   }
 
+  funcs::ValidateIndexFillBoundsGpu<int64_t, Context>(
+      dev_ctx, *ptr_index, dim_size, dim);
+
   // Step 2: launch kernel to zero out gradients at the filled positions.
   int64_t numel = outer_size * index_size * inner_size;
   auto config = backends::gpu::GetGpuLaunchConfig1D(dev_ctx, numel);

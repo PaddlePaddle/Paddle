@@ -747,6 +747,49 @@ class TestIndexFillOutOfRangeIndex(unittest.TestCase):
         finally:
             paddle.enable_static()
 
+    def test_invalid_index_dtype_raises(self):
+        paddle.disable_static()
+        try:
+            for place in get_all_devices():
+                paddle.device.set_device(place)
+                x = paddle.ones([2, 3], dtype='float32')
+                bad_index = paddle.to_tensor([0.0], dtype='float32')
+                with self.assertRaises(ValueError):
+                    paddle.index_fill(x=x, index=bad_index, axis=0, value=0)
+        finally:
+            paddle.enable_static()
+
+    def test_backward_out_of_range_index_raises(self):
+        paddle.disable_static()
+        try:
+            for place in get_all_devices():
+                paddle.device.set_device(place)
+                for idx_dtype in ['int32', 'int64']:
+                    for bad_idx in [2, -3]:
+                        x = paddle.ones([2, 3], dtype='float32')
+                        x.stop_gradient = False
+                        valid_index = paddle.to_tensor([0], dtype=idx_dtype)
+                        bad_index = paddle.to_tensor([bad_idx], dtype=idx_dtype)
+
+                        def pack_hook(t, _bad=bad_index):
+                            if t.dtype in (paddle.int32, paddle.int64):
+                                return _bad
+                            return t
+
+                        def unpack_hook(t):
+                            return t
+
+                        with paddle.autograd.saved_tensors_hooks(
+                            pack_hook, unpack_hook
+                        ):
+                            out = paddle.index_fill(
+                                x=x, index=valid_index, axis=0, value=0
+                            )
+                        with self.assertRaises(ValueError):
+                            out.sum().backward()
+        finally:
+            paddle.enable_static()
+
 
 if __name__ == "__main__":
     unittest.main()

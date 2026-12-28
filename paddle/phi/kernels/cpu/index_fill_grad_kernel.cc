@@ -18,6 +18,7 @@
 #include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/core/tensor_utils.h"
+#include "paddle/phi/kernels/funcs/index_fill_host_util.h"
 
 namespace phi {
 
@@ -115,28 +116,7 @@ void LaunchIndexFillGradKernel(const Context& dev_ctx,
     inner_size *= out_grad_dims[i];
   }
 
-  for (int64_t i = 0; i < index_size; ++i) {
-    int64_t idx = index_data[i];
-    if (idx < 0) {
-      idx += dim_size;
-    }
-    PADDLE_ENFORCE_GE(
-        idx,
-        0,
-        common::errors::InvalidArgument(
-            "The index %d is out of bounds for axis %d with size %d.",
-            index_data[i],
-            dim,
-            dim_size));
-    PADDLE_ENFORCE_LT(
-        idx,
-        dim_size,
-        common::errors::InvalidArgument(
-            "The index %d is out of bounds for axis %d with size %d.",
-            index_data[i],
-            dim,
-            dim_size));
-  }
+  funcs::ValidateIndexFillBounds(index_data, index_size, dim_size, dim);
 
   // Step 2: zero out the positions that were filled in forward pass.
   int64_t numel = outer_size * index_size * inner_size;
