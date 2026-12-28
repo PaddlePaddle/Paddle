@@ -3528,6 +3528,22 @@ class FractionalMaxPool3dFunctor<GPUContext, T1, T2> {
     const int64_t pool_height = kernel_size[1];
     const int64_t pool_width = kernel_size[2];
 
+    PADDLE_ENFORCE_GT(
+        output_depth,
+        0,
+        common::errors::InvalidArgument(
+            "output_depth [%d] must be greater than 0.", output_depth));
+    PADDLE_ENFORCE_GT(
+        output_height,
+        0,
+        common::errors::InvalidArgument(
+            "output_height [%d] must be greater than 0.", output_height));
+    PADDLE_ENFORCE_GT(
+        output_width,
+        0,
+        common::errors::InvalidArgument(
+            "output_width [%d] must be greater than 0.", output_width));
+
     PADDLE_ENFORCE_GE(
         input_depth,
         output_depth - 1 + pool_depth,

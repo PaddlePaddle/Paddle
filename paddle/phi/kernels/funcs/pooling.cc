@@ -1646,6 +1646,22 @@ class FractionalMaxPool3dFunctor<CPUContext, T1, T2> {
     const int64_t input_stride = input_depth * input_height * input_width;
     const int64_t output_stride = output_depth * output_height * output_width;
 
+    PADDLE_ENFORCE_GT(
+        output_depth,
+        0,
+        common::errors::InvalidArgument(
+            "output_depth [%d] must be greater than 0.", output_depth));
+    PADDLE_ENFORCE_GT(
+        output_height,
+        0,
+        common::errors::InvalidArgument(
+            "output_height [%d] must be greater than 0.", output_height));
+    PADDLE_ENFORCE_GT(
+        output_width,
+        0,
+        common::errors::InvalidArgument(
+            "output_width [%d] must be greater than 0.", output_width));
+
     PADDLE_ENFORCE_GE(
         input_depth,
         output_depth - 1 + pool_depth,

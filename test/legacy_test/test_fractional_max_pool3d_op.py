@@ -308,5 +308,28 @@ create_test_bf16_class(TestCase2)
 create_test_bf16_class(TestCase3)
 
 
+class TestFractionalMaxPool3dInvalidOutputSize(unittest.TestCase):
+    def test_non_positive_output_size(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.base.core.is_compiled_with_cuda()
+            and paddle.base.core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.base.CUDAPlace(0))
+        for place in places:
+            with paddle.base.dygraph.guard(place):
+                x = paddle.ones([1, 1, 2, 2, 2], dtype='float32')
+                for output_size in [
+                    [1, 1, 0],
+                    [1, 0, 1],
+                    [0, 1, 1],
+                    [1, 1, -1],
+                ]:
+                    with self.assertRaises(ValueError):
+                        paddle.nn.functional.fractional_max_pool3d(
+                            x, output_size
+                        )
+
+
 if __name__ == '__main__':
     unittest.main()
