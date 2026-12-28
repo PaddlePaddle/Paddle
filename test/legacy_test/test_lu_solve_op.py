@@ -434,5 +434,93 @@ class TestLSolveError(unittest.TestCase):
             self.assertRaises(ValueError, test_lu_shape)
 
 
+class TestLuSolveOutOfRangePivots(unittest.TestCase):
+    def test_invalid_pivot_values_and_shapes(self):
+        for place in get_places():
+            with paddle.base.dygraph.guard(place):
+                # 1x1 out-of-range pivots
+                b = paddle.to_tensor([[4.0]], dtype='float32')
+                lu = paddle.to_tensor([[2.0]], dtype='float32')
+                for invalid_pivot in [0, -1, 2, 3]:
+                    pivots = paddle.to_tensor([invalid_pivot], dtype='int32')
+                    with self.assertRaises(ValueError):
+                        paddle.linalg.lu_solve(b=b, lu=lu, pivots=pivots)
+
+                # Multi-batch valid vs out-of-range pivot in second batch
+                b_batched = paddle.to_tensor(
+                    [[[4.0], [6.0]], [[10.0], [14.0]]], dtype='float32'
+                )
+                lu_batched = paddle.to_tensor(
+                    [[[2.0, 0.0], [0.0, 3.0]], [[2.0, 0.0], [0.0, 7.0]]],
+                    dtype='float32',
+                )
+                valid_pivots = paddle.to_tensor([[1, 2], [1, 2]], dtype='int32')
+                out = paddle.linalg.lu_solve(
+                    b=b_batched, lu=lu_batched, pivots=valid_pivots
+                )
+                np.testing.assert_allclose(
+                    out.numpy(),
+                    np.array([[[2.0], [2.0]], [[5.0], [2.0]]], dtype='float32'),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+                for bad_batched_piv in [[[1, 2], [1, 3]], [[1, 2], [0, 2]]]:
+                    pivots = paddle.to_tensor(bad_batched_piv, dtype='int32')
+                    with self.assertRaises(ValueError):
+                        paddle.linalg.lu_solve(
+                            b=b_batched, lu=lu_batched, pivots=pivots
+                        )
+
+                # Short pivots, batch mismatch, and non-square LU via API and kernel
+                short_pivots = paddle.to_tensor([[1], [1]], dtype='int32')
+                with self.assertRaises(ValueError):
+                    paddle.linalg.lu_solve(
+                        b=b_batched, lu=lu_batched, pivots=short_pivots
+                    )
+                with self.assertRaises(ValueError):
+                    paddle._C_ops.lu_solve(b_batched, lu_batched, short_pivots, "N")
+
+                mismatch_batch_pivots = paddle.to_tensor(
+                    [[1, 2]], dtype='int32'
+                )
+                with self.assertRaises(ValueError):
+                    paddle._C_ops.lu_solve(
+                        b_batched, lu_batched, mismatch_batch_pivots, "N"
+                    )
+
+                lu_mismatch_batch = paddle.to_tensor(
+                    [[[2.0, 0.0], [0.0, 3.0]]], dtype='float32'
+                )
+                with self.assertRaises(ValueError):
+                    paddle._C_ops.lu_solve(
+                        b_batched, lu_mismatch_batch, mismatch_batch_pivots, "N"
+                    )
+
+                lu_three_batch = paddle.to_tensor(
+                    [
+                        [[2.0, 0.0], [0.0, 3.0]],
+                        [[2.0, 0.0], [0.0, 3.0]],
+                        [[2.0, 0.0], [0.0, 3.0]],
+                    ],
+                    dtype='float32',
+                )
+                piv_three_batch = paddle.to_tensor(
+                    [[1, 2], [1, 2], [1, 2]], dtype='int32'
+                )
+                with self.assertRaises(ValueError):
+                    paddle.linalg.lu_solve(
+                        b=b_batched, lu=lu_three_batch, pivots=piv_three_batch
+                    )
+
+                lu_nonsquare = paddle.to_tensor(
+                    [[[2.0, 0.0, 0.0], [0.0, 3.0, 0.0]]], dtype='float32'
+                )
+                with self.assertRaises(ValueError):
+                    paddle._C_ops.lu_solve(
+                        b_batched[:1], lu_nonsquare, mismatch_batch_pivots, "N"
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

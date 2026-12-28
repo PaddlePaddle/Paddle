@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "paddle/phi/kernels/lu_solve_kernel.h"
+#include "paddle/phi/kernels/funcs/lu_solve_utils.h"
 #include "paddle/phi/backends/cpu/cpu_context.h"
 #include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
@@ -28,10 +29,14 @@ void LuSolveKernel(const Context& dev_ctx,
                    const DenseTensor& pivots,
                    const std::string& trans,
                    DenseTensor* out) {
-  // Get lu matrix dimensions
-  auto lu_dims = lu.dims();
-  // Get x matrix dimensions
-  auto x_dims = b.dims();
+  const auto dims = funcs::ValidateLuSolveDims(
+      b.dims(), lu.dims(), pivots.dims(), pivots.numel());
+  const int n_int = dims.n;
+  const int nrhs_int = dims.nrhs;
+  const int64_t batchsize_64 = dims.batchsize;
+  if (batchsize_64 > 0 && n_int > 0) {
+    funcs::ValidateLuSolvePivots(pivots.data<int>(), batchsize_64, n_int);
+  }
 
   // Allocate output tensor
   dev_ctx.template Alloc<T>(out);
@@ -41,37 +46,24 @@ void LuSolveKernel(const Context& dev_ctx,
 
   // Prepare LAPACK parameters
   char trans_char = (trans == "N") ? 'N' : ((trans == "T") ? 'T' : 'C');
-  auto n_last_dim = lu_dims[lu_dims.size() - 1];
-  PADDLE_ENFORCE_LE_INT_MAX(
-      n_last_dim,
-      "TODO(large-tensor): LAPACK input n does not support int64 overflow.");
-  int n_int = static_cast<int>(n_last_dim);
-
-  auto nrhs_last_dim = x_dims[x_dims.size() - 1];
-  PADDLE_ENFORCE_LE_INT_MAX(nrhs_last_dim,
-                            "TODO(large-tensor): LAPACK nrhs does not "
-                            "support int64 overflow.");
-  int nrhs_int = static_cast<int>(nrhs_last_dim);
   int lda = std::max(1, n_int);  // Leading dimension of A (LU matrix)
   int ldb = std::max(1, n_int);  // Leading dimension of B (RHS/solution matrix)
   int info = 0;
 
-  auto outdims = out->dims();
-  auto outrank = outdims.size();
-  auto batchsize_64 = product(slice_ddim(outdims, 0, outrank - 2));
-  PADDLE_ENFORCE_LE_INT_MAX(
-      batchsize_64,
-      "TODO(large-tensor): LAPACK batch size does not support int64 overflow.");
-  int batchsize = static_cast<int>(batchsize_64);
   auto out_data = out->data<T>();
   auto lu_data = tem_lu.data<T>();
   auto pivots_data =
       reinterpret_cast<int*>(const_cast<int*>(pivots.data<int>()));
+  const int64_t out_stride =
+      static_cast<int64_t>(ldb) * static_cast<int64_t>(nrhs_int);
+  const int64_t lu_stride =
+      static_cast<int64_t>(lda) * static_cast<int64_t>(n_int);
+  const int64_t pivots_stride = static_cast<int64_t>(n_int);
 
-  for (int i = 0; i < batchsize; i++) {
-    auto* out_data_item = &out_data[i * lda * nrhs_int];
-    auto* lu_data_item = &lu_data[i * ldb * n_int];
-    auto* pivots_data_item = &pivots_data[i * n_int];
+  for (int64_t i = 0; i < batchsize_64; ++i) {
+    auto* out_data_item = out_data + i * out_stride;
+    auto* lu_data_item = lu_data + i * lu_stride;
+    auto* pivots_data_item = pivots_data + i * pivots_stride;
     funcs::lapackLuSolve<T>(trans_char,
                             n_int,
                             nrhs_int,
