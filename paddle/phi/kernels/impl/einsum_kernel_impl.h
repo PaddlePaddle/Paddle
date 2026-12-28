@@ -399,6 +399,8 @@ DenseTensor PerformUndiagonal(const Context& dev_ctx,
   auto res = tensor;
   LabelMap label2perm(-1);
   InferLabelPerm(equ, &label2perm);
+  LabelMap unique_label2perm(-1);
+  InferLabelPerm(unique_labels(equ), &unique_label2perm);
   // Un-Diagonal
   int tot = equ.size();
   int cur = tot - 1;
@@ -407,7 +409,8 @@ DenseTensor PerformUndiagonal(const Context& dev_ctx,
     if (cur != label2perm[c]) {
       // do diagonal, followed by movedim().
       auto insert_pos = cur - tot + res.dims().size() + 1;
-      res = Undiagonal<T, Context>(dev_ctx, res, insert_pos, label2perm[c]);
+      res = Undiagonal<T, Context>(
+          dev_ctx, res, insert_pos, unique_label2perm[c]);
     }
     --cur;
   }
@@ -458,8 +461,10 @@ DenseTensor PerformDiagonalAndReduction(
     --cur;
   }
   // reduction
+  LabelMap post_diag_perm(-1);
+  InferLabelPerm(unique_labels(equ), &post_diag_perm);
   auto indices = GetLabelIndexByType<int64_t>(
-      all_labels, label2type, label2perm, LabelType::Reduction);
+      all_labels, label2type, post_diag_perm, LabelType::Reduction);
   VLOG(5) << "call PerformDiagonalAndReduction: with axis: "
           << paddle::string::join_strings(indices, ",");
   if (indices.empty()) return res;
@@ -542,8 +547,10 @@ DenseTensor PerformContraction(
                                                   all_labels,
                                                   broadcast_shapes[operand_idx],
                                                   label2type);
+      LabelMap post_diag_perm(-1);
+      InferLabelPerm(unique_labels(input_strs[operand_idx]), &post_diag_perm);
       trans_t = PerformTranspose<T, Context>(
-          dev_ctx, reduct_t, perm, reordered_all_labels, label2type);
+          dev_ctx, reduct_t, post_diag_perm, reordered_all_labels, label2type);
       if (cache[operand_idx] != nullptr) {
         std::vector<int64_t> broadcast_shapes_restore(
             broadcast_shapes[operand_idx].size());
@@ -582,7 +589,7 @@ DenseTensor PerformContraction(
           DenseTensor trans_t_for_cache;
           trans_t_for_cache = PerformTranspose<T, Context>(dev_ctx,
                                                            reduct_t_for_cache,
-                                                           perm,
+                                                           post_diag_perm,
                                                            reordered_all_labels,
                                                            label2type);
           cache[operand_idx]->ShareBufferWith(trans_t_for_cache);

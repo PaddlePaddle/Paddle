@@ -854,5 +854,141 @@ class TestSimpleComplexGrad(unittest.TestCase):
         )
 
 
+class TestRepeatedSubscriptContraction(unittest.TestCase):
+    """Regression tests for #80091: repeated operand subscripts in einsum_v2."""
+
+    def test_forward_and_backward(self):
+        places = [paddle.CPUPlace()]
+        if core.is_compiled_with_cuda() or is_custom_device():
+            places.append(get_device_place())
+        for place in places:
+            with paddle.base.dygraph.guard(place):
+                x_np = np.arange(2 * 2 * 4).reshape(2, 2, 4).astype('float32')
+                y_np = np.arange(4 * 3).reshape(4, 3).astype('float32')
+                z_np = np.arange(2 * 2 * 3 * 3).reshape(2, 2, 3, 3).astype(
+                    'float32'
+                )
+                w_np = np.arange(2 * 2 * 2 * 3).reshape(2, 2, 2, 3).astype(
+                    'float32'
+                )
+
+                # 'iij->j' (#80091 repro) + backward
+                x = paddle.to_tensor(x_np, stop_gradient=False)
+                out = paddle.einsum('iij->j', x)
+                np.testing.assert_allclose(
+                    out.numpy(), np.einsum('iij->j', x_np), rtol=1e-5
+                )
+                out.sum().backward()
+                exp_gx = np.zeros_like(x_np)
+                exp_gx[0, 0, :] = 1.0
+                exp_gx[1, 1, :] = 1.0
+                np.testing.assert_allclose(x.grad.numpy(), exp_gx, rtol=1e-5)
+
+                # 'iij->i'
+                out_i = paddle.einsum('iij->i', paddle.to_tensor(x_np))
+                np.testing.assert_allclose(
+                    out_i.numpy(), np.einsum('iij->i', x_np), rtol=1e-5
+                )
+
+                # 'iij,jk->k' forward + backward
+                x2 = paddle.to_tensor(x_np, stop_gradient=False)
+                y2 = paddle.to_tensor(y_np, stop_gradient=False)
+                out_k = paddle.einsum('iij,jk->k', x2, y2)
+                np.testing.assert_allclose(
+                    out_k.numpy(), np.einsum('iij,jk->k', x_np, y_np), rtol=1e-5
+                )
+                out_k.sum().backward()
+                exp_gx2 = np.zeros_like(x_np)
+                y_row_sum = y_np.sum(axis=1)
+                exp_gx2[0, 0, :] = y_row_sum
+                exp_gx2[1, 1, :] = y_row_sum
+                exp_gy2 = np.broadcast_to(
+                    np.einsum('iij->j', x_np)[:, None], y_np.shape
+                )
+                np.testing.assert_allclose(x2.grad.numpy(), exp_gx2, rtol=1e-5)
+                np.testing.assert_allclose(y2.grad.numpy(), exp_gy2, rtol=1e-5)
+
+                # 'iijj->ij' forward + backward (exercises PerformUndiagonal)
+                z = paddle.to_tensor(z_np, stop_gradient=False)
+                out_z = paddle.einsum('iijj->ij', z)
+                np.testing.assert_allclose(
+                    out_z.numpy(), np.einsum('iijj->ij', z_np), rtol=1e-5
+                )
+                out_z.sum().backward()
+                exp_gz = np.zeros_like(z_np)
+                for i in range(2):
+                    for j in range(3):
+                        exp_gz[i, i, j, j] = 1.0
+                np.testing.assert_allclose(z.grad.numpy(), exp_gz, rtol=1e-5)
+
+                # 'iiij->j' triple duplicate + 'iiji->j' non-adjacent triple
+                out_w = paddle.einsum('iiij->j', paddle.to_tensor(w_np))
+                np.testing.assert_allclose(
+                    out_w.numpy(), np.einsum('iiij->j', w_np), rtol=1e-5
+                )
+
+                q_np = np.arange(2 * 2 * 3 * 2).reshape(2, 2, 3, 2).astype(
+                    'float32'
+                )
+                q = paddle.to_tensor(q_np, stop_gradient=False)
+                out_q = paddle.einsum('iiji->j', q)
+                np.testing.assert_allclose(
+                    out_q.numpy(), np.einsum('iiji->j', q_np), rtol=1e-5
+                )
+                out_q.sum().backward()
+                exp_gq = np.zeros_like(q_np)
+                for i in range(2):
+                    exp_gq[i, i, :, i] = 1.0
+                np.testing.assert_allclose(q.grad.numpy(), exp_gq, rtol=1e-5)
+
+                # 'ii->' scalar trace forward + backward
+                m_np = np.arange(3 * 3).reshape(3, 3).astype('float32')
+                m = paddle.to_tensor(m_np, stop_gradient=False)
+                out_m = paddle.einsum('ii->', m)
+                np.testing.assert_allclose(
+                    out_m.numpy(), np.einsum('ii->', m_np), rtol=1e-5
+                )
+                out_m.backward()
+                np.testing.assert_allclose(
+                    m.grad.numpy(), np.eye(3, dtype='float32'), rtol=1e-5
+                )
+
+                # '...ii->...' ellipsis with repeated label forward + backward
+                e_np = np.arange(2 * 3 * 2 * 2).reshape(2, 3, 2, 2).astype(
+                    'float32'
+                )
+                e = paddle.to_tensor(e_np, stop_gradient=False)
+                out_e = paddle.einsum('...ii->...', e)
+                np.testing.assert_allclose(
+                    out_e.numpy(), np.einsum('...ii->...', e_np), rtol=1e-5
+                )
+                out_e.sum().backward()
+                exp_ge = np.broadcast_to(
+                    np.eye(2, dtype='float32'), e_np.shape
+                )
+                np.testing.assert_allclose(e.grad.numpy(), exp_ge, rtol=1e-5)
+
+                # 'iij,ik->jk' repeated contraction label forward + backward
+                b_np = np.arange(2 * 3).reshape(2, 3).astype('float32')
+                x3 = paddle.to_tensor(x_np, stop_gradient=False)
+                b3 = paddle.to_tensor(b_np, stop_gradient=False)
+                out_jk = paddle.einsum('iij,ik->jk', x3, b3)
+                np.testing.assert_allclose(
+                    out_jk.numpy(),
+                    np.einsum('iij,ik->jk', x_np, b_np),
+                    rtol=1e-5,
+                )
+                out_jk.sum().backward()
+                exp_gx3 = np.zeros_like(x_np)
+                b_row_sum = b_np.sum(axis=1)
+                for i in range(2):
+                    exp_gx3[i, i, :] = b_row_sum[i]
+                exp_gb3 = np.broadcast_to(
+                    np.einsum('iij->i', x_np)[:, None], b_np.shape
+                )
+                np.testing.assert_allclose(x3.grad.numpy(), exp_gx3, rtol=1e-5)
+                np.testing.assert_allclose(b3.grad.numpy(), exp_gb3, rtol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()
