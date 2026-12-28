@@ -407,5 +407,51 @@ class TestShareBufferOpTranscriber(unittest.TestCase):
             )
 
 
+class TestAssignTensorArrayOpTranscriber(unittest.TestCase):
+    def test_assign_existing_tensor_array(self):
+        with paddle.pir_utils.OldIrGuard():
+            main_program = paddle.static.Program()
+            with paddle.static.program_guard(main_program):
+                arr_src = paddle.tensor.create_array(dtype='float32')
+                arr_dst = paddle.tensor.create_array(dtype='float32')
+                helper = LayerHelper('assign')
+                helper.append_op(
+                    type='assign',
+                    inputs={'X': [arr_src]},
+                    outputs={'Out': [arr_dst]},
+                )
+            pir_prog = pir.translate_to_pir(main_program.desc)
+            op_names = [op.name() for op in pir_prog.global_block().ops]
+            self.assertIn("pd_op.assign_array_", op_names)
+            self.assertNotIn("pd_op.assign_out_", op_names)
+
+    def test_while_if_tensor_array_assign(self):
+        with paddle.pir_utils.OldIrGuard():
+            def loop_if_tensor_array(x):
+                i = paddle.full(shape=[1], fill_value=0, dtype='int32')
+                t = paddle.full(shape=[1], fill_value=3, dtype='int32')
+                result1 = []
+                result2 = []
+                while t >= i:
+                    i = i + 1
+                    if i >= 0:
+                        v = i + 1
+                        result1.append(x[0:i, :])
+                        result2.append(x[0:v, :] + 2)
+                    else:
+                        result1.append(x[0:i, :])
+                return paddle.concat(result1), paddle.concat(result2)
+
+            static_fn = paddle.jit.to_static(
+                loop_if_tensor_array,
+                input_spec=[
+                    paddle.static.InputSpec(shape=[10, 3], dtype='float32')
+                ],
+                full_graph=True,
+            )
+            pir_prog = pir.translate_to_pir(static_fn.main_program.desc)
+            self.assertIsNotNone(pir_prog)
+
+
 if __name__ == "__main__":
     unittest.main()

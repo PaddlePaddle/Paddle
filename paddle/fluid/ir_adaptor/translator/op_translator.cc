@@ -974,7 +974,8 @@ struct Assign2AssignOpTranscriber : public OpTranscriber {
                           op_desc.Type(),
                           input_vars.size()));
     const auto* input_var = op_desc.Block()->FindVarRecursive(input_vars[0]);
-    if (input_var->GetType() == framework::proto::VarType::DENSE_TENSOR_ARRAY) {
+    if (input_var != nullptr &&
+        input_var->GetType() == framework::proto::VarType::DENSE_TENSOR_ARRAY) {
       target_op_name = dialect::AssignArray_Op::name();
     } else {
       return OpTranscriber::LookUpOpInfo(ctx, op_desc);
@@ -1029,7 +1030,19 @@ struct AssignOpTranscriber : public OpTranscriber {
                              TranslationContext* param_map,
                              const OpDesc& op_desc,
                              pir::Block* block) override {
-    if (param_map->count(op_desc.Output("Out")[0])) {
+    bool is_tensor_array = false;
+    if (op_desc.HasInput("X")) {
+      const auto& input_vars = op_desc.Input("X");
+      if (input_vars.size() == 1) {
+        const auto* input_var = op_desc.Block()->FindVarRecursive(input_vars[0]);
+        if (input_var != nullptr &&
+            input_var->GetType() ==
+                framework::proto::VarType::DENSE_TENSOR_ARRAY) {
+          is_tensor_array = true;
+        }
+      }
+    }
+    if (!is_tensor_array && param_map->count(op_desc.Output("Out")[0])) {
       return Assign2AssignOutOpTranscriber()(ctx, param_map, op_desc, block);
     } else {
       return Assign2AssignOpTranscriber()(ctx, param_map, op_desc, block);
