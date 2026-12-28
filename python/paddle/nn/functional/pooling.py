@@ -2717,7 +2717,7 @@ def lp_pool2d(
                           shape [N, C, H, W]. The format of input tensor is `"NCHW"` or
                           `"NHWC"`, where `N` is batch size, `C` is the number of channels,
                           `H` is the height of the feature, and `W` is the width of the
-                          feature. The data type if float32 or float64.
+                          feature. The data type is float16, float32, or float64 (bfloat16 is also supported on GPU).
             Alias: ``input``.
         norm_type (int|float): The number the power operation.
         kernel_size (int|list|tuple): The pool kernel size. If it is a tuple or list,
