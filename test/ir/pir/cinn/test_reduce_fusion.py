@@ -205,7 +205,7 @@ class TestReduceFusion(unittest.TestCase):
             x = paddle.rand((2, 4, 64, 16), dtype='float32')
             return (x,)
 
-        self.check_accuracy_and_kernel_num(init, func)
+        self.check_accuracy_and_kernel_num(init, func, kernel_num=1)
 
 
 if __name__ == "__main__":

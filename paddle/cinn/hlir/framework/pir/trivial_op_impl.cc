@@ -380,6 +380,11 @@ ir::Expr ConjoinPredicates(const std::vector<ir::Expr>& preds) {
   return result;
 }
 
+bool IsTargetTensorLoad(const ir::Load* load, const ir::Tensor& target_tensor) {
+  return load != nullptr && load->is_addr_tensor() &&
+         load->tensor.as_tensor_ref()->name == target_tensor->name;
+}
+
 std::vector<GuardedTensorLoad> CollectTensorLoadsWithPredicates(
     const ir::Expr& body,
     const ir::Tensor& target_tensor,
@@ -425,8 +430,7 @@ std::vector<GuardedTensorLoad> CollectTensorLoadsWithPredicates(
       return;
     }
     if (const auto* load = expr.As<ir::Load>()) {
-      if (load->is_addr_tensor() &&
-          load->tensor.as_tensor_ref()->name == target_tensor->name) {
+      if (IsTargetTensorLoad(load, target_tensor)) {
         ir::Expr path_pred = ConjoinPredicates(active_preds);
         auto it = load_index.find(expr.ptr());
         if (it == load_index.end()) {
@@ -471,27 +475,23 @@ std::vector<GuardedTensorLoad> CollectTensorLoadsWithPredicates(
 }
 
 bool ContainsTensorLoad(const ir::Expr& expr, const ir::Tensor& tensor) {
-  if (!expr.defined()) {
-    return false;
+  return expr.defined() &&
+         !ComposeUtils::GetEachTensorLoadExpr(expr, tensor).empty();
+}
+
+template <typename BinOpT, typename FindFn, typename GuardFn>
+ir::Expr GuardBinaryReduceOp(const BinOpT* bin_op,
+                             const FindFn& find_elem_operand_idx,
+                             const GuardFn& make_guarded) {
+  const int elem_idx = find_elem_operand_idx(bin_op->a(), bin_op->b());
+  if (elem_idx < 0) {
+    return ir::Expr();
   }
-  if (const auto* load = expr.As<ir::Load>()) {
-    if (load->is_addr_tensor() &&
-        load->tensor.as_tensor_ref()->name == tensor->name) {
-      return true;
-    }
-    for (const auto& idx_expr : load->indices) {
-      if (ContainsTensorLoad(idx_expr, tensor)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  for (const ir::Expr* field : expr->expr_fields()) {
-    if (field && field->defined() && ContainsTensorLoad(*field, tensor)) {
-      return true;
-    }
-  }
-  return false;
+  ir::Expr new_lhs = (elem_idx == 0) ? make_guarded(bin_op->a())
+                                     : ir::ir_utils::IRCopy(bin_op->a());
+  ir::Expr new_rhs = (elem_idx == 1) ? make_guarded(bin_op->b())
+                                     : ir::ir_utils::IRCopy(bin_op->b());
+  return BinOpT::Make(new_lhs, new_rhs);
 }
 
 ir::Expr GuardReduceBodyWithPredicate(const ir::Expr& reduce_body,
@@ -508,72 +508,54 @@ ir::Expr GuardReduceBodyWithPredicate(const ir::Expr& reduce_body,
                             ir::ir_utils::IRCopy(init_body));
   };
 
-  auto try_guard_binary = [&](const auto* bin_node, auto make_fn) -> ir::Expr {
-    const bool a_has_acc =
-        ContainsTensorLoad(bin_node->a(), origin_write_tensor);
-    const bool b_has_acc =
-        ContainsTensorLoad(bin_node->b(), origin_write_tensor);
-    if (a_has_acc && !b_has_acc && bin_node->b().type() == init_body.type()) {
-      return make_fn(ir::ir_utils::IRCopy(bin_node->a()),
-                     make_guarded(bin_node->b()));
+  // Returns 0 if lhs is the non-accumulator element operand, 1 if rhs is, or
+  // -1 if the operands cannot be unambiguously and type-safely guarded.
+  auto find_elem_operand_idx = [&](const ir::Expr& lhs,
+                                   const ir::Expr& rhs) -> int {
+    const bool lhs_has_acc = ContainsTensorLoad(lhs, origin_write_tensor);
+    const bool rhs_has_acc = ContainsTensorLoad(rhs, origin_write_tensor);
+    if (lhs_has_acc == rhs_has_acc) {
+      return -1;
     }
-    if (b_has_acc && !a_has_acc && bin_node->a().type() == init_body.type()) {
-      return make_fn(make_guarded(bin_node->a()),
-                     ir::ir_utils::IRCopy(bin_node->b()));
-    }
-    return ir::Expr();
+    const int elem_idx = lhs_has_acc ? 1 : 0;
+    const ir::Expr& elem = (elem_idx == 0) ? lhs : rhs;
+    return (elem.type() == init_body.type()) ? elem_idx : -1;
   };
 
+  ir::Expr guarded;
   if (const auto* add = reduce_body.As<ir::Add>()) {
-    ir::Expr guarded = try_guard_binary(
-        add, [](ir::Expr a, ir::Expr b) { return ir::Add::Make(a, b); });
-    if (guarded.defined()) return guarded;
+    guarded = GuardBinaryReduceOp(add, find_elem_operand_idx, make_guarded);
   } else if (const auto* mul = reduce_body.As<ir::Mul>()) {
-    ir::Expr guarded = try_guard_binary(
-        mul, [](ir::Expr a, ir::Expr b) { return ir::Mul::Make(a, b); });
-    if (guarded.defined()) return guarded;
+    guarded = GuardBinaryReduceOp(mul, find_elem_operand_idx, make_guarded);
   } else if (const auto* max_op = reduce_body.As<ir::Max>()) {
-    ir::Expr guarded = try_guard_binary(
-        max_op, [](ir::Expr a, ir::Expr b) { return ir::Max::Make(a, b); });
-    if (guarded.defined()) return guarded;
+    guarded = GuardBinaryReduceOp(max_op, find_elem_operand_idx, make_guarded);
   } else if (const auto* min_op = reduce_body.As<ir::Min>()) {
-    ir::Expr guarded = try_guard_binary(
-        min_op, [](ir::Expr a, ir::Expr b) { return ir::Min::Make(a, b); });
-    if (guarded.defined()) return guarded;
+    guarded = GuardBinaryReduceOp(min_op, find_elem_operand_idx, make_guarded);
   } else if (const auto* and_op = reduce_body.As<ir::And>()) {
-    ir::Expr guarded = try_guard_binary(
-        and_op, [](ir::Expr a, ir::Expr b) { return ir::And::Make(a, b); });
-    if (guarded.defined()) return guarded;
+    guarded = GuardBinaryReduceOp(and_op, find_elem_operand_idx, make_guarded);
   } else if (const auto* or_op = reduce_body.As<ir::Or>()) {
-    ir::Expr guarded = try_guard_binary(
-        or_op, [](ir::Expr a, ir::Expr b) { return ir::Or::Make(a, b); });
-    if (guarded.defined()) return guarded;
+    guarded = GuardBinaryReduceOp(or_op, find_elem_operand_idx, make_guarded);
   } else if (const auto* call = reduce_body.As<ir::Call>()) {
     if (call->read_args.size() == 2 && call->write_args.empty()) {
-      const bool arg0_has_acc =
-          ContainsTensorLoad(call->read_args[0], origin_write_tensor);
-      const bool arg1_has_acc =
-          ContainsTensorLoad(call->read_args[1], origin_write_tensor);
-      if (arg0_has_acc != arg1_has_acc) {
-        const size_t elem_idx = arg0_has_acc ? 1 : 0;
-        if (call->read_args[elem_idx].type() == init_body.type()) {
-          std::vector<ir::Expr> new_read_args = {
-              ir::ir_utils::IRCopy(call->read_args[0]),
-              ir::ir_utils::IRCopy(call->read_args[1])};
-          new_read_args[elem_idx] = make_guarded(call->read_args[elem_idx]);
-          return ir::Call::Make(call->type(),
-                                call->name,
-                                new_read_args,
-                                call->write_args,
-                                call->call_type,
-                                call->func,
-                                call->value_index,
-                                call->attrs);
-        }
+      const int elem_idx =
+          find_elem_operand_idx(call->read_args[0], call->read_args[1]);
+      if (elem_idx >= 0) {
+        std::vector<ir::Expr> new_read_args = {
+            ir::ir_utils::IRCopy(call->read_args[0]),
+            ir::ir_utils::IRCopy(call->read_args[1])};
+        new_read_args[elem_idx] = make_guarded(call->read_args[elem_idx]);
+        guarded = ir::Call::Make(call->type(),
+                                 call->name,
+                                 new_read_args,
+                                 call->write_args,
+                                 call->call_type,
+                                 call->func,
+                                 call->value_index,
+                                 call->attrs);
       }
     }
   }
-  return reduce_body;
+  return guarded.defined() ? guarded : reduce_body;
 }
 
 }  // namespace
