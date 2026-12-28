@@ -190,6 +190,23 @@ class TestReduceFusion(unittest.TestCase):
 
         self.check_accuracy_and_kernel_num(init, func)
 
+    def test_reduce_select_branch_slice_concat_no_oob(self):
+        # Regression test for #80074: downstream concat of sliced halves
+        # generates select(c < 32, R[c + 32], R[c - 32]) + R[c]; hoisted
+        # loop-aligned reductions must keep branch predicates so channel
+        # reads stay within [0, 63].
+        def func(x):
+            r = paddle.sum(x, axis=-1)
+            half = r.shape[-1] // 2
+            rotated = paddle.concat([-r[..., half:], r[..., :half]], axis=-1)
+            return r + rotated
+
+        def init():
+            x = paddle.rand((2, 4, 64, 16), dtype='float32')
+            return (x,)
+
+        self.check_accuracy_and_kernel_num(init, func)
+
 
 if __name__ == "__main__":
     unittest.main()
