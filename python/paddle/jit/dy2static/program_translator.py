@@ -850,7 +850,8 @@ class ASTStaticFunction(StaticFunction[_InputT, _RetT]):
 
             # 3. return outputs.
             try:
-                return partial_program_layer(args)
+                partial_inputs = (*args, kwargs) if kwargs else args
+                return partial_program_layer(partial_inputs)
             except Exception as e:
                 if not hasattr(e, error.ERROR_DATA):
                     # runtime error
@@ -1275,8 +1276,10 @@ class ConcreteProgram:
                     input_spec, main_program
                 )
             )
-            _kwargs, _ = func_spec.pir_to_static_inputs_with_spec(
-                input_kwargs_spec, main_program
+            _kwargs, program_kwargs_inputs = (
+                func_spec.pir_to_static_inputs_with_spec(
+                    input_kwargs_spec, main_program
+                )
             )
             if class_instance:
                 static_inputs = (
@@ -1287,6 +1290,8 @@ class ConcreteProgram:
                     class_instance,
                     *list(program_inputs),
                 )
+            if program_kwargs_inputs:
+                program_inputs = (*program_inputs, program_kwargs_inputs)
 
             # 2. Builds program only once and returns the output Variables.
             with (
@@ -1425,8 +1430,11 @@ class ConcreteProgram:
 
         main_program = update_op_callstack_with_origin_info(main_program)
 
+        program_inputs = (
+            (*static_inputs, _kwargs) if _kwargs else static_inputs
+        )
         return ConcreteProgram(
-            inputs=static_inputs,
+            inputs=program_inputs,
             outputs=outputs,
             parameters=all_parameters_and_buffers,
             function=dygraph_function,

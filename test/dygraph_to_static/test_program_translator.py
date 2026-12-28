@@ -358,5 +358,82 @@ class TestParameterRecorder(Dy2StTestBase):
         out = net.forward(x)
 
 
+class KwargsEmbeddingLayer(paddle.nn.Layer):
+    def __init__(self):
+        super().__init__()
+        self.embedding = paddle.nn.Embedding(128, 16, padding_idx=0)
+
+    def forward(self, **kwargs):
+        tokens = self.embedding(kwargs["token_ids"])
+        return tokens + kwargs["data"] * 2
+
+
+class MixedArgsKwargsLayer(paddle.nn.Layer):
+    def forward(self, x, **kwargs):
+        return x * kwargs["scale"] + kwargs["bias"]
+
+
+class TestTensorKwargsExecution(Dy2StTestBase):
+    @test_ast_only
+    def test_layer_tensor_kwargs_repeated_steps(self):
+        with paddle.base.dygraph.guard():
+            eager_model = KwargsEmbeddingLayer()
+            static_model = paddle.jit.to_static(eager_model, full_graph=True)
+
+            for step in range(3):
+                token_ids = ((paddle.arange(32, dtype="int64") + step) % 128).reshape(
+                    [2, 16]
+                )
+                data = paddle.full([2, 16, 16], float(step + 1), dtype="float32")
+                expected = eager_model.forward.dygraph_function(
+                    data=data, token_ids=token_ids
+                )
+                if step % 2 == 0:
+                    actual = static_model(data=data, token_ids=token_ids)
+                else:
+                    actual = static_model(token_ids=token_ids, data=data)
+                np.testing.assert_allclose(
+                    actual.numpy(), expected.numpy(), rtol=1e-5, atol=1e-5
+                )
+
+            self.assertEqual(len(static_model.forward.inputs), 2)
+
+    @test_ast_only
+    def test_mixed_args_and_kwargs_with_non_tensor(self):
+        with paddle.base.dygraph.guard():
+            layer = MixedArgsKwargsLayer()
+            static_layer = paddle.jit.to_static(layer, full_graph=True)
+
+            for step in range(2):
+                x = paddle.full([2, 3], float(step + 1), dtype="float32")
+                bias = paddle.full([2, 3], float(step + 5), dtype="float32")
+                expected = x * 2.0 + bias
+                actual = static_layer(x, bias=bias, scale=2.0)
+                np.testing.assert_allclose(
+                    actual.numpy(), expected.numpy(), rtol=1e-5, atol=1e-5
+                )
+
+            self.assertEqual(len(static_layer.forward.inputs), 2)
+
+    @test_ast_only
+    def test_function_tensor_kwargs(self):
+        def fn(**kwargs):
+            return kwargs["a"] + kwargs["b"] * 3
+
+        with paddle.base.dygraph.guard():
+            static_fn = paddle.jit.to_static(fn, full_graph=True)
+            for step in range(2):
+                a = paddle.full([2, 2], float(step + 1), dtype="float32")
+                b = paddle.full([2, 2], float(step + 10), dtype="float32")
+                expected = fn(a=a, b=b)
+                if step == 0:
+                    actual = static_fn(a=a, b=b)
+                else:
+                    actual = static_fn(b=b, a=a)
+                np.testing.assert_allclose(
+                    actual.numpy(), expected.numpy(), rtol=1e-5, atol=1e-5
+                )
+
+
 if __name__ == '__main__':
     unittest.main()
