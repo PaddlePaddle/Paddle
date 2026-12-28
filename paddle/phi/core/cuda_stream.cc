@@ -28,6 +28,46 @@ namespace phi {
 
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 
+namespace {
+
+enum class StreamNonBlockingState : uint8_t {
+  kUnknown = 0,
+  kBlocking = 1,
+  kNonBlocking = 2,
+};
+
+StreamNonBlockingState QueryStreamNonBlockingState(
+    gpuStream_t stream) noexcept {
+  unsigned int flags = 0;
+#ifdef PADDLE_WITH_HIP
+  if (hipStreamGetFlags(stream, &flags) == hipSuccess) {
+    return (flags & hipStreamNonBlocking) != 0
+               ? StreamNonBlockingState::kNonBlocking
+               : StreamNonBlockingState::kBlocking;
+  }
+  (void)hipGetLastError();
+  return StreamNonBlockingState::kUnknown;
+#else
+  if (cudaStreamGetFlags(stream, &flags) == cudaSuccess) {
+    return (flags & cudaStreamNonBlocking) != 0
+               ? StreamNonBlockingState::kNonBlocking
+               : StreamNonBlockingState::kBlocking;
+  }
+  (void)cudaGetLastError();
+  return StreamNonBlockingState::kUnknown;
+#endif
+}
+
+}  // namespace
+
+CUDAStream::CUDAStream(const Place& place, const Stream& stream)
+    : place_(place), stream_(stream) {
+  non_blocking_state_.value.store(
+      static_cast<uint8_t>(stream.id() == 0 ? StreamNonBlockingState::kBlocking
+                                            : StreamNonBlockingState::kUnknown),
+      std::memory_order_relaxed);
+}
+
 CUDAStream::CUDAStream(const Place& place,
                        const int priority,
                        const StreamFlag& flag) {
@@ -65,6 +105,11 @@ CUDAStream::CUDAStream(const Place& place,
            << ", flag = " << static_cast<unsigned int>(flag);
   stream_ = Stream(reinterpret_cast<StreamId>(stream));
   owned_ = true;
+  non_blocking_state_.value.store(
+      static_cast<uint8_t>(flag == StreamFlag::kStreamNonBlocking
+                               ? StreamNonBlockingState::kNonBlocking
+                               : StreamNonBlockingState::kBlocking),
+      std::memory_order_relaxed);
 }
 
 CUDAStream::CUDAStream(const Place& place, gpuStream_t external_raw_stream) {
@@ -74,9 +119,47 @@ CUDAStream::CUDAStream(const Place& place, gpuStream_t external_raw_stream) {
   stream_ = Stream(reinterpret_cast<StreamId>(external_raw_stream));
 
   owned_ = false;
+  non_blocking_state_.value.store(
+      static_cast<uint8_t>(external_raw_stream == nullptr
+                               ? StreamNonBlockingState::kBlocking
+                               : StreamNonBlockingState::kUnknown),
+      std::memory_order_relaxed);
 
   VLOG(10) << "Create CUDAStream from external stream " << external_raw_stream
            << " on device " << place_.device;
+}
+
+bool CUDAStream::is_non_blocking() const noexcept {
+  auto state = static_cast<StreamNonBlockingState>(
+      non_blocking_state_.value.load(std::memory_order_relaxed));
+  if (UNLIKELY(state == StreamNonBlockingState::kUnknown)) {
+    state = QueryStreamNonBlockingState(raw_stream());
+    if (LIKELY(state != StreamNonBlockingState::kUnknown)) {
+      non_blocking_state_.value.store(static_cast<uint8_t>(state),
+                                      std::memory_order_relaxed);
+    }
+  }
+  return state == StreamNonBlockingState::kNonBlocking;
+}
+
+void CUDAStream::set_raw_stream(gpuStream_t stream) {
+  if (stream == raw_stream()) {
+    return;
+  }
+  if (owned_ && stream_.id() != 0) {
+    backends::gpu::GPUDeviceGuard guard(place_.device);
+#ifdef PADDLE_WITH_HIP
+    PADDLE_ENFORCE_GPU_SUCCESS(hipStreamDestroy(raw_stream()));
+#else
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamDestroy(raw_stream()));
+#endif
+  }
+  stream_ = Stream(reinterpret_cast<StreamId>(stream));
+  non_blocking_state_.value.store(
+      static_cast<uint8_t>(stream == nullptr
+                               ? StreamNonBlockingState::kBlocking
+                               : StreamNonBlockingState::kUnknown),
+      std::memory_order_relaxed);
 }
 
 bool CUDAStream::Query() const {

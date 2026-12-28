@@ -14,6 +14,8 @@ limitations under the License. */
 
 #pragma once
 
+#include <atomic>
+
 #include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/common/place.h"
 #include "paddle/phi/core/stream.h"
@@ -45,8 +47,7 @@ class CUDAStream {
   };
 
  public:
-  PADDLE_API CUDAStream(const Place& place, const Stream& stream)
-      : place_(place), stream_(stream) {}
+  PADDLE_API CUDAStream(const Place& place, const Stream& stream);
   PADDLE_API explicit CUDAStream(const Place& place,
                                  gpuStream_t external_raw_stream);
 
@@ -59,17 +60,14 @@ class CUDAStream {
 
   gpuStream_t raw_stream() const { return reinterpret_cast<gpuStream_t>(id()); }
 
-  void set_raw_stream(gpuStream_t stream) {
-    if (owned_ && stream_.id() != 0) {
-      backends::gpu::GPUDeviceGuard guard(place_.device);
-#ifdef PADDLE_WITH_HIP
-      PADDLE_ENFORCE_GPU_SUCCESS(hipStreamDestroy(raw_stream()));
-#else
-      PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamDestroy(raw_stream()));
-#endif
-    }
-    stream_ = Stream(reinterpret_cast<StreamId>(stream));
-  }
+  /*! \brief Return whether this stream was created with the non-blocking flag.
+   *  External streams resolve and cache the flag lazily on first query. */
+  PADDLE_API bool is_non_blocking() const noexcept;
+
+  /*! \brief Replace the underlying raw GPU stream handle. Must not be called
+   *  concurrently with readers of raw_stream() or is_non_blocking().
+   *  \param stream New raw GPU stream handle (may be nullptr). */
+  PADDLE_API void set_raw_stream(gpuStream_t stream);
 
   StreamId id() const { return stream_.id(); }
 
@@ -90,9 +88,23 @@ class CUDAStream {
   PADDLE_API ~CUDAStream();
 
  private:
+  struct AtomicNonBlockingState {
+    std::atomic<uint8_t> value{0};
+    AtomicNonBlockingState() = default;
+    AtomicNonBlockingState(const AtomicNonBlockingState& other) noexcept
+        : value(other.value.load(std::memory_order_relaxed)) {}
+    AtomicNonBlockingState& operator=(
+        const AtomicNonBlockingState& other) noexcept {
+      value.store(other.value.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+      return *this;
+    }
+  };
+
   Place place_;
   Stream stream_;
   bool owned_{false};  // whether the stream is created and owned by self
+  mutable AtomicNonBlockingState non_blocking_state_;
 };
 
 }  // namespace phi
