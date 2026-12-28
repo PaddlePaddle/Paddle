@@ -284,13 +284,7 @@ class MultiHeadAttention(Layer):
                 and `[batch_size, n_head, sequence_length, d_value]` separately, \
                 and their data types are same as inputs.
         """
-        if len(query.shape) != 3:
-            raise ValueError(
-                "The input `query` of MultiHeadAttention must be a 3-D tensor "
-                "with shape [batch_size, query_length, embed_dim], "
-                f"but received {len(query.shape)}-D tensor with shape "
-                f"{list(query.shape)}."
-            )
+        self._check_3d(query, "query", "[batch_size, query_length, embed_dim]")
         q = self.q_proj(query)
         q = tensor.reshape(x=q, shape=[0, 0, self.num_heads, self.head_dim])
         q = tensor.transpose(x=q, perm=[0, 2, 1, 3])
@@ -299,7 +293,13 @@ class MultiHeadAttention(Layer):
             # for encoder-decoder attention in inference and has cached
             k, v = cache.k, cache.v
         else:
-            k, v = self.compute_kv(key, value)
+            if key is not query:
+                self._check_3d(key, "key", "[batch_size, key_length, kdim]")
+            if value is not query and value is not key:
+                self._check_3d(
+                    value, "value", "[batch_size, value_length, vdim]"
+                )
+            k, v = self._project_kv(key, value)
 
         if isinstance(cache, self.Cache):
             # for decoder self-attention in inference
@@ -308,6 +308,24 @@ class MultiHeadAttention(Layer):
             cache = self.Cache(k, v)
 
         return (q, k, v) if cache is None else (q, k, v, cache)
+
+    @staticmethod
+    def _check_3d(tensor_in: Tensor, name: str, shape_desc: str) -> None:
+        if tensor_in.ndim != 3:
+            raise ValueError(
+                f"The input `{name}` of MultiHeadAttention must be a 3-D "
+                f"tensor with shape {shape_desc}, but received "
+                f"{tensor_in.ndim}-D tensor with shape {list(tensor_in.shape)}."
+            )
+
+    def _project_kv(self, key: Tensor, value: Tensor) -> tuple[Tensor, Tensor]:
+        k = self.k_proj(key)
+        v = self.v_proj(value)
+        k = tensor.reshape(x=k, shape=[0, 0, self.num_heads, self.head_dim])
+        k = tensor.transpose(x=k, perm=[0, 2, 1, 3])
+        v = tensor.reshape(x=v, shape=[0, 0, self.num_heads, self.head_dim])
+        v = tensor.transpose(x=v, perm=[0, 2, 1, 3])
+        return k, v
 
     def compute_kv(self, key: Tensor, value: Tensor) -> tuple[Tensor, Tensor]:
         r"""
@@ -333,27 +351,10 @@ class MultiHeadAttention(Layer):
             both are `[batch_size, num_heads, sequence_length, embed_dim // num_heads]`,
             and their data types are same as inputs.
         """
-        if len(key.shape) != 3:
-            raise ValueError(
-                "The input `key` of MultiHeadAttention must be a 3-D tensor "
-                "with shape [batch_size, key_length, kdim], "
-                f"but received {len(key.shape)}-D tensor with shape "
-                f"{list(key.shape)}."
-            )
-        if len(value.shape) != 3:
-            raise ValueError(
-                "The input `value` of MultiHeadAttention must be a 3-D tensor "
-                "with shape [batch_size, value_length, vdim], "
-                f"but received {len(value.shape)}-D tensor with shape "
-                f"{list(value.shape)}."
-            )
-        k = self.k_proj(key)
-        v = self.v_proj(value)
-        k = tensor.reshape(x=k, shape=[0, 0, self.num_heads, self.head_dim])
-        k = tensor.transpose(x=k, perm=[0, 2, 1, 3])
-        v = tensor.reshape(x=v, shape=[0, 0, self.num_heads, self.head_dim])
-        v = tensor.transpose(x=v, perm=[0, 2, 1, 3])
-        return k, v
+        self._check_3d(key, "key", "[batch_size, key_length, kdim]")
+        if value is not key:
+            self._check_3d(value, "value", "[batch_size, value_length, vdim]")
+        return self._project_kv(key, value)
 
     @overload
     def gen_cache(

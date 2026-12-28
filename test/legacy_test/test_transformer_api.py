@@ -1122,6 +1122,14 @@ class TestMultiHeadAttentionRankValidation(unittest.TestCase):
                 ValueError, "`value`.*must be a 3-D tensor"
             ):
                 layer(q3, q3, paddle.ones([1, 1, 1, 1]))
+            with self.assertRaisesRegex(
+                ValueError, "`key`.*must be a 3-D tensor"
+            ):
+                layer.compute_kv(paddle.ones([1, 1, 1, 1]), q3)
+            with self.assertRaisesRegex(
+                ValueError, "`value`.*must be a 3-D tensor"
+            ):
+                layer.compute_kv(q3, paddle.ones([1, 1, 1, 1]))
 
     def test_pir_dynamic_shape_rank_validation(self):
         with static_guard(), paddle.pir_utils.IrGuard():
