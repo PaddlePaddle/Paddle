@@ -521,6 +521,14 @@ class TestLuSolveOutOfRangePivots(unittest.TestCase):
                         b_batched[:1], lu_nonsquare, mismatch_batch_pivots, "N"
                     )
 
+                # Non-int32 pivots must be rejected before reading pivot values
+                for piv_val in ([1], [2]):
+                    pivots_i64 = paddle.to_tensor(piv_val, dtype='int64')
+                    with self.assertRaises(ValueError):
+                        paddle.linalg.lu_solve(b=b, lu=lu, pivots=pivots_i64)
+                    with self.assertRaises(ValueError):
+                        paddle._C_ops.lu_solve(b, lu, pivots_i64, "N")
+
 
 if __name__ == "__main__":
     unittest.main()

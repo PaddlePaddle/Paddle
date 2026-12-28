@@ -19,6 +19,7 @@
 
 #include "paddle/common/ddim.h"
 #include "paddle/common/enforce.h"
+#include "paddle/phi/common/data_type.h"
 
 namespace phi {
 namespace funcs {
@@ -32,7 +33,13 @@ struct LuSolveDims {
 inline LuSolveDims ValidateLuSolveDims(const DDim& b_dims,
                                        const DDim& lu_dims,
                                        const DDim& pivots_dims,
-                                       int64_t pivots_numel) {
+                                       DataType pivots_dtype) {
+  PADDLE_ENFORCE_EQ(
+      pivots_dtype,
+      DataType::INT32,
+      common::errors::InvalidArgument(
+          "The pivots of lu_solve must be of type int32, but received %s.",
+          DataTypeToString(pivots_dtype)));
   const int b_rank = b_dims.size();
   const int lu_rank = lu_dims.size();
   const int pivots_rank = pivots_dims.size();
@@ -121,15 +128,6 @@ inline LuSolveDims ValidateLuSolveDims(const DDim& b_dims,
       kIntMax,
       common::errors::InvalidArgument(
           "Batch size (%d) in lu_solve exceeds INT_MAX.", batchsize_64));
-  const int64_t expected_pivots_numel = batchsize_64 * n_last_dim;
-  PADDLE_ENFORCE_EQ(
-      pivots_numel,
-      expected_pivots_numel,
-      common::errors::InvalidArgument(
-          "The numel of Input(pivots) (%d) must equal batch_size * n (%d) "
-          "in lu_solve.",
-          pivots_numel,
-          expected_pivots_numel));
 
   return LuSolveDims{
       static_cast<int>(n_last_dim),

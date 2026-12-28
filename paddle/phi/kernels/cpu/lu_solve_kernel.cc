@@ -30,7 +30,7 @@ void LuSolveKernel(const Context& dev_ctx,
                    const std::string& trans,
                    DenseTensor* out) {
   const auto dims = funcs::ValidateLuSolveDims(
-      b.dims(), lu.dims(), pivots.dims(), pivots.numel());
+      b.dims(), lu.dims(), pivots.dims(), pivots.dtype());
   const int n_int = dims.n;
   const int nrhs_int = dims.nrhs;
   const int64_t batchsize_64 = dims.batchsize;
