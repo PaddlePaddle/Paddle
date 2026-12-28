@@ -323,14 +323,22 @@ class TestAffineGridInvalidSpatialShape(unittest.TestCase):
         for align_corners in (True, False):
             for shape in ([1, 1, 1, 1], [1, 1, 1, 3], [1, 1, 3, 1]):
                 cpu_out = None
+                cpu_grad = None
                 for place in places:
                     with paddle.base.dygraph.guard(place):
-                        out = paddle.nn.functional.affine_grid(
-                            paddle.to_tensor(theta_4d_np),
+                        theta_t = paddle.to_tensor(
+                            theta_4d_np, stop_gradient=False
+                        )
+                        grid = paddle.nn.functional.affine_grid(
+                            theta_t,
                             shape,
                             align_corners=align_corners,
-                        ).numpy()
+                        )
+                        out = grid.numpy()
+                        grid.sum().backward()
+                        grad = theta_t.grad.numpy()
                         self.assertTrue(np.isfinite(out).all())
+                        self.assertTrue(np.isfinite(grad).all())
                         if shape[2] == 1 and shape[3] == 1:
                             np.testing.assert_allclose(
                                 out,
@@ -338,11 +346,24 @@ class TestAffineGridInvalidSpatialShape(unittest.TestCase):
                                 rtol=1e-5,
                                 atol=1e-5,
                             )
+                            np.testing.assert_allclose(
+                                grad,
+                                np.array(
+                                    [[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]],
+                                    dtype="float32",
+                                ),
+                                rtol=1e-5,
+                                atol=1e-5,
+                            )
                         if cpu_out is None:
                             cpu_out = out
+                            cpu_grad = grad
                         else:
                             np.testing.assert_allclose(
                                 out, cpu_out, rtol=1e-5, atol=1e-5
+                            )
+                            np.testing.assert_allclose(
+                                grad, cpu_grad, rtol=1e-5, atol=1e-5
                             )
             for shape in (
                 [1, 1, 1, 1, 1],
@@ -351,14 +372,22 @@ class TestAffineGridInvalidSpatialShape(unittest.TestCase):
                 [1, 1, 2, 2, 1],
             ):
                 cpu_out = None
+                cpu_grad = None
                 for place in places:
                     with paddle.base.dygraph.guard(place):
-                        out = paddle.nn.functional.affine_grid(
-                            paddle.to_tensor(theta_5d_np),
+                        theta_t = paddle.to_tensor(
+                            theta_5d_np, stop_gradient=False
+                        )
+                        grid = paddle.nn.functional.affine_grid(
+                            theta_t,
                             shape,
                             align_corners=align_corners,
-                        ).numpy()
+                        )
+                        out = grid.numpy()
+                        grid.sum().backward()
+                        grad = theta_t.grad.numpy()
                         self.assertTrue(np.isfinite(out).all())
+                        self.assertTrue(np.isfinite(grad).all())
                         if shape[2] == 1 and shape[3] == 1 and shape[4] == 1:
                             np.testing.assert_allclose(
                                 out,
@@ -368,11 +397,30 @@ class TestAffineGridInvalidSpatialShape(unittest.TestCase):
                                 rtol=1e-5,
                                 atol=1e-5,
                             )
+                            np.testing.assert_allclose(
+                                grad,
+                                np.array(
+                                    [
+                                        [
+                                            [0.0, 0.0, 0.0, 1.0],
+                                            [0.0, 0.0, 0.0, 1.0],
+                                            [0.0, 0.0, 0.0, 1.0],
+                                        ]
+                                    ],
+                                    dtype="float32",
+                                ),
+                                rtol=1e-5,
+                                atol=1e-5,
+                            )
                         if cpu_out is None:
                             cpu_out = out
+                            cpu_grad = grad
                         else:
                             np.testing.assert_allclose(
                                 out, cpu_out, rtol=1e-5, atol=1e-5
+                            )
+                            np.testing.assert_allclose(
+                                grad, cpu_grad, rtol=1e-5, atol=1e-5
                             )
 
 
