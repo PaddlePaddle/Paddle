@@ -34,3 +34,7 @@ cc_test(
 if(WITH_TESTING AND TEST im2col_test)
   set_tests_properties(im2col_test PROPERTIES TIMEOUT 120)
 endif()
+cc_test(
+  roi_align_deterministic_tmp_test
+  SRCS roi_align_deterministic_tmp_test.cc
+  DEPS phi common)
