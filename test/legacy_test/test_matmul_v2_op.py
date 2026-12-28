@@ -1254,23 +1254,75 @@ class TestMatMulGradBroadcastCPUAndGPU(unittest.TestCase):
         # Exercises HandleLargeDim (ndim > 6) on CPU
         self._check_broadcast_grad([2, 2, 2, 2, 2, 3, 4], [2, 4, 5])
 
-    def test_double_grad_unequal_rank_broadcast(self):
+    def test_double_and_triple_grad_unequal_rank_broadcast(self):
         rng = np.random.RandomState(7)
         x_np = rng.randn(4, 3, 2, 5).astype("float32")
         y_np = rng.randn(3, 6, 5).astype("float32")
+        dout_np = rng.randn(4, 3, 2, 6).astype("float32")
+        ddx_in_np = rng.randn(4, 3, 2, 5).astype("float32")
+        ddy_in_np = rng.randn(3, 6, 5).astype("float32")
+        tx_in_np = rng.randn(4, 3, 2, 5).astype("float32")
+        ty_in_np = rng.randn(3, 6, 5).astype("float32")
+        tdout_in_np = rng.randn(4, 3, 2, 6).astype("float32")
+
+        # Analytical NumPy references for out = x @ y^T (broadcast axis 0)
+        dx_ref = np.matmul(dout_np, y_np[None])
+        dy_ref = np.matmul(np.swapaxes(dout_np, -1, -2), x_np).sum(axis=0)
+        d2x_ref = np.matmul(dout_np, ddy_in_np[None])
+        d2y_ref = np.matmul(np.swapaxes(dout_np, -1, -2), ddx_in_np).sum(axis=0)
+        d2dout_ref = np.matmul(
+            ddx_in_np, np.swapaxes(y_np[None], -1, -2)
+        ) + np.matmul(x_np, np.swapaxes(ddy_in_np[None], -1, -2))
+        d3x_ref = np.matmul(tdout_in_np, ddy_in_np[None])
+        d3y_ref = np.matmul(np.swapaxes(tdout_in_np, -1, -2), ddx_in_np).sum(
+            axis=0
+        )
+        d3dout_ref = np.matmul(
+            tx_in_np, np.swapaxes(ddy_in_np[None], -1, -2)
+        ) + np.matmul(ddx_in_np, np.swapaxes(ty_in_np[None], -1, -2))
+
         for place in self._places():
             with paddle.base.dygraph.guard(place):
                 x = paddle.to_tensor(x_np, stop_gradient=False)
                 y = paddle.to_tensor(y_np, stop_gradient=False)
+                dout = paddle.to_tensor(dout_np, stop_gradient=False)
+                ddx_in = paddle.to_tensor(ddx_in_np, stop_gradient=False)
+                ddy_in = paddle.to_tensor(ddy_in_np, stop_gradient=False)
+                tx_in = paddle.to_tensor(tx_in_np)
+                ty_in = paddle.to_tensor(ty_in_np)
+                tdout_in = paddle.to_tensor(tdout_in_np)
+
                 out = paddle.matmul(x, y, transpose_y=True)
-                dx, dy = paddle.grad([out], [x, y], create_graph=True)
-                ddx, ddy = paddle.grad(
-                    [dx.sum() + dy.sum()], [x, y], allow_unused=True
+                dx, dy = paddle.grad(
+                    [out], [x, y], grad_outputs=[dout], create_graph=True
                 )
-                self.assertEqual(list(dx.shape), [4, 3, 2, 5])
-                self.assertEqual(list(dy.shape), [3, 6, 5])
-                self.assertEqual(list(ddx.shape), [4, 3, 2, 5])
-                self.assertEqual(list(ddy.shape), [3, 6, 5])
+                d2x, d2y, d2dout = paddle.grad(
+                    [dx, dy],
+                    [x, y, dout],
+                    grad_outputs=[ddx_in, ddy_in],
+                    create_graph=True,
+                )
+                d3x, d3y, d3dout = paddle.grad(
+                    [d2x, d2y, d2dout],
+                    [x, y, dout],
+                    grad_outputs=[tx_in, ty_in, tdout_in],
+                )
+
+                for name, got, ref in [
+                    ("dx", dx, dx_ref),
+                    ("dy", dy, dy_ref),
+                    ("d2x", d2x, d2x_ref),
+                    ("d2y", d2y, d2y_ref),
+                    ("d2dout", d2dout, d2dout_ref),
+                    ("d3x", d3x, d3x_ref),
+                    ("d3y", d3y, d3y_ref),
+                    ("d3dout", d3dout, d3dout_ref),
+                ]:
+                    self.assertIsNotNone(got, f"{name} unexpectedly returned None")
+                    self.assertEqual(list(got.shape), list(ref.shape))
+                    np.testing.assert_allclose(
+                        got.numpy(), ref, rtol=1e-4, atol=1e-4
+                    )
 
 
 if __name__ == "__main__":
