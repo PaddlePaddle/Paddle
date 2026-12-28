@@ -14,6 +14,8 @@
 
 #include "paddle/phi/kernels/index_fill_grad_kernel.h"
 #include "paddle/phi/backends/cpu/cpu_context.h"
+#include "paddle/phi/common/data_type.h"
+#include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/core/tensor_utils.h"
 
@@ -86,8 +88,12 @@ void LaunchIndexFillGradKernel(const Context& dev_ctx,
     }
 
     ptr_index = &index_int64;
-  } else {
+  } else if (index.dtype() == DataType::INT64) {
     ptr_index = &index;
+  } else {
+    PADDLE_THROW(common::errors::InvalidArgument(
+        "The dtype of index must be int32 or int64, but received %s.",
+        DataTypeToString(index.dtype())));
   }
 
   const int64_t* index_data = ptr_index->data<int64_t>();
@@ -107,6 +113,29 @@ void LaunchIndexFillGradKernel(const Context& dev_ctx,
   }
   for (int i = dim + 1; i < rank; ++i) {
     inner_size *= out_grad_dims[i];
+  }
+
+  for (int64_t i = 0; i < index_size; ++i) {
+    int64_t idx = index_data[i];
+    if (idx < 0) {
+      idx += dim_size;
+    }
+    PADDLE_ENFORCE_GE(
+        idx,
+        0,
+        common::errors::InvalidArgument(
+            "The index %d is out of bounds for axis %d with size %d.",
+            index_data[i],
+            dim,
+            dim_size));
+    PADDLE_ENFORCE_LT(
+        idx,
+        dim_size,
+        common::errors::InvalidArgument(
+            "The index %d is out of bounds for axis %d with size %d.",
+            index_data[i],
+            dim,
+            dim_size));
   }
 
   // Step 2: zero out the positions that were filled in forward pass.
@@ -141,6 +170,20 @@ void IndexFillGradKernel(const Context& dev_ctx,
   if (dim < 0) {
     dim += rank;
   }
+
+  PADDLE_ENFORCE_GE(
+      dim,
+      0,
+      common::errors::InvalidArgument("The dimension index should be greater "
+                                      "than or equal to 0, but got %d.",
+                                      dim));
+  PADDLE_ENFORCE_LT(
+      dim,
+      rank,
+      common::errors::InvalidArgument(
+          "The dimension index should be less than rank %d, but got %d.",
+          rank,
+          dim));
 
   if (index.numel() == 0) {
     Copy(dev_ctx, out_grad, dev_ctx.GetPlace(), false, x_grad);

@@ -730,5 +730,23 @@ class TestIndexFillOptimizationCorrectness(unittest.TestCase):
         paddle.enable_static()
 
 
+class TestIndexFillOutOfRangeIndex(unittest.TestCase):
+    def test_out_of_range_index_raises(self):
+        paddle.disable_static()
+        try:
+            for place in get_all_devices():
+                paddle.device.set_device(place)
+                x = paddle.ones([2], dtype='float32')
+                for idx_dtype in ['int32', 'int64']:
+                    for bad_idx in [2, 3, -3]:
+                        index = paddle.to_tensor([bad_idx], dtype=idx_dtype)
+                        with self.assertRaises(ValueError):
+                            paddle.index_fill(
+                                x=x, index=index, axis=0, value=0
+                            )
+        finally:
+            paddle.enable_static()
+
+
 if __name__ == "__main__":
     unittest.main()

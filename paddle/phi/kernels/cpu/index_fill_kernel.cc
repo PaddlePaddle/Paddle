@@ -15,6 +15,7 @@
 #include "paddle/phi/kernels/index_fill_kernel.h"
 
 #include "paddle/phi/backends/cpu/cpu_context.h"
+#include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
 
 namespace phi {
@@ -115,6 +116,29 @@ void LaunchIndexFillKernel(const Context& dev_ctx,
   int64_t inner_size = 1;  // product of dims after axis
   for (int64_t i = axis + 1; i < x_dims_size; ++i) {
     inner_size *= x_dims[i];
+  }
+
+  for (int64_t i = 0; i < index_size; ++i) {
+    int64_t idx = index_data[i];
+    if (idx < 0) {
+      idx += axis_size;
+    }
+    PADDLE_ENFORCE_GE(
+        idx,
+        0,
+        common::errors::InvalidArgument(
+            "The index %d is out of bounds for axis %d with size %d.",
+            index_data[i],
+            axis,
+            axis_size));
+    PADDLE_ENFORCE_LT(
+        idx,
+        axis_size,
+        common::errors::InvalidArgument(
+            "The index %d is out of bounds for axis %d with size %d.",
+            index_data[i],
+            axis,
+            axis_size));
   }
 
   index_fill_kernel<T>(index_data,

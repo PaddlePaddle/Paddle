@@ -158,6 +158,30 @@ void LaunchIndexFillCudaKernel(const Context& dev_ctx,
     inner_size *= x_dims[i];
   }
 
+  DenseTensor index_cpu;
+  Copy(dev_ctx, index, CPUPlace(), true, &index_cpu);
+  const IndT* index_cpu_data = index_cpu.data<IndT>();
+  for (int64_t i = 0; i < index_size; ++i) {
+    int64_t raw_idx = static_cast<int64_t>(index_cpu_data[i]);
+    int64_t idx = raw_idx < 0 ? raw_idx + dim_size : raw_idx;
+    PADDLE_ENFORCE_GE(
+        idx,
+        0,
+        common::errors::InvalidArgument(
+            "The index %d is out of bounds for axis %d with size %d.",
+            raw_idx,
+            dim,
+            dim_size));
+    PADDLE_ENFORCE_LT(
+        idx,
+        dim_size,
+        common::errors::InvalidArgument(
+            "The index %d is out of bounds for axis %d with size %d.",
+            raw_idx,
+            dim,
+            dim_size));
+  }
+
   // Select int32 index arithmetic when the total work fits in 32 bits —
   // GPU mod/div on 32-bit integers is significantly faster than on 64-bit.
   const int64_t numel = x.numel();
