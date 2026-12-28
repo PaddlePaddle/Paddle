@@ -232,5 +232,70 @@ class TestNestedListWithTensor(Dy2StTestBase):
         self.assertEqual(y.dtype, paddle.int64)
 
 
+class TestToTensorNoStorageAlias(Dy2StTestBase):
+    """Regression tests for #80112: paddle.to_tensor(tensor) under to_static
+    must copy instead of aliasing the input tensor's storage or mutating its
+    stop_gradient attribute."""
+
+    def test_to_tensor_from_flatten_no_alias(self):
+        def fn_default(x):
+            a = paddle.flatten(x)
+            b = paddle.to_tensor(a)
+            return a, b
+
+        def fn_same_dtype(x):
+            a = paddle.flatten(x)
+            b = paddle.to_tensor(a, dtype="float32")
+            return a, b
+
+        def fn_diff_dtype(x):
+            a = paddle.flatten(x)
+            b = paddle.to_tensor(a, dtype="float64")
+            return a, b
+
+        with paddle.base.dygraph.guard(paddle.CPUPlace()):
+            x = paddle.to_tensor([[1.0, 2.0], [3.0, 4.0]], dtype="float32")
+            for fn in (fn_default, fn_same_dtype, fn_diff_dtype):
+                static_fn = paddle.jit.to_static(
+                    fn, full_graph=True, backend=None
+                )
+                a, b = static_fn(x)
+                self.assertNotEqual(a.data_ptr(), b.data_ptr())
+                np.testing.assert_allclose(
+                    a.numpy(), np.array([1.0, 2.0, 3.0, 4.0])
+                )
+                np.testing.assert_allclose(
+                    b.numpy(), np.array([1.0, 2.0, 3.0, 4.0])
+                )
+                b.fill_(99.0)
+                np.testing.assert_allclose(
+                    a.numpy(), np.array([1.0, 2.0, 3.0, 4.0])
+                )
+
+    def test_to_tensor_does_not_clobber_input_stop_gradient(self):
+        def fn_preserve_grad(x):
+            y = x * 2.0
+            z = paddle.to_tensor(y)
+            return y.sum() + z.sum()
+
+        with paddle.base.dygraph.guard(paddle.CPUPlace()):
+            x_eager = paddle.to_tensor([1.0, 2.0, 3.0], stop_gradient=False)
+            out_eager = fn_preserve_grad(x_eager)
+            out_eager.backward()
+
+            x_static = paddle.to_tensor([1.0, 2.0, 3.0], stop_gradient=False)
+            static_fn = paddle.jit.to_static(
+                fn_preserve_grad, full_graph=True, backend=None
+            )
+            out_static = static_fn(x_static)
+            out_static.backward()
+
+            np.testing.assert_allclose(out_static.numpy(), out_eager.numpy())
+            self.assertIsNotNone(x_static.grad)
+            np.testing.assert_allclose(
+                x_static.grad.numpy(), x_eager.grad.numpy()
+            )
+
+
 if __name__ == '__main__':
     unittest.main()

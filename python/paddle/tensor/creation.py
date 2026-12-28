@@ -939,9 +939,13 @@ def _to_tensor_static(
     stop_gradient: bool = True,
 ) -> paddle.Tensor:
     if isinstance(data, (Variable, paddle.pir.Value)):
-        output = data
-        if dtype is not None and dtype != data.dtype:
-            output = paddle.cast(output, dtype)
+        if dtype is not None and (
+            convert_nptype_to_datatype_or_vartype(dtype)
+            != convert_nptype_to_datatype_or_vartype(data.dtype)
+        ):
+            output = paddle.cast(data, dtype)
+        else:
+            output = assign(data)
 
     else:
         if isinstance(data, np.number):  # Special case for numpy scalars
