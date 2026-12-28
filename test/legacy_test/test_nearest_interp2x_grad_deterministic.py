@@ -20,12 +20,11 @@ import paddle
 
 
 class NearestInterpTestBase(unittest.TestCase):
-    """Shared setup: the deterministic kernel is CUDA-only, ROCm keeps the
-    original path, so both test classes skip there."""
+    """Shared setup: skips non-GPU builds and restores flag/device state."""
 
     def setUp(self):
-        if not paddle.is_compiled_with_cuda() or paddle.is_compiled_with_rocm():
-            self.skipTest("requires CUDA (non-ROCm)")
+        if not paddle.is_compiled_with_cuda():
+            self.skipTest("requires CUDA")
         self.addCleanup(
             paddle.set_flags, paddle.get_flags(["FLAGS_cudnn_deterministic"])
         )
@@ -62,6 +61,8 @@ class TestNearestInterp2xGradDeterministic(NearestInterpTestBase):
 
     def setUp(self):
         super().setUp()
+        if paddle.is_compiled_with_rocm():
+            self.skipTest("deterministic kernel is CUDA-only")
         self.shape = [2, 256, 64, 64]
         self.x_np = np.random.random(self.shape).astype("float32")
         self.g_np = np.random.random(
