@@ -608,19 +608,21 @@ class TestAdaptiveLogSoftmaxWithLossFloatLabelError(unittest.TestCase):
         for place in self.places:
             with paddle.base.dygraph.guard(place):
                 x = paddle.ones([2, 4], dtype='float32')
-                label = paddle.to_tensor([0.0, 1.0], dtype='float32')
                 head_weight = paddle.ones([4, 3], dtype='float32')
+                # in_features=4, div_value=4.0 -> hsz=1, osz=cutoffs[1]-cutoffs[0]=2
                 tail_weights = [
                     [
-                        paddle.ones([4, 2], dtype='float32'),
-                        paddle.ones([2, 2], dtype='float32'),
+                        paddle.ones([4, 1], dtype='float32'),
+                        paddle.ones([1, 2], dtype='float32'),
                     ]
                 ]
                 cutoffs = [2, 4]
-                with self.assertRaises(ValueError):
-                    paddle.nn.functional.adaptive_log_softmax_with_loss(
-                        x, label, head_weight, tail_weights, cutoffs
-                    )
+                for label_vals in ([0.0, 1.0], [2.0, 3.0]):
+                    label = paddle.to_tensor(label_vals, dtype='float32')
+                    with self.assertRaises(ValueError):
+                        paddle.nn.functional.adaptive_log_softmax_with_loss(
+                            x, label, head_weight, tail_weights, cutoffs
+                        )
 
 
 if __name__ == "__main__":

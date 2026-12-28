@@ -652,14 +652,10 @@ class TestTakeAlongAxisAPI(unittest.TestCase):
         if sys.platform == 'darwin' or sys.platform == 'win32':
             return
         paddle.disable_static(paddle.CPUPlace())
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             x_tensor = paddle.to_tensor(self.x_np)
             self.index = paddle.to_tensor(self.index_np).astype("float32")
-            out = paddle.take_along_axis(x_tensor, self.index, self.axis)
-            out_ref = np.array(
-                np.take_along_axis(self.x_np, self.index_np, self.axis)
-            )
-            np.testing.assert_allclose(out.numpy(), out_ref, rtol=0.001)
+            paddle.take_along_axis(x_tensor, self.index, self.axis)
         paddle.enable_static()
 
 
