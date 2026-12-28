@@ -196,67 +196,21 @@ class TestBatchNormGlobalStatsBackward(unittest.TestCase):
 
 
 
-class TestBatchNormBoundaryConfigs(unittest.TestCase):
-    """Boundary configurations must keep the original decomposition."""
+class TestBatchNormBoundaryConfigs(TestBatchNormGlobalStatsDecomp):
+    """Boundary configurations must keep the original decomposition.
 
-    def setUp(self):
-        paddle.disable_static()
-
-    def tearDown(self):
-        paddle.enable_static()
-
-    def ops_of(self, data_format, dtype, shape, use_global_stats=True):
-        paddle.seed(2023)
-        x = paddle.rand(shape, dtype=dtype)
-        x.stop_gradient = False
-        c = shape[1]
-        mean = paddle.zeros([c], dtype=dtype)
-        var = paddle.ones([c], dtype=dtype)
-        scale = paddle.rand([c], dtype=dtype)
-        bias = paddle.rand([c], dtype=dtype)
-
-        def net(x, mean, var, scale, bias):
-            y = paddle.nn.functional.batch_norm(
-                x,
-                mean,
-                var,
-                scale,
-                bias,
-                training=True,
-                use_global_stats=use_global_stats,
-                data_format=data_format,
-            )
-            return paddle.sum(y * y)
-
-        fn = paddle.jit.to_static(
-            net,
-            input_spec=[
-                paddle.static.InputSpec(shape=shape, dtype=dtype),
-                paddle.static.InputSpec(shape=[c], dtype=dtype),
-                paddle.static.InputSpec(shape=[c], dtype=dtype),
-                paddle.static.InputSpec(shape=[c], dtype=dtype),
-                paddle.static.InputSpec(shape=[c], dtype=dtype),
-            ],
-            full_graph=True,
-        )
-        tensors = [x, mean, var, scale, bias]
-        fn(*tensors)
-        concrete = fn.get_concrete_program(*tensors)[-1].program
-        return [op.name() for op in concrete.forward_program.global_block().ops]
+    Reuses check_decomposed, which enables the forward primitive decomposition
+    and asserts that both pd_op.batch_norm and pd_op.batch_norm_ are gone.
+    """
 
     def test_fp64_is_decomposed(self):
-        ops = self.ops_of("NCHW", "float64", [2, 16, 8, 8])
-        self.assertNotIn("pd_op.batch_norm_", ops)
+        self.check_decomposed([2, 16, 8, 8], "NCHW", True, "float64")
 
     def test_non_4d_is_decomposed(self):
-        ops = self.ops_of("NCHW", "float32", [2, 16, 8])
-        self.assertNotIn("pd_op.batch_norm_", ops)
+        self.check_decomposed([2, 16, 8], "NCHW", True, "float32")
 
     def test_mini_batch_is_decomposed(self):
-        ops = self.ops_of(
-            "NCHW", "float32", [2, 16, 8, 8], use_global_stats=False
-        )
-        self.assertNotIn("pd_op.batch_norm_", ops)
+        self.check_decomposed([2, 16, 8, 8], "NCHW", False, "float32")
 
 
 if __name__ == "__main__":
