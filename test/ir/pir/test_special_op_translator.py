@@ -450,7 +450,36 @@ class TestAssignTensorArrayOpTranscriber(unittest.TestCase):
                 full_graph=True,
             )
             pir_prog = pir.translate_to_pir(static_fn.main_program.desc)
-            self.assertIsNotNone(pir_prog)
+
+            def collect_ops(block):
+                ops = []
+                for op in block.ops:
+                    ops.append(op)
+                    for sub_block in op.blocks():
+                        ops.extend(collect_ops(sub_block))
+                return ops
+
+            def collect_nested_ops(block, is_root=True):
+                ops = []
+                for op in block.ops:
+                    if not is_root:
+                        ops.append(op)
+                    for sub_block in op.blocks():
+                        ops.extend(collect_nested_ops(sub_block, is_root=False))
+                return ops
+
+            all_ops = collect_ops(pir_prog.global_block())
+            nested_ops = collect_nested_ops(pir_prog.global_block())
+            nested_op_names = [op.name() for op in nested_ops]
+            self.assertIn("pd_op.assign_array_", nested_op_names)
+            for op in all_ops:
+                if op.name() == "pd_op.assign_array_":
+                    self.assertTrue(len(op.results()) > 0)
+                    for res in op.results():
+                        self.assertTrue(res.is_dense_tensor_array_type())
+                elif op.name() == "pd_op.assign_out_":
+                    for operand in op.operands_source():
+                        self.assertFalse(operand.is_dense_tensor_array_type())
 
 
 if __name__ == "__main__":
