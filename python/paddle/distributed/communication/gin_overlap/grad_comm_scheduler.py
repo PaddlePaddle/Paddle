@@ -40,13 +40,31 @@ Configuration (``strategy.hybrid_configs["sharding_configs"]``)
   - GIN connection topology: ``sharding`` (dense) uses ``NCCL_GIN_CONNECTION_RAIL``; ``moe_sharding`` (expert) uses
     ``NCCL_GIN_CONNECTION_RAIL`` when ``ranks_per_node == 1`` and automatically uses ``NCCL_GIN_CONNECTION_FULL``
     when ``ranks_per_node > 1``. Requires runtime NCCL >= 2.31.0.
+  - ``gin_overlap_inter_algo``: inter-node reduce_scatter / gather strategy, ``'auto'`` (default), ``'direct'``,
+    or ``'mesh2d'``. Under ``'auto'``, groups with more than ``gin_overlap_mesh_threshold`` (default ``32``) nodes
+    resolve a two-hop 2D mesh (``R x C``); explicit ``'mesh2d'`` raises ``ValueError`` when the dense node count
+    cannot be factored into ``R x C`` (``R >= 2, C >= 2``). Until 2D mesh execution is wired into
+    ``GinGradCommScheduler`` in a follow-up change, a resolved 2D mesh falls back to ``'direct'`` with a warning
+    under ``'auto'`` (with empty ``gin_overlap_mesh_shape``) and raises ``NotImplementedError`` when requested
+    via ``'mesh2d'`` or a non-empty ``gin_overlap_mesh_shape`` (while ``gin_overlap_mesh_shape`` is ignored with a
+    warning when ``gin_overlap_inter_algo='direct'``).
+  - ``gin_overlap_mesh_threshold``: positive integer (>= 1) node-count threshold above which
+    ``gin_overlap_inter_algo='auto'`` resolves 2D mesh; default ``32``.
+  - ``gin_overlap_mesh_shape``: optional ``'RxC'`` (``R >= 2, C >= 2``) override for the ``sharding`` (dense)
+    group mesh shape when ``gin_overlap_inter_algo != 'direct'`` (empty string = automatic factorization; ignored
+    with a warning when ``gin_overlap_inter_algo='direct'``, and raises ``ValueError`` if ``R * C`` does not match
+    the dense node count).
 """
 
+from __future__ import annotations
+
 import copy
+import math
 import os
 import statistics
 import zlib
 from collections import Counter
+from dataclasses import dataclass
 
 import paddle
 import paddle.distributed as dist
@@ -72,6 +90,10 @@ _BUILD_HINT = (
 # Default GIN contexts requested for each device communicator (a hint; reduced from 8 to 2).
 # Configured by sharding_configs.gin_overlap_contexts.
 GIN_CONTEXTS = 2
+# Default node-count threshold above which inter_algo="auto" switches from
+# direct inter-node puts to two-hop 2D mesh (RxC). Configured by
+# sharding_configs.gin_overlap_mesh_threshold.
+GIN_MESH_THRESHOLD = 32
 # Size of the mark ring of release().
 NUM_WINDOW_MARKS = 1024
 # Intra-node arrival counters per dense bucket (ranks per node <= 16).
@@ -443,6 +465,167 @@ def _recv_pool_sizes(
     return sizes
 
 
+@dataclass(frozen=True)
+class _Mesh2DLayout:
+    """Strided coordinate layout of a 2D node mesh (rows x cols nodes, each
+    with ranks_per_node local ranks):
+      rank = row * row_stride + col * col_stride + local_rank.
+
+    Row-major (col_major=False): row_stride = cols * ranks_per_node,
+      col_stride = ranks_per_node (uses row_send transpose buffer).
+    Column-major (col_major=True, requires ranks_per_node == 1):
+      row_stride = 1, col_stride = rows (columns are contiguous in
+      send_window, so no row_send buffer is needed).
+    """
+
+    rows: int
+    cols: int
+    ranks_per_node: int
+    col_major: bool = False
+
+    def __post_init__(self):
+        if self.rows < 2 or self.cols < 2:
+            raise ValueError(
+                f"gin_overlap: mesh2d shape must satisfy R >= 2 and C >= 2, "
+                f"got {self.rows}x{self.cols}"
+            )
+        if self.col_major and self.ranks_per_node != 1:
+            raise ValueError(
+                f"gin_overlap: column-major mesh2d requires "
+                f"ranks_per_node == 1, got {self.ranks_per_node}"
+            )
+
+    @property
+    def shape(self):
+        return (self.rows, self.cols)
+
+    @property
+    def row_stride(self):
+        return 1 if self.col_major else self.cols * self.ranks_per_node
+
+    @property
+    def col_stride(self):
+        return self.rows if self.col_major else self.ranks_per_node
+
+    @property
+    def total_size(self):
+        return self.rows * self.cols * self.ranks_per_node
+
+    @property
+    def has_row_send(self):
+        return not self.col_major
+
+    def rank(self, row, col, local_rank=0):
+        return row * self.row_stride + col * self.col_stride + local_rank
+
+    def row(self, rank):
+        return (rank // self.row_stride) % self.rows
+
+    def col(self, rank):
+        return (rank // self.col_stride) % self.cols
+
+    def local(self, rank):
+        return rank % self.ranks_per_node
+
+    def row_member_indices(self, row):
+        return tuple(
+            self.rank(row, col, local_rank)
+            for col in range(self.cols)
+            for local_rank in range(self.ranks_per_node)
+        )
+
+    def col_member_indices(self, col, local_rank=0):
+        return tuple(
+            self.rank(row, col, local_rank) for row in range(self.rows)
+        )
+
+
+def _default_mesh2d_col_major(kind):
+    """Coordinate-order policy by bucket kind (must stay aligned with C++
+    GinGradCommScheduler, where expert uses column-major and dense uses
+    row-major): expert groups (L == 1) use column-major so columns are
+    contiguous in send_window without a row_send transpose buffer; dense uses
+    row-major."""
+    return kind == "expert"
+
+
+def _make_mesh2d_layout(kind, mesh, group_layout):
+    """Validates and converts a mesh shape tuple or _Mesh2DLayout into a
+    _Mesh2DLayout for `group_layout` (or returns None when mesh is None)."""
+    if mesh is None:
+        return None
+    if group_layout is None:
+        raise ValueError(
+            f"gin_overlap: invalid {kind} mesh2d shape {mesh!r} with no "
+            "group layout"
+        )
+    expected_col_major = _default_mesh2d_col_major(kind)
+    if isinstance(mesh, _Mesh2DLayout):
+        rows, cols, col_major = mesh.rows, mesh.cols, mesh.col_major
+        if col_major != expected_col_major:
+            raise ValueError(
+                f"gin_overlap: {kind} mesh2d requires "
+                f"col_major={expected_col_major} to match C++ "
+                f"GinGradCommScheduler, got col_major={col_major}"
+            )
+        if mesh.ranks_per_node != group_layout.ranks_per_node:
+            raise ValueError(
+                f"gin_overlap: {kind} mesh2d ranks_per_node="
+                f"{mesh.ranks_per_node} does not match group "
+                f"ranks_per_node={group_layout.ranks_per_node}"
+            )
+    else:
+        rows, cols = mesh
+        col_major = expected_col_major
+    if (
+        (col_major and group_layout.ranks_per_node != 1)
+        or rows < 2
+        or cols < 2
+        or rows * cols != group_layout.num_nodes
+    ):
+        extra = (
+            f"moe_sharding num_nodes={group_layout.num_nodes}, "
+            f"ranks_per_node={group_layout.ranks_per_node}"
+            if kind == "expert"
+            else f"num_nodes={group_layout.num_nodes}"
+        )
+        raise ValueError(
+            f"gin_overlap: invalid {kind} mesh2d shape {rows}x{cols} for {extra}"
+        )
+    return (
+        mesh
+        if isinstance(mesh, _Mesh2DLayout)
+        else _Mesh2DLayout(
+            rows=rows,
+            cols=cols,
+            ranks_per_node=group_layout.ranks_per_node,
+            col_major=col_major,
+        )
+    )
+
+
+@dataclass
+class _KindLayout:
+    """Per-kind (dense or expert) window sizes, mesh layout, and offsets."""
+
+    kind: str
+    group_layout: object
+    numels: list
+    order: list
+    mesh_layout: _Mesh2DLayout | None
+    send_offsets: list
+    send_bytes: int
+    recv_bytes: int = 0
+    col_recv_bytes: int = 0
+    mesh_segments: dict | None = None
+    host_bytes: int = 0
+    col_host_bytes: int = 0
+    credit_col_offset: int = 0
+    gather_arrive_offset: int = 0
+    gather_intra_arrive_offset: int = 0
+    gather_col_arrive_offset: int = 0
+
+
 class _Layout:
     """Window, recv pool and host window layout of both groups (see the module docstring). Collective: computes
     lower bounds with all_reduce and checks with a crc that every rank has the same layout."""
@@ -721,39 +904,424 @@ class _Layout:
             )  # fmt: skip
 
 
-def _gin_contexts(cfg=None):
-    """GIN context count hint requested for each device communicator
-    (configured by sharding_configs.gin_overlap_contexts, default
-    GIN_CONTEXTS=2). Must be an integer >= 1."""
+def _gin_positive_int(cfg, attr):
     if cfg is None:
         cfg = _sharding_configs()
-    raw = cfg.gin_overlap_contexts
+    raw = getattr(cfg, attr)
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise ValueError(
-            "gin_overlap: sharding_configs.gin_overlap_contexts must be an "
-            f"integer >= 1, got {raw!r}"
+            f"gin_overlap: sharding_configs.{attr} must be an integer >= 1, "
+            f"got {raw!r}"
         )
     if raw < 1:
         raise ValueError(
-            "gin_overlap: sharding_configs.gin_overlap_contexts must be >= 1, "
-            f"got {raw}"
+            f"gin_overlap: sharding_configs.{attr} must be >= 1, got {raw}"
         )
     return raw
 
 
-def _check_gin_config_consistent(dense_layout, expert_layout, gin_contexts):
-    """Collective: verifies all ranks agree on gin_contexts before any
-    ncclDevCommCreate call (mismatched gin_contexts deadlocks inside NCCL
-    GDAKI context creation)."""
-    checks = [(gin_contexts, dense_layout.group)]
+def _gin_contexts(cfg=None):
+    """GIN context count hint requested for each device communicator
+    (configured by sharding_configs.gin_overlap_contexts, default
+    GIN_CONTEXTS=2). Must be an integer >= 1."""
+    return _gin_positive_int(cfg, "gin_overlap_contexts")
+
+
+def _gin_inter_algo(cfg=None):
+    """Inter-node reduce_scatter / gather strategy (configured by
+    sharding_configs.gin_overlap_inter_algo, default 'auto'): 'auto',
+    'direct', or 'mesh2d'. Empty or whitespace-only strings fall back to
+    'auto'."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_inter_algo
+    if not isinstance(raw, str):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_inter_algo must be "
+            f"'auto', 'direct', or 'mesh2d', got {raw!r}"
+        )
+    value = raw.strip().lower()
+    if value == "":
+        return "auto"
+    if value not in ("auto", "direct", "mesh2d"):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_inter_algo must be "
+            f"'auto', 'direct', or 'mesh2d', got {raw!r}"
+        )
+    return value
+
+
+def _gin_mesh_threshold(cfg=None):
+    """Node-count threshold above which inter_algo='auto' activates mesh2d
+    (configured by sharding_configs.gin_overlap_mesh_threshold, default
+    GIN_MESH_THRESHOLD=32). Must be an integer >= 1."""
+    return _gin_positive_int(cfg, "gin_overlap_mesh_threshold")
+
+
+def _gin_mesh_shape(cfg=None):
+    """Optional explicit RxC 2D-mesh shape override for the sharding (dense)
+    group (configured by sharding_configs.gin_overlap_mesh_shape, default '').
+    Returns (R, C) or None (automatic factorization). Applies only to sharding
+    (dense) when inter_algo != 'direct'; moe_sharding always uses automatic
+    factorization."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_mesh_shape
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape must be in "
+            f"'RxC' format (e.g. '2x4'), got {raw!r}"
+        )
+    stripped = raw.strip()
+    if stripped == "":
+        return None
+    parts = stripped.lower().split("x")
+    if len(parts) != 2:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape must be in "
+            f"'RxC' format (e.g. '2x4'), got {raw!r}"
+        )
+    try:
+        rows, cols = int(parts[0].strip()), int(parts[1].strip())
+    except ValueError as e:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape must contain "
+            f"integer dimensions 'RxC', got {raw!r}"
+        ) from e
+    if rows < 2 or cols < 2:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_mesh_shape requires "
+            f"R >= 2 and C >= 2, got {rows}x{cols}"
+        )
+    return (rows, cols)
+
+
+def _factor_mesh2d(num_nodes):
+    """Factors num_nodes into (R, C) with R * C == num_nodes and R >= 2,
+    C >= 2, picking a pair close to sqrt(num_nodes) while preferring C
+    divisible by 32 or 16 when within 5% of the minimum R + C (so contiguous
+    16/32-node blocks land in the same row; allows R > C when needed to align
+    C, breaking ties in favor of R <= C). Returns None if num_nodes < 4 or
+    prime."""
+    if num_nodes < 4:
+        return None
+    pairs = []
+    for r in range(2, math.isqrt(num_nodes) + 1):
+        if num_nodes % r == 0:
+            c = num_nodes // r
+            pairs.append((r, c))
+            if r != c:
+                pairs.append((c, r))
+    if not pairs:
+        return None
+    best_sum = min(r + c for r, c in pairs)
+    candidates = [p for p in pairs if p[0] + p[1] <= best_sum * 1.05]
+
+    def _score(pair):
+        r, c = pair
+        align_tier = 0 if c % 32 == 0 else (1 if c % 16 == 0 else 2)
+        return (align_tier, r + c, abs(c - r), 0 if r <= c else 1)
+
+    return min(candidates, key=_score)
+
+
+def _resolve_inter_strategy(
+    num_nodes,
+    ranks_per_node,
+    what,
+    inter_algo,
+    threshold,
+    mesh_shape=None,
+    is_expert=False,
+):
+    """Resolves ('direct', None) or ('mesh2d', (R, C)) for one group."""
+    if inter_algo == "direct":
+        if mesh_shape is not None and not is_expert and dist.get_rank() == 0:
+            logger.warning(
+                f"[gin_overlap] sharding_configs.gin_overlap_mesh_shape={mesh_shape[0]}x{mesh_shape[1]} "
+                "is ignored when inter_algo='direct'"
+            )
+        return "direct", None
+
+    if not is_expert and mesh_shape is not None:
+        r, c = mesh_shape
+        if r * c != num_nodes:
+            raise ValueError(
+                f"gin_overlap: sharding_configs.gin_overlap_mesh_shape={r}x{c} expects "
+                f"{r * c} nodes, but {what} group has {num_nodes} nodes"
+            )
+        return "mesh2d", (r, c)
+
+    if inter_algo == "auto" and num_nodes <= threshold:
+        return "direct", None
+    if is_expert and ranks_per_node > 1:
+        if dist.get_rank() == 0:
+            logger.warning(
+                f"[gin_overlap] {what} has ranks_per_node={ranks_per_node} "
+                "(> 1), which is unsupported by inter_algo=mesh2d; "
+                "falling back to inter_algo=direct"
+            )
+        return "direct", None
+
+    shape = _factor_mesh2d(num_nodes)
+    if shape is not None:
+        return "mesh2d", shape
+    if not is_expert and inter_algo == "mesh2d":
+        raise ValueError(
+            f"gin_overlap: inter_algo='mesh2d' cannot factor "
+            f"{what} num_nodes={num_nodes} into R x C (R >= 2, C >= 2)"
+        )
+    if dist.get_rank() == 0:
+        extra = "" if is_expert else f" (> threshold {threshold})"
+        logger.warning(
+            f"[gin_overlap] {what} num_nodes={num_nodes}{extra} cannot be "
+            "factored into a 2D mesh R x C (R >= 2, C >= 2); falling back "
+            "to inter_algo=direct, which incurs O(N) QPs and connection "
+            "memory growth at large node counts. Consider adjusting the "
+            "node count to a composite number to enable mesh2d."
+        )
+    return "direct", None
+
+
+def _mesh2d_subgroup_rank_tuples(rank_lists, mesh_layout, what):
+    """Returns ``(sorted_row_tuples, sorted_col_tuples)`` across all unique
+    sibling groups in ``rank_lists`` using ``mesh_layout``'s strided mapping."""
+    expected_len = mesh_layout.total_size
+    unique_rank_lists = sorted({tuple(r) for r in rank_lists})
+    row_rank_tuples = set()
+    col_rank_tuples = set()
+    for ranks in unique_rank_lists:
+        if len(ranks) != expected_len:
+            raise RuntimeError(
+                f"gin_overlap: sibling {what} group has "
+                f"{len(ranks)} ranks, expected {expected_len} for "
+                f"mesh {mesh_layout.rows}x{mesh_layout.cols} x "
+                f"{mesh_layout.ranks_per_node}"
+            )
+        for row in range(mesh_layout.rows):
+            row_rank_tuples.add(
+                tuple(ranks[idx] for idx in mesh_layout.row_member_indices(row))
+            )
+        for col in range(mesh_layout.cols):
+            for local_rank in range(mesh_layout.ranks_per_node):
+                col_rank_tuples.add(
+                    tuple(
+                        ranks[idx]
+                        for idx in mesh_layout.col_member_indices(
+                            col, local_rank
+                        )
+                    )
+                )
+    return sorted(row_rank_tuples), sorted(col_rank_tuples)
+
+
+def _create_mesh2d_new_groups(rank_lists, mesh_layout, what):
+    """Creates all unique row subgroups in wave 1 and all unique column
+    subgroups in wave 2 via ``dist.new_group()`` in deterministic global order.
+
+    Wave 1 creates all ``R`` row groups in parallel and wave 2 creates all
+    ``C * L`` column groups in parallel under
+    ``FLAGS_eager_communication_connection=1``, avoiding extra serialization
+    waves from lexicographically interleaving column groups ahead of row groups.
+
+    Passes ``nccl_config`` with ``num_rma_ctx=0`` when supported so these
+    GIN-only subgroups do not spawn Host RMA proxy threads or full-mesh RMA QPs."""
+    row_tuples, col_tuples = _mesh2d_subgroup_rank_tuples(
+        rank_lists, mesh_layout, what
+    )
+    nccl_config = dist.create_nccl_config({"num_rma_ctx": 0})
+    new_group_kwargs = (
+        {"nccl_config": nccl_config} if nccl_config is not None else {}
+    )
+    built = {}
+    for sub_ranks in (*row_tuples, *col_tuples):
+        built[sub_ranks] = dist.new_group(list(sub_ranks), **new_group_kwargs)
+    return built
+
+
+def _gather_mesh2d_world_siblings(
+    dense_layout, dense_mesh, expert_layout, expert_mesh, world_size
+):
+    """Symmetrically collects ``(dense_ranks, dense_mesh, expert_ranks,
+    expert_mesh)`` from every rank in the default world group via a single
+    ``dist.all_gather_object()`` call.
+
+    Must be invoked by ALL ranks in the world. Returns
+    ``(dense_by_mesh, expert_by_mesh)``, each mapping a ``(rows, cols)`` mesh
+    shape to its sorted unique list of sibling rank lists."""
+    local_info = (
+        list(dense_layout.group.ranks),
+        dense_mesh,
+        list(expert_layout.group.ranks) if expert_mesh is not None else None,
+        expert_mesh,
+    )
+    gathered = []
+    dist.all_gather_object(gathered, local_info)
+
+    dense_by_mesh, expert_by_mesh, covered = {}, {}, set()
+    for dense_ranks, d_mesh, expert_ranks, e_mesh in gathered:
+        dense_tuple = tuple(dense_ranks)
+        covered.update(dense_tuple)
+        if d_mesh is not None:
+            dense_by_mesh.setdefault(tuple(d_mesh), set()).add(dense_tuple)
+        if e_mesh is not None:
+            expert_by_mesh.setdefault(tuple(e_mesh), set()).add(
+                tuple(expert_ranks)
+            )
+
+    if len(covered) < world_size:
+        raise RuntimeError(
+            "gin_overlap: dist.all_gather_object() returned incomplete "
+            f"sibling rank lists covering {len(covered)}/{world_size} ranks; "
+            "creating mesh2d subgroups from incomplete sibling groups would "
+            "misalign dist.new_group() global group IDs"
+        )
+    return tuple(
+        {
+            mesh_key: [list(ranks) for ranks in sorted(rank_set)]
+            for mesh_key, rank_set in sorted(by_mesh.items())
+        }
+        for by_mesh in (dense_by_mesh, expert_by_mesh)
+    )
+
+
+def _build_mesh2d_subgroups(
+    group_layout,
+    mesh,
+    hcg,
+    is_expert=False,
+    sibling_rank_lists=None,
+):
+    """Partitions ``group_layout`` into ``(row_layout, col_layout)`` for an
+    ``R x C`` 2D node mesh without creating a device communicator on the full
+    group.
+
+    Uses pure 2-wave ``dist.new_group()`` creation across all sibling groups in
+    identical global order so TCPStore group IDs never collide under TP / EP /
+    PP: Wave 1 creates all unique row subgroups in parallel and Wave 2 creates
+    all unique column subgroups in parallel.
+
+    This helper never initiates an implicit world-level collective such as
+    ``dist.all_gather_object()``. Callers must either pass
+    ``sibling_rank_lists`` (collected symmetrically across the world) or supply
+    an ``hcg`` implementing ``_fsdp_comm_lists(is_expert=...)``; otherwise
+    single-global-group layouts use ``[list(my_ranks)]`` and partial groups
+    (``len(my_ranks) < world_size``) fail fast with ``RuntimeError``."""
+    kind = "expert" if is_expert else "dense"
+    mesh_layout = _make_mesh2d_layout(kind, mesh, group_layout)
+    my_ranks = tuple(group_layout.group.ranks)
+    my_row = mesh_layout.row(group_layout.rank)
+    my_col = mesh_layout.col(group_layout.rank)
+    my_local = mesh_layout.local(group_layout.rank)
+    my_row_ranks = tuple(
+        my_ranks[idx] for idx in mesh_layout.row_member_indices(my_row)
+    )
+    my_col_ranks = tuple(
+        my_ranks[idx]
+        for idx in mesh_layout.col_member_indices(my_col, my_local)
+    )
+
+    if sibling_rank_lists is not None:
+        all_rank_lists = sibling_rank_lists
+    elif hcg is not None and hasattr(hcg, "_fsdp_comm_lists"):
+        all_rank_lists = hcg._fsdp_comm_lists(is_expert=is_expert)
+    else:
+        all_rank_lists = None
+
+    if not all_rank_lists or my_ranks not in {tuple(r) for r in all_rank_lists}:
+        world_size = dist.get_world_size()
+        if len(my_ranks) < world_size:
+            source = (
+                "sibling_rank_lists"
+                if sibling_rank_lists is not None
+                else "hcg._fsdp_comm_lists"
+            )
+            raise RuntimeError(
+                f"gin_overlap: cannot build mesh2d subgroups for "
+                f"{group_layout.what} because {source} did not provide "
+                f"sibling rank lists containing this group (group "
+                f"size={len(my_ranks)} < world_size={world_size}); creating "
+                "subgroups from only local ranks would misalign "
+                "dist.new_group() global group IDs across sibling groups"
+            )
+        all_rank_lists = [list(my_ranks)]
+
+    built = _create_mesh2d_new_groups(
+        all_rank_lists, mesh_layout, group_layout.what
+    )
+    row_layout = _GroupLayout(built[my_row_ranks], f"{group_layout.what}_row")
+    col_layout = _GroupLayout(built[my_col_ranks], f"{group_layout.what}_col")
+    if (
+        row_layout.size,
+        row_layout.ranks_per_node,
+        row_layout.node_index,
+        row_layout.rank_in_node,
+        col_layout.size,
+        col_layout.ranks_per_node,
+        col_layout.node_index,
+        col_layout.rank_in_node,
+    ) != (
+        mesh_layout.cols * mesh_layout.ranks_per_node,
+        mesh_layout.ranks_per_node,
+        my_col,
+        my_local,
+        mesh_layout.rows,
+        1,
+        my_row,
+        0,
+    ):
+        raise RuntimeError(
+            f"gin_overlap: mesh2d subgroup topology mismatch for "
+            f"{group_layout.what} ({mesh_layout.rows}x{mesh_layout.cols}): "
+            f"row_group=(size={row_layout.size}, rpn={row_layout.ranks_per_node}, "
+            f"node={row_layout.node_index}, local={row_layout.rank_in_node}), "
+            f"col_group=(size={col_layout.size}, rpn={col_layout.ranks_per_node}, "
+            f"node={col_layout.node_index}, local={col_layout.rank_in_node})"
+        )
+    return row_layout, col_layout
+
+
+def _check_gin_config_consistent(
+    dense_layout,
+    expert_layout,
+    gin_contexts,
+    inter_algo="auto",
+    mesh_threshold=GIN_MESH_THRESHOLD,
+    mesh_shape=None,
+):
+    """Collective: verifies all ranks agree on GIN communicator and inter-node
+    strategy settings before _resolve_inter_strategy(), _Layout collectives, or
+    any ncclDevCommCreate call (mismatched gin_contexts deadlocks inside NCCL
+    GDAKI context creation; mismatched inter_algo / mesh_threshold /
+    mesh_shape causes local ValueError divergence or mismatched-shape
+    all_reduce deadlocks inside _Layout)."""
+    checks = [
+        (
+            (gin_contexts, inter_algo, mesh_threshold, mesh_shape),
+            dense_layout.group,
+        )
+    ]
     if expert_layout is not None:
-        checks.append((gin_contexts, expert_layout.group))
+        checks.append(
+            (
+                (gin_contexts, inter_algo, mesh_threshold),
+                expert_layout.group,
+            )
+        )
     if not _all_ranks_same(checks, dense_layout.group):
         raise RuntimeError(
-            f"gin_overlap: gin_contexts ({gin_contexts}) differs between "
-            "ranks (dense must match over the sharding group, expert over "
-            "the moe_sharding group); ensure "
-            "sharding_configs.gin_overlap_contexts is set identically on "
+            "gin_overlap: GIN communicator settings "
+            f"(gin_contexts={gin_contexts}, "
+            f"inter_algo={inter_algo!r}, "
+            f"mesh_threshold={mesh_threshold}, "
+            f"mesh_shape={mesh_shape!r}) differ between ranks "
+            "(dense must match over the sharding group, expert over the "
+            "moe_sharding group); ensure sharding_configs.gin_overlap_contexts, "
+            "sharding_configs.gin_overlap_inter_algo, "
+            "sharding_configs.gin_overlap_mesh_threshold, and "
+            "sharding_configs.gin_overlap_mesh_shape are set identically on "
             "every rank"
         )
 
@@ -1011,6 +1579,178 @@ def _select_1d_2d(opt, world, moe_group, where):
     return expert_1d + expert_2d, dense_1d + dense_2d, expert_2d, dense_2d
 
 
+def _discover_mesh2d_siblings(
+    hcg,
+    dense_kind_layout,
+    expert_kind_layout,
+    inter_algo,
+    mesh_threshold,
+    mesh_shape,
+    pp_degree,
+    moe_group,
+):
+    """Symmetric sibling discovery across the world before mesh2d
+    dist.new_group() calls; returns ``(dense_by_mesh, expert_by_mesh,
+    sync_expert_mesh_for_pp)``.
+    - Standard hcg with _fsdp_comm_lists uses an unconditional 20-byte PP MAX
+      all_reduce over ``pp_group`` when ``pp_degree > 1`` (no local
+      nranks/factorization gate and no world all_gather_object).
+    - Custom hcg without _fsdp_comm_lists runs one world all_gather_object()
+      when mesh2d is possible on partial groups."""
+    if inter_algo == "direct":
+        return None, None, None
+    dense_layout = dense_kind_layout.group_layout
+    dense_mesh = (
+        dense_kind_layout.mesh_layout.shape
+        if dense_kind_layout.mesh_layout is not None
+        else None
+    )
+    expert_layout = (
+        expert_kind_layout.group_layout
+        if expert_kind_layout is not None
+        else None
+    )
+    expert_mesh = (
+        expert_kind_layout.mesh_layout.shape
+        if expert_kind_layout is not None
+        and expert_kind_layout.mesh_layout is not None
+        else None
+    )
+    if hcg is None or not hasattr(hcg, "_fsdp_comm_lists"):
+        world_size = dist.get_world_size()
+        local_size = dense_layout.local_size
+        world_nodes = (
+            world_size // local_size
+            if world_size % local_size == 0
+            else world_size
+        )
+        mesh2d_possible = world_nodes >= 4 and (
+            inter_algo == "mesh2d"
+            or mesh_shape is not None
+            or world_nodes > mesh_threshold
+        )
+        has_partial = dense_layout.size < world_size or (
+            moe_group is not None
+            and 4 <= getattr(moe_group, "nranks", 0) < world_size
+        )
+        if mesh2d_possible and has_partial:
+            dense_by_mesh, expert_by_mesh = _gather_mesh2d_world_siblings(
+                dense_layout, dense_mesh, expert_layout, expert_mesh, world_size
+            )
+            return dense_by_mesh, expert_by_mesh, None
+        return None, None, None
+
+    if pp_degree > 1:
+        pp_group = (
+            hcg.get_pipe_parallel_group()
+            if hasattr(hcg, "get_pipe_parallel_group")
+            else None
+        )
+        if pp_group is None:
+            raise RuntimeError(
+                "gin_overlap: cannot align mesh2d subgroups across "
+                f"pp_degree={pp_degree} stages because hcg did not provide "
+                "a pipe_parallel_group"
+            )
+        # Unconditional across every rank in pp_group (independent of local
+        # moe_group size or factorability) so heterogeneous PP stages never
+        # diverge on collective participation.
+        sentinel = -(1 << 30)
+        sync_info = paddle.to_tensor(
+            [
+                int(expert_mesh is not None),
+                expert_mesh[0] if expert_mesh is not None else 0,
+                expert_mesh[1] if expert_mesh is not None else 0,
+                -expert_mesh[0] if expert_mesh is not None else sentinel,
+                -expert_mesh[1] if expert_mesh is not None else sentinel,
+            ],
+            dtype="int32",
+        )
+        dist.all_reduce(sync_info, op=dist.ReduceOp.MAX, group=pp_group)
+        if int(sync_info[0]) == 1:
+            max_rows, max_cols = int(sync_info[1]), int(sync_info[2])
+            min_rows, min_cols = -int(sync_info[3]), -int(sync_info[4])
+            if (max_rows, max_cols) != (min_rows, min_cols):
+                raise RuntimeError(
+                    "gin_overlap: inconsistent moe_sharding mesh2d shapes "
+                    f"across PP stages (rows in [{min_rows}, {max_rows}], "
+                    f"cols in [{min_cols}, {max_cols}])"
+                )
+            if expert_mesh is None:
+                return None, None, (max_rows, max_cols)
+    return None, None, None
+
+
+def _setup_mesh2d_subgroups(
+    kind_layout,
+    by_mesh,
+    hcg,
+    *,
+    sync_mesh_for_pp=None,
+):
+    """Creates mesh2d (row_layout, col_layout) for one kind while aligning
+    dist.new_group() calls across sibling groups and heterogeneous PP stages."""
+    is_expert = kind_layout.kind == "expert"
+    what = "moe_sharding" if is_expert else "sharding"
+    mesh_layout = kind_layout.mesh_layout
+    sibling_rpn = 1 if is_expert else kind_layout.group_layout.ranks_per_node
+    sibling_col_major = (
+        mesh_layout.col_major
+        if mesh_layout is not None
+        else _default_mesh2d_col_major(kind_layout.kind)
+    )
+
+    def _create_other(mesh_shape, rank_lists):
+        _create_mesh2d_new_groups(
+            rank_lists,
+            _Mesh2DLayout(
+                rows=mesh_shape[0],
+                cols=mesh_shape[1],
+                ranks_per_node=sibling_rpn,
+                col_major=sibling_col_major,
+            ),
+            what,
+        )
+
+    row_layout, col_layout = None, None
+    if by_mesh is not None:
+        for mesh_key, rank_lists in by_mesh.items():
+            if mesh_layout is not None and mesh_key == mesh_layout.shape:
+                row_layout, col_layout = _build_mesh2d_subgroups(
+                    kind_layout.group_layout,
+                    mesh_layout,
+                    hcg,
+                    is_expert=is_expert,
+                    sibling_rank_lists=rank_lists,
+                )
+            else:
+                _create_other(mesh_key, rank_lists)
+    elif mesh_layout is not None:
+        row_layout, col_layout = _build_mesh2d_subgroups(
+            kind_layout.group_layout,
+            mesh_layout,
+            hcg,
+            is_expert=is_expert,
+        )
+    elif sync_mesh_for_pp is not None:
+        comm_lists = hcg._fsdp_comm_lists(is_expert=is_expert)
+        if not comm_lists:
+            raise RuntimeError(
+                f"gin_overlap: cannot align {what} mesh2d subgroups across "
+                f"heterogeneous PP stages because "
+                f"hcg._fsdp_comm_lists(is_expert={is_expert}) returned no "
+                "sibling rank lists"
+            )
+        _create_other(sync_mesh_for_pp, comm_lists)
+    if mesh_layout is not None and row_layout is None:
+        raise RuntimeError(
+            f"gin_overlap: mesh2d is enabled for {what} with shape "
+            f"{mesh_layout.rows}x{mesh_layout.cols}, but no matching sibling "
+            "subgroup was built"
+        )
+    return row_layout, col_layout
+
+
 def _hook_action():
     from paddle.distributed.fleet.utils.tensor_fusion_helper import HOOK_ACTION
 
@@ -1071,6 +1811,9 @@ def build_grad_comm_scheduler(opt):
             f"sharding_configs.gin_overlap_timeout must be positive, got {cfg.gin_overlap_timeout}"
         )
     gin_contexts = _gin_contexts(cfg)
+    inter_algo = _gin_inter_algo(cfg)
+    mesh_threshold = _gin_mesh_threshold(cfg)
+    mesh_shape = _gin_mesh_shape(cfg)
     hcg = opt._hcg
     pp_degree = hcg.get_pipe_parallel_world_size()
     if pp_degree > 1:
@@ -1101,7 +1844,59 @@ def build_grad_comm_scheduler(opt):
         )
     dense_layout = _GroupLayout(world, "sharding")
     expert_layout = _GroupLayout(moe_group, "moe_sharding") if expert else None
-    _check_gin_config_consistent(dense_layout, expert_layout, gin_contexts)
+    _check_gin_config_consistent(
+        dense_layout,
+        expert_layout,
+        gin_contexts,
+        inter_algo=inter_algo,
+        mesh_threshold=mesh_threshold,
+        mesh_shape=mesh_shape,
+    )
+    _, dense_mesh = _resolve_inter_strategy(
+        dense_layout.num_nodes,
+        dense_layout.ranks_per_node,
+        "sharding",
+        inter_algo,
+        mesh_threshold,
+        mesh_shape=mesh_shape,
+        is_expert=False,
+    )
+    _, expert_mesh = (
+        _resolve_inter_strategy(
+            expert_layout.num_nodes,
+            expert_layout.ranks_per_node,
+            "moe_sharding",
+            inter_algo,
+            mesh_threshold,
+            mesh_shape=None,
+            is_expert=True,
+        )
+        if expert
+        else ("direct", None)
+    )
+    dense_mesh_layout = _make_mesh2d_layout("dense", dense_mesh, dense_layout)
+    expert_mesh_layout = (
+        _make_mesh2d_layout("expert", expert_mesh, expert_layout)
+        if expert
+        else None
+    )
+    if dense_mesh_layout is not None or expert_mesh_layout is not None:
+        if inter_algo == "mesh2d" or mesh_shape is not None:
+            raise NotImplementedError(
+                "gin_overlap: 2D mesh inter-node execution "
+                f"(dense={dense_mesh}, expert={expert_mesh}) is not yet "
+                "wired into GinGradCommScheduler; set "
+                "sharding_configs.gin_overlap_inter_algo='direct' and "
+                "leave gin_overlap_mesh_shape empty until 2D mesh "
+                "scheduler support lands"
+            )
+        if dist.get_rank() == 0:
+            logger.warning(
+                "[gin_overlap] inter_algo='auto' resolved 2D mesh "
+                f"(dense={dense_mesh}, expert={expert_mesh}), but 2D mesh "
+                "execution is not yet wired into GinGradCommScheduler; "
+                "falling back to inter_algo='direct'"
+            )
     order = (_release_order(opt, dense), _release_order(opt, expert))
     layout = _Layout(
         dense_layout,
