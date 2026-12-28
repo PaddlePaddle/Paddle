@@ -24,6 +24,7 @@
 #include "paddle/phi/kernels/empty_kernel.h"
 #include "paddle/phi/kernels/full_kernel.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
+#include "paddle/phi/kernels/funcs/roi_align_utils.h"
 
 namespace phi {
 
@@ -185,6 +186,7 @@ void RoiAlignGradKernel(const Context& dev_ctx,
   }
 
   int64_t rois_num = boxes.dims()[0];
+  int64_t batch_size = x.dims()[0];
 
   int64_t channels = x.dims()[1];
   int64_t height = x.dims()[2];
@@ -207,6 +209,15 @@ void RoiAlignGradKernel(const Context& dev_ctx,
   auto gplace = dev_ctx.GetPlace();
   if (boxes_num) {
     int64_t boxes_batch_size = boxes_num->numel();
+    PADDLE_ENFORCE_EQ(
+        boxes_batch_size,
+        batch_size,
+        common::errors::InvalidArgument(
+            "The boxes_batch_size and imgs "
+            "batch_size must be the same. But received boxes_batch_size = %d, "
+            "batch_size = %d",
+            boxes_batch_size,
+            batch_size));
     if (boxes_num->dtype() == DataType::INT64) {
       std::vector<int64_t> boxes_num_list(boxes_batch_size);
       memory_utils::Copy(cplace,
@@ -215,13 +226,10 @@ void RoiAlignGradKernel(const Context& dev_ctx,
                          boxes_num->data<int64_t>(),
                          sizeof(int64_t) * boxes_batch_size,
                          0);
-      int64_t start = 0;
-      for (int64_t n = 0; n < boxes_batch_size; ++n) {
-        for (int64_t i = start; i < start + boxes_num_list[n]; ++i) {
-          box_batch_size[i] = n;
-        }
-        start += boxes_num_list[n];
-      }
+      funcs::FillRoIBatchIdFromBoxesNum(boxes_num_list.data(),
+                                        boxes_batch_size,
+                                        rois_num,
+                                        box_batch_size);
     } else if (boxes_num->dtype() == DataType::INT32) {
       std::vector<int> boxes_num_list(boxes_batch_size);
       memory_utils::Copy(cplace,
@@ -230,13 +238,15 @@ void RoiAlignGradKernel(const Context& dev_ctx,
                          boxes_num->data<int>(),
                          sizeof(int) * boxes_batch_size,
                          0);
-      int64_t start = 0;
-      for (int64_t n = 0; n < boxes_batch_size; ++n) {
-        for (size_t i = start; i < start + boxes_num_list[n]; ++i) {
-          box_batch_size[i] = n;
-        }
-        start += boxes_num_list[n];
-      }
+      funcs::FillRoIBatchIdFromBoxesNum(boxes_num_list.data(),
+                                        boxes_batch_size,
+                                        rois_num,
+                                        box_batch_size);
+    } else {
+      PADDLE_THROW(common::errors::InvalidArgument(
+          "The data type of boxes_num in RoIAlign must be int32 or int64, "
+          "but received %s.",
+          DataTypeToString(boxes_num->dtype())));
     }
   } else {
     auto boxes_lod = boxes.lod().back();

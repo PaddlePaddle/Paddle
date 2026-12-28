@@ -21,6 +21,7 @@
 #include "paddle/phi/common/place.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/full_kernel.h"
+#include "paddle/phi/kernels/funcs/roi_align_utils.h"
 
 namespace phi {
 
@@ -204,40 +205,10 @@ void RoiAlignKernel(const Context& dev_ctx,
                          boxes_num->data<int64_t>(),
                          sizeof(int64_t) * boxes_batch_size,
                          0);
-      int64_t start = 0;
-      for (int64_t n = 0; n < boxes_batch_size; ++n) {
-        PADDLE_ENFORCE_GE(
-            boxes_num_list[n],
-            0,
-            errors::InvalidArgument(
-                "Each element of boxes_num in RoIAlign must be >= 0, "
-                "but received boxes_num[%d] = %d.",
-                n,
-                boxes_num_list[n]));
-        PADDLE_ENFORCE_LE(
-            boxes_num_list[n],
-            rois_num - start,
-            errors::InvalidArgument(
-                "The sum of boxes_num in RoIAlign must not exceed the "
-                "number of rois (%d), but received boxes_num[%d] = %d "
-                "with prefix sum %d.",
-                rois_num,
-                n,
-                boxes_num_list[n],
-                start));
-        for (int64_t i = start; i < start + boxes_num_list[n]; ++i) {
-          roi_batch_id_data[i] = n;
-        }
-        start += boxes_num_list[n];
-      }
-      PADDLE_ENFORCE_EQ(
-          start,
-          rois_num,
-          errors::InvalidArgument(
-              "The sum of boxes_num in RoIAlign must be equal to the "
-              "number of rois (%d), but received sum = %d.",
-              rois_num,
-              start));
+      funcs::FillRoIBatchIdFromBoxesNum(boxes_num_list.data(),
+                                        boxes_batch_size,
+                                        rois_num,
+                                        roi_batch_id_data);
     } else if (boxes_num->dtype() == DataType::INT32) {
       std::vector<int> boxes_num_list(boxes_batch_size);
       memory_utils::Copy(cplace,
@@ -246,40 +217,15 @@ void RoiAlignKernel(const Context& dev_ctx,
                          boxes_num->data<int>(),
                          sizeof(int) * boxes_batch_size,
                          0);
-      int64_t start = 0;
-      for (int64_t n = 0; n < boxes_batch_size; ++n) {
-        PADDLE_ENFORCE_GE(
-            boxes_num_list[n],
-            0,
-            errors::InvalidArgument(
-                "Each element of boxes_num in RoIAlign must be >= 0, "
-                "but received boxes_num[%d] = %d.",
-                n,
-                boxes_num_list[n]));
-        PADDLE_ENFORCE_LE(
-            static_cast<int64_t>(boxes_num_list[n]),
-            rois_num - start,
-            errors::InvalidArgument(
-                "The sum of boxes_num in RoIAlign must not exceed the "
-                "number of rois (%d), but received boxes_num[%d] = %d "
-                "with prefix sum %d.",
-                rois_num,
-                n,
-                boxes_num_list[n],
-                start));
-        for (int64_t i = start; i < start + boxes_num_list[n]; ++i) {
-          roi_batch_id_data[i] = n;
-        }
-        start += boxes_num_list[n];
-      }
-      PADDLE_ENFORCE_EQ(
-          start,
-          rois_num,
-          errors::InvalidArgument(
-              "The sum of boxes_num in RoIAlign must be equal to the "
-              "number of rois (%d), but received sum = %d.",
-              rois_num,
-              start));
+      funcs::FillRoIBatchIdFromBoxesNum(boxes_num_list.data(),
+                                        boxes_batch_size,
+                                        rois_num,
+                                        roi_batch_id_data);
+    } else {
+      PADDLE_THROW(common::errors::InvalidArgument(
+          "The data type of boxes_num in RoIAlign must be int32 or int64, "
+          "but received %s.",
+          DataTypeToString(boxes_num->dtype())));
     }
   } else {
     auto lod = boxes.lod();
