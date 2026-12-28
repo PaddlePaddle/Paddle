@@ -22,6 +22,7 @@ limitations under the License. */
 #endif
 
 #include <algorithm>
+#include <limits>
 
 namespace phi {
 namespace funcs {
@@ -364,7 +365,12 @@ __inline__ __device__ T BlockReduceMaxV2(T *val) {
 
 /* Calculate the minimum of all elements in a block */
 template <typename T>
-__inline__ __device__ T BlockReduceMin(T val, warp_mask_t mask) {
+__inline__ __device__ T BlockReduceMin(
+    T val,
+    warp_mask_t mask,
+    T init = std::numeric_limits<T>::has_infinity
+                 ? std::numeric_limits<T>::infinity()
+                 : (std::numeric_limits<T>::max)()) {
   static __shared__ T shared[WARP_SIZE];
   int lane = threadIdx.x & WARP_SIZE_WIDTH_MASK;
   int wid = threadIdx.x >> WARP_SIZE_WIDTH;
@@ -375,7 +381,7 @@ __inline__ __device__ T BlockReduceMin(T val, warp_mask_t mask) {
 
   // align block_span to warpSize
   int block_span = (blockDim.x + warpSize - 1) >> WARP_SIZE_WIDTH;
-  val = (lane < block_span) ? shared[lane] : (T)(FLT_MAX);
+  val = (lane < block_span) ? shared[lane] : init;
   val = WarpReduceMin(val, mask);
 
   return val;

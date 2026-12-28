@@ -104,23 +104,35 @@ __global__ void ReduceMaxWithSubtract(const T* x,
   }
 }
 
-template <typename T>
-__inline__ __device__ T BlockReduceMinInf(T val, funcs::warp_mask_t mask) {
-  static __shared__ T shared[WARP_SIZE];
-  int lane = threadIdx.x & WARP_SIZE_WIDTH_MASK;
-  int wid = threadIdx.x >> WARP_SIZE_WIDTH;
+template <typename T, typename MT>
+struct AbsDiffGetter {
+  const T* x;
+  const T* y;
+  __device__ __forceinline__ MT operator()(int64_t i) const {
+    return abs(static_cast<MT>(x[i]) - static_cast<MT>(y[i]));
+  }
+};
 
-  val = funcs::WarpReduceMin(val, mask);
-  if (lane == 0) shared[wid] = val;
-  __syncthreads();
+template <typename T, typename MT>
+struct IdentityGetter {
+  const T* in;
+  __device__ __forceinline__ MT operator()(int64_t i) const {
+    return static_cast<MT>(in[i]);
+  }
+};
 
-  // align block_span to warpSize
-  int block_span = (blockDim.x + warpSize - 1) >> WARP_SIZE_WIDTH;
-  val = (lane < block_span) ? shared[lane]
-                            : std::numeric_limits<T>::infinity();
-  val = funcs::WarpReduceMin(val, mask);
+template <typename T, typename ValueGetter>
+__device__ __forceinline__ void ReduceMinBlock(T* out,
+                                               int64_t N,
+                                               ValueGetter getter) {
+  using MT = typename MPTypeTrait<T>::Type;
+  MT min_val = std::numeric_limits<MT>::infinity();
+  CUDA_KERNEL_LOOP_TYPE(i, N, int64_t) { min_val = min(min_val, getter(i)); }
 
-  return val;
+  min_val = funcs::BlockReduceMin<MT>(min_val, FULL_MASK);
+  if (threadIdx.x == 0) {
+    out[blockIdx.x] = static_cast<T>(min_val);
+  }
 }
 
 template <typename T>
@@ -129,29 +141,13 @@ __global__ void ReduceMinWithSubtract(const T* x,
                                       T* out,
                                       int64_t N) {
   using MT = typename MPTypeTrait<T>::Type;
-  MT min_val = std::numeric_limits<MT>::infinity();
-  CUDA_KERNEL_LOOP_TYPE(i, N, int64_t) {
-    min_val = min(min_val, abs(static_cast<MT>(x[i]) - static_cast<MT>(y[i])));
-  }
-
-  min_val = BlockReduceMinInf<MT>(min_val, FULL_MASK);
-  if (threadIdx.x == 0) {
-    out[blockIdx.x] = static_cast<T>(min_val);
-  }
+  ReduceMinBlock<T>(out, N, AbsDiffGetter<T, MT>{x, y});
 }
 
 template <typename T>
 __global__ void ReduceMin1D(const T* in, T* out, int64_t N) {
   using MT = typename MPTypeTrait<T>::Type;
-  MT min_val = std::numeric_limits<MT>::infinity();
-  CUDA_KERNEL_LOOP_TYPE(i, N, int64_t) {
-    min_val = min(min_val, static_cast<MT>(in[i]));
-  }
-
-  min_val = BlockReduceMinInf<MT>(min_val, FULL_MASK);
-  if (threadIdx.x == 0) {
-    out[0] = static_cast<T>(min_val);
-  }
+  ReduceMinBlock<T>(out, N, IdentityGetter<T, MT>{in});
 }
 
 template <typename T, typename Context>

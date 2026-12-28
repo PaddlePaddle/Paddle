@@ -375,6 +375,48 @@ class TestDistRankAndInfEdgeCases(unittest.TestCase):
                     out_big, np.array(1e100, dtype='float64'), rtol=1e-5
                 )
 
+                # Backward checks for 0-D scalar and 7-D same-shape inputs
+                # (covers p_norm_grad asvector=true, axis=-1 path)
+                for dtype in ['float32', 'float64']:
+                    s_x = paddle.to_tensor(3.0, dtype=dtype, stop_gradient=False)
+                    s_y = paddle.to_tensor(7.0, dtype=dtype, stop_gradient=False)
+                    c_scalar = paddle.dist(s_x, s_y, p=2.0)
+                    c_scalar.backward()
+                    self.assertIsNotNone(s_x.grad)
+                    self.assertIsNotNone(s_y.grad)
+                    np.testing.assert_allclose(
+                        s_x.grad.numpy(),
+                        np.array(-1.0, dtype=dtype),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    np.testing.assert_allclose(
+                        s_y.grad.numpy(),
+                        np.array(1.0, dtype=dtype),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+
+                    x7_g = paddle.to_tensor(
+                        [3.0, 4.0], dtype=dtype
+                    ).reshape([1, 1, 1, 1, 1, 1, 2])
+                    x7_g.stop_gradient = False
+                    y7_g = paddle.zeros_like(x7_g)
+                    y7_g.stop_gradient = False
+                    c7 = paddle.dist(x7_g, y7_g, p=2.0)
+                    c7.backward()
+                    expected_gx7 = np.array([0.6, 0.8], dtype=dtype).reshape(
+                        [1, 1, 1, 1, 1, 1, 2]
+                    )
+                    self.assertIsNotNone(x7_g.grad)
+                    self.assertIsNotNone(y7_g.grad)
+                    np.testing.assert_allclose(
+                        x7_g.grad.numpy(), expected_gx7, rtol=1e-5, atol=1e-5
+                    )
+                    np.testing.assert_allclose(
+                        y7_g.grad.numpy(), -expected_gx7, rtol=1e-5, atol=1e-5
+                    )
+
 
 if __name__ == '__main__':
     paddle.enable_static()
