@@ -3098,6 +3098,143 @@ TEST(VMMAutoGrowthBestFitAllocatorV2,
   EXPECT_EQ((*remaining_it)->size(), handle_size);
 }
 
+// Regression: partial release of a remap destination can split it so that a
+// remaining run starts at the base of an older backing that is still
+// registered (only a stale handle entry remains there after a remap moved its
+// page away). ReleaseFreeHandleRanges registers that remaining run before
+// invoking the commit callback; without TrackRemainingAllocationsOrRestore
+// pruning the older stale owner first, adding the new owner would trip
+// "Duplicate underlying allocation base". Exercise the real Release path.
+TEST(VMMAutoGrowthBestFitAllocatorV2,
+     PartialReleaseDestinationPrunesStaleBaseOwner) {
+  auto underlying = CreateUnderlyingAllocator();
+  VMMAutoGrowthBestFitAllocatorV2 allocator(
+      underlying, 256, phi::GPUPlace(), PoolType::kLarge);
+  const size_t handle_size = underlying->handle_size();
+
+  // Skip one untouched VA page so the destination can start below the older
+  // backing's base: [destination_base, destination_base + 2h) covers the hole
+  // at destination_base and the stale leading page of the older backing.
+  underlying->AdvanceTailOffset(handle_size);
+
+  // Older backing O@old_base = [old_base, old_base + 2h). Page old_base will
+  // be moved away, leaving a stale handle entry at O's registry base; page
+  // old_base + h stays live.
+  auto old_with_block = underlying->AppendWithBlock(2 * handle_size);
+  ASSERT_TRUE(old_with_block.HasAllocation());
+  const auto old_base =
+      reinterpret_cast<VMMDevicePtr>(old_with_block.block.ptr_);
+  auto old_owner = old_with_block.TakeAllocation();
+  (void)old_with_block.TakeBlock();
+  allocator.underlying_allocations_.Add(&old_owner);
+  const auto destination_base = underlying->virtual_mem_base();
+  ASSERT_EQ(old_base, destination_base + handle_size);
+
+  // Move O's leading page to the untouched VA below it. This creates the
+  // unmapped hole at old_base while O@old_base remains registered with its
+  // stale meta at old_base.
+  auto old_source = underlying->CollectRemapSourcePages(
+      {{old_base, handle_size}}, handle_size);
+  auto lower_target = underlying->CollectUnmappedPages(
+      {{destination_base, handle_size}}, handle_size);
+  ASSERT_EQ(old_source.size(), 1UL);
+  ASSERT_EQ(lower_target.size(), 1UL);
+  ASSERT_TRUE(underlying->MoveBackingPageForRemap(
+      old_source.front(), lower_target.front(), old_source.front().meta));
+
+  // Move a second source page into old_base to complete a two-handle remap
+  // destination D@destination_base covering [destination_base,
+  // destination_base + 2h). Its second page starts exactly at O's base.
+  auto source_with_block = underlying->AppendWithBlock(handle_size);
+  ASSERT_TRUE(source_with_block.HasAllocation());
+  const auto source_base =
+      reinterpret_cast<VMMDevicePtr>(source_with_block.block.ptr_);
+  auto source_owner = source_with_block.TakeAllocation();
+  (void)source_with_block.TakeBlock();
+  auto source_pages = underlying->CollectRemapSourcePages(
+      {{source_base, handle_size}}, handle_size);
+  auto old_base_target =
+      underlying->CollectUnmappedPages({{old_base, handle_size}}, handle_size);
+  ASSERT_EQ(source_pages.size(), 1UL);
+  ASSERT_EQ(old_base_target.size(), 1UL);
+  ASSERT_TRUE(underlying->MoveBackingPageForRemap(source_pages.front(),
+                                                  old_base_target.front(),
+                                                  source_pages.front().meta));
+
+  std::vector<VMMBackingMap::MappedPage> destination_sources = {
+      old_source.front(), source_pages.front()};
+  auto staged = underlying->CreateStagedRemapDestination(
+      destination_base, destination_sources, 0, 2, PoolType::kLarge);
+  auto destination_owner =
+      underlying->AdoptRemapDestinationAllocation(staged.allocation);
+  allocator.underlying_allocations_.Add(&destination_owner);
+  // Mirror RemapTransaction::Commit clearing the temporary destination meta
+  // ownership marker after the destination owner is registered.
+  underlying->ClearRemapDestinationOwnership(destination_base, 2 * handle_size);
+
+  // Model the destination's block layout: first page mapped-free (will be
+  // partially released), second page active (stays and becomes a remaining
+  // run at old_base). O's live page at old_base + h is active too, so neither
+  // O nor D is a whole-backing release candidate.
+  auto destination_first = allocator.all_blocks_.insert(
+      allocator.all_blocks_.end(),
+      BlockV2::MakeMappedBlock(BlockType::kFree,
+                               reinterpret_cast<void*>(destination_base),
+                               handle_size,
+                               PoolType::kLarge));
+  allocator.InsertFreeBlock(destination_first);
+  allocator.all_blocks_.push_back(
+      BlockV2::MakeMappedBlock(BlockType::kActive,
+                               reinterpret_cast<void*>(old_base),
+                               handle_size,
+                               PoolType::kLarge));
+  allocator.all_blocks_.push_back(
+      BlockV2::MakeMappedBlock(BlockType::kActive,
+                               reinterpret_cast<void*>(old_base + handle_size),
+                               handle_size,
+                               PoolType::kLarge));
+  allocator.RebuildFreeBlockIndex();
+
+  // Precondition: D is split by a partial release plan that covers only its
+  // first page; the remaining run starts at O's still-registered base.
+  const auto plans =
+      allocator.CollectReleasePlans(/*require_event_ready=*/true);
+  ASSERT_EQ(plans.whole_backings.size(), 0UL);
+  ASSERT_EQ(plans.partial_backings.size(), 1UL);
+  const auto& plan = plans.partial_backings.front();
+  EXPECT_EQ(plan.allocation_base, destination_base);
+  ASSERT_EQ(plan.ranges.size(), 1UL);
+  EXPECT_EQ(plan.ranges.front().first, destination_base);
+  EXPECT_EQ(plan.ranges.front().second, handle_size);
+  auto old_owner_it = allocator.underlying_allocations_.FindByAddress(old_base);
+  ASSERT_NE(old_owner_it, allocator.underlying_allocations_.end());
+  EXPECT_EQ((*old_owner_it)->size(), 2 * handle_size);
+
+  // End-to-end: Release -> ReleasePartialBacking -> ReleaseFreeHandleRanges ->
+  // TrackRemainingAllocationsOrRestore -> PruneStaleBaseOwner. Without the
+  // stale-owner pruning this Add collides on base old_base.
+  EXPECT_NO_THROW(allocator.Release(phi::GPUPlace()));
+
+  EXPECT_TRUE(underlying->IsRangeUnmapped(destination_base, handle_size));
+  EXPECT_FALSE(underlying->IsRangeUnmapped(old_base, handle_size));
+  EXPECT_FALSE(
+      underlying->IsRangeUnmapped(old_base + handle_size, handle_size));
+
+  auto destination_remaining =
+      allocator.underlying_allocations_.FindByAddress(old_base);
+  ASSERT_NE(destination_remaining, allocator.underlying_allocations_.end());
+  EXPECT_EQ((*destination_remaining)->size(), handle_size);
+  auto old_remaining =
+      allocator.underlying_allocations_.FindByAddress(old_base + handle_size);
+  ASSERT_NE(old_remaining, allocator.underlying_allocations_.end());
+  EXPECT_EQ((*old_remaining)->size(), handle_size);
+  EXPECT_EQ(allocator.underlying_allocations_.FindByAddress(destination_base),
+            allocator.underlying_allocations_.end());
+  EXPECT_EQ(std::distance(allocator.underlying_allocations_.begin(),
+                          allocator.underlying_allocations_.end()),
+            2L);
+}
+
 TEST(VMMAutoGrowthBestFitAllocatorV2,
      ReleasePartialBackingSkipsMismatchedPlanSize) {
   auto underlying = CreateUnderlyingAllocator();
