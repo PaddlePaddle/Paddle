@@ -20,6 +20,7 @@
 #include "paddle/phi/core/dense_tensor.h"
 #include "paddle/phi/kernels/broadcast_tensors_kernel.h"
 #include "paddle/phi/kernels/full_kernel.h"
+#include "paddle/phi/kernels/funcs/common_shape.h"
 #include "paddle/phi/kernels/funcs/for_range.h"
 #include "paddle/phi/kernels/reduce_sum_kernel.h"
 
@@ -85,18 +86,7 @@ void GammainccGradKernel(const Context& dev_ctx,
     std::vector<DenseTensor*> outputs = {&b_x, &b_y};
     BroadcastTensorsKernel<T, Context>(dev_ctx, inputs, outputs);
 
-    std::vector<int64_t> y_axes;
-    int in_rank = y.dims().size();
-    int out_rank = d_out.dims().size();
-    int diff = out_rank - in_rank;
-    for (int i = 0; i < diff; ++i) {
-      y_axes.push_back(i);
-    }
-    for (int i = 0; i < in_rank; ++i) {
-      if (y.dims()[i] == 1 && d_out.dims()[i + diff] > 1) {
-        y_axes.push_back(i + diff);
-      }
-    }
+    auto y_axes = funcs::GetReduceDims(b_y, y);
 
     DenseTensor dy_b;
     T* dy_b_data = nullptr;
