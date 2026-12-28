@@ -14,8 +14,11 @@
 
 #pragma once
 
+#include <vector>
+
 #include "paddle/phi/common/amp_type_traits.h"
 #include "paddle/phi/core/dense_tensor.h"
+#include "paddle/phi/kernels/broadcast_tensors_kernel.h"
 #include "paddle/phi/kernels/funcs/for_range.h"
 
 #define MAXLOG 7.09782712893383996732E2
@@ -132,16 +135,35 @@ void GammainccKernel(const Context& dev_ctx,
                      const DenseTensor& x,
                      const DenseTensor& y,
                      DenseTensor* out) {
-  if (out && out->numel() == 0) {
+  if (!out) {
+    return;
+  }
+  if (out->numel() == 0) {
     dev_ctx.template Alloc<T>(out);
     return;
   }
-  auto numel = x.numel();
-  auto* x_data = x.data<T>();
-  auto* y_data = y.data<T>();
-  auto* out_data = dev_ctx.template Alloc<T>(out);
-  funcs::ForRange<Context> for_range(dev_ctx, numel);
-  IgammaFunctor<T> functor(y_data, x_data, out_data, numel);
-  for_range(functor);
+  auto numel = out->numel();
+  if (x.dims() == y.dims()) {
+    auto* x_data = x.data<T>();
+    auto* y_data = y.data<T>();
+    auto* out_data = dev_ctx.template Alloc<T>(out);
+    funcs::ForRange<Context> for_range(dev_ctx, numel);
+    IgammaFunctor<T> functor(y_data, x_data, out_data, numel);
+    for_range(functor);
+  } else {
+    DenseTensor b_x, b_y;
+    b_x.Resize(out->dims());
+    b_y.Resize(out->dims());
+    std::vector<const DenseTensor*> inputs = {&x, &y};
+    std::vector<DenseTensor*> outputs = {&b_x, &b_y};
+    BroadcastTensorsKernel<T, Context>(dev_ctx, inputs, outputs);
+
+    auto* x_data = b_x.data<T>();
+    auto* y_data = b_y.data<T>();
+    auto* out_data = dev_ctx.template Alloc<T>(out);
+    funcs::ForRange<Context> for_range(dev_ctx, numel);
+    IgammaFunctor<T> functor(y_data, x_data, out_data, numel);
+    for_range(functor);
+  }
 }
 }  // namespace phi

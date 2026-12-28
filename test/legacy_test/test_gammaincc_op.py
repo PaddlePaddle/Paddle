@@ -140,5 +140,99 @@ class TestGammainccOp_ZeroSize2(TestGammainccOp):
         self.shape = (0, 0)
 
 
+class TestGammainccBroadcastAndInplace(unittest.TestCase):
+    def setUp(self):
+        self.places = [paddle.CPUPlace()]
+        if core.is_compiled_with_cuda():
+            self.places.append(paddle.CUDAPlace(0))
+
+    def test_inplace_broadcast_shape_expand_error(self):
+        for place in self.places:
+            with paddle.base.dygraph.guard(place):
+                for y_shape in ([1, 1], [1, 2], [2, 3]):
+                    x = paddle.to_tensor([2.0], dtype='float32')
+                    y = paddle.ones(y_shape, dtype='float32')
+                    with self.assertRaises(ValueError):
+                        x.gammaincc_(y)
+                    self.assertEqual(list(x.shape), [1])
+                    np.testing.assert_allclose(x.numpy(), np.array([2.0]))
+
+                    x_c = paddle.to_tensor([2.0], dtype='float32')
+                    with self.assertRaises(ValueError):
+                        x_c.gammainc_(y)
+                    self.assertEqual(list(x_c.shape), [1])
+                    np.testing.assert_allclose(x_c.numpy(), np.array([2.0]))
+
+                x_scalar = paddle.to_tensor(2.0, dtype='float32')
+                with self.assertRaises(ValueError):
+                    x_scalar.gammaincc_(paddle.ones([1], dtype='float32'))
+                self.assertEqual(list(x_scalar.shape), [])
+
+                base = paddle.arange(1, 7, dtype='float32').reshape([2, 3])
+                x_view = base[:, :1]
+                orig_strides = list(x_view.strides)
+                with self.assertRaises(ValueError):
+                    x_view.gammaincc_(paddle.ones([2, 3], dtype='float32'))
+                self.assertEqual(list(x_view.shape), [2, 1])
+                self.assertEqual(list(x_view.strides), orig_strides)
+
+    def test_inplace_valid_broadcast(self):
+        for place in self.places:
+            with paddle.base.dygraph.guard(place):
+                x_np = np.array([[2.0, 3.0], [4.0, 5.0]], dtype=np.float64)
+                y_np = np.array([1.0, 2.0], dtype=np.float64)
+                x = paddle.to_tensor(x_np)
+                y = paddle.to_tensor(y_np)
+                out = x.gammaincc_(y)
+                self.assertEqual(list(x.shape), [2, 2])
+                np.testing.assert_allclose(
+                    out.numpy(),
+                    ref_gammaincc(x_np, y_np),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+    def test_out_of_place_broadcast_forward_and_backward(self):
+        for place in self.places:
+            with paddle.base.dygraph.guard(place):
+                for x_shape, y_shape in (
+                    ((2, 1), (1, 3)),
+                    ((2, 3), (3,)),
+                    ((1,), (2, 3)),
+                    ((), (2, 3)),
+                    ((2, 3), ()),
+                ):
+                    x_np = np.linspace(1.5, 3.5, int(np.prod(x_shape))).reshape(
+                        x_shape
+                    )
+                    y_np = np.linspace(1.2, 2.8, int(np.prod(y_shape))).reshape(
+                        y_shape
+                    )
+                    x = paddle.to_tensor(x_np, dtype='float64')
+                    y = paddle.to_tensor(y_np, dtype='float64')
+                    y.stop_gradient = False
+                    out = paddle.gammaincc(x, y)
+                    np.testing.assert_allclose(
+                        out.numpy(),
+                        ref_gammaincc(x_np, y_np),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    out.sum().backward()
+                    eps = 1e-6
+                    y_grad_ref = (
+                        ref_gammaincc(x_np, y_np + eps)
+                        - ref_gammaincc(x_np, y_np - eps)
+                    ) / (2.0 * eps)
+                    while y_grad_ref.ndim > y_np.ndim:
+                        y_grad_ref = y_grad_ref.sum(axis=0)
+                    for axis, dim in enumerate(y_np.shape):
+                        if dim == 1 and y_grad_ref.shape[axis] > 1:
+                            y_grad_ref = y_grad_ref.sum(axis=axis, keepdims=True)
+                    np.testing.assert_allclose(
+                        y.grad.numpy(), y_grad_ref, rtol=1e-5, atol=1e-5
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
