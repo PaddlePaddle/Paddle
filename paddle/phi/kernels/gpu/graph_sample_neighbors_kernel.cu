@@ -36,10 +36,20 @@
 
 namespace phi {
 
+// Priority-ordered validation codes so atomicMax preserves higher-priority
+// input_nodes / CSC errors over perm_buffer value errors in a single pass.
+enum GraphSampleInputError : int {
+  kGraphSampleOk = 0,
+  kGraphSampleErrPermBuffer = 1,
+  kGraphSampleErrCsc = 2,
+  kGraphSampleErrInputNode = 3,
+};
+
 template <typename T>
 __global__ void ValidateGraphSampleNeighborsInputsKernel(
     const T* col_ptr,
     const T* input_nodes,
+    const T* perm_buffer,
     int64_t n,
     int64_t len_col_ptr,
     int64_t row_size,
@@ -48,45 +58,50 @@ __global__ void ValidateGraphSampleNeighborsInputsKernel(
     bool return_eids,
     bool flag_perm_buffer,
     int* err_code) {
-  int64_t i =
-      static_cast<int64_t>(threadIdx.x) +
-      static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x);
-  if (i >= n) return;
-  int64_t node = static_cast<int64_t>(input_nodes[i]);
-  if (node < 0 || node >= len_col_ptr - 1) {
-    atomicMax(err_code, 1);
-    return;
-  }
-  int64_t begin = static_cast<int64_t>(col_ptr[node]);
-  int64_t end = static_cast<int64_t>(col_ptr[node + 1]);
-  if (begin < 0 || begin > end || end > row_size ||
-      (return_eids && end > eids_size) ||
-      (flag_perm_buffer && end > perm_buffer_size)) {
-    atomicMax(err_code, 2);
-  }
-}
-
-template <typename T>
-__global__ void ValidatePermBufferValuesKernel(const T* col_ptr,
-                                               const T* input_nodes,
-                                               const T* perm_buffer,
-                                               int64_t num_nodes,
-                                               int64_t row_size,
-                                               int64_t eids_size,
-                                               bool return_eids,
-                                               int* err_code) {
-  for (int64_t i = static_cast<int64_t>(blockIdx.x); i < num_nodes;
-       i += static_cast<int64_t>(gridDim.x)) {
+  if (!flag_perm_buffer) {
+    int64_t i =
+        static_cast<int64_t>(threadIdx.x) +
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x);
+    if (i >= n) return;
     int64_t node = static_cast<int64_t>(input_nodes[i]);
+    if (node < 0 || node >= len_col_ptr - 1) {
+      atomicMax(err_code, kGraphSampleErrInputNode);
+      return;
+    }
     int64_t begin = static_cast<int64_t>(col_ptr[node]);
     int64_t end = static_cast<int64_t>(col_ptr[node + 1]);
+    if (begin < 0 || begin > end || end > row_size ||
+        (return_eids && end > eids_size)) {
+      atomicMax(err_code, kGraphSampleErrCsc);
+    }
+    return;
+  }
+
+  for (int64_t i = static_cast<int64_t>(blockIdx.x); i < n;
+       i += static_cast<int64_t>(gridDim.x)) {
+    int64_t node = static_cast<int64_t>(input_nodes[i]);
+    if (node < 0 || node >= len_col_ptr - 1) {
+      if (threadIdx.x == 0) {
+        atomicMax(err_code, kGraphSampleErrInputNode);
+      }
+      continue;
+    }
+    int64_t begin = static_cast<int64_t>(col_ptr[node]);
+    int64_t end = static_cast<int64_t>(col_ptr[node + 1]);
+    if (begin < 0 || begin > end || end > row_size ||
+        (return_eids && end > eids_size) || end > perm_buffer_size) {
+      if (threadIdx.x == 0) {
+        atomicMax(err_code, kGraphSampleErrCsc);
+      }
+      continue;
+    }
     for (int64_t p = begin + static_cast<int64_t>(threadIdx.x); p < end;
          p += static_cast<int64_t>(blockDim.x)) {
       int64_t perm_val = static_cast<int64_t>(perm_buffer[p]);
       if (perm_val < 0 || perm_val >= row_size ||
           (return_eids && perm_val >= eids_size)) {
-        atomicMax(err_code, 3);
-        return;
+        atomicMax(err_code, kGraphSampleErrPermBuffer);
+        break;
       }
     }
   }
@@ -484,19 +499,24 @@ void GraphSampleNeighborsKernel(const Context& dev_ctx,
     const int64_t eids_size = return_eids ? eids.get_ptr()->numel() : 0;
     const int64_t perm_buffer_size =
         flag_perm_buffer ? perm_buffer.get_ptr()->numel() : 0;
+    const T* perm_data_check =
+        flag_perm_buffer ? perm_buffer.get_ptr()->data<T>() : nullptr;
     auto err_buf = memory_utils::Alloc(
         dev_ctx.GetPlace(),
         sizeof(int),
         Stream(reinterpret_cast<StreamId>(dev_ctx.stream())));
     int* err_dev_ptr = reinterpret_cast<int*>(err_buf->ptr());
-    int err_code = 0;
-    int validate_grid = static_cast<int>((bs + 127) / 128);
+    int err_code = kGraphSampleOk;
+    int validate_grid = flag_perm_buffer
+                            ? static_cast<int>(bs < 65535 ? bs : 65535)
+                            : static_cast<int>((bs + 127) / 128);
 #ifdef PADDLE_WITH_HIP
     PADDLE_ENFORCE_GPU_SUCCESS(
         hipMemsetAsync(err_dev_ptr, 0, sizeof(int), dev_ctx.stream()));
     ValidateGraphSampleNeighborsInputsKernel<T>
         <<<validate_grid, 128, 0, dev_ctx.stream()>>>(col_ptr_data,
                                                       x_data,
+                                                      perm_data_check,
                                                       bs,
                                                       len_col_ptr,
                                                       row_size,
@@ -518,6 +538,7 @@ void GraphSampleNeighborsKernel(const Context& dev_ctx,
     ValidateGraphSampleNeighborsInputsKernel<T>
         <<<validate_grid, 128, 0, dev_ctx.stream()>>>(col_ptr_data,
                                                       x_data,
+                                                      perm_data_check,
                                                       bs,
                                                       len_col_ptr,
                                                       row_size,
@@ -536,71 +557,27 @@ void GraphSampleNeighborsKernel(const Context& dev_ctx,
 #endif
     PADDLE_ENFORCE_NE(
         err_code,
-        1,
+        kGraphSampleErrInputNode,
         common::errors::InvalidArgument(
             "Each element of Input(input_nodes) must be in [0, %d).",
             len_col_ptr > 0 ? len_col_ptr - 1 : 0));
-    PADDLE_ENFORCE_EQ(
+    PADDLE_ENFORCE_NE(
         err_code,
-        0,
+        kGraphSampleErrCsc,
         common::errors::InvalidArgument(
             "Inconsistent CSC metadata in graph_sample_neighbors: "
             "colptr offsets must satisfy 0 <= colptr[node] <= "
             "colptr[node + 1] <= row.numel() (and <= eids.numel() when "
             "return_eids is true, <= perm_buffer.numel() when "
             "flag_perm_buffer is true)."));
-
-    if (flag_perm_buffer) {
-      const T* perm_data_check = perm_buffer.get_ptr()->data<T>();
-      int perm_grid = static_cast<int>(bs < 65535 ? bs : 65535);
-#ifdef PADDLE_WITH_HIP
-      PADDLE_ENFORCE_GPU_SUCCESS(
-          hipMemsetAsync(err_dev_ptr, 0, sizeof(int), dev_ctx.stream()));
-      ValidatePermBufferValuesKernel<T>
-          <<<perm_grid, 128, 0, dev_ctx.stream()>>>(col_ptr_data,
-                                                    x_data,
-                                                    perm_data_check,
-                                                    bs,
-                                                    row_size,
-                                                    eids_size,
-                                                    return_eids,
-                                                    err_dev_ptr);
-      PADDLE_ENFORCE_GPU_SUCCESS(hipGetLastError());
-      PADDLE_ENFORCE_GPU_SUCCESS(hipMemcpyAsync(&err_code,
-                                                err_dev_ptr,
-                                                sizeof(int),
-                                                hipMemcpyDeviceToHost,
-                                                dev_ctx.stream()));
-      PADDLE_ENFORCE_GPU_SUCCESS(hipStreamSynchronize(dev_ctx.stream()));
-#else
-      PADDLE_ENFORCE_GPU_SUCCESS(
-          cudaMemsetAsync(err_dev_ptr, 0, sizeof(int), dev_ctx.stream()));
-      ValidatePermBufferValuesKernel<T>
-          <<<perm_grid, 128, 0, dev_ctx.stream()>>>(col_ptr_data,
-                                                    x_data,
-                                                    perm_data_check,
-                                                    bs,
-                                                    row_size,
-                                                    eids_size,
-                                                    return_eids,
-                                                    err_dev_ptr);
-      PADDLE_ENFORCE_GPU_SUCCESS(cudaGetLastError());
-      PADDLE_ENFORCE_GPU_SUCCESS(cudaMemcpyAsync(&err_code,
-                                                 err_dev_ptr,
-                                                 sizeof(int),
-                                                 cudaMemcpyDeviceToHost,
-                                                 dev_ctx.stream()));
-      PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamSynchronize(dev_ctx.stream()));
-#endif
-      PADDLE_ENFORCE_EQ(
-          err_code,
-          0,
-          common::errors::InvalidArgument(
-              "Each element of Input(perm_buffer) for queried nodes must be "
-              "in [0, %d)%s.",
-              row_size,
-              return_eids ? " and < eids.numel()" : ""));
-    }
+    PADDLE_ENFORCE_EQ(
+        err_code,
+        kGraphSampleOk,
+        common::errors::InvalidArgument(
+            "Each element of Input(perm_buffer) for queried nodes must be "
+            "in [0, %d)%s.",
+            row_size,
+            return_eids ? " and < eids.numel()" : ""));
   }
 
   const thrust::device_ptr<const T> input(x_data);
