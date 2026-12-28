@@ -241,30 +241,60 @@ class TestReduceFusion(unittest.TestCase):
                     _ = static_fn(x)
                     """
                 )
-                subprocess.run(
-                    [sys.executable, "-c", probe],
-                    env=env,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
+                try:
+                    subprocess.run(
+                        [sys.executable, "-c", probe],
+                        env=env,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                except subprocess.CalledProcessError as exc:
+                    self.fail(
+                        "CINN CUDA source dump subprocess failed "
+                        f"(returncode={exc.returncode}).\n"
+                        f"STDOUT:\n{exc.stdout}\nSTDERR:\n{exc.stderr}"
+                    )
                 self.assertTrue(
                     os.path.exists(src_path),
                     "Expected CINN to dump generated CUDA source code.",
                 )
                 with open(src_path, encoding="utf-8") as f:
                     cuda_src = f.read()
+                input_names = sorted(
+                    set(
+                        re.findall(
+                            r"const\s+float\*\s+__restrict__\s+(\w+)", cuda_src
+                        )
+                    )
+                )
+                if not input_names:
+                    preview = "\n".join(cuda_src.splitlines()[:200])
+                    self.fail(
+                        "Expected at least one const float* input parameter "
+                        f"in generated CINN CUDA source:\n{preview}"
+                    )
+                # func(x) reduces x over axis=-1 (channel dim=64) and concats
+                # [-r[..., 32:], r[..., :32]] + r. That splits the channel loop
+                # at half=32 into 2 disjoint conditional branches (c < 32 and
+                # c >= 32), creating 2 hoisted conditional sum reductions of x
+                # (plus 1 unconditional reduction for r). GuardReduceBodyWithPredicate
+                # must wrap both conditional loads from the upstream input
+                # tensor in a ternary Select falling back to the sum identity 0.
+                input_alt = "|".join(re.escape(name) for name in input_names)
                 guarded_loads = re.findall(
-                    r"\?\s*[^:?;\n]+\[[^\]\n]+\]\s*:\s*\(?0(?:\.0+)?f?\)?",
+                    rf"\([^?\n]*\b(?:31|32)\b[^?\n]*\)\s*\?\s*"
+                    rf"\(?(?:{input_alt})\[[^\]\n]+\]\)?\s*:\s*\(?0(?:\.0+)?f?\)?",
                     cuda_src,
                 )
-                self.assertGreaterEqual(
-                    len(guarded_loads),
-                    2,
-                    "Expected >= 2 Select-guarded reduction loads in "
-                    f"generated CINN CUDA source, got {len(guarded_loads)}:\n"
-                    f"{cuda_src}",
-                )
+                if len(guarded_loads) < 2:
+                    preview = "\n".join(cuda_src.splitlines()[:200])
+                    self.fail(
+                        "Expected >= 2 Select-guarded reduction loads on "
+                        f"upstream input tensor(s) {input_names} with "
+                        "channel-split predicate (half=32) in generated CINN "
+                        f"CUDA source, got {len(guarded_loads)}:\n{preview}"
+                    )
 
 
 if __name__ == "__main__":
