@@ -373,7 +373,6 @@ class TestChannelShuffleBF16OP(OpTest):
         self.check_grad_with_place(place, ['X'], 'Out', check_pir=True)
 
 
-
 class TestChannelShuffleEmptyInput(unittest.TestCase):
     def setUp(self):
         paddle.disable_static()
