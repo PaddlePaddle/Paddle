@@ -14,6 +14,7 @@
 
 #include "paddle/phi/kernels/roi_align_grad_kernel.h"
 #include "paddle/phi/backends/gpu/gpu_info.h"
+#include "paddle/phi/kernels/gpu/roi_align_sampling.h"
 #include "paddle/phi/kernels/roi_align_deterministic_tmp.h"
 
 #include "paddle/phi/backends/gpu/cuda/cuda_graph_with_memory_pool.h"
@@ -111,20 +112,11 @@ __global__ void GPURoiAlignBackward(const IndexType nthreads,
     const T* offset_input_rois = input_rois + n * kROISize;
     int roi_batch_ind = roi_batch_id_data[n];
 
-    T roi_offset = continuous_coordinate ? T(0.5) : 0;
-    T roi_xmin = offset_input_rois[0] * spatial_scale - roi_offset;
-    T roi_ymin = offset_input_rois[1] * spatial_scale - roi_offset;
-    T roi_xmax = offset_input_rois[2] * spatial_scale - roi_offset;
-    T roi_ymax = offset_input_rois[3] * spatial_scale - roi_offset;
-
-    T roi_width = roi_xmax - roi_xmin;
-    T roi_height = roi_ymax - roi_ymin;
-    if (!continuous_coordinate) {
-      roi_width = max(roi_width, static_cast<T>(1.));
-      roi_height = max(roi_height, static_cast<T>(1.));
-    }
-    T bin_size_h = static_cast<T>(roi_height) / static_cast<T>(pooled_height);
-    T bin_size_w = static_cast<T>(roi_width) / static_cast<T>(pooled_width);
+    auto roi = GetRoiAlignSampling<T>(offset_input_rois, spatial_scale,
+                                      pooled_height, pooled_width,
+                                      sampling_ratio, continuous_coordinate);
+    const T roi_ymin = roi.ymin, roi_xmin = roi.xmin;
+    const T bin_size_h = roi.bin_h, bin_size_w = roi.bin_w;
 
     T* offset_input_grad =
         input_grad + (roi_batch_ind * channels + c) * height * width;
@@ -133,11 +125,7 @@ __global__ void GPURoiAlignBackward(const IndexType nthreads,
         out_grad + (n * channels + c) * pooled_height * pooled_width;
     const T out_grad_this_bin = offset_out_grad[ph * pooled_width + pw];
 
-    int roi_bin_grid_h = (sampling_ratio > 0)
-                             ? sampling_ratio
-                             : ceil(roi_height / pooled_height);
-    int roi_bin_grid_w =
-        (sampling_ratio > 0) ? sampling_ratio : ceil(roi_width / pooled_width);
+    const int roi_bin_grid_h = roi.grid_h, roi_bin_grid_w = roi.grid_w;
 
     const T count = roi_bin_grid_h * roi_bin_grid_w;
     for (int iy = 0; iy < roi_bin_grid_h; iy++) {
@@ -179,43 +167,6 @@ __global__ void GPURoiAlignBackward(const IndexType nthreads,
 
 
 #if defined(PADDLE_WITH_CUDA) && !defined(PADDLE_WITH_HIP)
-
-template <typename T>
-struct RoiAlignSampling {
-  T xmin, ymin, bin_h, bin_w;
-  int grid_h, grid_w;
-};
-
-template <typename T>
-__device__ RoiAlignSampling<T> GetRoiAlignSampling(
-    const T* offset_input_rois,
-    float spatial_scale,
-    int pooled_height,
-    int pooled_width,
-    int sampling_ratio,
-    bool continuous_coordinate) {
-  T roi_offset = continuous_coordinate ? T(0.5) : 0;
-    T roi_xmin = offset_input_rois[0] * spatial_scale - roi_offset;
-    T roi_ymin = offset_input_rois[1] * spatial_scale - roi_offset;
-    T roi_xmax = offset_input_rois[2] * spatial_scale - roi_offset;
-    T roi_ymax = offset_input_rois[3] * spatial_scale - roi_offset;
-
-    T roi_width = roi_xmax - roi_xmin;
-    T roi_height = roi_ymax - roi_ymin;
-    if (!continuous_coordinate) {
-      roi_width = max(roi_width, static_cast<T>(1.));
-      roi_height = max(roi_height, static_cast<T>(1.));
-    }
-    T bin_size_h = static_cast<T>(roi_height) / static_cast<T>(pooled_height);
-    T bin_size_w = static_cast<T>(roi_width) / static_cast<T>(pooled_width);
-    int roi_bin_grid_h = (sampling_ratio > 0)
-                             ? sampling_ratio
-                             : ceil(roi_height / pooled_height);
-    int roi_bin_grid_w =
-        (sampling_ratio > 0) ? sampling_ratio : ceil(roi_width / pooled_width);
-  return {roi_xmin, roi_ymin, bin_size_h, bin_size_w,
-          roi_bin_grid_h, roi_bin_grid_w};
-}
 
 template <typename T>
 __global__ void CountRoiAlignContributions(
@@ -391,9 +342,6 @@ void LaunchDeterministicRoiAlignBackward(
   }
   PADDLE_ENFORCE_GT(
       items, 0, common::errors::InvalidArgument("Invalid RoIAlign contribution count."));
-  PADDLE_ENFORCE_LE(
-      items, std::numeric_limits<int>::max(),
-      common::errors::InvalidArgument("Too many RoIAlign contributions for CUDA sort."));
 
   DenseTensor keys_t, sorted_keys_t, positions_t, sorted_positions_t;
   DenseTensor source_bins_t, weights_t, starts_t, ends_t;

@@ -134,10 +134,10 @@ class TestRoiAlignDeterministicMinRepro(unittest.TestCase):
             False,
         )
         if place == "gpu":
-            paddle.device.cuda.synchronize()
+            paddle.device.synchronize()
         y.backward(paddle.to_tensor(self.g_np))
         if place == "gpu":
-            paddle.device.cuda.synchronize()
+            paddle.device.synchronize()
         return x.grad.numpy()
 
     def test_det1_min_repro_20_repeats(self):
