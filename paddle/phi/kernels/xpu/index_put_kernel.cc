@@ -29,25 +29,17 @@ void IndexPutKernel(const Context& dev_ctx,
                     const DenseTensor& value,
                     bool accumulate,
                     DenseTensor* out) {
-  if (out && out->numel() == 0) {
-    dev_ctx.template Alloc<T>(out);
-    return;
-  }
   PADDLE_ENFORCE_EQ(
       x.dtype(),
       value.dtype(),
       common::errors::InvalidArgument(
           "The data type of tensor value must be same to the data type "
           "of tensor x."));
-  PADDLE_ENFORCE_EQ(
-      indices.empty(),
-      false,
-      common::errors::InvalidArgument("Indices cannot be empty."));
-  const int64_t total_dims = x.dims().size();
-  PADDLE_ENFORCE_LE(
-      total_dims,
-      6,
-      errors::InvalidArgument("Dims of input tensor should be less than 7."));
+  funcs::ValidateIndexPutIndicesCount(x.dims(), indices);
+  if (out && out->numel() == 0) {
+    dev_ctx.template Alloc<T>(out);
+    return;
+  }
 
   // All bool indices are converted to integers currently
   std::vector<DenseTensor> tmp_args;

@@ -218,13 +218,6 @@ void IndexPutGradKernel(const Context& dev_ctx,
     }
     return;
   }
-  PADDLE_ENFORCE_LE(
-      int_indices_v.size(),
-      static_cast<size_t>(x.dims().size()),
-      common::errors::InvalidArgument(
-          "Too many indices for tensor of dimension %d (got %zu).",
-          x.dims().size(),
-          int_indices_v.size()));
   auto bd_dim = funcs::BroadCastTensorsDims(int_indices_v);
 
   std::vector<int64_t> res_dim_v(vectorize(bd_dim));
