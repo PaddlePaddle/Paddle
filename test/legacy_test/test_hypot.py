@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from unittest import mock
 
 import numpy as np
 from op_test import get_device_place, get_places, paddle_static_guard
@@ -345,6 +346,57 @@ class TestHypotOverflowAndEdgeCases(unittest.TestCase):
                     np.testing.assert_allclose(sres.numpy(), 5.0, rtol=1e-5)
         finally:
             paddle.set_default_dtype(orig_dtype)
+
+    def test_real_scaled_fallback_path(self):
+        x_np = np.asarray(
+            [1e200, 1e308, 1e-300, 0.0, np.inf, np.nan], dtype=np.float64
+        )
+        y_np = np.asarray(
+            [1e200, 1e308, 1e-300, 0.0, np.nan, np.inf], dtype=np.float64
+        )
+        expected = np.hypot(x_np, y_np)
+        with mock.patch(
+            "paddle.tensor.math._can_use_complex_hypot", return_value=False
+        ):
+            for place in get_places():
+                with base.dygraph.guard(place):
+                    res = paddle.hypot(
+                        paddle.to_tensor(x_np), paddle.to_tensor(y_np)
+                    ).numpy()
+                    np.testing.assert_allclose(
+                        res[:4], expected[:4], rtol=1e-12, atol=0.0
+                    )
+                    np.testing.assert_array_equal(
+                        np.isinf(res), np.isinf(expected)
+                    )
+                    np.testing.assert_array_equal(
+                        np.isnan(res), np.isnan(expected)
+                    )
+
+                    gx = paddle.to_tensor(
+                        [1e200, 3.0, 0.0],
+                        dtype="float64",
+                        stop_gradient=False,
+                    )
+                    gy = paddle.to_tensor(
+                        [1e200, -4.0, 0.0],
+                        dtype="float64",
+                        stop_gradient=False,
+                    )
+                    paddle.hypot(gx, gy).sum().backward()
+                    inv_sqrt2 = 1.0 / np.sqrt(2.0)
+                    np.testing.assert_allclose(
+                        gx.grad.numpy(),
+                        np.array([inv_sqrt2, 0.6, 0.0], dtype=np.float64),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                    np.testing.assert_allclose(
+                        gy.grad.numpy(),
+                        np.array([inv_sqrt2, -0.8, 0.0], dtype=np.float64),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
 
 
 if __name__ == "__main__":

@@ -7118,6 +7118,54 @@ def _resolve_hypot_common_dtype(x_dtype, y_dtype):
     return convert_dtype(common_dtype)
 
 
+def _is_cpu_or_gpu_place(place) -> bool:
+    if isinstance(place, (core.CPUPlace, core.CUDAPlace)):
+        return True
+    return hasattr(place, 'is_cpu_place') and (
+        place.is_cpu_place() or place.is_gpu_place()
+    )
+
+
+def _can_use_complex_hypot(x: Tensor, y: Tensor) -> bool:
+    if in_dynamic_mode():
+        return _is_cpu_or_gpu_place(x.place) and _is_cpu_or_gpu_place(y.place)
+    place = paddle.base.framework._current_expected_place_()
+    return _is_cpu_or_gpu_place(place)
+
+
+def _hypot_real_scaled(x: Tensor, y: Tensor) -> Tensor:
+    # Real-only overflow/underflow-safe fallback for backends (such as XPU or
+    # custom devices) whose abs/abs_grad/complex kernels do not register
+    # complex64/complex128.
+    abs_x = paddle.abs(x)
+    abs_y = paddle.abs(y)
+    max_val = paddle.maximum(abs_x, abs_y)
+    min_val = paddle.minimum(abs_x, abs_y)
+
+    is_inf = paddle.logical_or(paddle.isinf(abs_x), paddle.isinf(abs_y))
+    del abs_x, abs_y
+
+    zeros = paddle.zeros_like(max_val)
+    ones = paddle.ones_like(max_val)
+    is_zero = paddle.equal(max_val, zeros)
+    is_zero_or_inf = paddle.logical_or(is_zero, is_inf)
+
+    safe_max = paddle.where(is_zero_or_inf, ones, max_val)
+    safe_min = paddle.where(is_inf, zeros, min_val)
+    del is_zero_or_inf, min_val
+
+    ratio = safe_min / safe_max
+    del safe_min, safe_max
+
+    ret = max_val * paddle.sqrt(ones + paddle.square(ratio))
+    del max_val, ones, ratio
+
+    ret = paddle.where(is_zero, zeros, ret)
+    del is_zero, zeros
+
+    return paddle.where(is_inf, paddle.full_like(ret, float('inf')), ret)
+
+
 def _hypot_impl(x: Tensor, y: Tensor) -> Tensor:
     common_dtype = _resolve_hypot_common_dtype(x.dtype, y.dtype)
     compute_dtype = (
@@ -7128,10 +7176,15 @@ def _hypot_impl(x: Tensor, y: Tensor) -> Tensor:
     if convert_dtype(y.dtype) != compute_dtype:
         y = y.astype(compute_dtype)
 
-    # Delegate to C++ complex + abs (std::abs / thrust::abs -> IEEE-754 hypot)
-    # so float32/float64 runs in 2 kernels with full overflow/underflow/inf/NaN
-    # and backward gradient safety, while float16/bfloat16 computes in float32.
-    ret = paddle.abs(paddle.complex(x, y))
+    # On CPU and GPU (CUDA/HIP), complex, abs, and their backward kernels are
+    # registered for complex64/complex128, so complex + abs runs in 2 kernels
+    # on float32/float64. Other backends (e.g., XPU, where abs/abs_grad lack
+    # complex kernels and complex is gated by PADDLE_WITH_XPU_FFT) use the
+    # real-only overflow-safe fallback.
+    if _can_use_complex_hypot(x, y):
+        ret = paddle.abs(paddle.complex(x, y))
+    else:
+        ret = _hypot_real_scaled(x, y)
     if common_dtype != compute_dtype:
         ret = ret.astype(common_dtype)
     return ret
