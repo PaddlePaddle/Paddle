@@ -763,12 +763,17 @@ class TestReshapeAPI_ZeroDim(unittest.TestCase):
             np.testing.assert_array_equal(
                 y.numpy(), np.array([0], dtype=np.float16)
             )
+            # After the fix ReshapeStride succeeds and the result is a view
+            # sharing x's buffer; before the fix it fell back to a contiguous
+            # copy, so this assertion fails without needing a sanitizer build.
+            self.assertTrue(x._is_shared_buffer_with(y))
 
             z = paddle.flatten(x)
             self.assertEqual(list(z.shape), [1])
             np.testing.assert_array_equal(
                 z.numpy(), np.array([0], dtype=np.float16)
             )
+            self.assertTrue(x._is_shared_buffer_with(z))
 
     def test_static(self):
         main_prog = base.Program()
