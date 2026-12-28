@@ -293,14 +293,6 @@ void MaxPoolWithIndexRawKernel(const Context& dev_ctx,
   std::vector<int64_t> strides_(strides.begin(), strides.end());
   std::vector<int64_t> dilations_(dilations.begin(), dilations.end());
 
-  if (adaptive) {
-    for (int i = 0; i < static_cast<int>(kernel_size_.size()); ++i) {
-      if (kernel_size_[i] == -1) {
-        kernel_size_[i] = x.dims()[i + 2];
-      }
-    }
-  }
-
   if (global_pooling) {
     for (size_t i = 0; i < kernel_size_.size(); ++i) {
       paddings_[i] = 0;
