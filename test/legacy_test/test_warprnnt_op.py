@@ -509,5 +509,35 @@ class TestRNNTLossAPICase(unittest.TestCase):
         np.testing.assert_allclose(loss_pd, self.loss, rtol=1e-05, atol=1)
 
 
+class TestWarpRNNTInvalidLengths(unittest.TestCase):
+    def test_invalid_input_and_label_lengths(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.base.core.is_compiled_with_cuda()
+            and paddle.base.core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.base.CUDAPlace(0))
+        for place in places:
+            with paddle.base.dygraph.guard(place):
+                acts = paddle.full([1, 1, 2, 2], -0.6931472, dtype='float32')
+                labels = paddle.to_tensor([[1]], dtype='int32')
+                valid_in_len = paddle.to_tensor([1], dtype='int32')
+                valid_lbl_len = paddle.to_tensor([1], dtype='int32')
+
+                for bad_in_len in [[3], [0], [-1], [1, 1]]:
+                    in_len = paddle.to_tensor(bad_in_len, dtype='int32')
+                    with self.assertRaises(ValueError):
+                        paddle.nn.functional.rnnt_loss(
+                            acts, labels, in_len, valid_lbl_len
+                        )
+
+                for bad_lbl_len in [[-1], [2], [1, 1]]:
+                    lbl_len = paddle.to_tensor(bad_lbl_len, dtype='int32')
+                    with self.assertRaises(ValueError):
+                        paddle.nn.functional.rnnt_loss(
+                            acts, labels, valid_in_len, lbl_len
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()
