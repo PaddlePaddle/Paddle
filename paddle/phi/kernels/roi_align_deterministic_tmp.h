@@ -42,10 +42,12 @@ inline int64_t RoiAlignDeterministicItemBytes(int64_t items, int64_t item_size) 
 // Returns an empty string when the request is safe, otherwise the reason.
 // `total_device_bytes` is the physical device memory; the check is a necessary
 // condition only, it cannot guarantee that the remaining free memory suffices.
-inline std::string CheckRoiAlignDeterministicItems(int64_t items,
-                                                   int64_t item_size,
-                                                   int64_t rois,
-                                                   int64_t total_device_bytes) {
+inline std::string CheckRoiAlignDeterministicItems(
+    int64_t items,
+    int64_t item_size,
+    int64_t rois,
+    int64_t total_device_bytes,
+    int64_t cub_workspace_bytes = 0) {
   if (items <= 0) return "";
   if (items > RoiAlignDeterministicLimits::kMaxItems) {
     return "deterministic roi_align backward needs " + std::to_string(items) +
@@ -60,8 +62,8 @@ inline std::string CheckRoiAlignDeterministicItems(int64_t items,
   }
   const int64_t roi_bytes =
       rois * RoiAlignDeterministicLimits::kBytesPerRoi;
-  const int64_t needed = item_bytes + roi_bytes;
-  if (needed < item_bytes) {
+  const int64_t needed = item_bytes + roi_bytes + cub_workspace_bytes;
+  if (needed < item_bytes || needed - cub_workspace_bytes > needed) {
     return "deterministic roi_align backward temporary size overflows int64";
   }
   if (total_device_bytes > 0 && needed > total_device_bytes) {

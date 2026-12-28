@@ -14,7 +14,7 @@
 
 #pragma once
 
-#if defined(PADDLE_WITH_CUDA) && !defined(PADDLE_WITH_HIP)
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 
 #include "paddle/phi/backends/gpu/gpu_primitives.h"
 
@@ -57,6 +57,65 @@ __device__ RoiAlignSampling<T> GetRoiAlignSampling(
           roi_bin_grid_h, roi_bin_grid_w};
 }
 
+template <class T, typename IndexType>
+__device__ void BilinearInterpolateGradient(const IndexType height,
+                                            const IndexType width,
+                                            T y,
+                                            T x,
+                                            T* w1,
+                                            T* w2,
+                                            T* w3,
+                                            T* w4,
+                                            IndexType* x_low,
+                                            IndexType* x_high,
+                                            IndexType* y_low,
+                                            IndexType* y_high) {
+  if (y < -1.0 || y > height || x < -1.0 || x > width) {
+    return;
+  }
+
+  y = y <= 0 ? 0 : y;
+  x = x <= 0 ? 0 : x;
+  *y_low = static_cast<IndexType>(y);
+  *x_low = static_cast<IndexType>(x);
+  if (*y_low >= height - 1) {
+    *y_high = *y_low = height - 1;
+    y = static_cast<T>(*y_low);
+  } else {
+    *y_high = *y_low + 1;
+  }
+  if (*x_low >= width - 1) {
+    *x_high = *x_low = width - 1;
+    x = static_cast<T>(*x_low);
+  } else {
+    *x_high = *x_low + 1;
+  }
+  T ly = y - *y_low, lx = x - *x_low;
+  T hy = 1. - ly, hx = 1. - lx;
+  *w1 = hy * hx, *w2 = hy * lx, *w3 = ly * hx, *w4 = ly * lx;
+
+  return;
+}
+
+// Decodes one sampling position of a pooling bin. The expression order is
+// the one used by the forward, the plain backward and the deterministic
+// backward kernels.
+template <typename T, typename IndexType>
+__device__ void RoiAlignSamplePosition(const RoiAlignSampling<T>& s,
+                                       IndexType ph,
+                                       IndexType pw,
+                                       IndexType iy,
+                                       IndexType ix,
+                                       T* y,
+                                       T* x) {
+  *y = s.ymin + ph * s.bin_h +
+       static_cast<T>(iy + .5f) * s.bin_h /
+           static_cast<T>(s.grid_h);
+  *x = s.xmin + pw * s.bin_w +
+       static_cast<T>(ix + .5f) * s.bin_w /
+           static_cast<T>(s.grid_w);
+}
+
 }  // namespace phi
 
-#endif  // PADDLE_WITH_CUDA && !PADDLE_WITH_HIP
+#endif  // PADDLE_WITH_CUDA || PADDLE_WITH_HIP

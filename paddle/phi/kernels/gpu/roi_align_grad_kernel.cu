@@ -49,46 +49,6 @@ static inline uint32_t NumBlocks(const int64_t N) {
                static_cast<int64_t>(kNumMaximumNumBlocks)));
 }
 
-template <class T, typename IndexType>
-__device__ void BilinearInterpolateGradient(const IndexType height,
-                                            const IndexType width,
-                                            T y,
-                                            T x,
-                                            T* w1,
-                                            T* w2,
-                                            T* w3,
-                                            T* w4,
-                                            IndexType* x_low,
-                                            IndexType* x_high,
-                                            IndexType* y_low,
-                                            IndexType* y_high) {
-  if (y < -1.0 || y > height || x < -1.0 || x > width) {
-    return;
-  }
-
-  y = y <= 0 ? 0 : y;
-  x = x <= 0 ? 0 : x;
-  *y_low = static_cast<IndexType>(y);
-  *x_low = static_cast<IndexType>(x);
-  if (*y_low >= height - 1) {
-    *y_high = *y_low = height - 1;
-    y = static_cast<T>(*y_low);
-  } else {
-    *y_high = *y_low + 1;
-  }
-  if (*x_low >= width - 1) {
-    *x_high = *x_low = width - 1;
-    x = static_cast<T>(*x_low);
-  } else {
-    *x_high = *x_low + 1;
-  }
-  T ly = y - *y_low, lx = x - *x_low;
-  T hy = 1. - ly, hx = 1. - lx;
-  *w1 = hy * hx, *w2 = hy * lx, *w3 = ly * hx, *w4 = ly * lx;
-
-  return;
-}
-
 template <typename T, typename IndexType>
 __global__ void GPURoiAlignBackward(const IndexType nthreads,
                                     const T* input_rois,
@@ -129,13 +89,9 @@ __global__ void GPURoiAlignBackward(const IndexType nthreads,
 
     const T count = roi_bin_grid_h * roi_bin_grid_w;
     for (int iy = 0; iy < roi_bin_grid_h; iy++) {
-      const T y = roi_ymin + ph * bin_size_h +
-                  static_cast<T>(iy + .5f) * bin_size_h /
-                      static_cast<T>(roi_bin_grid_h);
       for (int ix = 0; ix < roi_bin_grid_w; ix++) {
-        const T x = roi_xmin + pw * bin_size_w +
-                    static_cast<T>(ix + .5f) * bin_size_w /
-                        static_cast<T>(roi_bin_grid_w);
+        T y = 0, x = 0;
+        RoiAlignSamplePosition<T, IndexType>(roi, ph, pw, iy, ix, &y, &x);
         T w1 = 0, w2 = 0, w3 = 0, w4 = 0;
         IndexType x_low = -1, x_high = -1, y_low = -1, y_high = -1;
         BilinearInterpolateGradient(height,
@@ -211,12 +167,8 @@ __global__ void EmitRoiAlignContributions(
 
     for (int iy = 0; iy < roi_bin_grid_h; ++iy) {
       for (int ix = 0; ix < roi_bin_grid_w; ++ix) {
-      const T y = roi_ymin + ph * bin_size_h +
-                  static_cast<T>(iy + .5f) * bin_size_h /
-                      static_cast<T>(roi_bin_grid_h);
-        const T x = roi_xmin + pw * bin_size_w +
-                    static_cast<T>(ix + .5f) * bin_size_w /
-                        static_cast<T>(roi_bin_grid_w);
+        T y = 0, x = 0;
+        RoiAlignSamplePosition<T, int64_t>(s, ph, pw, iy, ix, &y, &x);
         T w1 = 0, w2 = 0, w3 = 0, w4 = 0;
         int64_t x_low = -1, x_high = -1, y_low = -1, y_high = -1;
         BilinearInterpolateGradient(height,
@@ -309,6 +261,8 @@ void LaunchDeterministicRoiAlignBackward(
           "Deterministic RoiAlign backward does not support CUDA Graph capture."));
 
   const int64_t rois = boxes.dims()[0];
+  // The inclusive scan over rois accumulates in int64, so the RoI count
+  // must stay inside the int32 range the kernels index with.
   PADDLE_ENFORCE_LE(
       rois, std::numeric_limits<int>::max(),
       common::errors::InvalidArgument("Too many RoIs for the CUDA prefix sum."));
@@ -352,7 +306,7 @@ void LaunchDeterministicRoiAlignBackward(
                 dev_ctx.GetPlace().GetDeviceId())
                 .totalGlobalMem);
     const std::string reason = CheckRoiAlignDeterministicItems(
-        items, sizeof(T), rois, total_device_bytes);
+        items, sizeof(T), rois, total_device_bytes, scan_bytes);
     if (!reason.empty()) {
       PADDLE_THROW(phi::errors::ResourceExhausted("%s", reason.c_str()));
     }

@@ -23,7 +23,9 @@ TEST(RoiAlignDeterministicTmpTest, ItemBytesFollowsDtype) {
 }
 
 TEST(RoiAlignDeterministicTmpTest, AcceptsNormalCapacity) {
-  EXPECT_TRUE(phi::CheckRoiAlignDeterministicItems(256, 4, 2, int64_t{8} << 30).empty());
+  EXPECT_TRUE(phi::CheckRoiAlignDeterministicItems(
+        256, 4, 2, int64_t{8} << 30, 4096)
+        .empty());
   EXPECT_TRUE(
       phi::CheckRoiAlignDeterministicItems(1 << 20, 4, 512, int64_t{8} << 30).empty());
 }
@@ -31,8 +33,9 @@ TEST(RoiAlignDeterministicTmpTest, AcceptsNormalCapacity) {
 TEST(RoiAlignDeterministicTmpTest, RejectsIndexRangeOverflow) {
   const int64_t too_many =
       static_cast<int64_t>(phi::RoiAlignDeterministicLimits::kMaxItems) + 1;
-  EXPECT_FALSE(
-      phi::CheckRoiAlignDeterministicItems(too_many, 4, 1, 8).empty());
+  EXPECT_FALSE(phi::CheckRoiAlignDeterministicItems(
+      too_many, 4, 1, int64_t{8} << 30, 0)
+      .empty());
 }
 
 TEST(RoiAlignDeterministicTmpTest, RejectsBeyondDeviceCapacity) {
