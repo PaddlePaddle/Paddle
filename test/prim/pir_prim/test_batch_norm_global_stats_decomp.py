@@ -101,6 +101,16 @@ class TestBatchNormGlobalStatsDecomp(unittest.TestCase):
         self.check_decomposed([1, 64, 16, 16], "NCHW", True, "float64")
 
 
+    def test_fp64_is_decomposed(self):
+        self.check_decomposed([2, 16, 8, 8], "NCHW", True, "float64")
+
+    def test_non_4d_is_decomposed(self):
+        self.check_decomposed([2, 16, 8], "NCHW", True, "float32")
+
+    def test_mini_batch_is_decomposed(self):
+        self.check_decomposed([2, 16, 8, 8], "NCHW", False, "float32")
+
+
 class TestBatchNormGlobalStatsBackward(unittest.TestCase):
     """Backward coverage: the native batch_norm_grad kernel is kept too.
 
@@ -193,24 +203,6 @@ class TestBatchNormGlobalStatsBackward(unittest.TestCase):
     def test_training_mode_backward_decomposed(self):
         ops_bwd, _, _ = self.run_with_prim(False, True)
         self.assertNotIn("pd_op.batch_norm_grad", ops_bwd)
-
-
-
-class TestBatchNormBoundaryConfigs(TestBatchNormGlobalStatsDecomp):
-    """Boundary configurations must keep the original decomposition.
-
-    Reuses check_decomposed, which enables the forward primitive decomposition
-    and asserts that both pd_op.batch_norm and pd_op.batch_norm_ are gone.
-    """
-
-    def test_fp64_is_decomposed(self):
-        self.check_decomposed([2, 16, 8, 8], "NCHW", True, "float64")
-
-    def test_non_4d_is_decomposed(self):
-        self.check_decomposed([2, 16, 8], "NCHW", True, "float32")
-
-    def test_mini_batch_is_decomposed(self):
-        self.check_decomposed([2, 16, 8, 8], "NCHW", False, "float32")
 
 
 if __name__ == "__main__":
