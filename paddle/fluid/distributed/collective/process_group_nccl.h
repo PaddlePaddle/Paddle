@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "paddle/fluid/distributed/collective/gin_overlap/kernels/comm_args.h"
@@ -37,6 +38,23 @@
 
 namespace paddle {
 namespace distributed {
+
+// ProcessGroupNCCL::Copy2DToPeers: a 2D strided copy of `height` rows of
+// `width` bytes each, with source row pitch `src_pitch` and destination row
+// pitch `dst_pitch`, from `src_offset` of this rank's `src_window` to
+// `dst_offset` of `dst_window` on `peer`, which must be in this rank's LSA
+// team.
+struct Copy2DToPeersArgs {
+  void* src_window{nullptr};
+  size_t src_offset{0};
+  size_t src_pitch{0};
+  void* dst_window{nullptr};
+  size_t dst_offset{0};
+  size_t dst_pitch{0};
+  size_t width{0};
+  size_t height{0};
+  int peer{0};
+};
 
 class ProcessGroupNCCL final : public ProcessGroupWithStream {
  public:
@@ -261,6 +279,11 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   void CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
                    gpuStream_t stream);
 
+  // Issues 2D strided copies to windows of peers in this rank's LSA team on
+  // `stream`, using cudaMemcpy2DAsync for each entry.
+  void Copy2DToPeers(const std::vector<Copy2DToPeersArgs>& copies,
+                     gpuStream_t stream);
+
   // Flushes every GIN context on `stream`: after it, the sources of the puts
   // issued so far may be reused.
   void Flush(gpuStream_t stream);
@@ -333,6 +356,21 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // is in another LSA team. Raises when `peer` is not a rank of this group.
   int PeerToLsaIndex(const phi::distributed::NCCLDevCommInfo& dev_comm_info,
                      int peer) const;
+
+  // Validates an LSA peer copy (LSA membership, non-self peer, and source /
+  // destination window bounds for byte spans `src_span` and `dst_span`) and
+  // returns {local_src_ptr, remote_lsa_dst_ptr}.
+  std::pair<const void*, void*> ResolveLsaCopyPointers(
+      phi::distributed::NCCLCommContext* comm_context,
+      const phi::distributed::NCCLDevCommInfo& dev_comm_info,
+      int peer,
+      void* src_window,
+      size_t src_offset,
+      size_t src_span,
+      void* dst_window,
+      size_t dst_offset,
+      size_t dst_span,
+      const char* op_name) const;
 
  private:
   std::shared_ptr<phi::distributed::Store> store_;
