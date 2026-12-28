@@ -375,6 +375,9 @@ class TestChannelShuffleBF16OP(OpTest):
 
 
 class TestChannelShuffleEmptyInput(unittest.TestCase):
+    def setUp(self):
+        paddle.disable_static()
+
     def test_empty_spatial_dim(self):
         x = paddle.zeros([2, 4, 0, 0])
         out = paddle.nn.functional.channel_shuffle(x, 2)
@@ -384,6 +387,23 @@ class TestChannelShuffleEmptyInput(unittest.TestCase):
         x = paddle.zeros([2, 0, 3, 3])
         out = paddle.nn.functional.channel_shuffle(x, 2)
         self.assertEqual(out.shape, x.shape)
+
+    def test_static_empty_spatial_dim(self):
+        paddle.enable_static()
+        with paddle.static.program_guard(
+            paddle.static.Program(), paddle.static.Program()
+        ):
+            x = paddle.static.data(
+                name="x_empty", shape=[2, 4, 0, 0], dtype="float32"
+            )
+            out = paddle.nn.functional.channel_shuffle(x, 2)
+            exe = paddle.static.Executor(paddle.CPUPlace())
+            res = exe.run(
+                paddle.static.default_main_program(),
+                feed={"x_empty": np.zeros([2, 4, 0, 0], dtype="float32")},
+                fetch_list=[out],
+            )[0]
+            self.assertEqual(list(res.shape), [2, 4, 0, 0])
 
 
 if __name__ == '__main__':

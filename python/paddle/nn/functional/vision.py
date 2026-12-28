@@ -285,7 +285,7 @@ def channel_shuffle(
             f"But receive Attr(data_format): {data_format} "
         )
 
-    if x.numel() == 0:
+    if 0 in x.shape:
         return x
 
     if in_dynamic_or_pir_mode():
