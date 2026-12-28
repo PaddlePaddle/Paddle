@@ -100,6 +100,16 @@ function gen_full_report() {
         "${PADDLE_ROOT}/paddle/utils/*" \
         "${PADDLE_ROOT}/paddle/cinn/*" \
         -o coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    # Shards only retain gcda for PR-changed C++ files. If none of those files
+    # is under the gate whitelist above (e.g. a PR only touches
+    # paddle/fluid/distributed/*), the extract yields an empty tracefile and
+    # the following `lcov --remove` aborts with "no valid records found".
+    # Treat that as "no C++ gate data" instead of failing the collect job.
+    if ! grep -q '^SF:' coverage-full.tmp; then
+        echo "WARNING: merged C++ coverage has no files inside the gate whitelist; skip C++ gate"
+        rm -f coverage-full.tmp coverage-full.info
+        return 2
+    fi
     mv -f coverage-full.tmp coverage-full.info || return 1
     lcov --remove coverage-full.info \
         "${PADDLE_ROOT}/paddle/fluid/framework/*_test*" \
@@ -121,8 +131,16 @@ if [ ${#cpp_reports[@]} -gt 0 ]; then
         lcov_args+=("-a" "${report}")
     done
     lcov "${lcov_args[@]}" -o coverage.info --rc lcov_branch_coverage=0 || exit 101
-    gen_full_report || exit 101
-    echo "true" >"${cpp_gate_file}" || exit 101
+    gen_full_report
+    gen_rc=$?
+    if [ "${gen_rc}" -eq 0 ]; then
+        echo "true" >"${cpp_gate_file}" || exit 101
+    elif [ "${gen_rc}" -eq 2 ]; then
+        echo "false" >"${cpp_gate_file}" || exit 101
+        NO_CPP_COVERAGE_DATA=1
+    else
+        exit 101
+    fi
 else
     echo "WARNING: no shard produced C++ coverage data; skip C++ merge and gate"
     echo "false" >"${cpp_gate_file}" || exit 101
