@@ -222,20 +222,74 @@ void RoiAlignKernel(const Context& dev_ctx,
       auto* boxes_num_data = boxes_num->data<int64_t>();
       int64_t start = 0;
       for (int64_t n = 0; n < boxes_batch_size; ++n) {
+        PADDLE_ENFORCE_GE(
+            boxes_num_data[n],
+            0,
+            errors::InvalidArgument(
+                "Each element of boxes_num in RoIAlign must be >= 0, "
+                "but received boxes_num[%d] = %d.",
+                n,
+                boxes_num_data[n]));
+        PADDLE_ENFORCE_LE(
+            boxes_num_data[n],
+            static_cast<int64_t>(rois_num) - start,
+            errors::InvalidArgument(
+                "The sum of boxes_num in RoIAlign must not exceed the "
+                "number of rois (%d), but received boxes_num[%d] = %d "
+                "with prefix sum %d.",
+                rois_num,
+                n,
+                boxes_num_data[n],
+                start));
         for (int64_t i = start; i < start + boxes_num_data[n]; ++i) {
           roi_batch_id_data[i] = n;
         }
         start += boxes_num_data[n];
       }
+      PADDLE_ENFORCE_EQ(
+          start,
+          static_cast<int64_t>(rois_num),
+          errors::InvalidArgument(
+              "The sum of boxes_num in RoIAlign must be equal to the "
+              "number of rois (%d), but received sum = %d.",
+              rois_num,
+              start));
     } else if (boxes_num->dtype() == DataType::INT32) {
       auto* boxes_num_data = boxes_num->data<int>();
       int start = 0;
       for (int n = 0; n < boxes_batch_size; ++n) {
+        PADDLE_ENFORCE_GE(
+            boxes_num_data[n],
+            0,
+            errors::InvalidArgument(
+                "Each element of boxes_num in RoIAlign must be >= 0, "
+                "but received boxes_num[%d] = %d.",
+                n,
+                boxes_num_data[n]));
+        PADDLE_ENFORCE_LE(
+            boxes_num_data[n],
+            rois_num - start,
+            errors::InvalidArgument(
+                "The sum of boxes_num in RoIAlign must not exceed the "
+                "number of rois (%d), but received boxes_num[%d] = %d "
+                "with prefix sum %d.",
+                rois_num,
+                n,
+                boxes_num_data[n],
+                start));
         for (int i = start; i < start + boxes_num_data[n]; ++i) {
           roi_batch_id_data[i] = n;
         }
         start += boxes_num_data[n];
       }
+      PADDLE_ENFORCE_EQ(
+          start,
+          rois_num,
+          errors::InvalidArgument(
+              "The sum of boxes_num in RoIAlign must be equal to the "
+              "number of rois (%d), but received sum = %d.",
+              rois_num,
+              start));
     }
   } else {
     auto lod = boxes.lod();
