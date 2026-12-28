@@ -1566,12 +1566,12 @@ int ProcessGroupNCCL::PeerToLsaIndex(
 }
 
 phi::distributed::NCCLDevCommInfo ProcessGroupNCCL::GetOrCreateDevComm(
-    int gin_context_count) {
+    int gin_context_count, bool lsa_multimem) {
   CheckGinSupported();
   auto* comm_context = GetOrCreateCommContext(
       phi::GPUPlace(phi::backends::gpu::GetCurrentDeviceId()));
   const auto dev_comm_info =
-      comm_context->GetOrCreateDevComm(gin_context_count);
+      comm_context->GetOrCreateDevComm(gin_context_count, lsa_multimem);
   PADDLE_ENFORCE_EQ(
       dev_comm_info.rank == rank_ && dev_comm_info.nranks == size_,
       true,
@@ -1610,6 +1610,11 @@ phi::distributed::NCCLDevCommInfo ProcessGroupNCCL::GetOrCreateDevComm(
 phi::distributed::NCCLDevCommInfo ProcessGroupNCCL::GetDevCommInfo() {
   CheckGinSupported();
   return GetGinCommContext()->GetDevCommInfo();
+}
+
+void* ProcessGroupNCCL::LsaMultimemPointer(void* window, size_t offset) {
+  CheckGinSupported();
+  return GetGinCommContext()->LsaMultimemPointer(window, offset);
 }
 
 phi::distributed::NCCLHostWindow ProcessGroupNCCL::AllocHostWindow(

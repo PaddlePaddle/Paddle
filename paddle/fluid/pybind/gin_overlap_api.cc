@@ -163,7 +163,8 @@ std::unique_ptr<GinGradCommScheduler> CreateScheduler(
     int64_t credit_expert_offset,
     const std::vector<GatherTuple>& gather,
     int num_window_marks,
-    int num_tail_marks) {
+    int num_tail_marks,
+    bool use_intra_nvls) {
   GinGradCommSchedulerConfig config;
   config.dense_group = dense_group;
   config.expert_group = expert_group;
@@ -186,6 +187,7 @@ std::unique_ptr<GinGradCommScheduler> CreateScheduler(
   }
   config.num_window_marks = num_window_marks;
   config.num_tail_marks = num_tail_marks;
+  config.use_intra_nvls = use_intra_nvls;
   py::gil_scoped_release release;
   return std::make_unique<GinGradCommScheduler>(config);
 }
@@ -231,6 +233,7 @@ void BindGinOverlapApi(py::module* m) {
            py::arg("gather"),
            py::arg("num_window_marks"),
            py::arg("num_tail_marks"),
+           py::arg("use_intra_nvls") = false,
            py::keep_alive<1, 2>(),
            py::keep_alive<1, 3>(),
            R"DOC(

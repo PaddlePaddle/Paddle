@@ -474,5 +474,65 @@ TEST(GinOverlapSumTest, InvalidLayoutsAreRejected) {
   ExpectSameBits(recv, device_recv.CopyToHost(), "recv");
 }
 
+TEST(GinOverlapSumTest, MultimemIntraSumInvalidLayoutsAreRejected) {
+  const size_t numel = 16;
+  const std::vector<float> values = RandomFloats(numel * 4, 7);
+  DeviceFloats aligned(values, 0);
+  DeviceFloats unaligned(values, 1);
+
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                nullptr, aligned.data(), numel, 2, 1, 0, 1, nullptr));
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), nullptr, numel, 2, 1, 0, 1, nullptr));
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                unaligned.data(), aligned.data(), numel, 2, 1, 0, 1, nullptr));
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), unaligned.data(), numel, 2, 1, 0, 1, nullptr));
+  // numel must be a multiple of 4
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), aligned.data(), 6, 2, 1, 0, 1, nullptr));
+  // ranks_per_node / num_nodes / rank_in_node bounds
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), aligned.data(), numel, 0, 1, 0, 1, nullptr));
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), aligned.data(), numel, 2, 0, 0, 1, nullptr));
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), aligned.data(), numel, 2, 1, -1, 1, nullptr));
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), aligned.data(), numel, 2, 1, 2, 1, nullptr));
+  // grid/block bounds
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), aligned.data(), numel, 2, 1, 0, 0, nullptr));
+  EXPECT_EQ(cudaErrorInvalidValue,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), aligned.data(), numel, 2, 1, 0, 1, nullptr, 0));
+  EXPECT_EQ(
+      cudaErrorInvalidValue,
+      LaunchIntraNodeMultimemSum(
+          aligned.data(), aligned.data(), numel, 2, 1, 0, 1, nullptr, 48));
+  EXPECT_EQ(
+      cudaErrorInvalidValue,
+      LaunchIntraNodeMultimemSum(
+          aligned.data(), aligned.data(), numel, 2, 1, 0, 1, nullptr, 2048));
+  // numel == 0 is a no-op and returns cudaSuccess without launching.
+  EXPECT_EQ(cudaSuccess,
+            LaunchIntraNodeMultimemSum(
+                aligned.data(), aligned.data(), 0, 2, 1, 0, 1, nullptr));
+
+  CHECK_CUDA(cudaDeviceSynchronize());
+  EXPECT_EQ(cudaSuccess, cudaGetLastError());
+  ExpectSameBits(values, aligned.CopyToHost(), "aligned");
+}
+
 }  // namespace distributed
 }  // namespace paddle

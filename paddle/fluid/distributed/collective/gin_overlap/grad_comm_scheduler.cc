@@ -172,6 +172,50 @@ GinGradCommScheduler::GinGradCommScheduler(
                         "expert process group (moe_sharding group).",
                         num_expert));
   InitGroup(kGinDenseBucket, config.dense_group, config.dense_windows);
+  if (config.use_intra_nvls && groups_[kGinDenseBucket].ranks_per_node > 1) {
+    int cc_major = 0;
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaDeviceGetAttribute(
+        &cc_major, cudaDevAttrComputeCapabilityMajor, device_id_));
+    PADDLE_ENFORCE_GE(
+        cc_major,
+        9,
+        common::errors::PreconditionNotMet(
+            "GinGradCommScheduler with use_intra_nvls=true requires GPU "
+            "compute capability >= 9.0 for multimem.ld_reduce PTX, but "
+            "device %d has compute capability major %d.",
+            device_id_,
+            cc_major));
+    Group& dense = groups_[kGinDenseBucket];
+    const phi::distributed::NCCLDevCommInfo dev_comm_info =
+        config.dense_group->GetDevCommInfo();
+    PADDLE_ENFORCE_EQ(
+        dev_comm_info.lsa_multimem,
+        true,
+        common::errors::PreconditionNotMet(
+            "GinGradCommScheduler with use_intra_nvls=true requires the "
+            "sharding process group's device communicator to be created with "
+            "lsa_multimem=true."));
+    PADDLE_ENFORCE_EQ(
+        dev_comm_info.lsa_size,
+        dense.ranks_per_node,
+        common::errors::PreconditionNotMet(
+            "GinGradCommScheduler with use_intra_nvls=true requires the "
+            "sharding device communicator's LSA team size (%d) to equal "
+            "ranks_per_node (%d), because multimem.ld_reduce reduces across "
+            "the entire LSA team.",
+            dev_comm_info.lsa_size,
+            dense.ranks_per_node));
+    dense.send_multimem = static_cast<char*>(
+        config.dense_group->LsaMultimemPointer(dense.windows.send_window, 0));
+    PADDLE_ENFORCE_EQ(
+        reinterpret_cast<uintptr_t>(dense.send_multimem) % 16,
+        static_cast<uintptr_t>(0),
+        common::errors::PreconditionNotMet(
+            "The LSA multimem pointer %p of the dense send window must be "
+            "16-byte aligned.",
+            dense.send_multimem));
+    use_intra_nvls_ = true;
+  }
   if (num_expert > 0) {
     InitGroup(kGinExpertBucket, config.expert_group, config.expert_windows);
   }
@@ -520,6 +564,7 @@ bool GinGradCommScheduler::BlockedIntraCopy(int bucket,
   const uint64_t target = CreditTarget(static_cast<int>(dense_order_.size()),
                                        position_[bucket],
                                        buckets_[bucket].depth[0]);
+  if (target == 0) return false;
   for (int local_rank = 0; local_rank < group.ranks_per_node; ++local_rank) {
     if (local_rank == group.rank_in_node) continue;
     const uint64_t value =
@@ -660,27 +705,32 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
   }
   std::vector<CopyToPeersArgs> copies;
   std::vector<IncrementPeerCounterArgs> arrivals;
-  copies.reserve(static_cast<size_t>(ranks_per_node - 1) * num_nodes);
+  if (!use_intra_nvls_) {
+    copies.reserve(static_cast<size_t>(ranks_per_node - 1) * num_nodes);
+  }
   arrivals.reserve(static_cast<size_t>(ranks_per_node - 1));
   for (int local_rank = 0; local_rank < ranks_per_node; ++local_rank) {
     if (local_rank == rank_in_node) continue;
     const int peer = group.node_index * ranks_per_node + local_rank;
-    // this rank's row on receiver local_rank
-    const int row = local_rank > rank_in_node ? rank_in_node : rank_in_node - 1;
-    for (int node = 0; node < num_nodes; ++node) {
-      CopyToPeersArgs copy;
-      copy.src_window = group.windows.send_window;
-      copy.src_offset = static_cast<size_t>(
-          bucket_desc.send_offset +
-          (static_cast<int64_t>(node) * ranks_per_node + local_rank) *
-              block_bytes);
-      copy.dst_window = group.windows.recv_window;
-      copy.dst_offset = static_cast<size_t>(
-          bucket_desc.recv_offset[0] +
-          (static_cast<int64_t>(row) * num_nodes + node) * block_bytes);
-      copy.peer = peer;
-      copy.bytes = static_cast<size_t>(block_bytes);
-      copies.push_back(copy);
+    if (!use_intra_nvls_) {
+      // this rank's row on receiver local_rank
+      const int row =
+          local_rank > rank_in_node ? rank_in_node : rank_in_node - 1;
+      for (int node = 0; node < num_nodes; ++node) {
+        CopyToPeersArgs copy;
+        copy.src_window = group.windows.send_window;
+        copy.src_offset = static_cast<size_t>(
+            bucket_desc.send_offset +
+            (static_cast<int64_t>(node) * ranks_per_node + local_rank) *
+                block_bytes);
+        copy.dst_window = group.windows.recv_window;
+        copy.dst_offset = static_cast<size_t>(
+            bucket_desc.recv_offset[0] +
+            (static_cast<int64_t>(row) * num_nodes + node) * block_bytes);
+        copy.peer = peer;
+        copy.bytes = static_cast<size_t>(block_bytes);
+        copies.push_back(copy);
+      }
     }
     IncrementPeerCounterArgs arrival;
     arrival.peer = peer;
@@ -689,7 +739,9 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
                                                  kCounterBytes * rank_in_node);
     arrivals.push_back(arrival);
   }
-  group.pg->CopyToPeers(copies, stream_intra_copy_);
+  if (!use_intra_nvls_) {
+    group.pg->CopyToPeers(copies, stream_intra_copy_);
+  }
   group.pg->IncrementPeerCounter(arrivals, stream_intra_copy_);
   if (step_prof_active_) {
     RecordOpProfileEnd(kGinProfIntraCopy, bucket, stream_intra_copy_);
@@ -711,15 +763,28 @@ void GinGradCommScheduler::SubmitIntraSum(int bucket) {
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfIntraSum, bucket, stream_intra_sum_);
   }
-  PADDLE_ENFORCE_GPU_SUCCESS(LaunchIntraNodeSum(
-      reinterpret_cast<float*>(group.send + bucket_desc.send_offset),
-      reinterpret_cast<const float*>(group.recv + bucket_desc.recv_offset[0]),
-      static_cast<size_t>(bucket_desc.shard_numel),
-      ranks_per_node,
-      group.num_nodes,
-      rank_in_node,
-      intra_sum_blocks_,
-      stream_intra_sum_));
+  if (use_intra_nvls_) {
+    PADDLE_ENFORCE_GPU_SUCCESS(LaunchIntraNodeMultimemSum(
+        reinterpret_cast<float*>(group.send + bucket_desc.send_offset),
+        reinterpret_cast<const float*>(group.send_multimem +
+                                       bucket_desc.send_offset),
+        static_cast<size_t>(bucket_desc.shard_numel),
+        ranks_per_node,
+        group.num_nodes,
+        rank_in_node,
+        intra_sum_blocks_,
+        stream_intra_sum_));
+  } else {
+    PADDLE_ENFORCE_GPU_SUCCESS(LaunchIntraNodeSum(
+        reinterpret_cast<float*>(group.send + bucket_desc.send_offset),
+        reinterpret_cast<const float*>(group.recv + bucket_desc.recv_offset[0]),
+        static_cast<size_t>(bucket_desc.shard_numel),
+        ranks_per_node,
+        group.num_nodes,
+        rank_in_node,
+        intra_sum_blocks_,
+        stream_intra_sum_));
+  }
   if (ranks_per_node > 1) {
     std::vector<IncrementPeerCounterArgs> credits;
     credits.reserve(static_cast<size_t>(ranks_per_node - 1));
@@ -1669,6 +1734,7 @@ void GinGradCommScheduler::FinishStep(double timeout_s) {
   const auto t_gathers_start = std::chrono::steady_clock::now();
   WaitOwnedGathers(timeout_s);
   const auto t_gathers_end = std::chrono::steady_clock::now();
+  WaitIntraNvlsCredits(timeout_s);
   for (const int entry : gather_put_entries_) {
     PADDLE_ENFORCE_GPU_SUCCESS(
         cudaStreamWaitEvent(compute_stream, event_gather_put_[entry], 0));
@@ -1741,6 +1807,62 @@ void GinGradCommScheduler::WaitOwnedGathers(double timeout_s) {
            ++pending_index) {
         OwnedGatherPending(pending[pending_index], &why);
         text << " " << why << ";";
+      }
+      LOG(ERROR) << "gin_overlap scheduler timed out: " << text.str();
+      PADDLE_THROW(common::errors::ExecutionTimeout(
+          "gin_overlap scheduler timed out: %s", text.str()));
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(kGatherPollUs));
+  }
+}
+
+// Cross-step safety for NVLS INTRA_SUM: every peer on this node reads this
+// rank's send window directly via multimem during its INTRA_SUM and returns
+// one intra-node credit per dense bucket once done. Wait until all local peers
+// have finished all dense INTRA_SUM kernels of this step before FinishStep()
+// returns and lets the next step overwrite the send window.
+void GinGradCommScheduler::WaitIntraNvlsCredits(double timeout_s) const {
+  const Group& group = groups_[kGinDenseBucket];
+  const int num_dense = static_cast<int>(dense_order_.size());
+  if (!use_intra_nvls_ || group.ranks_per_node <= 1 || num_dense == 0) {
+    return;
+  }
+  const uint64_t target =
+      static_cast<uint64_t>(step_ + 1) * static_cast<uint64_t>(num_dense);
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(timeout_s));
+  for (;;) {
+    bool all_ready = true;
+    for (int local_rank = 0; local_rank < group.ranks_per_node; ++local_rank) {
+      if (local_rank == group.rank_in_node) continue;
+      const uint64_t value =
+          HostCounter(group, credit_intra_offset_ + kCounterBytes * local_rank);
+      if (value < target) {
+        all_ready = false;
+        break;
+      }
+    }
+    if (all_ready) return;
+    if (std::chrono::steady_clock::now() > deadline) {
+      std::ostringstream text;
+      text << "step " << step_ + 1
+           << ": waiting for intra-node NVLS credits did not complete within "
+           << timeout_s << " s:";
+      int listed = 0;
+      for (int local_rank = 0;
+           local_rank < group.ranks_per_node && listed < kStuckMaxItems;
+           ++local_rank) {
+        if (local_rank == group.rank_in_node) continue;
+        const uint64_t value = HostCounter(
+            group, credit_intra_offset_ + kCounterBytes * local_rank);
+        if (value < target) {
+          const int peer = group.node_index * group.ranks_per_node + local_rank;
+          text << " peer group rank " << peer << " (local rank " << local_rank
+               << "): current " << value << " / target " << target << ";";
+          ++listed;
+        }
       }
       LOG(ERROR) << "gin_overlap scheduler timed out: " << text.str();
       PADDLE_THROW(common::errors::ExecutionTimeout(
