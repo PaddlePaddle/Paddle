@@ -1397,9 +1397,25 @@ def _calc_end_from_shapes(x, value, axes, starts, strides):
 
     Supports multi-axis by calculating end for each axis.
     """
+    if len(starts) != len(axes):
+        raise ValueError(
+            f"The length of starts ({len(starts)}) should be equal to the "
+            f"length of axes ({len(axes)})."
+        )
+    if len(strides) != len(axes):
+        raise ValueError(
+            f"The length of strides ({len(strides)}) should be equal to the "
+            f"length of axes ({len(axes)})."
+        )
+    ndim = len(x.shape)
     ends = []
     for i, ax in enumerate(axes):
-        dim_idx = ax if ax >= 0 else len(x.shape) + ax
+        dim_idx = ax if ax >= 0 else ndim + ax
+        if dim_idx < 0 or dim_idx >= ndim:
+            raise ValueError(
+                f"The axis value should be in [{-ndim}, {ndim}), "
+                f"but received axes[{i}] = {ax} for input rank {ndim}."
+            )
         value_size = value.shape[dim_idx] if dim_idx < len(value.shape) else 1
         ends.append(starts[i] + value_size * strides[i])
     return ends

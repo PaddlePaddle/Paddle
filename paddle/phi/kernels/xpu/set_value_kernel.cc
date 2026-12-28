@@ -93,8 +93,10 @@ void SetValueImpl(const Context& dev_ctx,
   std::vector<int64_t> steps_local = steps.GetData();
   funcs::CheckAndUpdateSliceAttrs(
       in_dims, axes, &starts_local, &ends_local, &steps_local);
+  auto axes_local = funcs::NormalizeAndCheckSliceAxes(
+      axes, static_cast<int64_t>(in_dims.size()));
   auto slice_dims = funcs::GetSliceDims(
-      in_dims, axes, starts_local, ends_local, &steps_local);
+      in_dims, axes_local, starts_local, ends_local, &steps_local);
   auto decrease_slice_dims = funcs::GetDecreasedDims(slice_dims, decrease_axes);
 
   auto slice_dims_for_assign = decrease_slice_dims;
@@ -164,8 +166,8 @@ void SetValueImpl(const Context& dev_ctx,
     ends_indices[i] = slice_dims[i];
     strides_indices[i] = 1;
   }
-  for (size_t i = 0; i < axes.size(); i++) {
-    int64_t axis_index = axes[i];
+  for (size_t i = 0; i < axes_local.size(); i++) {
+    int64_t axis_index = axes_local[i];
     starts_indices[axis_index] = starts_local[i];
     ends_indices[axis_index] = ends_local[i];
     strides_indices[axis_index] = steps_local[i];

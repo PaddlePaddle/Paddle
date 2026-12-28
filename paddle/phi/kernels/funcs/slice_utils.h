@@ -241,26 +241,136 @@ void normalize_interval(
 }
 
 template <typename T = int64_t>
+inline std::vector<T> NormalizeAndCheckSliceAxes(const std::vector<T>& axes,
+                                                 T rank) {
+  std::vector<T> axes_local(axes.size());
+  for (size_t i = 0; i < axes.size(); ++i) {
+    T axis = axes[i] < 0 ? axes[i] + rank : axes[i];
+    PADDLE_ENFORCE_GE(
+        axis,
+        static_cast<T>(0),
+        common::errors::InvalidArgument(
+            "The axis value should be in [%d, %d), "
+            "but received axes[%d] = %d, rank of input is %d.",
+            -rank,
+            rank,
+            i,
+            axes[i],
+            rank));
+    PADDLE_ENFORCE_LT(
+        axis,
+        rank,
+        common::errors::InvalidArgument(
+            "The axis value should be in [%d, %d), "
+            "but received axes[%d] = %d, rank of input is %d.",
+            -rank,
+            rank,
+            i,
+            axes[i],
+            rank));
+    axes_local[i] = axis;
+  }
+  return axes_local;
+}
+
+template <typename T = int64_t>
 inline void CheckAndUpdateSliceAttrs(const DDim in_dims,
                                      const std::vector<T>& axes,
                                      std::vector<T>* starts,
                                      std::vector<T>* ends,
                                      std::vector<int64_t>* steps = nullptr,
                                      std::vector<T>* infer_flags = nullptr) {
+  PADDLE_ENFORCE_NOT_NULL(
+      starts,
+      common::errors::InvalidArgument("Input(starts) should not be nullptr."));
+  PADDLE_ENFORCE_NOT_NULL(
+      ends,
+      common::errors::InvalidArgument("Input(ends) should not be nullptr."));
+  if (infer_flags != nullptr) {
+    PADDLE_ENFORCE_EQ(
+        infer_flags->size(),
+        axes.size(),
+        common::errors::InvalidArgument(
+            "The length of infer_flags (%d) should be equal to the length of "
+            "axes (%d).",
+            infer_flags->size(),
+            axes.size()));
+  } else {
+    PADDLE_ENFORCE_EQ(
+        starts->size(),
+        axes.size(),
+        common::errors::InvalidArgument(
+            "The length of starts (%d) should be equal to the length of "
+            "axes (%d).",
+            starts->size(),
+            axes.size()));
+    PADDLE_ENFORCE_EQ(
+        ends->size(),
+        axes.size(),
+        common::errors::InvalidArgument(
+            "The length of ends (%d) should be equal to the length of "
+            "axes (%d).",
+            ends->size(),
+            axes.size()));
+  }
+  if (steps != nullptr) {
+    PADDLE_ENFORCE_EQ(
+        steps->size(),
+        axes.size(),
+        common::errors::InvalidArgument(
+            "The length of steps (%d) should be equal to the length of "
+            "axes (%d).",
+            steps->size(),
+            axes.size()));
+  }
+
+  const T rank = static_cast<T>(in_dims.size());
   for (size_t i = 0; i < axes.size(); ++i) {
     T axis = axes[i];
+    if (axis < 0) {
+      axis += rank;
+    }
+    PADDLE_ENFORCE_GE(
+        axis,
+        static_cast<T>(0),
+        common::errors::InvalidArgument(
+            "The axis value should be in [%d, %d), "
+            "but received axes[%d] = %d, rank of input is %d.",
+            -rank,
+            rank,
+            i,
+            axes[i],
+            rank));
     PADDLE_ENFORCE_LT(
         axis,
-        in_dims.size(),
+        rank,
         common::errors::InvalidArgument(
-            "The axis value should be less than the rank of input, "
+            "The axis value should be in [%d, %d), "
             "but received axes[%d] = %d, rank of input is %d.",
+            -rank,
+            rank,
             i,
-            axis,
-            in_dims.size()));
+            axes[i],
+            rank));
 
     if (infer_flags != nullptr && (*infer_flags)[i] == -1) {
       continue;
+    }
+    if (infer_flags != nullptr) {
+      PADDLE_ENFORCE_LT(
+          i,
+          starts->size(),
+          common::errors::InvalidArgument(
+              "The length of starts (%d) should be greater than index %d.",
+              starts->size(),
+              i));
+      PADDLE_ENFORCE_LT(
+          i,
+          ends->size(),
+          common::errors::InvalidArgument(
+              "The length of ends (%d) should be greater than index %d.",
+              ends->size(),
+              i));
     }
 
     T dim_value = in_dims[axis];
@@ -302,8 +412,9 @@ inline void UpdateSliceAttrs(const DDim in_dims,
                              std::vector<T>* ends,
                              std::vector<int64_t>* steps = nullptr,
                              std::vector<T>* infer_flags = nullptr) {
+  const T rank = static_cast<T>(in_dims.size());
   for (size_t i = 0; i < axes.size(); ++i) {
-    T axis = axes[i];
+    T axis = axes[i] < 0 ? axes[i] + rank : axes[i];
     if (infer_flags != nullptr && (*infer_flags)[i] == -1) {
       continue;
     }
@@ -339,9 +450,10 @@ inline DDim GetSliceDims(const DDim in_dims,
                          std::vector<T>* steps = nullptr,
                          std::vector<T>* infer_flags = nullptr) {
   DDim slice_dims(in_dims);
+  const T rank = static_cast<T>(in_dims.size());
 
   for (size_t i = 0; i < axes.size(); ++i) {
-    T axis = axes[i];
+    T axis = axes[i] < 0 ? axes[i] + rank : axes[i];
     if (infer_flags != nullptr && (*infer_flags)[i] == -1) {
       slice_dims[axis] = -1;
       continue;

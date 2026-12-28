@@ -9076,6 +9076,34 @@ def slice_scatter(
               [1., 0., 1., 0., 0.]]])
 
     """
+    if len(starts) != len(axes):
+        raise ValueError(
+            f"The length of starts ({len(starts)}) should be equal to the "
+            f"length of axes ({len(axes)})."
+        )
+    if len(strides) != len(axes):
+        raise ValueError(
+            f"The length of strides ({len(strides)}) should be equal to the "
+            f"length of axes ({len(axes)})."
+        )
+    if ends is not None and len(ends) != len(axes):
+        raise ValueError(
+            f"The length of ends ({len(ends)}) should be equal to the "
+            f"length of axes ({len(axes)})."
+        )
+
+    ndim = len(x.shape)
+    norm_axes = []
+    for i, ax in enumerate(axes):
+        norm_ax = ax + ndim if ax < 0 else ax
+        if norm_ax < 0 or norm_ax >= ndim:
+            raise ValueError(
+                f"The axis value should be in [{-ndim}, {ndim}), "
+                f"but received axes[{i}] = {ax} for input rank {ndim}."
+            )
+        norm_axes.append(norm_ax)
+    axes = norm_axes
+
     # Auto-calculate ends if not provided
     if ends is None:
         ends = _calc_end_from_shapes(x, value, axes, starts, strides)
