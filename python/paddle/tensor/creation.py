@@ -977,6 +977,16 @@ def _to_tensor_static(
             # without mutating the caller's stop_gradient attribute.
             output = data
             should_set_stop_gradient = False
+            if output.stop_gradient != stop_gradient:
+                warnings.warn(
+                    f"In legacy non-PIR static graph mode, paddle.to_tensor "
+                    f"cannot copy Variable of dtype {data.dtype}, so "
+                    f"stop_gradient={stop_gradient} is not applied to avoid "
+                    f"mutating the input Variable in place. Please set "
+                    f"Tensor.stop_gradient directly if needed.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
     else:
         if isinstance(data, np.number):  # Special case for numpy scalars
@@ -1056,8 +1066,9 @@ def tensor(
     If the ``data`` is already a Tensor, copy will be performed and return a new tensor.
     In legacy non-PIR static graph mode, ``Variable`` inputs whose dtype is not
     supported by legacy ``assign`` (such as ``float8_e4m3fn``, ``float8_e5m2``,
-    ``uint32``, or ``uint64``) are returned directly without copying or
-    modifying their ``stop_gradient`` attribute.
+    ``uint32``, or ``uint64``) are returned directly without copying, so
+    ``stop_gradient``/``requires_grad`` does not take effect on that fallback
+    path (a ``UserWarning`` is emitted if it differs from ``data.stop_gradient``).
     If you only want to change stop_gradient property, please call ``Tensor.stop_gradient = stop_gradient`` directly.
 
     .. code-block:: text
@@ -1174,8 +1185,9 @@ def to_tensor(
     If the ``data`` is already a Tensor, copy will be performed and return a new tensor.
     In legacy non-PIR static graph mode, ``Variable`` inputs whose dtype is not
     supported by legacy ``assign`` (such as ``float8_e4m3fn``, ``float8_e5m2``,
-    ``uint32``, or ``uint64``) are returned directly without copying or
-    modifying their ``stop_gradient`` attribute.
+    ``uint32``, or ``uint64``) are returned directly without copying, so
+    ``stop_gradient``/``requires_grad`` does not take effect on that fallback
+    path (a ``UserWarning`` is emitted if it differs from ``data.stop_gradient``).
     If you only want to change stop_gradient property, please call ``Tensor.stop_gradient = stop_gradient`` directly.
 
     .. note::

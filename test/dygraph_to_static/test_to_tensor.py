@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+import warnings
 
 import numpy
 import numpy as np
@@ -328,22 +329,32 @@ class TestToTensorNoStorageAlias(Dy2StTestBase):
                         dtype=vartype,
                     )
                     var.stop_gradient = False
-                    out_default = paddle.to_tensor(var)
+                    with self.assertWarns(UserWarning):
+                        out_default = paddle.to_tensor(var)
                     self.assertIs(out_default, var)
                     self.assertEqual(out_default.dtype, vartype)
                     self.assertFalse(var.stop_gradient)
 
-                    out_same = paddle.to_tensor(
-                        var, dtype=vartype, stop_gradient=True
-                    )
+                    with self.assertWarns(UserWarning):
+                        out_same = paddle.to_tensor(
+                            var, dtype=vartype, stop_gradient=True
+                        )
                     self.assertIs(out_same, var)
                     self.assertEqual(out_same.dtype, vartype)
                     self.assertFalse(var.stop_gradient)
 
                     var.stop_gradient = True
-                    out_grad = paddle.to_tensor(var, stop_gradient=False)
+                    with self.assertWarns(UserWarning):
+                        out_grad = paddle.to_tensor(var, stop_gradient=False)
                     self.assertIs(out_grad, var)
                     self.assertTrue(var.stop_gradient)
+
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        out_match = paddle.to_tensor(var, stop_gradient=True)
+                    self.assertIs(out_match, var)
+                    self.assertTrue(var.stop_gradient)
+                    self.assertEqual(len(caught), 0)
 
 
 if __name__ == '__main__':
