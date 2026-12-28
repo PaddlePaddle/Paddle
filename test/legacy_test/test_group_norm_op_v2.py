@@ -1021,8 +1021,8 @@ class TestGroupNormNHWCSumCollectiveBarrier(unittest.TestCase):
             for n, h, w, c, groups in cases:
                 with self.subTest(shape=(n, h, w, c), groups=groups):
                     x_np = np.random.randn(n, h, w, c).astype("float32")
-                    scale_np = np.ones((c,), dtype="float32")
-                    bias_np = np.zeros((c,), dtype="float32")
+                    scale_np = np.array([1.0], dtype="float32")
+                    bias_np = np.array([0.0], dtype="float32")
                     ref = group_norm_naive_for_general_dimension(
                         x_np,
                         scale_np,
@@ -1054,8 +1054,8 @@ class TestGroupNormNHWCSumCollectiveBarrier(unittest.TestCase):
         np.random.seed(2026)
         n, h, w, c, groups = 2, 2, 4, 960, 32
         x_np = np.random.randn(n, h, w, c).astype("float32")
-        scale_np = np.ones((c,), dtype="float32")
-        bias_np = np.zeros((c,), dtype="float32")
+        scale_np = np.array([1.0], dtype="float32")
+        bias_np = np.array([0.0], dtype="float32")
         ref = group_norm_naive_for_general_dimension(
             x_np,
             scale_np,
