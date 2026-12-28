@@ -45,10 +45,14 @@ void SetTensorValueKernel(const Context& dev_ctx,
   std::vector<int64_t> starts_local = starts.GetData();
   std::vector<int64_t> ends_local = ends.GetData();
   std::vector<int64_t> steps_local = steps.GetData();
-  funcs::CheckAndUpdateSliceAttrs(
-      in_dims, axes, &starts_local, &ends_local, &steps_local);
-  auto axes_local = funcs::NormalizeAndCheckSliceAxes(
-      axes, static_cast<int64_t>(in_dims.size()));
+  std::vector<int64_t> axes_local;
+  funcs::CheckAndUpdateSliceAttrs(in_dims,
+                                  axes,
+                                  &starts_local,
+                                  &ends_local,
+                                  &steps_local,
+                                  nullptr,
+                                  &axes_local);
 
   std::vector<int64_t> output_dims = vectorize<int64_t>(in.dims());
   std::vector<int64_t> output_stride = vectorize<int64_t>(in.strides());

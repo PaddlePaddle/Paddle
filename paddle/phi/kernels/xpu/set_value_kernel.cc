@@ -91,10 +91,14 @@ void SetValueImpl(const Context& dev_ctx,
   std::vector<int64_t> starts_local = starts.GetData();
   std::vector<int64_t> ends_local = ends.GetData();
   std::vector<int64_t> steps_local = steps.GetData();
-  funcs::CheckAndUpdateSliceAttrs(
-      in_dims, axes, &starts_local, &ends_local, &steps_local);
-  auto axes_local = funcs::NormalizeAndCheckSliceAxes(
-      axes, static_cast<int64_t>(in_dims.size()));
+  std::vector<int64_t> axes_local;
+  funcs::CheckAndUpdateSliceAttrs(in_dims,
+                                  axes,
+                                  &starts_local,
+                                  &ends_local,
+                                  &steps_local,
+                                  nullptr,
+                                  &axes_local);
   auto slice_dims = funcs::GetSliceDims(
       in_dims, axes_local, starts_local, ends_local, &steps_local);
   auto decrease_slice_dims = funcs::GetDecreasedDims(slice_dims, decrease_axes);

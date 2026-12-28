@@ -500,6 +500,43 @@ class TestSliceScatterInvalidControlArgs(unittest.TestCase):
                 )
                 np.testing.assert_allclose(out_pt.numpy(), expected)
 
+                # Direct kernel call with negative axis exercises C++
+                # SetValueGradKernel on both partial-slice and full-slice
+                # (ellipsis) backward paths.
+                x_partial = paddle.to_tensor(x_np, stop_gradient=False)
+                v_partial = paddle.to_tensor(val_col, stop_gradient=False)
+                out_partial = paddle._C_ops.set_value_with_tensor(
+                    x_partial, v_partial, [0], [2], [1], [-1], [], []
+                )
+                out_partial.sum().backward()
+                np.testing.assert_allclose(
+                    x_partial.grad.numpy(),
+                    np.array(
+                        [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype='float32'
+                    ),
+                )
+                np.testing.assert_allclose(
+                    v_partial.grad.numpy(),
+                    np.ones([2, 2], dtype='float32'),
+                )
+
+                x_full = paddle.to_tensor(x_np, stop_gradient=False)
+                v_full = paddle.to_tensor(
+                    np.ones([2, 3], dtype='float32'), stop_gradient=False
+                )
+                out_full = paddle._C_ops.set_value_with_tensor(
+                    x_full, v_full, [0], [3], [1], [-1], [], []
+                )
+                out_full.sum().backward()
+                np.testing.assert_allclose(
+                    x_full.grad.numpy(),
+                    np.zeros([2, 3], dtype='float32'),
+                )
+                np.testing.assert_allclose(
+                    v_full.grad.numpy(),
+                    np.ones([2, 3], dtype='float32'),
+                )
+
 
 if __name__ == '__main__':
     unittest.main()

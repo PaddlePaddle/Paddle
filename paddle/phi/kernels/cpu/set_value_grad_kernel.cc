@@ -69,11 +69,9 @@ void SetValueGradImpl(const Context& dev_ctx,
 
   auto in_dims = out_grad.dims();
 
-  auto axes_local = funcs::NormalizeAndCheckSliceAxes(
-      axes, static_cast<int64_t>(in_dims.size()));
   std::vector<int> decrease_axis_int32(decrease_axes.begin(),
                                        decrease_axes.end());
-  std::vector<int> axes_int32(axes_local.begin(), axes_local.end());
+  std::vector<int> axes_int32(axes.begin(), axes.end());
   std::vector<int> infer_flags(axes.size(), 1);
   std::vector<int64_t> out_dims_vector(in_dims.size(), -1);
   funcs::StridedSliceOutDims(starts_local,
@@ -112,8 +110,8 @@ void SetValueGradImpl(const Context& dev_ctx,
     reverse_axis[axis] = false;
   }
 
-  for (size_t axis = 0; axis < axes_local.size(); axis++) {
-    int axis_index = static_cast<int>(axes_local[axis]);
+  for (size_t axis = 0; axis < axes.size(); axis++) {
+    int axis_index = static_cast<int>(axes[axis]);
     starts_indices[axis_index] = starts_local[axis];
     ends_indices[axis_index] = ends_local[axis];
     steps_indices[axis_index] = steps_local[axis];
@@ -266,10 +264,12 @@ void SetValueGradKernel(const Context& dev_ctx,
   std::vector<int64_t> starts_local = starts.GetData();
   std::vector<int64_t> ends_local = ends.GetData();
   std::vector<int64_t> steps_local = steps.GetData();
+  auto axes_local =
+      funcs::NormalizeAndCheckSliceAxes(axes, static_cast<int64_t>(rank));
 
   bool ellipsis_flag = true;
-  for (size_t i = 0; i < axes.size(); i++) {
-    auto idx = axes[i];
+  for (size_t i = 0; i < axes_local.size(); i++) {
+    auto idx = axes_local[i];
     if (!(starts_local[i] == 0 && ends_local[i] == out_grad.dims()[idx] &&
           steps_local[i] == 1)) {
       ellipsis_flag = false;
@@ -307,7 +307,7 @@ void SetValueGradKernel(const Context& dev_ctx,
                                        starts_local,  \
                                        ends_local,    \
                                        steps_local,   \
-                                       axes,          \
+                                       axes_local,    \
                                        decrease_axes, \
                                        none_axes,     \
                                        x_grad,        \

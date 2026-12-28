@@ -274,12 +274,14 @@ inline std::vector<T> NormalizeAndCheckSliceAxes(const std::vector<T>& axes,
 }
 
 template <typename T = int64_t>
-inline void CheckAndUpdateSliceAttrs(const DDim in_dims,
-                                     const std::vector<T>& axes,
-                                     std::vector<T>* starts,
-                                     std::vector<T>* ends,
-                                     std::vector<int64_t>* steps = nullptr,
-                                     std::vector<T>* infer_flags = nullptr) {
+inline void CheckAndUpdateSliceAttrs(
+    const DDim in_dims,
+    const std::vector<T>& axes,
+    std::vector<T>* starts,
+    std::vector<T>* ends,
+    std::vector<int64_t>* steps = nullptr,
+    std::vector<T>* infer_flags = nullptr,
+    std::vector<T>* normalized_axes = nullptr) {
   PADDLE_ENFORCE_NOT_NULL(
       starts,
       common::errors::InvalidArgument("Input(starts) should not be nullptr."));
@@ -324,34 +326,13 @@ inline void CheckAndUpdateSliceAttrs(const DDim in_dims,
             axes.size()));
   }
 
-  const T rank = static_cast<T>(in_dims.size());
-  for (size_t i = 0; i < axes.size(); ++i) {
-    T axis = axes[i];
-    if (axis < 0) {
-      axis += rank;
-    }
-    PADDLE_ENFORCE_GE(
-        axis,
-        static_cast<T>(0),
-        common::errors::InvalidArgument(
-            "The axis value should be in [%d, %d), "
-            "but received axes[%d] = %d, rank of input is %d.",
-            -rank,
-            rank,
-            i,
-            axes[i],
-            rank));
-    PADDLE_ENFORCE_LT(
-        axis,
-        rank,
-        common::errors::InvalidArgument(
-            "The axis value should be in [%d, %d), "
-            "but received axes[%d] = %d, rank of input is %d.",
-            -rank,
-            rank,
-            i,
-            axes[i],
-            rank));
+  const std::vector<T> axes_local =
+      NormalizeAndCheckSliceAxes(axes, static_cast<T>(in_dims.size()));
+  if (normalized_axes != nullptr) {
+    *normalized_axes = axes_local;
+  }
+  for (size_t i = 0; i < axes_local.size(); ++i) {
+    T axis = axes_local[i];
 
     if (infer_flags != nullptr && (*infer_flags)[i] == -1) {
       continue;
@@ -412,9 +393,10 @@ inline void UpdateSliceAttrs(const DDim in_dims,
                              std::vector<T>* ends,
                              std::vector<int64_t>* steps = nullptr,
                              std::vector<T>* infer_flags = nullptr) {
-  const T rank = static_cast<T>(in_dims.size());
-  for (size_t i = 0; i < axes.size(); ++i) {
-    T axis = axes[i] < 0 ? axes[i] + rank : axes[i];
+  const std::vector<T> axes_local =
+      NormalizeAndCheckSliceAxes(axes, static_cast<T>(in_dims.size()));
+  for (size_t i = 0; i < axes_local.size(); ++i) {
+    T axis = axes_local[i];
     if (infer_flags != nullptr && (*infer_flags)[i] == -1) {
       continue;
     }
@@ -450,10 +432,11 @@ inline DDim GetSliceDims(const DDim in_dims,
                          std::vector<T>* steps = nullptr,
                          std::vector<T>* infer_flags = nullptr) {
   DDim slice_dims(in_dims);
-  const T rank = static_cast<T>(in_dims.size());
+  const std::vector<T> axes_local =
+      NormalizeAndCheckSliceAxes(axes, static_cast<T>(in_dims.size()));
 
-  for (size_t i = 0; i < axes.size(); ++i) {
-    T axis = axes[i] < 0 ? axes[i] + rank : axes[i];
+  for (size_t i = 0; i < axes_local.size(); ++i) {
+    T axis = axes_local[i];
     if (infer_flags != nullptr && (*infer_flags)[i] == -1) {
       slice_dims[axis] = -1;
       continue;
