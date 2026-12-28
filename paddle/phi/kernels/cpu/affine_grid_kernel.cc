@@ -55,6 +55,20 @@ void AffineGrid4DKernel(const Context& dev_ctx,
   int w = 0;
   h = static_cast<int>(size_attr[2]);
   w = static_cast<int>(size_attr[3]);
+  PADDLE_ENFORCE_GT(
+      h,
+      0,
+      common::errors::InvalidArgument(
+          "The height dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          h));
+  PADDLE_ENFORCE_GT(
+      w,
+      0,
+      common::errors::InvalidArgument(
+          "The width dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          w));
   output->Resize({n, h, w, 2});
   dev_ctx.template Alloc<T>(output);
   funcs::SetConstant<Context, T>()(dev_ctx, output, static_cast<T>(0));
@@ -89,6 +103,27 @@ void AffineGrid5DKernel(const Context& dev_ctx,
   d = static_cast<int>(size_attr[2]);
   h = static_cast<int>(size_attr[3]);
   w = static_cast<int>(size_attr[4]);
+  PADDLE_ENFORCE_GT(
+      d,
+      0,
+      common::errors::InvalidArgument(
+          "The depth dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          d));
+  PADDLE_ENFORCE_GT(
+      h,
+      0,
+      common::errors::InvalidArgument(
+          "The height dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          h));
+  PADDLE_ENFORCE_GT(
+      w,
+      0,
+      common::errors::InvalidArgument(
+          "The width dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          w));
   output->Resize({n, d, h, w, 3});
   dev_ctx.template Alloc<T>(output);
   funcs::SetConstant<Context, T>()(dev_ctx, output, static_cast<T>(0));

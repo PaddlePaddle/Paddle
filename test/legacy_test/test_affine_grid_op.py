@@ -271,6 +271,36 @@ class TestAffineGridOpTorchCompatible2(TestAffineGridOp):
         self.align_corners = False
 
 
+class TestAffineGridInvalidSpatialShape(unittest.TestCase):
+    def test_empty_spatial_output_shape_raises(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.base.core.is_compiled_with_cuda()
+            and paddle.base.core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.base.CUDAPlace(0))
+        for place in places:
+            with paddle.base.dygraph.guard(place):
+                theta_4d = paddle.to_tensor(
+                    [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]
+                )
+                for shape in [[1, 1, 1, 0], [1, 1, 0, 1], [1, 1, 0, 0]]:
+                    with self.assertRaises(ValueError):
+                        paddle.nn.functional.affine_grid(theta_4d, shape)
+                theta_5d = paddle.to_tensor(
+                    [
+                        [
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                        ]
+                    ]
+                )
+                for shape in [[1, 1, 0, 2, 2], [1, 1, 2, 0, 2], [1, 1, 2, 2, 0]]:
+                    with self.assertRaises(ValueError):
+                        paddle.nn.functional.affine_grid(theta_5d, shape)
+
+
 if __name__ == '__main__':
     paddle.enable_static()
     unittest.main()

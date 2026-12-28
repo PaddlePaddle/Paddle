@@ -21,6 +21,7 @@
 #include "paddle/phi/backends/gpu/gpu_device_function.h"
 #include "paddle/phi/backends/gpu/gpu_primitives.h"
 #include "paddle/phi/common/int_array.h"
+#include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/bmm_kernel.h"
 #include "paddle/phi/kernels/full_kernel.h"
@@ -40,6 +41,20 @@ void AffineGrid4DCUDAKernel(const Context& dev_ctx,
   auto& size_attr = outputShape.GetData();
   int64_t h = size_attr[2];
   int64_t w = size_attr[3];
+  PADDLE_ENFORCE_GT(
+      h,
+      0,
+      common::errors::InvalidArgument(
+          "The height dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          h));
+  PADDLE_ENFORCE_GT(
+      w,
+      0,
+      common::errors::InvalidArgument(
+          "The width dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          w));
 
   if (input.numel() == 0) {
     output->Resize({n, h, w, 2});
@@ -86,6 +101,27 @@ void AffineGrid5DCUDAKernel(const Context& dev_ctx,
   int64_t d = size_attr[2];  // depth
   int64_t h = size_attr[3];  // height
   int64_t w = size_attr[4];  // width
+  PADDLE_ENFORCE_GT(
+      d,
+      0,
+      common::errors::InvalidArgument(
+          "The depth dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          d));
+  PADDLE_ENFORCE_GT(
+      h,
+      0,
+      common::errors::InvalidArgument(
+          "The height dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          h));
+  PADDLE_ENFORCE_GT(
+      w,
+      0,
+      common::errors::InvalidArgument(
+          "The width dimension of 'output_shape' in AffineGridOp must be "
+          "greater than 0, but received %d.",
+          w));
 
   if (input.numel() == 0) {
     output->Resize({n, d, h, w, 3});
