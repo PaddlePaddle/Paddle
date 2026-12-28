@@ -2201,28 +2201,6 @@ struct ELUGradFunctor : public BaseActivationFunctor<T> {
 };
 
 template <typename T>
-struct ELUGradNegativeAlphaFunctor : public BaseActivationFunctor<T> {
-  float alpha;
-  typename BaseActivationFunctor<T>::AttrPair GetAttrs() {
-    return {{"alpha", &alpha}};
-  }
-  template <typename Device,
-            typename X,
-            typename Out,
-            typename dOut,
-            typename dX>
-  void operator()(Device d, X x, Out out UNUSED, dOut dout, dX dx) const {
-    // case 2: alpha < 0
-    // dx = dout, if x > 0
-    // dx = dout * (out + alpha), if x <=0
-    dx.device(d) = (x > static_cast<T>(0))
-                       .select(dout, dout * static_cast<T>(alpha) * x.exp());
-  }
-
-  static constexpr ActBwdOpFwdDeps FwdDeps() { return ActBwdOpFwdDeps::kDepX; }
-};
-
-template <typename T>
 struct ELUGradGradFunctor : public BaseActivationFunctor<T> {
   float alpha;
   typename BaseActivationFunctor<T>::AttrPair GetAttrs() {
@@ -5114,30 +5092,6 @@ struct CudaELUGradFunctor : public BaseActivationFunctor<T> {
   // dx = dout, if x > 0
   // dx = dout * alpha * exp(x), if x <= 0
   __device__ __forceinline__ T operator()(const T arg_dout,
-                                          const T arg_x) const {
-    MT dout = static_cast<MT>(arg_dout);
-    MT x = static_cast<MT>(arg_x);
-    MT a = static_cast<MT>(alpha);
-    return static_cast<T>(x > zero ? dout : dout * a * exp(x));
-  }
-
-  static constexpr ActBwdOpFwdDeps FwdDeps() { return ActBwdOpFwdDeps::kDepX; }
-};
-
-template <typename T>
-struct CudaELUGradNegativeAlphaFunctor : public BaseActivationFunctor<T> {
-  using MT = typename MPTypeTrait<T>::Type;
-  MT zero = static_cast<MT>(0.0f);
-  float alpha;
-
-  typename BaseActivationFunctor<T>::AttrPair GetAttrs() {
-    return {{"alpha", &alpha}};
-  }
-
-  // dx = dout, if x > 0
-  // dx = dout * alpha * exp(x), if x <= 0
-  __device__ __forceinline__ T operator()(const T arg_dout,
-                                          const T arg_out UNUSED,
                                           const T arg_x) const {
     MT dout = static_cast<MT>(arg_dout);
     MT x = static_cast<MT>(arg_x);
