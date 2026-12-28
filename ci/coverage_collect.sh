@@ -83,31 +83,62 @@ if [ ${#cpp_reports[@]} -eq 0 ] && [ ${#python_lcov_args[@]} -eq 0 ]; then
     exit 101
 fi
 
+# Directories covered by the C++ diff coverage gate. Keep in sync with the
+# extract patterns in gen_full_report below.
+GATE_CPP_DIRS=(
+    "paddle/fluid/framework"
+    "paddle/fluid/imperative"
+    "paddle/fluid/inference"
+    "paddle/fluid/memory"
+    "paddle/fluid/operators"
+    "paddle/fluid/eager"
+    "paddle/fluid/pir"
+    "paddle/fluid/ir_adaptor"
+    "paddle/phi"
+    "paddle/pir"
+    "paddle/ap"
+    "paddle/common"
+    "paddle/utils"
+    "paddle/cinn"
+)
+
+# Whether any file changed by the PR lives in a gate directory. Shards only
+# keep gcda for PR-changed C++ files, so an empty extract means either no
+# changed file is in the gate scope (skip the gate) or a gate-scope file has
+# no coverage data at all (a real error that must not be hidden).
+PR_TOUCHES_GATE_CPP=0
+function detect_pr_gate_cpp_changes() {
+    local changed_files changed_file gate_dir
+    changed_files="$(python "${PADDLE_ROOT}/ci/coverage_pull_request.py" files "${PR_ID}")" || return 1
+    while IFS= read -r changed_file; do
+        [ -n "${changed_file}" ] || continue
+        for gate_dir in "${GATE_CPP_DIRS[@]}"; do
+            case "${changed_file}" in
+                "${PADDLE_ROOT}/${gate_dir}/"*)
+                    PR_TOUCHES_GATE_CPP=1
+                    ;;
+            esac
+        done
+    done <<< "${changed_files}"
+    return 0
+}
+
 function gen_full_report() {
+    local extract_patterns=()
+    local gate_dir
+    for gate_dir in "${GATE_CPP_DIRS[@]}"; do
+        extract_patterns+=("${PADDLE_ROOT}/${gate_dir}/*")
+    done
     lcov --extract coverage.info \
-        "${PADDLE_ROOT}/paddle/fluid/framework/*" \
-        "${PADDLE_ROOT}/paddle/fluid/imperative/*" \
-        "${PADDLE_ROOT}/paddle/fluid/inference/*" \
-        "${PADDLE_ROOT}/paddle/fluid/memory/*" \
-        "${PADDLE_ROOT}/paddle/fluid/operators/*" \
-        "${PADDLE_ROOT}/paddle/fluid/eager/*" \
-        "${PADDLE_ROOT}/paddle/fluid/pir/*" \
-        "${PADDLE_ROOT}/paddle/fluid/ir_adaptor/*" \
-        "${PADDLE_ROOT}/paddle/phi/*" \
-        "${PADDLE_ROOT}/paddle/pir/*" \
-        "${PADDLE_ROOT}/paddle/ap/*" \
-        "${PADDLE_ROOT}/paddle/common/*" \
-        "${PADDLE_ROOT}/paddle/utils/*" \
-        "${PADDLE_ROOT}/paddle/cinn/*" \
+        "${extract_patterns[@]}" \
         -o coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
-    # Shards only retain gcda for PR-changed C++ files. If none of those files
-    # is under the gate whitelist above (e.g. a PR only touches
-    # paddle/fluid/distributed/*), the extract yields an empty tracefile and
-    # the following `lcov --remove` aborts with "no valid records found".
-    # Treat that as "no C++ gate data" instead of failing the collect job.
     if ! grep -q '^SF:' coverage-full.tmp; then
-        echo "WARNING: merged C++ coverage has no files inside the gate whitelist; skip C++ gate"
         rm -f coverage-full.tmp coverage-full.info
+        if [ "${PR_TOUCHES_GATE_CPP}" = "1" ]; then
+            echo "ERROR: PR changed C++ files under the coverage gate directories, but none of them has coverage data"
+            return 1
+        fi
+        echo "WARNING: PR changed no C++ files under the coverage gate directories; skip C++ gate"
         return 2
     fi
     mv -f coverage-full.tmp coverage-full.info || return 1
@@ -131,6 +162,7 @@ if [ ${#cpp_reports[@]} -gt 0 ]; then
         lcov_args+=("-a" "${report}")
     done
     lcov "${lcov_args[@]}" -o coverage.info --rc lcov_branch_coverage=0 || exit 101
+    detect_pr_gate_cpp_changes || exit 101
     gen_full_report
     gen_rc=$?
     if [ "${gen_rc}" -eq 0 ]; then
