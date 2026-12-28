@@ -324,5 +324,36 @@ class TestDistributeFpnProposalsAPI_ZeroSize(unittest.TestCase):
             np.testing.assert_allclose(res_stat, res_dy, rtol=1e-05)
 
 
+class TestDistributeFpnProposalsInvalidRoisNumDtype(unittest.TestCase):
+    def test_unsupported_rois_num_dtype(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.base.core.is_compiled_with_cuda()
+            and paddle.base.core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.base.CUDAPlace(0))
+        if (
+            paddle.base.core.is_compiled_with_xpu()
+            and paddle.base.core.get_xpu_device_count() > 0
+        ):
+            places.append(paddle.base.XPUPlace(0))
+        for place in places:
+            with paddle.base.dygraph.guard(place):
+                rois = paddle.to_tensor(
+                    [[0.0, 0.0, 16.0, 16.0]], dtype='float32'
+                )
+                for dtype in ['float32', 'float64', 'int16', 'bool']:
+                    rois_num = paddle.to_tensor([1], dtype=dtype)
+                    with self.assertRaises(ValueError):
+                        paddle.vision.ops.distribute_fpn_proposals(
+                            fpn_rois=rois,
+                            min_level=2,
+                            max_level=4,
+                            refer_level=4,
+                            refer_scale=224,
+                            rois_num=rois_num,
+                        )
+
+
 if __name__ == '__main__':
     unittest.main()
