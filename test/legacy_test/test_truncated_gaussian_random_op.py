@@ -330,5 +330,155 @@ class TestTruncatedGaussianRandomNoStreamReuse(unittest.TestCase):
             )
 
 
+def _stable_truncated_normal_stats(mean, std, a, b):
+    alpha = (a - mean) / std
+    beta = (b - mean) / std
+    sqrt2 = math.sqrt(2.0)
+    if alpha >= 0.5:
+        z = 0.5 * (math.erfc(alpha / sqrt2) - math.erfc(beta / sqrt2))
+    elif beta <= -0.5:
+        z = 0.5 * (math.erfc(-beta / sqrt2) - math.erfc(-alpha / sqrt2))
+    else:
+        z = 0.5 * (math.erf(beta / sqrt2) - math.erf(alpha / sqrt2))
+    pa = normal_pdf(alpha)
+    pb = normal_pdf(beta)
+    m = mean + (pa - pb) / z * std
+    v = (std**2) * (
+        1.0 - (beta * pb - alpha * pa) / z - ((pa - pb) / z) ** 2
+    )
+    return m, v
+
+
+@unittest.skipIf(
+    not core.is_compiled_with_cuda(),
+    "core is not compiled with CUDA",
+)
+class TestTruncatedGaussianRandomOpFp64Precision(unittest.TestCase):
+    def _assert_fp64_samples_valid(self, vals, a, b, mean_atol, var_atol):
+        self.assertEqual(vals.dtype, np.float64)
+        self.assertTrue(np.all(np.isfinite(vals)))
+        self.assertTrue(np.all(vals >= a))
+        self.assertTrue(np.all(vals <= b))
+        self.assertFalse(
+            np.allclose(
+                vals,
+                vals.astype(np.float32).astype(np.float64),
+                rtol=0.0,
+                atol=1e-12,
+            ),
+            f"GPU seeded float64 samples on [{a}, {b}] lost double precision.",
+        )
+        ref_mean, ref_var = _stable_truncated_normal_stats(0.0, 1.0, a, b)
+        np.testing.assert_allclose(np.mean(vals), ref_mean, atol=mean_atol)
+        np.testing.assert_allclose(np.var(vals), ref_var, atol=var_atol)
+
+    def test_dygraph_seeded_fp64_preserves_double_precision_and_tails(self):
+        with base.dygraph.guard(base.CUDAPlace(0)):
+            # Wide symmetric interval [-10, 10]
+            out = paddle._C_ops.truncated_gaussian_random(
+                [10000],
+                0.0,
+                1.0,
+                10,
+                -10.0,
+                10.0,
+                paddle.float64,
+                base.CUDAPlace(0),
+            )
+            vals = out.numpy()
+            self._assert_fp64_samples_valid(vals, -10.0, 10.0, 0.05, 0.05)
+            self.assertEqual(int(np.sum(vals == 10.0)), 0)
+
+            # Right-tail interval [9, 10] where erf(x / sqrt(2)) rounds to 1.0
+            out_right = paddle._C_ops.truncated_gaussian_random(
+                [10000],
+                0.0,
+                1.0,
+                10,
+                9.0,
+                10.0,
+                paddle.float64,
+                base.CUDAPlace(0),
+            )
+            vals_right = out_right.numpy()
+            self._assert_fp64_samples_valid(vals_right, 9.0, 10.0, 0.01, 0.003)
+            self.assertEqual(int(np.sum(vals_right == 10.0)), 0)
+            self.assertGreater(float(np.std(vals_right)), 0.05)
+
+            # Left-tail interval [-10, -9] where 2 * cdf - 1 rounds to -1.0
+            out_left = paddle._C_ops.truncated_gaussian_random(
+                [10000],
+                0.0,
+                1.0,
+                10,
+                -10.0,
+                -9.0,
+                paddle.float64,
+                base.CUDAPlace(0),
+            )
+            vals_left = out_left.numpy()
+            self._assert_fp64_samples_valid(vals_left, -10.0, -9.0, 0.01, 0.003)
+            self.assertEqual(int(np.sum(vals_left == -10.0)), 0)
+            self.assertGreater(float(np.std(vals_left)), 0.05)
+
+            # Legacy float32 path sanity check
+            out_f32 = paddle._C_ops.truncated_gaussian_random(
+                [4096],
+                0.0,
+                1.0,
+                10,
+                -2.0,
+                2.0,
+                paddle.float32,
+                base.CUDAPlace(0),
+            )
+            vals_f32 = out_f32.numpy()
+            self.assertEqual(vals_f32.dtype, np.float32)
+            self.assertTrue(np.all(vals_f32 >= -2.0))
+            self.assertTrue(np.all(vals_f32 <= 2.0))
+
+    def test_static_seeded_fp64_preserves_double_precision_and_tails(self):
+        was_dynamic = paddle.in_dynamic_mode()
+        paddle.enable_static()
+        try:
+            cases = [
+                (-10.0, 10.0, 0.05, 0.05),
+                (9.0, 10.0, 0.015, 0.004),
+                (-10.0, -9.0, 0.015, 0.004),
+            ]
+            for a, b, mean_atol, var_atol in cases:
+                with paddle.pir_utils.OldIrGuard():
+                    program = base.Program()
+                    block = program.global_block()
+                    vout = block.create_var(name="Out")
+                    op = block.append_op(
+                        type="truncated_gaussian_random",
+                        outputs={"Out": vout},
+                        attrs={
+                            "shape": [4096],
+                            "mean": 0.0,
+                            "std": 1.0,
+                            "seed": 10,
+                            "a": a,
+                            "b": b,
+                            "dtype": core.VarDesc.VarType.FP64,
+                        },
+                    )
+                    op.desc.infer_var_type(block.desc)
+                    op.desc.infer_shape(block.desc)
+                    exe = Executor(base.CUDAPlace(0))
+                    vals = exe.run(program, fetch_list=[vout])[0]
+                    self._assert_fp64_samples_valid(
+                        vals, a, b, mean_atol, var_atol
+                    )
+                    if a >= 9.0:
+                        self.assertEqual(int(np.sum(vals == b)), 0)
+                    elif b <= -9.0:
+                        self.assertEqual(int(np.sum(vals == a)), 0)
+        finally:
+            if was_dynamic:
+                paddle.disable_static()
+
+
 if __name__ == "__main__":
     unittest.main()
