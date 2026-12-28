@@ -14,6 +14,9 @@ limitations under the License. */
 
 #include "paddle/phi/kernels/cross_entropy_kernel.h"
 
+#include <algorithm>
+#include <type_traits>
+
 #include "glog/logging.h"
 #include "paddle/common/enforce.h"
 #include "paddle/phi/backends/gpu/gpu_device_function.h"
@@ -1821,6 +1824,46 @@ static void SoftmaxWithCrossEntropyHardLabel(const GPUContext& dev_ctx,
   }
 }
 
+template <typename LabelT>
+__global__ void CheckHardLabelBoundsKernel(const LabelT* labels,
+                                           const int64_t numel,
+                                           const int64_t axis_dim,
+                                           const int ignore_index) {
+  const int64_t stride =
+      static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+  for (int64_t i =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < numel;
+       i += stride) {
+    auto lbl = static_cast<int64_t>(labels[i]);
+    PADDLE_ENFORCE((lbl >= 0 && lbl < axis_dim) || lbl == ignore_index,
+                   "The value of label expected >= 0 and < %lld, or == %d, "
+                   "but got %lld. Please check label value.",
+                   static_cast<long long>(axis_dim),  // NOLINT
+                   ignore_index,
+                   static_cast<long long>(lbl));  // NOLINT
+  }
+}
+
+template <typename LabelT>
+static void ValidateHardLabelBounds(const GPUContext& dev_ctx,
+                                    const DenseTensor& label,
+                                    const int64_t axis_dim,
+                                    const int ignore_index) {
+  const int64_t numel = label.numel();
+  if (numel <= 0) {
+    return;
+  }
+  constexpr int kThreads = 256;
+  constexpr int64_t kMaxGridDim = 65535;
+  const int64_t blocks_64 = (numel + kThreads - 1) / kThreads;
+  const uint32_t blocks =
+      static_cast<uint32_t>(std::min<int64_t>(blocks_64, kMaxGridDim));
+  CheckHardLabelBoundsKernel<LabelT>
+      <<<blocks, kThreads, 0, dev_ctx.stream()>>>(
+          label.data<LabelT>(), numel, axis_dim, ignore_index);
+}
+
 template <typename T, typename LabelT>
 void CrossEntropyWithSoftmaxCUDAKernel(const GPUContext& dev_ctx,
                                        const DenseTensor& logits,
@@ -1862,6 +1905,12 @@ void CrossEntropyWithSoftmaxCUDAKernel(const GPUContext& dev_ctx,
     funcs::SetConstant<GPUContext, T> set_constant;
     set_constant(dev_ctx, loss, static_cast<T>(0));
     if (axis_dim == 1) {
+      if constexpr (std::is_integral_v<LabelT>) {
+        if (!soft_label) {
+          ValidateHardLabelBounds<LabelT>(
+              dev_ctx, labels, axis_dim, ignore_index);
+        }
+      }
       set_constant(dev_ctx, softmax_out, static_cast<T>(1));
       return;
     }
@@ -1942,6 +1991,11 @@ void CrossEntropyWithSoftmaxCUDAKernel(const GPUContext& dev_ctx,
   const int64_t d = funcs::SizeFromAxis(axis_v, logits.dims());
 
   if (axis_dim == 1) {
+    if constexpr (std::is_integral_v<LabelT>) {
+      if (!soft_label) {
+        ValidateHardLabelBounds<LabelT>(dev_ctx, label, axis_dim, ignore_index);
+      }
+    }
     auto* softmax_data = dev_ctx.template Alloc<T>(softmax);
     auto* loss_data = dev_ctx.template Alloc<T>(loss);
 
