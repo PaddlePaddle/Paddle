@@ -141,7 +141,10 @@ void MaxPoolV2GradCUDNNKernel(const Context& dev_ctx,
                                     post_padding,
                                     data_format,
                                     input_dtype,
-                                    saved_idx_dtype);
+                                    saved_idx_dtype,
+                                    helper::GetAlignment(&saved_idx),
+                                    helper::GetAlignment(&dout),
+                                    helper::GetAlignment(dx));
 
   helper::WorkspaceFallbackState fallback_state;
   if (helper::TryExecuteCachedPlan(handle,

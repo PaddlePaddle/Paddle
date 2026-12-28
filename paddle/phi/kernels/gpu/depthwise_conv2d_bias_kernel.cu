@@ -304,10 +304,27 @@ void LaunchDepthwiseConv2dCompatible(const Context& dev_ctx,
     has_bias = true;
   }
 
+  constexpr int64_t kIntMax = std::numeric_limits<int>::max();
+  auto fwd_coord_fits_int32 = [&](int64_t in_size,
+                                  int64_t out_size,
+                                  int64_t k_size,
+                                  int stride,
+                                  int pad,
+                                  int dilation) -> bool {
+    if (pad < 0 || stride <= 0 || dilation <= 0) return false;
+    const int64_t max_out = out_size > 0 ? out_size - 1 : 0;
+    const int64_t max_k = k_size > 0 ? k_size - 1 : 0;
+    const int64_t max_out_term = max_out * stride;
+    const int64_t max_k_term = max_k * dilation;
+    return max_out_term <= kIntMax - 1 && max_k_term <= kIntMax - 1 &&
+           max_out_term + max_k_term <= kIntMax - 1 &&
+           static_cast<int64_t>(pad) + in_size <= kIntMax;
+  };
   const bool use_int32_kernel =
-      input_nchw.numel() <= std::numeric_limits<int>::max() &&
-      out_nchw.numel() <= std::numeric_limits<int>::max() &&
-      filter_nchw.numel() <= std::numeric_limits<int>::max();
+      input_nchw.numel() <= kIntMax && out_nchw.numel() <= kIntMax &&
+      filter_nchw.numel() <= kIntMax &&
+      fwd_coord_fits_int32(h_in, h_out, kH, strideH, padH, dH) &&
+      fwd_coord_fits_int32(w_in, w_out, kW, strideW, padW, dW);
 
   auto launch_kernel = [&](auto index_zero) {
     using IndexT = decltype(index_zero);
@@ -473,7 +490,7 @@ void DepthwiseConv2dBiasKernel(const Context& dev_ctx,
 #if defined(CUDNN_VERSION) && CUDNN_VERSION_MIN(8, 2, 0) && \
     !defined(PADDLE_WITH_HIP)
   if (UseCudnnDepthwiseCompatible<Context>(
-          dev_ctx, input, filter, strides, dilations, data_format)) {
+          dev_ctx, input, filter, *out, strides, dilations, data_format)) {
     ConvCudnnKernel<T>(dev_ctx,
                        input,
                        filter,

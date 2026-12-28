@@ -389,7 +389,7 @@ void DepthwiseConv3dBiasKernel(const Context& dev_ctx,
 #if defined(CUDNN_VERSION) && CUDNN_VERSION_MIN(8, 2, 0) && \
     !defined(PADDLE_WITH_HIP)
   if (UseCudnnDepthwiseCompatible<Context>(
-          dev_ctx, input, filter, strides, dilations, data_format)) {
+          dev_ctx, input, filter, *out, strides, dilations, data_format)) {
     ConvCudnnKernel<T>(dev_ctx,
                        input,
                        filter,

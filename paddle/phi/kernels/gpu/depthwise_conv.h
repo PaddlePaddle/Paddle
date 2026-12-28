@@ -125,6 +125,7 @@ template <typename Context>
 bool UseCudnnDepthwiseCompatible(const Context& dev_ctx,
                                  const DenseTensor& input,
                                  const DenseTensor& filter,
+                                 const DenseTensor& output,
                                  const std::vector<int>& strides,
                                  const std::vector<int>& dilations,
                                  const std::string& data_format) {
@@ -138,11 +139,14 @@ bool UseCudnnDepthwiseCompatible(const Context& dev_ctx,
   // This only picks the backend; whether such a tensor actually runs is
   // decided by the size checks of the cuDNN path it lands on.
   constexpr int64_t kIntMax = std::numeric_limits<int>::max();
-  if (input.numel() >= kIntMax || filter.numel() >= kIntMax) {
+  if (input.numel() >= kIntMax || filter.numel() >= kIntMax ||
+      output.numel() >= kIntMax) {
+    if (input.dtype() == DataType::FLOAT64) {
+      return false;
+    }
     const int version = phi::backends::gpu::DnnVersion();
     // 64-bit channels-last depthwise is broken in cuDNN 9.11 - 9.14
-    if (channel_last && input.dtype() != DataType::FLOAT64 && version > 91000 &&
-        version < 91500) {
+    if (channel_last && version > 91000 && version < 91500) {
       return false;
     }
 #ifdef PADDLE_WITH_CUDNN_FRONTEND

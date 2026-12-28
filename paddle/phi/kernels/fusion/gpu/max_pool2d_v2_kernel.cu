@@ -124,7 +124,10 @@ void MaxPoolV2CUDNNKernel(const Context& dev_ctx,
                                     post_padding,
                                     data_format,
                                     input_dtype,
-                                    saved_idx_dtype);
+                                    saved_idx_dtype,
+                                    helper::GetAlignment(&x),
+                                    helper::GetAlignment(out),
+                                    helper::GetAlignment(saved_idx));
 
   // Query cache and execute
   helper::WorkspaceFallbackState fallback_state;
