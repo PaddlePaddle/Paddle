@@ -246,8 +246,18 @@ struct CudaI1Functor {
     auto B = std::get<0>(coeff_pair_B);
     auto len = std::get<1>(coeff_pair_B);
     MT y = (MT{32.0} / x) - MT{2.0};
-    const T out = (std::exp(x) * Chbevl<MT>(y, B, len)) / std::sqrt(x);
-    return (mp_x < MT{0.0}) ? -out : out;
+    constexpr MT kExpOverflowThreshold =
+        std::is_same<MT, float>::value ? MT{88.0} : MT{709.0};
+    MT out;
+    if (std::isinf(x)) {
+      out = x;
+    } else if (x > kExpOverflowThreshold) {
+      const MT half_exp = std::exp(x * MT{0.5});
+      out = half_exp * (Chbevl<MT>(y, B, len) / std::sqrt(x)) * half_exp;
+    } else {
+      out = (std::exp(x) * Chbevl<MT>(y, B, len)) / std::sqrt(x);
+    }
+    return static_cast<T>((mp_x < MT{0.0}) ? -out : out);
   }
 };
 

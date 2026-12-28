@@ -142,10 +142,25 @@ struct I1GradFunctor {
       auto B = std::get<0>(coeff_pair_B);
       auto len = std::get<1>(coeff_pair_B);
       T y = (T{32.0} / x) - T{2.0};
-
-      output_x_grad_[idx] = static_cast<T>(
-          (std::exp(x) * Chbevl<T>(y, B, len) / std::sqrt(x) - out_ / x_) *
-          out_grad_);
+      constexpr T kExpOverflowThreshold =
+          std::is_same<T, float>::value ? T{88.0} : T{709.0};
+      if (std::isinf(x)) {
+        output_x_grad_[idx] = static_cast<T>(x * out_grad_);
+      } else if (x > kExpOverflowThreshold) {
+        auto coeff_pair_i1_B = ChebyshevCoefficientsI1e_B<T>();
+        auto B_i1 = std::get<0>(coeff_pair_i1_B);
+        auto len_i1 = std::get<1>(coeff_pair_i1_B);
+        const T half_exp = std::exp(x * T{0.5});
+        const T scaled_deriv =
+            (Chbevl<T>(y, B, len) - Chbevl<T>(y, B_i1, len_i1) / x) /
+            std::sqrt(x);
+        const T i1_deriv = half_exp * scaled_deriv * half_exp;
+        output_x_grad_[idx] = static_cast<T>(i1_deriv * out_grad_);
+      } else {
+        output_x_grad_[idx] = static_cast<T>(
+            (std::exp(x) * Chbevl<T>(y, B, len) / std::sqrt(x) - out_ / x_) *
+            out_grad_);
+      }
     }
   }
 

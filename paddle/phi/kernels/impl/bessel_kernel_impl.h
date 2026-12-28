@@ -270,7 +270,17 @@ struct I1Functor {
       auto B = std::get<0>(coeff_pair_B);
       auto len = std::get<1>(coeff_pair_B);
       T y = (T{32.0} / x) - T{2.0};
-      const T out = (std::exp(x) * Chbevl(y, B, len)) / std::sqrt(x);
+      constexpr T kExpOverflowThreshold =
+          std::is_same<T, float>::value ? T{88.0} : T{709.0};
+      T out;
+      if (std::isinf(x)) {
+        out = x;
+      } else if (x > kExpOverflowThreshold) {
+        const T half_exp = std::exp(x * T{0.5});
+        out = half_exp * (Chbevl<T>(y, B, len) / std::sqrt(x)) * half_exp;
+      } else {
+        out = (std::exp(x) * Chbevl(y, B, len)) / std::sqrt(x);
+      }
       output_[idx] = (input_[idx] < T{0.0}) ? -out : out;
     }
   }
