@@ -30,6 +30,11 @@ class TestNearestInterp2xGradDeterministic(unittest.TestCase):
     def setUp(self):
         if not paddle.is_compiled_with_cuda():
             self.skipTest("requires CUDA")
+        self.addCleanup(
+            paddle.set_flags, paddle.get_flags(["FLAGS_cudnn_deterministic"])
+        )
+        self.addCleanup(paddle.set_device, paddle.get_device())
+        paddle.set_flags({"FLAGS_cudnn_deterministic": True})
         paddle.set_device("gpu:0")
         np.random.seed(2026)
         self.shape = [2, 256, 64, 64]
@@ -55,42 +60,26 @@ class TestNearestInterp2xGradDeterministic(unittest.TestCase):
         return ref
 
     def test_grad_matches_cpu_exactly(self):
-        paddle.set_flags({"FLAGS_cudnn_deterministic": True})
-        paddle.set_device("gpu:0")
         got = self._gpu_grad()
         ref = self._cpu_grad()
-        self.assertTrue(
-            np.array_equal(got, ref),
-            msg="nearest 2x grad differs from CPU, max abs err = {}".format(
-                float(np.max(np.abs(got - ref)))))
+        np.testing.assert_array_equal(got, ref)
 
     def test_repeated_grad_is_bitwise_identical(self):
-        paddle.set_flags({"FLAGS_cudnn_deterministic": True})
-        paddle.set_device("gpu:0")
         grads = [self._gpu_grad() for _ in range(10)]
         for g in grads[1:]:
             self.assertTrue(np.array_equal(grads[0], g))
 
-
     def test_det1_repeats_are_bitwise_identical(self):
-        paddle.set_flags({"FLAGS_cudnn_deterministic": True})
-        try:
-            paddle.set_device("gpu:0")
-            grads = [self._gpu_grad() for _ in range(20)]
-            for g in grads[1:]:
-                self.assertTrue(np.array_equal(grads[0], g))
-        finally:
-            paddle.set_flags({"FLAGS_cudnn_deterministic": False})
+        ref = self._cpu_grad()
+        for _ in range(20):
+            np.testing.assert_array_equal(self._gpu_grad(), ref)
 
     def test_det0_matches_cpu_within_tolerance(self):
         paddle.set_flags({"FLAGS_cudnn_deterministic": False})
-        try:
-            paddle.set_device("gpu:0")
-            got = self._gpu_grad()
-            ref = self._cpu_grad()
-            np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
-        finally:
-            paddle.set_flags({"FLAGS_cudnn_deterministic": False})
+        got = self._gpu_grad()
+        ref = self._cpu_grad()
+        np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
 
 class TestNearestInterpOtherPathsUnchanged(unittest.TestCase):
     """Non 2x / NHWC paths keep using the original kernel."""
@@ -98,6 +87,11 @@ class TestNearestInterpOtherPathsUnchanged(unittest.TestCase):
     def setUp(self):
         if not paddle.is_compiled_with_cuda():
             self.skipTest("requires CUDA")
+        self.addCleanup(
+            paddle.set_flags, paddle.get_flags(["FLAGS_cudnn_deterministic"])
+        )
+        self.addCleanup(paddle.set_device, paddle.get_device())
+        paddle.set_flags({"FLAGS_cudnn_deterministic": True})
         paddle.set_device("gpu:0")
         np.random.seed(7)
 
@@ -118,6 +112,7 @@ class TestNearestInterpOtherPathsUnchanged(unittest.TestCase):
         ref = xc.grad.numpy()
         paddle.set_device("gpu:0")
         np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
