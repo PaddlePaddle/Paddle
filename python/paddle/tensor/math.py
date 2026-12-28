@@ -7120,38 +7120,20 @@ def _resolve_hypot_common_dtype(x_dtype, y_dtype):
 
 def _hypot_impl(x: Tensor, y: Tensor) -> Tensor:
     common_dtype = _resolve_hypot_common_dtype(x.dtype, y.dtype)
-    if convert_dtype(x.dtype) != common_dtype:
-        x = x.astype(common_dtype)
-    if convert_dtype(y.dtype) != common_dtype:
-        y = y.astype(common_dtype)
+    compute_dtype = (
+        'float32' if common_dtype in ('float16', 'bfloat16') else common_dtype
+    )
+    if convert_dtype(x.dtype) != compute_dtype:
+        x = x.astype(compute_dtype)
+    if convert_dtype(y.dtype) != compute_dtype:
+        y = y.astype(compute_dtype)
 
-    abs_x = paddle.abs(x)
-    abs_y = paddle.abs(y)
-    max_val = paddle.maximum(abs_x, abs_y)
-    min_val = paddle.minimum(abs_x, abs_y)
-
-    is_inf = paddle.logical_or(paddle.isinf(abs_x), paddle.isinf(abs_y))
-    del abs_x, abs_y
-
-    zeros = paddle.zeros_like(max_val)
-    ones = paddle.ones_like(max_val)
-    is_zero = paddle.equal(max_val, zeros)
-    is_zero_or_inf = paddle.logical_or(is_zero, is_inf)
-
-    safe_max = paddle.where(is_zero_or_inf, ones, max_val)
-    safe_min = paddle.where(is_inf, zeros, min_val)
-    del is_zero_or_inf, min_val
-
-    ratio = safe_min / safe_max
-    del safe_min, safe_max
-
-    ret = max_val * paddle.sqrt(ones + paddle.square(ratio))
-    del max_val, ones, ratio
-
-    ret = paddle.where(is_zero, zeros, ret)
-    del is_zero, zeros
-
-    ret = paddle.where(is_inf, paddle.full_like(ret, float('inf')), ret)
+    # Delegate to C++ complex + abs (std::abs / thrust::abs -> IEEE-754 hypot)
+    # so float32/float64 runs in 2 kernels with full overflow/underflow/inf/NaN
+    # and backward gradient safety, while float16/bfloat16 computes in float32.
+    ret = paddle.abs(paddle.complex(x, y))
+    if common_dtype != compute_dtype:
+        ret = ret.astype(common_dtype)
     return ret
 
 
