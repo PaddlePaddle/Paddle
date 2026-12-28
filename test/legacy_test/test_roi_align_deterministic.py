@@ -34,8 +34,12 @@ class TestRoiAlignDeterministic(unittest.TestCase):
     """
 
     def setUp(self):
+        if not paddle.is_compiled_with_cuda() or paddle.is_compiled_with_rocm():
+            self.skipTest("requires CUDA (non-ROCm)")
         np.random.seed(0)
         self._old_flags = paddle.get_flags(["FLAGS_cudnn_deterministic"])
+        self._old_device = paddle.get_device()
+        paddle.set_device("gpu:0")
         self.boxes = paddle.to_tensor(
             np.array(
                 [[1.0, 1.0, 5.0, 5.0], [2.0, 2.0, 6.0, 6.0]],
@@ -48,6 +52,8 @@ class TestRoiAlignDeterministic(unittest.TestCase):
     def tearDown(self):
         if hasattr(self, "_old_flags"):
             paddle.set_flags(self._old_flags)
+        if hasattr(self, "_old_device"):
+            paddle.set_device(self._old_device)
 
     def _backward_grad(self, deterministic, sampling_ratio, aligned):
         paddle.set_flags({"FLAGS_cudnn_deterministic": deterministic})
@@ -98,15 +104,21 @@ class TestRoiAlignDeterministicMinRepro(unittest.TestCase):
     """Minimal repro: det=1 must be bitwise reproducible and match CPU."""
 
     def setUp(self):
-        if not paddle.is_compiled_with_cuda():
-            self.skipTest("requires CUDA")
-        paddle.set_device("gpu")
+        if not paddle.is_compiled_with_cuda() or paddle.is_compiled_with_rocm():
+            self.skipTest("requires CUDA (non-ROCm)")
+        self._old_flags = paddle.get_flags(["FLAGS_cudnn_deterministic"])
+        self._old_device = paddle.get_device()
+        paddle.set_device("gpu:0")
         rs = np.random.RandomState(0)
         self.x_np = rs.rand(2, 4, 16, 16).astype("float32")
         self.boxes_np = np.array(
             [[0.0, 0.0, 12.0, 12.0], [2.0, 2.0, 10.0, 14.0]], dtype="float32"
         )
         self.g_np = rs.rand(2, 4, 8, 8).astype("float32")
+
+    def tearDown(self):
+        paddle.set_flags(self._old_flags)
+        paddle.set_device(self._old_device)
 
     def _grad(self, place):
         paddle.set_device(place)
@@ -121,26 +133,22 @@ class TestRoiAlignDeterministicMinRepro(unittest.TestCase):
             1,
             False,
         )
-        paddle.device.cuda.synchronize()
+        if place == "gpu":
+            paddle.device.cuda.synchronize()
         y.backward(paddle.to_tensor(self.g_np))
-        paddle.device.cuda.synchronize()
+        if place == "gpu":
+            paddle.device.cuda.synchronize()
         return x.grad.numpy()
 
     def test_det1_min_repro_20_repeats(self):
         paddle.set_flags({"FLAGS_cudnn_deterministic": True})
-        try:
-            grads = [self._grad("gpu") for _ in range(20)]
-            for g in grads[1:]:
-                np.testing.assert_array_equal(grads[0], g)
-        finally:
-            paddle.set_flags({"FLAGS_cudnn_deterministic": False})
+        grads = [self._grad("gpu") for _ in range(20)]
+        for g in grads[1:]:
+            np.testing.assert_array_equal(grads[0], g)
 
     def test_det1_matches_cpu(self):
         paddle.set_flags({"FLAGS_cudnn_deterministic": True})
-        try:
-            gpu = self._grad("gpu")
-        finally:
-            paddle.set_flags({"FLAGS_cudnn_deterministic": False})
+        gpu = self._grad("gpu")
         cpu = self._grad("cpu")
         np.testing.assert_allclose(gpu, cpu, rtol=1e-5, atol=1e-6)
 
