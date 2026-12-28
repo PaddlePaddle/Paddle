@@ -4151,6 +4151,86 @@ class TestELUInplaceAPI(TestELUAPI):
             )
 
 
+class TestELULargeNegativeGrad(unittest.TestCase):
+    def _expected_grad(self, x_np, alpha):
+        neg_x = np.minimum(x_np, np.zeros_like(x_np))
+        return np.where(
+            x_np > 0,
+            np.ones_like(x_np),
+            np.asarray(alpha, dtype=x_np.dtype) * np.exp(neg_x),
+        )
+
+    def test_dygraph_large_negative_grad(self):
+        cases = [
+            ("float64", [-40.0, -700.0, 0.0, 2.0, 1000.0], [1.0, 0.25, -0.2], 1e-12),
+            ("float32", [-20.0, -80.0, 0.0, 2.0], [1.0, 0.5, -0.2], 1e-5),
+        ]
+        for place in get_places():
+            with base.dygraph.guard(place):
+                for dtype, values, alphas, rtol in cases:
+                    x_np = np.array(values, dtype=dtype)
+                    for alpha in alphas:
+                        expected = self._expected_grad(x_np, alpha)
+                        x = paddle.to_tensor(x_np, stop_gradient=False)
+                        y = F.elu(x, alpha=alpha)
+                        y.sum().backward()
+                        np.testing.assert_allclose(
+                            x.grad.numpy(), expected, rtol=rtol, atol=0.0
+                        )
+                        if alpha >= 0.0:
+                            x_inp = paddle.to_tensor(x_np, stop_gradient=False)
+                            y_inp = F.elu_(x_inp + 0.0, alpha=alpha)
+                            y_inp.sum().backward()
+                            np.testing.assert_allclose(
+                                x_inp.grad.numpy(),
+                                expected,
+                                rtol=rtol,
+                                atol=0.0,
+                            )
+
+    def test_static_large_negative_grad(self):
+        x_np = np.array([-40.0, -700.0, 0.0, 2.0], dtype="float64")
+        expected = self._expected_grad(x_np, 1.0)
+        for place in get_places():
+            with static_guard():
+                main = paddle.static.Program()
+                start = paddle.static.Program()
+                with paddle.static.program_guard(main, start):
+                    x = paddle.static.data(
+                        name="x", shape=list(x_np.shape), dtype="float64"
+                    )
+                    x.stop_gradient = False
+                    y = F.elu(x, alpha=1.0)
+                    (dx,) = paddle.static.gradients(y.sum(), x)
+                exe = paddle.static.Executor(place)
+                exe.run(start)
+                (dx_val,) = exe.run(main, feed={"x": x_np}, fetch_list=[dx])
+                np.testing.assert_allclose(
+                    dx_val, expected, rtol=1e-12, atol=0.0
+                )
+
+    def test_dygraph_pos_inf_and_zero_dout_no_nan(self):
+        x_np = np.array([-40.0, 0.0, 1000.0, float("inf")], dtype="float64")
+        expected_ones = self._expected_grad(x_np, 1.0)
+        expected_zeros = np.zeros_like(x_np)
+        for place in get_places():
+            with base.dygraph.guard(place):
+                x = paddle.to_tensor(x_np, stop_gradient=False)
+                y = F.elu(x, alpha=1.0)
+                (dx_ones,) = paddle.grad(
+                    [y], [x], grad_outputs=[paddle.ones_like(y)]
+                )
+                np.testing.assert_allclose(
+                    dx_ones.numpy(), expected_ones, rtol=1e-12, atol=0.0
+                )
+                x2 = paddle.to_tensor(x_np, stop_gradient=False)
+                y2 = F.elu(x2, alpha=1.0)
+                (dx_zeros,) = paddle.grad(
+                    [y2], [x2], grad_outputs=[paddle.zeros_like(y2)]
+                )
+                np.testing.assert_array_equal(dx_zeros.numpy(), expected_zeros)
+
+
 def celu(x, alpha):
     out_ref = np.maximum(0, x) + np.minimum(0, alpha * (np.exp(x / alpha) - 1))
     return out_ref.astype(x.dtype)
