@@ -850,7 +850,7 @@ class ASTStaticFunction(StaticFunction[_InputT, _RetT]):
 
             # 3. return outputs.
             try:
-                partial_inputs = (*args, kwargs) if kwargs else args
+                partial_inputs = _append_kwargs_inputs(args, kwargs)
                 return partial_program_layer(partial_inputs)
             except Exception as e:
                 if not hasattr(e, error.ERROR_DATA):
@@ -1276,7 +1276,7 @@ class ConcreteProgram:
                     input_spec, main_program
                 )
             )
-            _kwargs, program_kwargs_inputs = (
+            static_kwargs, program_kwargs_inputs = (
                 func_spec.pir_to_static_inputs_with_spec(
                     input_kwargs_spec, main_program
                 )
@@ -1290,8 +1290,9 @@ class ConcreteProgram:
                     class_instance,
                     *list(program_inputs),
                 )
-            if program_kwargs_inputs:
-                program_inputs = (*program_inputs, program_kwargs_inputs)
+            program_inputs = _append_kwargs_inputs(
+                program_inputs, program_kwargs_inputs
+            )
 
             # 2. Builds program only once and returns the output Variables.
             with (
@@ -1302,8 +1303,8 @@ class ConcreteProgram:
                 try:
                     # only for jit.save, do nothing while train and eval process
                     inputs = hook_helper.apply_pre_hooks(static_inputs)
-                    if _kwargs:
-                        outputs = static_func(*inputs, **_kwargs)
+                    if static_kwargs:
+                        outputs = static_func(*inputs, **static_kwargs)
                     else:
                         outputs = static_func(*inputs)
                     outputs = hook_helper.apply_post_hooks(inputs, outputs)
@@ -1384,7 +1385,7 @@ class ConcreteProgram:
             static_inputs = func_spec.to_static_inputs_with_spec(
                 input_spec, main_program
             )
-            _kwargs = func_spec.to_static_inputs_with_spec(
+            static_kwargs = func_spec.to_static_inputs_with_spec(
                 input_kwargs_spec, main_program
             )
             if class_instance:
@@ -1401,8 +1402,8 @@ class ConcreteProgram:
                 try:
                     # only for jit.save, do nothing while train and eval process
                     inputs = hook_helper.apply_pre_hooks(static_inputs)
-                    if _kwargs:
-                        outputs = static_func(*inputs, **_kwargs)
+                    if static_kwargs:
+                        outputs = static_func(*inputs, **static_kwargs)
                     else:
                         outputs = static_func(*inputs)
                     outputs = hook_helper.apply_post_hooks(inputs, outputs)
@@ -1430,9 +1431,7 @@ class ConcreteProgram:
 
         main_program = update_op_callstack_with_origin_info(main_program)
 
-        program_inputs = (
-            (*static_inputs, _kwargs) if _kwargs else static_inputs
-        )
+        program_inputs = _append_kwargs_inputs(static_inputs, static_kwargs)
         return ConcreteProgram(
             inputs=program_inputs,
             outputs=outputs,
@@ -1442,6 +1441,19 @@ class ConcreteProgram:
             startup_program=startup_program,
             **kwargs,
         )
+
+
+def _append_kwargs_inputs(inputs, kwargs_inputs):
+    """Append non-empty kwargs as the trailing positional entry of inputs.
+
+    Both compile-time program inputs and runtime partial-program call inputs
+    must use this convention so ``paddle.utils.flatten`` aligns runtime kwargs
+    (flattened in sorted key order) with the compiled program's trailing kwargs
+    inputs.
+    """
+    if kwargs_inputs:
+        return (*inputs, kwargs_inputs)
+    return inputs
 
 
 def _program_hash(program):
