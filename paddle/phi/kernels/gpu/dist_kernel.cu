@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <limits>
 
 #include "paddle/phi/backends/gpu/gpu_launch_config.h"
 #include "paddle/phi/core/kernel_registry.h"
@@ -23,7 +24,6 @@
 #include "paddle/phi/kernels/gpu/reduce.h"
 #include "paddle/phi/kernels/legacy/reduce_max_kernel.h"
 #include "paddle/phi/kernels/p_norm_kernel.h"
-#include "paddle/phi/kernels/reduce_min_kernel.h"
 
 namespace phi {
 
@@ -93,7 +93,7 @@ __global__ void ReduceMaxWithSubtract(const T* x,
                                       T* out,
                                       int64_t N) {
   using MT = typename MPTypeTrait<T>::Type;
-  MT max_val = std::numeric_limits<MT>::min();
+  MT max_val = static_cast<MT>(0);
   CUDA_KERNEL_LOOP_TYPE(i, N, int64_t) {
     max_val = max(max_val, abs(static_cast<MT>(x[i]) - static_cast<MT>(y[i])));
   }
@@ -105,19 +105,52 @@ __global__ void ReduceMaxWithSubtract(const T* x,
 }
 
 template <typename T>
+__inline__ __device__ T BlockReduceMinInf(T val, funcs::warp_mask_t mask) {
+  static __shared__ T shared[WARP_SIZE];
+  int lane = threadIdx.x & WARP_SIZE_WIDTH_MASK;
+  int wid = threadIdx.x >> WARP_SIZE_WIDTH;
+
+  val = funcs::WarpReduceMin(val, mask);
+  if (lane == 0) shared[wid] = val;
+  __syncthreads();
+
+  // align block_span to warpSize
+  int block_span = (blockDim.x + warpSize - 1) >> WARP_SIZE_WIDTH;
+  val = (lane < block_span) ? shared[lane]
+                            : std::numeric_limits<T>::infinity();
+  val = funcs::WarpReduceMin(val, mask);
+
+  return val;
+}
+
+template <typename T>
 __global__ void ReduceMinWithSubtract(const T* x,
                                       const T* y,
                                       T* out,
                                       int64_t N) {
   using MT = typename MPTypeTrait<T>::Type;
-  MT min_val = std::numeric_limits<MT>::max();
+  MT min_val = std::numeric_limits<MT>::infinity();
   CUDA_KERNEL_LOOP_TYPE(i, N, int64_t) {
     min_val = min(min_val, abs(static_cast<MT>(x[i]) - static_cast<MT>(y[i])));
   }
 
-  min_val = funcs::BlockReduceMin<MT>(min_val, FULL_MASK);
+  min_val = BlockReduceMinInf<MT>(min_val, FULL_MASK);
   if (threadIdx.x == 0) {
     out[blockIdx.x] = static_cast<T>(min_val);
+  }
+}
+
+template <typename T>
+__global__ void ReduceMin1D(const T* in, T* out, int64_t N) {
+  using MT = typename MPTypeTrait<T>::Type;
+  MT min_val = std::numeric_limits<MT>::infinity();
+  CUDA_KERNEL_LOOP_TYPE(i, N, int64_t) {
+    min_val = min(min_val, static_cast<MT>(in[i]));
+  }
+
+  min_val = BlockReduceMinInf<MT>(min_val, FULL_MASK);
+  if (threadIdx.x == 0) {
+    out[0] = static_cast<T>(min_val);
   }
 }
 
@@ -148,8 +181,8 @@ void DistKernel(const Context& dev_ctx,
     intermediate.Resize({config.block_per_grid.x});
     T* i_ptr = dev_ctx.template Alloc<T>(&intermediate);
     std::vector<int64_t> axis_dims = {static_cast<int64_t>(-1)};
-    std::vector<int> reduce_axis =
-        funcs::details::GetReduceDim(axis_dims, xdim.size(), true);
+    std::vector<int> reduce_axis = funcs::details::GetReduceDim(
+        axis_dims, intermediate.dims().size(), true);
 
     if (p == 0) {
       ReduceSumWithSubtract<T>
@@ -168,9 +201,8 @@ void DistKernel(const Context& dev_ctx,
       ReduceMinWithSubtract<T>
           <<<config.block_per_grid.x, config.thread_per_block.x, 0, stream>>>(
               x_ptr, y_ptr, i_ptr, n);
-
-      MinRawKernel<T, Context>(
-          dev_ctx, intermediate, reduce_axis, true, true, out);
+      ReduceMin1D<T><<<1, config.thread_per_block.x, 0, stream>>>(
+          i_ptr, o_ptr, static_cast<int64_t>(config.block_per_grid.x));
 
     } else {
       MT p_order = static_cast<MT>(p);

@@ -309,6 +309,73 @@ class TestDistAPI(unittest.TestCase):
         paddle.enable_static()
 
 
+class TestDistRankAndInfEdgeCases(unittest.TestCase):
+    def test_zero_dim_and_high_rank_and_inf_norms(self):
+        places = [paddle.CPUPlace()]
+        if core.is_compiled_with_cuda() or core.is_compiled_with_rocm():
+            places.append(get_device_place())
+        for place in places:
+            with base.dygraph.guard(place):
+                for dtype in ['float32', 'float64']:
+                    # 0-D scalar same-shape inputs
+                    s_x = paddle.to_tensor(3.0, dtype=dtype)
+                    s_y = paddle.to_tensor(7.0, dtype=dtype)
+                    for p in [
+                        0.0,
+                        0.5,
+                        1.0,
+                        2.0,
+                        -2.0,
+                        float('inf'),
+                        float('-inf'),
+                    ]:
+                        out = paddle.dist(s_x, s_y, p=p).numpy()
+                        expected = dist(s_x.numpy(), s_y.numpy(), p)
+                        np.testing.assert_allclose(out, expected, rtol=1e-5)
+
+                    # High-rank (7-D) same-shape and broadcast inputs (#80000)
+                    x7 = paddle.to_tensor([1.0, 2.0], dtype=dtype).reshape(
+                        [1, 1, 1, 1, 1, 1, 2]
+                    )
+                    y7 = paddle.zeros_like(x7)
+                    out7 = paddle.dist(x7, y7, p=2.0).numpy()
+                    np.testing.assert_allclose(
+                        out7, dist(x7.numpy(), y7.numpy(), 2.0), rtol=1e-5
+                    )
+                    y_bcast = paddle.zeros([2], dtype=dtype)
+                    out7_bcast = paddle.dist(x7, y_bcast, p=2.0).numpy()
+                    np.testing.assert_allclose(
+                        out7_bcast,
+                        dist(x7.numpy(), y_bcast.numpy(), 2.0),
+                        rtol=1e-5,
+                    )
+
+                    # p=+inf with identical same-shape inputs must be exact 0.0
+                    eq = paddle.to_tensor([1.5, -2.5], dtype=dtype)
+                    out_eq_inf = paddle.dist(eq, eq, p=float('inf')).numpy()
+                    np.testing.assert_array_equal(
+                        out_eq_inf, np.array(0.0, dtype=dtype)
+                    )
+
+                    # p=-inf with infinite difference must preserve +inf
+                    inf_x = paddle.to_tensor([float('inf')], dtype=dtype)
+                    zero_y = paddle.to_tensor([0.0], dtype=dtype)
+                    out_neg_inf = paddle.dist(
+                        inf_x, zero_y, p=float('-inf')
+                    ).numpy()
+                    self.assertTrue(np.isinf(out_neg_inf))
+
+                # p=-inf with float64 differences > FLT_MAX must not clamp
+                big_x = paddle.to_tensor([1e100, 2e100], dtype='float64')
+                zero_big = paddle.zeros_like(big_x)
+                out_big = paddle.dist(
+                    big_x, zero_big, p=float('-inf')
+                ).numpy()
+                np.testing.assert_allclose(
+                    out_big, np.array(1e100, dtype='float64'), rtol=1e-5
+                )
+
+
 if __name__ == '__main__':
     paddle.enable_static()
     unittest.main()
