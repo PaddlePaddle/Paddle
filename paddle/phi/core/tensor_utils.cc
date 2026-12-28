@@ -14,10 +14,6 @@ limitations under the License. */
 
 #include "paddle/phi/core/tensor_utils.h"
 
-#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
-#include <chrono>
-#include <future>
-#endif
 #include <cstring>
 
 #include "glog/logging.h"
@@ -62,21 +58,6 @@ inline bool SyncNonBlockingStream(const CUDAStream* cuda_stream) {
     return true;
   }
   return false;
-}
-
-const CUDAStream* TryGetActiveCUDAStream(const Place& place) {
-  if (!is_gpu_place(place) || !DeviceContextPool::IsInitialized()) {
-    return nullptr;
-  }
-  const auto& ctx_map = DeviceContextPool::Instance().device_contexts();
-  auto it = ctx_map.find(place);
-  if (it == ctx_map.end() || !it->second.valid() ||
-      it->second.wait_for(std::chrono::seconds(0)) !=
-          std::future_status::ready) {
-    return nullptr;
-  }
-  auto* gpu_ctx = dynamic_cast<GPUContext*>(it->second.get().get());
-  return gpu_ctx != nullptr ? gpu_ctx->cuda_stream_or_null() : nullptr;
 }
 
 }  // namespace

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <list>
 #include <map>
 #include <set>
@@ -37,7 +38,7 @@ class StreamSafeCUDAAllocator;
 class VMMAutoGrowthBestFitMultiPoolAllocatorV2;
 class VMMRemapEventAllocation;
 
-class StreamSafeCUDAAllocation : public Allocation {
+class PADDLE_API StreamSafeCUDAAllocation : public Allocation {
  public:
   StreamSafeCUDAAllocation(DecoratedAllocationPtr underlying_allocation,
                            gpuStream_t owning_stream,
@@ -66,12 +67,13 @@ class StreamSafeCUDAAllocation : public Allocation {
   std::map<gpuStream_t, gpuEvent_t> outstanding_event_map_;
   gpuStream_t owning_stream_;
   SpinLock outstanding_event_map_lock_;
+  std::atomic<bool> has_cross_stream_events_{false};
   // To compatible with CUDA Graph, hold the allocator shared_ptr so that
   // Allocator will not deconstruct before Allocation
   std::shared_ptr<Allocator> allocator_;
 };
 
-class StreamSafeCUDAAllocator
+class PADDLE_API StreamSafeCUDAAllocator
     : public Allocator,
       public std::enable_shared_from_this<StreamSafeCUDAAllocator> {
  public:
@@ -93,6 +95,17 @@ class StreamSafeCUDAAllocator
   bool IsAllocThreadSafe() const override;
   gpuStream_t GetDefaultStream() const;
   void SetDefaultStream(gpuStream_t stream);
+  // Enable/disable automatic RecordStream(current_stream) using the freeing
+  // thread's active stream on cross-stream frees. Callers should disable before
+  // static/interpreter teardown.
+  void SetAutoRecordCrossStreamFree(bool enabled);
+  bool AutoRecordCrossStreamFree() const noexcept {
+    return auto_record_cross_stream_free_.load(std::memory_order_acquire);
+  }
+  size_t ReclaimCompletedPending();
+  size_t PendingUnfreedCount() const noexcept {
+    return unfreed_count_.load(std::memory_order_acquire);
+  }
   void Accept(AllocatorVisitor *visitor) override { visitor->Visit(this); }
 
  protected:
@@ -121,9 +134,11 @@ class StreamSafeCUDAAllocator
   GPUPlace place_;
   gpuStream_t default_stream_;
   std::list<StreamSafeCUDAAllocation *> unfreed_allocations_;
+  std::atomic<size_t> unfreed_count_{0};
   SpinLock unfreed_allocation_lock_;
 
   bool in_cuda_graph_capturing_;
+  std::atomic<bool> auto_record_cross_stream_free_{false};
 };
 
 }  // namespace allocation
