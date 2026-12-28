@@ -312,6 +312,91 @@ class TestSELUAPI(unittest.TestCase):
             run(place, False)
 
 
+class TestSELUGradLargeNegativeAndEdgeCases(unittest.TestCase):
+    """Regression tests for #79629: SELU backward must compute scale*alpha*exp(x)
+    from input x to avoid float32 truncation and catastrophic cancellation for
+    large negative inputs."""
+
+    def _places(self):
+        places = [base.CPUPlace()]
+        if base.is_compiled_with_cuda():
+            places.append(base.CUDAPlace(0))
+        return places
+
+    def test_issue_79629_float64_large_negative(self):
+        scale = np.float32(1.0507009873554804934193349852946)
+        alpha = np.float32(1.6732632423543772848170429916717)
+        expected = float(scale) * float(alpha) * np.exp(-700.0)
+        for place in self._places():
+            with dygraph.guard(place):
+                x = paddle.to_tensor(-700.0, dtype="float64", stop_gradient=False)
+                y = F.selu(x)
+                y.backward()
+                grad = float(x.grad.numpy())
+                self.assertTrue(np.isfinite(grad))
+                self.assertGreater(grad, 0.0)
+                np.testing.assert_allclose(grad, expected, rtol=1e-6, atol=0.0)
+
+    def test_float32_and_special_values_and_inplace_grad(self):
+        scale = np.float32(1.0507009873554804934193349852946)
+        alpha = np.float32(1.6732632423543772848170429916717)
+        for place in self._places():
+            with dygraph.guard(place):
+                # Float32 large negative
+                x32 = paddle.to_tensor(-50.0, dtype="float32", stop_gradient=False)
+                F.selu(x32).backward()
+                exp32 = np.float32(float(scale) * float(alpha) * np.exp(-50.0))
+                np.testing.assert_allclose(
+                    float(x32.grad.numpy()), float(exp32), rtol=1e-5, atol=0.0
+                )
+
+                # Special values: -inf, -700, 0, +inf, nan
+                vals = np.array(
+                    [-np.inf, -700.0, -0.0, 0.0, 1.0, np.inf, np.nan],
+                    dtype="float64",
+                )
+                x_sp = paddle.to_tensor(vals, dtype="float64", stop_gradient=False)
+                y_sp = F.selu(x_sp)
+                y_sp.backward(paddle.ones_like(y_sp))
+                g = x_sp.grad.numpy()
+                self.assertEqual(g[0], 0.0)
+                np.testing.assert_allclose(
+                    g[1],
+                    float(scale) * float(alpha) * np.exp(-700.0),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                np.testing.assert_allclose(
+                    g[2], float(scale) * float(alpha), rtol=1e-6, atol=0.0
+                )
+                np.testing.assert_allclose(
+                    g[3], float(scale) * float(alpha), rtol=1e-6, atol=0.0
+                )
+                np.testing.assert_allclose(g[4], float(scale), rtol=1e-6, atol=0.0)
+                np.testing.assert_allclose(g[5], float(scale), rtol=1e-6, atol=0.0)
+                self.assertTrue(np.isnan(g[6]))
+
+                # Inplace selu on non-leaf tensor still computes exact grad via cloned x
+                x_in = paddle.to_tensor(
+                    [-700.0, 1.0], dtype="float64", stop_gradient=False
+                )
+                h = x_in * 1.0
+                out_in = F.selu(h, inplace=True)
+                out_in.sum().backward()
+                np.testing.assert_allclose(
+                    x_in.grad.numpy(),
+                    np.array(
+                        [
+                            float(scale) * float(alpha) * np.exp(-700.0),
+                            float(scale),
+                        ],
+                        dtype="float64",
+                    ),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+
+
 if __name__ == "__main__":
     paddle.enable_static()
     unittest.main()

@@ -19,15 +19,15 @@
 namespace phi {
 template <typename T, typename Context>
 void SeluGradKernel(const Context& dev_ctx,
-                    const DenseTensor& out,
+                    const DenseTensor& x,
                     const DenseTensor& dout,
                     float scale,
                     float alpha,
                     DenseTensor* dx) {
   auto dx_ptr = dev_ctx.template Alloc<T>(dx);
   SeluGradFunctor<T> functor(
-      out.data<T>(), dout.data<T>(), alpha, scale, dx_ptr);
-  size_t limit = static_cast<size_t>(out.numel());
+      x.data<T>(), dout.data<T>(), alpha, scale, dx_ptr);
+  size_t limit = static_cast<size_t>(x.numel());
   if (limit == 0) return;
   funcs::ForRange<Context> for_range(dev_ctx, limit);
   for_range(functor);
