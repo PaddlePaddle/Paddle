@@ -43,16 +43,61 @@ struct ReduceSumForMatmulGrad {
                   const std::vector<int>& reduce_dims);
 };
 
+static std::vector<int> GetMatmulBroadcastReduceDims(
+    const DDim& help_dims, const std::vector<int64_t>& target_dims) {
+  const auto help_vec = vectorize<int64_t>(help_dims);
+  const int help_ndim = static_cast<int>(help_vec.size());
+  const int target_ndim = static_cast<int>(target_dims.size());
+  if (help_ndim <= 2 || target_ndim > help_ndim) {
+    return {};
+  }
+  std::vector<int> reduce_dims;
+  const int offset = help_ndim - target_ndim;
+  for (int idx = 0; idx <= help_ndim - 3; ++idx) {
+    const int64_t broadcast_dim = idx < offset ? 1 : target_dims[idx - offset];
+    if (help_vec[idx] != 1 && broadcast_dim == 1) {
+      reduce_dims.push_back(idx);
+    }
+  }
+  return reduce_dims;
+}
+
 template <typename T>
 struct ReduceSumForMatmulGrad<CPUContext, T> {
   void operator()(const CPUContext& dev_ctx,
                   const DenseTensor& input,
                   DenseTensor* output,
                   const std::vector<int>& reduce_dims) {
-    std::vector<int64_t> reduce_dims_tmp(reduce_dims.begin(),
-                                         reduce_dims.end());
+    const auto input_dims = input.dims();
+    const int input_rank = input_dims.size();
+    std::vector<int64_t> reduce_dims_tmp;
+    reduce_dims_tmp.reserve(reduce_dims.size());
+    std::vector<bool> is_reduced(static_cast<size_t>(input_rank), false);
+    for (int dim : reduce_dims) {
+      const int axis = dim < 0 ? dim + input_rank : dim;
+      if (axis >= 0 && axis < input_rank &&
+          !is_reduced[static_cast<size_t>(axis)]) {
+        is_reduced[static_cast<size_t>(axis)] = true;
+        reduce_dims_tmp.push_back(axis);
+      }
+    }
+    if (reduce_dims_tmp.empty()) {
+      Copy(dev_ctx, input, dev_ctx.GetPlace(), false, output);
+      return;
+    }
+    std::vector<int64_t> reduced_dims;
+    reduced_dims.reserve(static_cast<size_t>(input_rank) -
+                         reduce_dims_tmp.size());
+    for (int i = 0; i < input_rank; ++i) {
+      if (!is_reduced[static_cast<size_t>(i)]) {
+        reduced_dims.push_back(input_dims[i]);
+      }
+    }
+    const DDim orig_dims = output->dims();
+    output->Resize(reduced_dims);
     funcs::ReduceKernelImpl<CPUContext, T, T, funcs::SumFunctor>(
-        dev_ctx, input, output, reduce_dims_tmp, true, false);
+        dev_ctx, input, output, reduce_dims_tmp, false, false);
+    output->Resize(orig_dims);
   }
 };
 
@@ -304,7 +349,9 @@ void MatmulGradKernel(const Context& dev_ctx,
 
   int x_ndim = x_dims.size();
   int y_ndim = y_dims.size();
+#if defined(PADDLE_WITH_CUDA) && !defined(PADDLE_WITH_HIP) && !defined(_WIN32)
   int ndim = dout_dims.size();
+#endif
 
   // Case1 : x's or y's dim = 1
   if (x_ndim == 1 && y_ndim == 1) {
@@ -763,36 +810,10 @@ void MatmulGradKernel(const Context& dev_ctx,
       }
     }
 
-    // get help dims
-    const std::vector<std::int64_t> dx_help_dims = vectorize(dx_help.dims());
-    const std::vector<std::int64_t> dy_help_dims = vectorize(dy_help.dims());
-
-    std::vector<std::int64_t> dx_broadcast_dims(ndim);
-    std::vector<std::int64_t> dy_broadcast_dims(ndim);
-
-    std::fill(
-        dx_broadcast_dims.data(), dx_broadcast_dims.data() + ndim - x_ndim, 1);
-    std::fill(
-        dy_broadcast_dims.data(), dy_broadcast_dims.data() + ndim - y_ndim, 1);
-    std::copy(x_dims.data(),
-              x_dims.data() + x_ndim,
-              dx_broadcast_dims.data() + ndim - x_ndim);
-    std::copy(y_dims.data(),
-              y_dims.data() + y_ndim,
-              dy_broadcast_dims.data() + ndim - y_ndim);
-
-    std::vector<int> dx_reduce_dims;
-    std::vector<int> dy_reduce_dims;
-    for (int idx = 0; idx <= ndim - 3; idx++) {
-      if (dx_help_dims[idx] != 1 && dx_broadcast_dims[idx] == 1) {
-        dx_reduce_dims.push_back(idx);
-      }
-      if (dy_help_dims[idx] != 1 && dy_broadcast_dims[idx] == 1) {
-        dy_reduce_dims.push_back(idx);
-      }
-    }
     // reduce sum to get grad by ReduceSum
     if (dx) {
+      const auto dx_reduce_dims =
+          GetMatmulBroadcastReduceDims(dx_help.dims(), x_dims);
       if (dx_reduce_dims.empty()) {
         *dx = std::move(dx_help);
       } else {
@@ -810,6 +831,8 @@ void MatmulGradKernel(const Context& dev_ctx,
       }
     }
     if (dy) {
+      const auto dy_reduce_dims =
+          GetMatmulBroadcastReduceDims(dy_help.dims(), y_dims);
       if (dy_reduce_dims.empty()) {
         *dy = std::move(dy_help);
       } else {
@@ -849,7 +872,6 @@ void MatmulDoubleGradKernel(const Context& dev_ctx,
 
   int x_ndim = x_dims.size();
   int y_ndim = y_dims.size();
-  int ndim = dout_dims.size();
 
   // Case1 : x's or y's dim = 1
   if (x_ndim == 1 && y_ndim == 1) {
@@ -1148,36 +1170,10 @@ void MatmulDoubleGradKernel(const Context& dev_ctx,
       }
     }
 
-    // get help dims
-    const std::vector<std::int64_t> dx_help_dims = vectorize(dx_help.dims());
-    const std::vector<std::int64_t> dy_help_dims = vectorize(dy_help.dims());
-
-    std::vector<std::int64_t> dx_broadcast_dims(ndim);
-    std::vector<std::int64_t> dy_broadcast_dims(ndim);
-
-    std::fill(
-        dx_broadcast_dims.data(), dx_broadcast_dims.data() + ndim - x_ndim, 1);
-    std::fill(
-        dy_broadcast_dims.data(), dy_broadcast_dims.data() + ndim - y_ndim, 1);
-    std::copy(x_dims.data(),
-              x_dims.data() + x_ndim,
-              dx_broadcast_dims.data() + ndim - x_ndim);
-    std::copy(y_dims.data(),
-              y_dims.data() + y_ndim,
-              dy_broadcast_dims.data() + ndim - y_ndim);
-
-    std::vector<int> dx_reduce_dims;
-    std::vector<int> dy_reduce_dims;
-    for (int idx = 0; idx <= ndim - 3; idx++) {
-      if (dx_help_dims[idx] != 1 && dx_broadcast_dims[idx] == 1) {
-        dx_reduce_dims.push_back(idx);
-      }
-      if (dy_help_dims[idx] != 1 && dy_broadcast_dims[idx] == 1) {
-        dy_reduce_dims.push_back(idx);
-      }
-    }
     // Reduce sum to get grad by ReduceSum
     if (dx && dx_help.initialized()) {
+      const auto dx_reduce_dims =
+          GetMatmulBroadcastReduceDims(dx_help.dims(), x_dims);
       if (dx_reduce_dims.empty()) {
         *dx = std::move(dx_help);
       } else {
@@ -1189,6 +1185,8 @@ void MatmulDoubleGradKernel(const Context& dev_ctx,
       FullLikeKernel<T, Context>(dev_ctx, x, Scalar(0.0), x.dtype(), dx);
     }
     if (dy && dy_help.initialized()) {
+      const auto dy_reduce_dims =
+          GetMatmulBroadcastReduceDims(dy_help.dims(), y_dims);
       if (dy_reduce_dims.empty()) {
         *dy = std::move(dy_help);
       } else {
@@ -1252,7 +1250,6 @@ void MatmulTripleGradKernel(const Context& dev_ctx,
 
   int x_ndim = x_dims.size();
   int y_ndim = y_dims.size();
-  int ndim = dout_dims.size();
 
   // Case1 : x's and y's dim = 1
   if (x_ndim == 1 && y_ndim == 1) {
@@ -1895,39 +1892,10 @@ void MatmulTripleGradKernel(const Context& dev_ctx,
       }
     }
 
-    // get help dims
-    const std::vector<std::int64_t> dx_help_dims =
-        vectorize(out_dx_help.dims());
-    const std::vector<std::int64_t> dy_help_dims =
-        vectorize(out_dx_help.dims());
-
-    std::vector<std::int64_t> dx_broadcast_dims(ndim);
-    std::vector<std::int64_t> dy_broadcast_dims(ndim);
-
-    std::fill(
-        dx_broadcast_dims.data(), dx_broadcast_dims.data() + ndim - x_ndim, 1);
-    std::fill(
-        dy_broadcast_dims.data(), dy_broadcast_dims.data() + ndim - y_ndim, 1);
-    std::copy(x_dims.data(),
-              x_dims.data() + x_ndim,
-              dx_broadcast_dims.data() + ndim - x_ndim);
-    std::copy(y_dims.data(),
-              y_dims.data() + y_ndim,
-              dy_broadcast_dims.data() + ndim - y_ndim);
-
-    std::vector<int> dx_reduce_dims;
-    std::vector<int> dy_reduce_dims;
-    for (int idx = 0; idx <= ndim - 3; idx++) {
-      if (dx_help_dims[idx] != 1 && dx_broadcast_dims[idx] == 1) {
-        dx_reduce_dims.push_back(idx);
-      }
-      if (dy_help_dims[idx] != 1 && dy_broadcast_dims[idx] == 1) {
-        dy_reduce_dims.push_back(idx);
-      }
-    }
-
     // Reduce sum to get grad by ReduceSum
     if (out_d_x && out_dx_help.initialized()) {
+      const auto dx_reduce_dims =
+          GetMatmulBroadcastReduceDims(out_dx_help.dims(), x_dims);
       if (dx_reduce_dims.empty()) {
         *out_d_x = std::move(out_dx_help);
       } else {
@@ -1940,6 +1908,8 @@ void MatmulTripleGradKernel(const Context& dev_ctx,
     }
 
     if (out_d_y && out_dy_help.initialized()) {
+      const auto dy_reduce_dims =
+          GetMatmulBroadcastReduceDims(out_dy_help.dims(), y_dims);
       if (dy_reduce_dims.empty()) {
         *out_d_y = std::move(out_dy_help);
       } else {
@@ -2087,11 +2057,13 @@ void MatmulTripleGradKernel(const Context& dev_ctx,
         }
       }
       if (out_d_ddx_help.initialized()) {
-        if (dx_reduce_dims.empty()) {
+        const auto d_ddx_reduce_dims =
+            GetMatmulBroadcastReduceDims(out_d_ddx_help.dims(), x_dims);
+        if (d_ddx_reduce_dims.empty()) {
           *out_d_ddx = std::move(out_d_ddx_help);
         } else {
           ReduceSumForMatmulGrad<Context, T>()(
-              dev_ctx, out_d_ddx_help, out_d_ddx, dx_reduce_dims);
+              dev_ctx, out_d_ddx_help, out_d_ddx, d_ddx_reduce_dims);
         }
       } else {
         FullLikeKernel<T, Context>(
@@ -2209,11 +2181,13 @@ void MatmulTripleGradKernel(const Context& dev_ctx,
       }
 
       if (out_d_ddy_help.initialized()) {
-        if (dy_reduce_dims.empty()) {
+        const auto d_ddy_reduce_dims =
+            GetMatmulBroadcastReduceDims(out_d_ddy_help.dims(), y_dims);
+        if (d_ddy_reduce_dims.empty()) {
           *out_d_ddy = std::move(out_d_ddy_help);
         } else {
           ReduceSumForMatmulGrad<Context, T>()(
-              dev_ctx, out_d_ddy_help, out_d_ddy, dy_reduce_dims);
+              dev_ctx, out_d_ddy_help, out_d_ddy, d_ddy_reduce_dims);
         }
       } else {
         FullLikeKernel<T, Context>(
