@@ -15,6 +15,7 @@
 #include "paddle/phi/kernels/funcs/strided_reshape_utils.h"
 #include <array>
 #include "paddle/phi/core/kernel_registry.h"
+#include "paddle/phi/core/tensor_meta.h"
 #include "paddle/phi/kernels/reshape_kernel.h"
 
 namespace phi {
@@ -26,20 +27,12 @@ bool ReshapeStride(const DDim& old_dims,
   int64_t numel = product(old_dims);
   if (old_dims.size() == 0) {
     // A 0-D tensor has one element but an empty old_stride; accessing
-    // old_stride[old_stride.size() - 1] below would underflow. Build
-    // contiguous strides for the target shape directly (e.g. scalar -> [1]).
+    // old_stride[old_stride.size() - 1] below would underflow. Require a
+    // one-element target shape and reuse the shared contiguous-stride builder.
     if (product(new_dims) != 1) {
       return false;
     }
-    new_stride = new_dims;
-    if (new_dims.size() == 0) {
-      return true;
-    }
-    new_stride[new_dims.size() - 1] = 1;
-    for (int i = new_dims.size() - 2; i >= 0; i--) {
-      new_stride[i] = new_stride[i + 1] *
-                      std::max(static_cast<int64_t>(1), new_dims[i + 1]);
-    }
+    new_stride = DenseTensorMeta::calc_strides(new_dims);
     return true;
   }
   if (numel < 0) {
