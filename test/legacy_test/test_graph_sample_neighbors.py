@@ -14,7 +14,7 @@
 import unittest
 
 import numpy as np
-from op_test import is_custom_device
+from op_test import get_places, is_custom_device
 
 import paddle
 from paddle import base
@@ -476,6 +476,156 @@ class TestGeometricGraphSampleNeighbors(unittest.TestCase):
                 },
                 fetch_list=[out_neighbors, out_count, out_eids],
             )
+
+
+class TestGraphSampleNeighborsInvalidInputs(unittest.TestCase):
+    def test_invalid_nodes_csc_and_perm_buffer(self):
+        for place in get_places():
+            with paddle.base.dygraph.guard(place):
+                for dtype in ['int32', 'int64']:
+                    row = paddle.to_tensor([0], dtype=dtype)
+                    colptr = paddle.to_tensor([0, 3], dtype=dtype)
+                    nodes = paddle.to_tensor([1], dtype=dtype)
+                    with self.assertRaises(ValueError):
+                        paddle.geometric.sample_neighbors(
+                            row, colptr, nodes, sample_size=3
+                        )
+
+                    valid_colptr = paddle.to_tensor([0, 1], dtype=dtype)
+                    for bad_nodes in [[1], [3], [-1]]:
+                        with self.assertRaises(ValueError):
+                            paddle.geometric.sample_neighbors(
+                                row,
+                                valid_colptr,
+                                paddle.to_tensor(bad_nodes, dtype=dtype),
+                                sample_size=1,
+                            )
+
+                    valid_node = paddle.to_tensor([0], dtype=dtype)
+                    for bad_colptr in [[0], [2, 1], [-1, 1], [0, 3]]:
+                        with self.assertRaises(ValueError):
+                            paddle.geometric.sample_neighbors(
+                                row,
+                                paddle.to_tensor(bad_colptr, dtype=dtype),
+                                valid_node,
+                                sample_size=1,
+                            )
+
+                    short_eids = paddle.to_tensor([], dtype=dtype)
+                    with self.assertRaises(ValueError):
+                        paddle.geometric.sample_neighbors(
+                            row,
+                            valid_colptr,
+                            valid_node,
+                            eids=short_eids,
+                            sample_size=1,
+                            return_eids=True,
+                        )
+
+                    # Invalid perm_buffer length and out-of-range values
+                    row6 = paddle.to_tensor(
+                        [10, 20, 30, 40, 50, 60], dtype=dtype
+                    )
+                    colptr6 = paddle.to_tensor([0, 6], dtype=dtype)
+                    short_perm = paddle.to_tensor([0, 1, 2], dtype=dtype)
+                    with self.assertRaises(ValueError):
+                        paddle.geometric.sample_neighbors(
+                            row6,
+                            colptr6,
+                            valid_node,
+                            perm_buffer=short_perm,
+                            sample_size=3,
+                        )
+                    for bad_perm in [
+                        [-1, 0, 1, 2, 3, 4],
+                        [0, 1, 2, 3, 4, 6],
+                    ]:
+                        with self.assertRaises(ValueError):
+                            paddle.geometric.sample_neighbors(
+                                row6,
+                                colptr6,
+                                valid_node,
+                                perm_buffer=paddle.to_tensor(
+                                    bad_perm, dtype=dtype
+                                ),
+                                sample_size=3,
+                            )
+
+    def test_valid_perm_buffer_and_edge_cases(self):
+        for place in get_places():
+            with paddle.base.dygraph.guard(place):
+                for dtype in ['int32', 'int64']:
+                    row = paddle.to_tensor(
+                        [10, 20, 30, 40, 50, 60], dtype=dtype
+                    )
+                    colptr = paddle.to_tensor([0, 6], dtype=dtype)
+                    eids = paddle.to_tensor(
+                        [100, 200, 300, 400, 500, 600], dtype=dtype
+                    )
+                    node = paddle.to_tensor([0], dtype=dtype)
+
+                    # Valid perm_buffer with 0 < k < degree (tests int32 & int64 atomicExch)
+                    perm_buf = paddle.to_tensor([0, 1, 2, 3, 4, 5], dtype=dtype)
+                    out_sub, cnt_sub = paddle.geometric.sample_neighbors(
+                        row,
+                        colptr,
+                        node,
+                        perm_buffer=perm_buf,
+                        sample_size=3,
+                    )
+                    self.assertEqual(cnt_sub.numpy().tolist(), [3])
+                    sub_vals = out_sub.numpy().tolist()
+                    self.assertEqual(len(sub_vals), 3)
+                    self.assertEqual(len(set(sub_vals)), 3)
+                    self.assertTrue(
+                        set(sub_vals).issubset({10, 20, 30, 40, 50, 60})
+                    )
+
+                    # Valid perm_buffer with return_eids=True and 0 < k < degree
+                    perm_buf_e = paddle.to_tensor(
+                        [0, 1, 2, 3, 4, 5], dtype=dtype
+                    )
+                    out_sub_e, cnt_sub_e, out_eids = (
+                        paddle.geometric.sample_neighbors(
+                            row,
+                            colptr,
+                            node,
+                            eids=eids,
+                            perm_buffer=perm_buf_e,
+                            sample_size=4,
+                            return_eids=True,
+                        )
+                    )
+                    self.assertEqual(cnt_sub_e.numpy().tolist(), [4])
+                    sub_e_vals = out_sub_e.numpy().tolist()
+                    eid_vals = out_eids.numpy().tolist()
+                    self.assertEqual(len(set(sub_e_vals)), 4)
+                    self.assertEqual(eid_vals, [v * 10 for v in sub_e_vals])
+
+                    # sample_size == -1 (all neighbors)
+                    out_all, count_all = paddle.geometric.sample_neighbors(
+                        row, colptr, node, sample_size=-1
+                    )
+                    self.assertEqual(
+                        sorted(out_all.numpy().tolist()),
+                        [10, 20, 30, 40, 50, 60],
+                    )
+                    self.assertEqual(count_all.numpy().tolist(), [6])
+
+                    # sample_size == 0 (empty output)
+                    out_zero, count_zero = paddle.geometric.sample_neighbors(
+                        row, colptr, node, sample_size=0
+                    )
+                    self.assertEqual(out_zero.numpy().tolist(), [])
+                    self.assertEqual(count_zero.numpy().tolist(), [0])
+
+                    # Empty batch (bs == 0) avoids zero-grid kernel launches
+                    empty_nodes = paddle.to_tensor([], dtype=dtype)
+                    out_empty, count_empty = paddle.geometric.sample_neighbors(
+                        row, colptr, empty_nodes, sample_size=3
+                    )
+                    self.assertEqual(out_empty.numpy().tolist(), [])
+                    self.assertEqual(count_empty.numpy().tolist(), [])
 
 
 if __name__ == "__main__":
