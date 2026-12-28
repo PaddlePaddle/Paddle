@@ -112,6 +112,9 @@ void NMSMatrix(const DenseTensor& bbox,
   if (top_k > -1 && num_pre > top_k) {
     num_pre = top_k;
   }
+  if (num_pre <= 0) {
+    return;
+  }
   std::partial_sort(perm.begin(), perm.begin() + num_pre, end, sort_fn);
 
   std::vector<T> iou_matrix((num_pre * (num_pre - 1)) >> 1);
