@@ -19,7 +19,40 @@ import numpy as np
 import paddle
 
 
-class TestNearestInterp2xGradDeterministic(unittest.TestCase):
+class NearestInterpTestBase(unittest.TestCase):
+    """Shared setup: the deterministic kernel is CUDA-only, ROCm keeps the
+    original path, so both test classes skip there."""
+
+    def setUp(self):
+        if not paddle.is_compiled_with_cuda() or paddle.is_compiled_with_rocm():
+            self.skipTest("requires CUDA (non-ROCm)")
+        self.addCleanup(
+            paddle.set_flags, paddle.get_flags(["FLAGS_cudnn_deterministic"])
+        )
+        self.addCleanup(paddle.set_device, paddle.get_device())
+        paddle.set_flags({"FLAGS_cudnn_deterministic": True})
+        paddle.set_device("gpu:0")
+        np.random.seed(2026)
+
+    def _gpu_grad(self, x_np, g_np, scale=2.0, **kwargs):
+        x = paddle.to_tensor(x_np, stop_gradient=False)
+        y = paddle.nn.functional.interpolate(
+            x, scale_factor=scale, mode="nearest", **kwargs)
+        (y * paddle.to_tensor(g_np)).sum().backward()
+        return x.grad.numpy()
+
+    def _cpu_grad(self, x_np, g_np, scale=2.0, **kwargs):
+        paddle.set_device("cpu")
+        x = paddle.to_tensor(x_np, stop_gradient=False)
+        y = paddle.nn.functional.interpolate(
+            x, scale_factor=scale, mode="nearest", **kwargs)
+        (y * paddle.to_tensor(g_np)).sum().backward()
+        ref = x.grad.numpy()
+        paddle.set_device("gpu:0")
+        return ref
+
+
+class TestNearestInterp2xGradDeterministic(NearestInterpTestBase):
     """FP32 NCHW nearest 2x backward must match the CPU reference exactly.
 
     The generic GPU kernel accumulates the four output gradients of one input
@@ -28,89 +61,45 @@ class TestNearestInterp2xGradDeterministic(unittest.TestCase):
     """
 
     def setUp(self):
-        if not paddle.is_compiled_with_cuda():
-            self.skipTest("requires CUDA")
-        self.addCleanup(
-            paddle.set_flags, paddle.get_flags(["FLAGS_cudnn_deterministic"])
-        )
-        self.addCleanup(paddle.set_device, paddle.get_device())
-        paddle.set_flags({"FLAGS_cudnn_deterministic": True})
-        paddle.set_device("gpu:0")
-        np.random.seed(2026)
+        super().setUp()
         self.shape = [2, 256, 64, 64]
         self.x_np = np.random.random(self.shape).astype("float32")
         self.g_np = np.random.random(
             [2, 256, 128, 128]).astype("float32")
 
-    def _gpu_grad(self):
-        x = paddle.to_tensor(self.x_np, stop_gradient=False)
-        y = paddle.nn.functional.interpolate(
-            x, scale_factor=2.0, mode="nearest")
-        (y * paddle.to_tensor(self.g_np)).sum().backward()
-        return x.grad.numpy()
-
-    def _cpu_grad(self):
-        paddle.set_device("cpu")
-        x = paddle.to_tensor(self.x_np, stop_gradient=False)
-        y = paddle.nn.functional.interpolate(
-            x, scale_factor=2.0, mode="nearest")
-        (y * paddle.to_tensor(self.g_np)).sum().backward()
-        ref = x.grad.numpy()
-        paddle.set_device("gpu:0")
-        return ref
-
     def test_grad_matches_cpu_exactly(self):
-        got = self._gpu_grad()
-        ref = self._cpu_grad()
+        got = self._gpu_grad(self.x_np, self.g_np)
+        ref = self._cpu_grad(self.x_np, self.g_np)
         np.testing.assert_array_equal(got, ref)
 
     def test_repeated_grad_is_bitwise_identical(self):
-        grads = [self._gpu_grad() for _ in range(10)]
+        grads = [self._gpu_grad(self.x_np, self.g_np) for _ in range(10)]
         for g in grads[1:]:
             self.assertTrue(np.array_equal(grads[0], g))
 
     def test_det1_repeats_are_bitwise_identical(self):
-        ref = self._cpu_grad()
+        ref = self._cpu_grad(self.x_np, self.g_np)
         for _ in range(20):
-            np.testing.assert_array_equal(self._gpu_grad(), ref)
+            np.testing.assert_array_equal(
+                self._gpu_grad(self.x_np, self.g_np), ref
+            )
 
     def test_det0_matches_cpu_within_tolerance(self):
         paddle.set_flags({"FLAGS_cudnn_deterministic": False})
-        got = self._gpu_grad()
-        ref = self._cpu_grad()
+        got = self._gpu_grad(self.x_np, self.g_np)
+        ref = self._cpu_grad(self.x_np, self.g_np)
         np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
 
 
-class TestNearestInterpOtherPathsUnchanged(unittest.TestCase):
+class TestNearestInterpOtherPathsUnchanged(NearestInterpTestBase):
     """Non 2x / NHWC paths keep using the original kernel."""
 
-    def setUp(self):
-        if not paddle.is_compiled_with_cuda():
-            self.skipTest("requires CUDA")
-        self.addCleanup(
-            paddle.set_flags, paddle.get_flags(["FLAGS_cudnn_deterministic"])
-        )
-        self.addCleanup(paddle.set_device, paddle.get_device())
-        paddle.set_flags({"FLAGS_cudnn_deterministic": True})
-        paddle.set_device("gpu:0")
-        np.random.seed(7)
-
     def test_scale3_nhwc_close_to_cpu(self):
+        np.random.seed(7)
         x_np = np.random.random([2, 16, 16, 256]).astype("float32")
         g_np = np.random.random([2, 48, 48, 256]).astype("float32")
-        x = paddle.to_tensor(x_np, stop_gradient=False)
-        y = paddle.nn.functional.interpolate(
-            x, scale_factor=3.0, mode="nearest", data_format="NHWC")
-        (y * paddle.to_tensor(g_np)).sum().backward()
-        got = x.grad.numpy()
-
-        paddle.set_device("cpu")
-        xc = paddle.to_tensor(x_np, stop_gradient=False)
-        yc = paddle.nn.functional.interpolate(
-            xc, scale_factor=3.0, mode="nearest", data_format="NHWC")
-        (yc * paddle.to_tensor(g_np)).sum().backward()
-        ref = xc.grad.numpy()
-        paddle.set_device("gpu:0")
+        got = self._gpu_grad(x_np, g_np, scale=3.0, data_format="NHWC")
+        ref = self._cpu_grad(x_np, g_np, scale=3.0, data_format="NHWC")
         np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
 
 
