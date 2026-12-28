@@ -380,11 +380,6 @@ ir::Expr ConjoinPredicates(const std::vector<ir::Expr>& preds) {
   return result;
 }
 
-bool IsTargetTensorLoad(const ir::Load* load, const ir::Tensor& target_tensor) {
-  return load != nullptr && load->is_addr_tensor() &&
-         load->tensor.as_tensor_ref()->name == target_tensor->name;
-}
-
 std::vector<GuardedTensorLoad> CollectTensorLoadsWithPredicates(
     const ir::Expr& body,
     const ir::Tensor& target_tensor,
@@ -430,7 +425,7 @@ std::vector<GuardedTensorLoad> CollectTensorLoadsWithPredicates(
       return;
     }
     if (const auto* load = expr.As<ir::Load>()) {
-      if (IsTargetTensorLoad(load, target_tensor)) {
+      if (ComposeUtils::IsTensorLoad(load, target_tensor)) {
         ir::Expr path_pred = ConjoinPredicates(active_preds);
         auto it = load_index.find(expr.ptr());
         if (it == load_index.end()) {

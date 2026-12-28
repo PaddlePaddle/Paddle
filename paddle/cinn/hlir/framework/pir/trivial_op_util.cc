@@ -52,14 +52,17 @@ std::vector<ir::Expr> VarVec2ExprVec(const std::vector<ir::Var>& in) {
   return std::vector<ir::Expr>(in.begin(), in.end());
 }
 
+bool IsTensorLoad(const ir::Load* load, const ir::Tensor& tensor) {
+  return load != nullptr && load->is_addr_tensor() &&
+         load->tensor.as_tensor_ref()->name == tensor->name;
+}
+
 std::vector<ir::Expr> GetEachTensorLoadExpr(const ir::Expr& body,
                                             const ir::Tensor& tensor) {
   VLOG(4) << "GetEachTensorLoadExpr: " << tensor;
   std::vector<Expr> load_exprs = cinn::ir::ir_utils::CollectIRNodesInOrder(
       body, [&tensor](const Expr* expr) {
-        return expr->As<ir::Load>() && expr->As<ir::Load>()->is_addr_tensor() &&
-               expr->As<ir::Load>()->tensor.as_tensor_ref()->name ==
-                   tensor->name;
+        return IsTensorLoad(expr->As<ir::Load>(), tensor);
       });
   for (auto& t : load_exprs) {
     VLOG(4) << "GetEachTensorLoadExpr Found: " << t << " " << t.ptr();

@@ -13,6 +13,11 @@
 # limitations under the License.
 
 import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
 
 import numpy
@@ -206,6 +211,60 @@ class TestReduceFusion(unittest.TestCase):
             return (x,)
 
         self.check_accuracy_and_kernel_num(init, func, kernel_num=1)
+
+        if paddle.is_compiled_with_cuda():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                src_path = os.path.join(tmpdir, "cinn_reduce_guard.cu")
+                env = os.environ.copy()
+                env["FLAGS_prim_all"] = "true"
+                env["FLAGS_prim_enable_dynamic"] = "true"
+                env["FLAGS_use_cinn"] = "1"
+                env["FLAGS_enable_cinn_compile_cache"] = "0"
+                env["FLAGS_enable_cinn_kernel_cache"] = "false"
+                env["FLAGS_cinn_source_code_save_path"] = src_path
+                probe = textwrap.dedent(
+                    """
+                    import paddle
+
+                    def func(x):
+                        r = paddle.sum(x, axis=-1)
+                        half = r.shape[-1] // 2
+                        rotated = paddle.concat(
+                            [-r[..., half:], r[..., :half]], axis=-1
+                        )
+                        return r + rotated
+
+                    x = paddle.rand((2, 4, 64, 16), dtype='float32')
+                    static_fn = paddle.jit.to_static(
+                        full_graph=True, backend="CINN"
+                    )(func)
+                    _ = static_fn(x)
+                    """
+                )
+                subprocess.run(
+                    [sys.executable, "-c", probe],
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertTrue(
+                    os.path.exists(src_path),
+                    "Expected CINN to dump generated CUDA source code.",
+                )
+                with open(src_path, encoding="utf-8") as f:
+                    cuda_src = f.read()
+                guarded_loads = re.findall(
+                    r"\?\s*[^:?;\n]+\[[^\]\n]+\]\s*:\s*\(?0(?:\.0+)?f?\)?",
+                    cuda_src,
+                )
+                self.assertGreaterEqual(
+                    len(guarded_loads),
+                    2,
+                    "Expected >= 2 Select-guarded reduction loads in "
+                    f"generated CINN CUDA source, got {len(guarded_loads)}:\n"
+                    f"{cuda_src}",
+                )
 
 
 if __name__ == "__main__":
