@@ -325,5 +325,28 @@ class TestScaleOpZeroNumelVariable(unittest.TestCase):
                 self.assertEqual(out, data)
 
 
+class TestScaleOpNonNumericScalarString(unittest.TestCase):
+    def test_reject_invalid_scalar_strings(self):
+        for place in get_places():
+            with paddle.base.dygraph.guard(place):
+                x = paddle.to_tensor([2.0], dtype='float32')
+                for bad in ('invalid_float', '', '   ', '1.5abc', '1 2'):
+                    with self.assertRaises(
+                        (ValueError, TypeError, RuntimeError, OSError)
+                    ):
+                        paddle.scale(x, bad)
+                    with self.assertRaises(
+                        (ValueError, TypeError, RuntimeError, OSError)
+                    ):
+                        paddle.scale(x, scale=1.0, bias=bad)
+
+                y = paddle.to_tensor([[1.0, 3.0], [4.0, 2.0]], dtype='float32')
+                for bad_axis in ('invalid_int', '', '0abc'):
+                    with self.assertRaises(
+                        (ValueError, TypeError, RuntimeError, OSError)
+                    ):
+                        paddle.argmax(y, axis=bad_axis, dtype='int64')
+
+
 if __name__ == "__main__":
     unittest.main()
