@@ -1887,14 +1887,14 @@ void ProcessGroupNCCL::Copy2DToPeers(
     dsts.push_back(ptrs.second);
   }
   for (size_t i = 0; i < copies.size(); ++i) {
-    PADDLE_ENFORCE_GPU_SUCCESS(cudaMemcpy2DAsync(dsts[i],
-                                                 copies[i].dst_pitch,
-                                                 srcs[i],
-                                                 copies[i].src_pitch,
-                                                 copies[i].width,
-                                                 copies[i].height,
-                                                 cudaMemcpyDeviceToDevice,
-                                                 stream));
+    phi::backends::gpu::GpuMemcpy2DAsync(dsts[i],
+                                         copies[i].dst_pitch,
+                                         srcs[i],
+                                         copies[i].src_pitch,
+                                         copies[i].width,
+                                         copies[i].height,
+                                         phi::gpuMemcpyDeviceToDevice,
+                                         stream);
   }
 #endif
 }

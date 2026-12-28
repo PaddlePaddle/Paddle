@@ -15,25 +15,16 @@
 import os
 
 import numpy as np
+from communication_gin_dev_comm_api_dygraph import (
+    GIN_UNAVAILABLE_MESSAGE,
+    SKIP_FILE_ENV,
+    _raises,
+)
 
 import paddle
 import paddle.distributed as dist
 from paddle.base import core
 from paddle.distributed.collective import _nccl_symmetric_empty
-
-GIN_UNAVAILABLE_MESSAGE = (
-    "The GIN primitives of ProcessGroupNCCL are not available"
-)
-SKIP_FILE_ENV = "GIN_DEV_COMM_TEST_SKIP_FILE"
-
-
-def _raises(error_type, message, fn, *args, **kwargs):
-    try:
-        fn(*args, **kwargs)
-    except error_type as error:
-        assert message in str(error), (message, str(error))
-        return
-    raise AssertionError(f"the call should have raised {error_type.__name__}")
 
 
 def main():
