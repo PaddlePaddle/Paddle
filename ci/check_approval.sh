@@ -24,6 +24,7 @@ API_FILES=(
     "tools/check_pr_approval.py"
     "tools/checkout_api_compatible.py"
     "tools/codestyle/check_github_identity.py"
+    "ci/hooks/check_commit_email.py"
 )
 
 approval_line=`curl -H "Authorization: token ${GITHUB_TOKEN}" https://api.github.com/repos/PaddlePaddle/Paddle/pulls/${PR_ID}/reviews?per_page=10000`
@@ -82,6 +83,9 @@ for API_FILE in ${API_FILES[*]}; do
       elif [ "${API_FILE}" == "tools/codestyle/check_github_identity.py" ];then
           echo "Running test_check_github_identity.py"
           run_tools_test test_check_github_identity.py || exit 1
+      elif [ "${API_FILE}" == "ci/hooks/check_commit_email.py" ];then
+          echo "Running test_check_commit_email.py"
+          run_tools_test test_check_commit_email.py || exit 1
       fi
   fi
 done

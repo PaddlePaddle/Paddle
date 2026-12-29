@@ -25,6 +25,7 @@ import tempfile
 import unittest
 import urllib.error
 from email.message import Message
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "codestyle"))
@@ -130,6 +131,13 @@ class TestCheckNotHostname(unittest.TestCase):
     def test_local_hostnames_are_normalized(self):
         self.assertEqual(cgi.local_hostnames(), {"build-7", "build-7.corp.net"})
 
+    def test_reverse_dns_does_not_add_numeric_hostname(self):
+        with mock.patch.object(
+            cgi.socket, "getfqdn", return_value="1.test.in-addr.arpa."
+        ):
+            self.assertEqual(cgi.local_hostnames(), {"build-7"})
+            cgi.check_not_hostname("alice1@company.com")
+
     def test_rejects_hostname_embedded_in_email(self):
         for email in (
             "alice@BUILD-7.corp.net",
@@ -173,93 +181,140 @@ class TestCheckNotHostname(unittest.TestCase):
         cgi.check_not_hostname("alice@company.com")
 
 
+class TestCommitMessage(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "COMMIT_EDITMSG"
+
+    def run_hook(self):
+        with (
+            mock.patch.object(cgi, "collect_identities") as identities,
+            mock.patch.object(cgi, "find_token") as token,
+            mock.patch.object(cgi, "GitHubAPI") as api,
+            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err,
+            mock.patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+        ):
+            code = cgi.main(["--commit-msg", str(self.path)])
+        identities.assert_not_called()
+        token.assert_not_called()
+        api.assert_not_called()
+        return code, out.getvalue() + err.getvalue()
+
+    def test_rejects_hostname_anywhere_without_echoing_message(self):
+        for message in (
+            "Fix BUILD-7 startup",
+            "Fix startup\n\nSeen on build-7.corp.net.\n",
+            "Fix startup\n\nSigned-off-by: Alice <alice@Build-7>\n",
+            "Fix startup\n\n# Co-authored-by: Build-7 <alice@company.com>\n",
+            "Fix startup\n\nSee https://build-7:8080/path\n",
+        ):
+            with self.subTest(message=message):
+                self.path.write_text(message, encoding="utf-8")
+                code, output = self.run_hook()
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    "commit message contains the local hostname", output
+                )
+                self.assertNotIn("build-7", output.lower())
+                self.assertNotIn("Fix", output)
+
+    def test_allows_unrelated_message_without_modifying_it(self):
+        message = "Fix startup\n\nCheck the hostname before connecting.\n"
+        self.path.write_text(message, encoding="utf-8")
+        self.assertEqual(self.run_hook(), (0, ""))
+        self.assertEqual(self.path.read_text(encoding="utf-8"), message)
+
+    def test_hostname_boundaries_and_generic_names(self):
+        with mock.patch.object(
+            cgi,
+            "local_hostnames",
+            return_value={"dev", "ab", "123", "localhost"},
+        ):
+            self.path.write_text(
+                "Develop devtools on localhost: fix ab 123 and dev-2",
+                encoding="utf-8",
+            )
+            self.assertEqual(self.run_hook(), (0, ""))
+            self.path.write_text("Connect to DEV.company.com", encoding="utf-8")
+            self.assertEqual(self.run_hook()[0], 1)
+
+    def test_ignores_editor_comments_and_verbose_diff(self):
+        for marker in ("#", ";", "//"):
+            with (
+                self.subTest(marker=marker),
+                mock.patch.object(
+                    cgi, "_comment_markers", return_value=(marker,)
+                ),
+            ):
+                self.path.write_text(
+                    "Fix startup\n\n"
+                    f"{marker} On branch build-7\n"
+                    f"{marker}\tmodified:   src/build-7/test.py\n"
+                    f"{marker} ------------------------ >8 ------------------------\n"
+                    "diff --git a/file b/file\n+build-7\n"
+                    f"{marker} Co-authored-by: root <root@company.com>\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(self.run_hook(), (0, ""))
+
+    def test_trailer_parse_failure_blocks_commit_without_echoing_git_error(
+        self,
+    ):
+        self.path.write_text(
+            "Subject\n\nCo-authored-by: alice <alice@company.com>",
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            cgi, "_git", return_value=(1, "", "error at build-7")
+        ):
+            code, output = self.run_hook()
+        self.assertEqual(code, 1)
+        self.assertIn("cannot parse commit trailers", output)
+        self.assertNotIn("build-7", output)
+
+    def test_non_utf8_message_can_be_passed_back_to_git(self):
+        self.path.write_bytes(b"Invalid: \xff\n\nBody\n")
+        self.assertEqual(self.run_hook(), (0, ""))
+
+    def test_missing_message_blocks_commit(self):
+        code, output = self.run_hook()
+        self.assertEqual(code, 1)
+        self.assertIn("cannot read the commit message", output)
+
+    def test_ci_does_not_skip_explicit_message_check(self):
+        self.path.write_bytes(b"Non-UTF8: \xff\n\nBUILD-7")
+        with mock.patch.dict(os.environ, {"CI": "true"}):
+            self.assertEqual(self.run_hook()[0], 1)
+
+
 class TestNoreply(unittest.TestCase):
-    def test_matching_account_is_checked_on_every_commit(self):
+    def test_all_noreply_addresses_are_rejected_without_network(self):
         for email in (
             "1001+alice@users.noreply.github.com",
-            "alice@users.noreply.github.com",
             "Alice@Users.NoReply.GitHub.com",
+            "noreply@github.com",
+            "NoReply@company.com",
+            "no-reply+alice@company.com",
+            "alice@no-reply.company.com",
+            "alice+noreply@company.com",
         ):
             with self.subTest(email=email):
                 api = FakeAPI(
-                    {"/users/alice": (200, dict(USER, login="Alice"))}
+                    public_routes(commit_logins=("alice",)), token="t"
                 )
-                for _ in range(2):
-                    self.assertEqual(
-                        cgi.verify_identity(api, "Alice", "alice", email),
-                        "GitHub noreply address",
-                    )
-                self.assertEqual(api.calls, ["/users/alice", "/users/alice"])
+                with self.assertRaisesRegex(cgi.IdentityError, "noreply"):
+                    cgi.verify_identity(api, "Alice", "alice", email)
+                self.assertEqual(api.calls, [])
 
-    def test_wrong_id_cannot_fall_back_to_email_search(self):
-        api = FakeAPI(public_routes(commit_logins=("alice",)), token="t")
-        with self.assertRaisesRegex(cgi.IdentityError, "ID does not match"):
-            cgi.verify_identity(
-                api, "Alice", "alice", "9999+alice@users.noreply.github.com"
-            )
-        self.assertEqual(api.calls, ["/users/alice"])
-
-    def test_invalid_id_format_is_rejected_locally(self):
+    def test_unrelated_address_is_still_checked(self):
         api = FakeAPI(public_routes(commit_logins=("alice",)))
-        with self.assertRaisesRegex(
-            cgi.IdentityError, "invalid GitHub noreply"
-        ):
+        self.assertEqual(
             cgi.verify_identity(
-                api, "Alice", "alice", "abc+alice@users.noreply.github.com"
-            )
-        self.assertEqual(api.calls, [])
-
-    def test_account_must_exist_and_match_even_without_id(self):
-        for reply in ((404, {}), (200, dict(USER, login="bob"))):
-            with self.subTest(reply=reply):
-                api = FakeAPI({"/users/alice": reply})
-                with self.assertRaises(cgi.IdentityError):
-                    cgi.verify_identity(
-                        api, "Alice", "alice", "alice@users.noreply.github.com"
-                    )
-                self.assertEqual(api.calls, ["/users/alice"])
-
-    def test_account_lookup_failure_blocks_commit(self):
-        for reply in (
-            RATE_LIMITED,
-            cgi.NetworkError("unreachable"),
-            (503, {}),
-            (200, {}),
-            (200, {"login": "alice"}),
-        ):
-            with self.subTest(reply=reply):
-                api = FakeAPI({"/users/alice": reply})
-                with self.assertRaises(cgi.NetworkError):
-                    cgi.verify_identity(
-                        api,
-                        "Alice",
-                        "alice",
-                        "1001+alice@users.noreply.github.com",
-                    )
-                self.assertEqual(api.calls, ["/users/alice"])
-
-    def test_mismatched_login_is_rejected_without_network(self):
-        api = FakeAPI({})
-        with self.assertRaisesRegex(cgi.IdentityError, "names GitHub account"):
-            cgi.verify_identity(
-                api, "Alice", "alice", "1002+bob@users.noreply.github.com"
-            )
-        self.assertEqual(api.calls, [])
-
-    def test_similar_addresses_require_normal_verification(self):
-        for email in (
-            "noreply@github.com",
-            "alice@noreply.example.cn",
-            "alice@users.noreply.github.com.company.com",
-            "noreply.github.com@company.com",
-        ):
-            with self.subTest(email=email):
-                api = FakeAPI(public_routes(commit_logins=("alice",)))
-                self.assertEqual(
-                    cgi.verify_identity(api, "Alice", "alice", email),
-                    "GitHub search",
-                )
-                self.assertTrue(api.calls)
+                api, "Alice", "alice", "noreplyteam@company.com"
+            ),
+            "GitHub search",
+        )
 
 
 class TestRateLimitFallback(unittest.TestCase):
@@ -545,6 +600,126 @@ class TestCollectIdentities(GitRepoTestCase):
         )
 
 
+class TestCoauthors(GitRepoTestCase):
+    def run_message(self, trailers, api):
+        path = Path(".git/COMMIT_EDITMSG")
+        path.write_text(f"Subject\n\n{trailers}\n", encoding="utf-8")
+        with (
+            mock.patch.object(cgi, "find_token", return_value=None),
+            mock.patch.object(cgi, "GitHubAPI", return_value=api),
+            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err,
+            mock.patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+        ):
+            code = cgi.main(["--commit-msg", str(path)])
+        return code, err.getvalue() + out.getvalue()
+
+    def test_each_coauthor_is_verified_using_their_own_login(self):
+        self.git("config", "github.user", "alice")
+        routes = public_routes(user=dict(USER, email="alice@company.com"))
+        routes["/users/bob"] = (200, {"login": "bob", "email": "bob@other.com"})
+        api = FakeAPI(routes)
+        code, _ = self.run_message(
+            "Co-Authored-By: Alice Smith <alice@company.com>\n"
+            "Signed-off-by: Someone <someone@company.com>\n"
+            "co-AUTHORED-by: Bob\n <bob@other.com>\n\n# Git comment",
+            api,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [path for path in api.calls if path.startswith("/users/")],
+            ["/users/alice", "/users/Bob"],
+        )
+
+    def test_second_coauthor_mismatch_rejects_commit(self):
+        api = FakeAPI(public_routes(commit_logins=("alice",)))
+        code, output = self.run_message(
+            "Co-authored-by: alice <alice@company.com>\n"
+            "Co-authored-by: bob <alice@company.com>",
+            api,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("co-author #2 is rejected", output)
+        self.assertIn("belongs to GitHub account", output)
+
+    def test_rejects_invalid_coauthors_before_network(self):
+        for value, reason in (
+            ("root <alice@company.com>", "root is not"),
+            ("alice <ROOT@company.com>", "root is not"),
+            ("alice <alice@users.noreply.github.com>", "noreply"),
+            ("alice <1001+alice@users.noreply.github.com>", "noreply"),
+            ("Any Name <noreply@company.com>", "noreply"),
+            ("alice <alice@build-7.company.com>", "local hostname"),
+            ("alice <invalid>", "not a valid email"),
+            ("Bob Smith <bob@other.com>", "not a valid GitHub login"),
+            ("alice", "expected Co-authored-by"),
+            ("", "expected Co-authored-by"),
+        ):
+            with self.subTest(value=value):
+                api = FakeAPI({})
+                code, output = self.run_message(f"Co-authored-by: {value}", api)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, output)
+                self.assertNotIn("build-7", output.lower())
+                self.assertEqual(api.calls, [])
+
+    def test_network_failure_blocks_coauthor(self):
+        code, output = self.run_message(
+            "Co-authored-by: alice <alice@company.com>",
+            FakeAPI({}, network_error=True),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("cannot verify co-author #1", output)
+
+    def test_commented_coauthors_are_checked_even_outside_trailer_block(self):
+        for line, reason in (
+            ("# Co-authored-by: root <alice@company.com>", "root is not"),
+            ("  ##CO-AUTHORED-BY: alice <noreply@company.com>", "noreply"),
+            ("#Co-authored-by: alice <invalid>", "not a valid email"),
+            ("# Co-authored-by: alice", "expected Co-authored-by"),
+        ):
+            with self.subTest(line=line):
+                api = FakeAPI({})
+                code, output = self.run_message(
+                    f"{line}\n# A comment\n\nBody text\n\nFixes: #123", api
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(reason, output)
+                self.assertEqual(api.calls, [])
+
+    def test_live_and_commented_trailers_share_github_verification(self):
+        api = FakeAPI(public_routes(commit_logins=("alice",)))
+        code, output = self.run_message(
+            "Co-authored-by: alice <alice@company.com>\n\n"
+            "# Co-authored-by: bob\n#  <alice@company.com>\n# Git instructions",
+            api,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("co-author #1 <alice@company.com> is verified", output)
+        self.assertIn("co-author #2 is rejected", output)
+        self.assertIn("belongs to GitHub account", output)
+
+    def test_custom_comment_marker(self):
+        self.git("config", "core.commentChar", ";")
+        api = FakeAPI(public_routes(commit_logins=("alice",)))
+        code, output = self.run_message(
+            "; Co-authored-by: alice <alice@company.com>", api
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("co-author #1 <alice@company.com> is verified", output)
+
+    def test_other_trailers_and_comments_do_not_trigger_verification(self):
+        for key in ("Signed-off-by", "Reviewed-by", "Acked-by"):
+            with self.subTest(key=key):
+                api = FakeAPI({})
+                code, _ = self.run_message(
+                    f"{key}: root <root@company.com>\n\n"
+                    f"# {key}: alice <noreply@company.com>",
+                    api,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(api.calls, [])
+
+
 class TestMain(GitRepoTestCase):
     def run_main(self, routes, argv=()):
         api = FakeAPI(routes)
@@ -573,6 +748,26 @@ class TestMain(GitRepoTestCase):
             code, api = self.run_main(public_routes(commit_logins=("root",)))
             self.assertEqual(code, 1)
             self.assertEqual(api.calls, [])
+
+    def test_noreply_blocked_for_author_and_committer(self):
+        self.git("config", "user.name", "alice")
+        for role in ("author", "committer"):
+            address = "1001+alice@users.noreply.github.com"
+            with (
+                self.subTest(role=role),
+                mock.patch.dict(
+                    os.environ, {f"GIT_{role.upper()}_EMAIL": address}
+                ),
+                mock.patch.object(
+                    sys, "stderr", new_callable=io.StringIO
+                ) as err,
+            ):
+                code, api = self.run_main(
+                    public_routes(commit_logins=("alice",))
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(f"{role} is rejected: noreply", err.getvalue())
+                self.assertFalse(any("noreply" in path for path in api.calls))
 
     def test_root_committer_rejected(self):
         self.git("config", "user.name", "root")

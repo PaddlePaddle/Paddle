@@ -816,5 +816,137 @@ class TestPyLayer(unittest.TestCase):
         np.testing.assert_allclose(input1_grad, input2_grad)
 
 
+class TestPyLayerOutputHook(unittest.TestCase):
+    """A tensor hook on a PyLayer output changes the grad its backward gets."""
+
+    def _identity(self, received):
+        class Identity(PyLayer):
+            @staticmethod
+            def forward(ctx, x):
+                return x * 1.0
+
+            @staticmethod
+            def backward(ctx, dy):
+                received.append(dy.numpy())
+                return dy
+
+        return Identity
+
+    def test_hook_return_reaches_backward(self):
+        received = []
+        x = paddle.ones([4], dtype="float32")
+        x.stop_gradient = False
+        y = self._identity(received).apply(x)
+        y.register_hook(lambda g: g * 0.25)
+        (y * 8.0).sum().backward()
+        np.testing.assert_allclose(received[0], np.full([4], 2.0))
+        np.testing.assert_allclose(x.grad.numpy(), np.full([4], 2.0))
+
+    def test_chained_hooks(self):
+        received = []
+        x = paddle.ones([4], dtype="float32")
+        x.stop_gradient = False
+        y = self._identity(received).apply(x)
+        y.register_hook(lambda g: g * 0.5)
+        y.register_hook(lambda g: g - 1.0)
+        (y * 8.0).sum().backward()
+        np.testing.assert_allclose(received[0], np.full([4], 3.0))
+        np.testing.assert_allclose(x.grad.numpy(), np.full([4], 3.0))
+
+    def test_hook_returning_none_keeps_grad(self):
+        received = []
+        seen = []
+        x = paddle.ones([4], dtype="float32")
+        x.stop_gradient = False
+        y = self._identity(received).apply(x)
+        y.register_hook(lambda g: seen.append(g.numpy()))
+        (y * 8.0).sum().backward()
+        np.testing.assert_allclose(seen[0], np.full([4], 8.0))
+        np.testing.assert_allclose(received[0], np.full([4], 8.0))
+        np.testing.assert_allclose(x.grad.numpy(), np.full([4], 8.0))
+
+    def test_hook_on_one_of_multiple_outputs(self):
+        received = []
+
+        class Two(PyLayer):
+            @staticmethod
+            def forward(ctx, x):
+                return x * 1.0, x * 1.0
+
+            @staticmethod
+            def backward(ctx, dy1, dy2):
+                received.extend([dy1.numpy(), dy2.numpy()])
+                return dy1 + dy2
+
+        x = paddle.ones([3], dtype="float32")
+        x.stop_gradient = False
+        y1, y2 = Two.apply(x)
+        y2.register_hook(lambda g: g * 0.5)
+        (y1 * 2.0 + y2 * 4.0).sum().backward()
+        np.testing.assert_allclose(received[0], np.full([3], 2.0))
+        np.testing.assert_allclose(received[1], np.full([3], 2.0))
+        np.testing.assert_allclose(x.grad.numpy(), np.full([3], 4.0))
+
+
+class TestPyLayerListOutput(unittest.TestCase):
+    """An output slot holding a list of tensors reaches backward as a list."""
+
+    def _list_layer(self, received, materialize=True):
+        class ListOut(PyLayer):
+            @staticmethod
+            def forward(ctx, x, y):
+                ctx.set_materialize_grads(materialize)
+                return ([x * 1.0, y * 1.0],)
+
+            @staticmethod
+            def backward(ctx, dys):
+                received.append([None if g is None else g.numpy() for g in dys])
+                return dys[0], dys[1]
+
+        return ListOut
+
+    def _inputs(self):
+        x = paddle.ones([2], dtype="float32")
+        y = paddle.ones([2], dtype="float32")
+        x.stop_gradient = False
+        y.stop_gradient = False
+        return x, y
+
+    def test_list_output_grads(self):
+        received = []
+        x, y = self._inputs()
+        ((a, b),) = self._list_layer(received).apply(x, y)
+        (a * 3.0 + b * 5.0).sum().backward()
+        np.testing.assert_allclose(received[0][0], np.full([2], 3.0))
+        np.testing.assert_allclose(received[0][1], np.full([2], 5.0))
+        np.testing.assert_allclose(x.grad.numpy(), np.full([2], 3.0))
+        np.testing.assert_allclose(y.grad.numpy(), np.full([2], 5.0))
+
+    def test_list_output_hook(self):
+        received = []
+        x, y = self._inputs()
+        ((a, b),) = self._list_layer(received).apply(x, y)
+        b.register_hook(lambda g: g * 0.2)
+        (a * 3.0 + b * 5.0).sum().backward()
+        np.testing.assert_allclose(received[0][1], np.full([2], 1.0))
+        np.testing.assert_allclose(y.grad.numpy(), np.full([2], 1.0))
+
+    def test_list_output_materialized_zero_grad(self):
+        received = []
+        x, y = self._inputs()
+        ((a, _),) = self._list_layer(received).apply(x, y)
+        (a * 3.0).sum().backward()
+        np.testing.assert_allclose(received[0][0], np.full([2], 3.0))
+        np.testing.assert_allclose(received[0][1], np.zeros([2]))
+
+    def test_list_output_unmaterialized_grad(self):
+        received = []
+        x, y = self._inputs()
+        ((a, _),) = self._list_layer(received, materialize=False).apply(x, y)
+        (a * 3.0).sum().backward()
+        np.testing.assert_allclose(received[0][0], np.full([2], 3.0))
+        self.assertIsNone(received[0][1])
+
+
 if __name__ == '__main__':
     unittest.main()

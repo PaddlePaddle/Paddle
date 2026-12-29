@@ -14,6 +14,7 @@
 import enum
 import functools
 import itertools
+import math
 import os
 import weakref
 from collections import OrderedDict
@@ -90,22 +91,29 @@ def get_current_device_type():
 
 
 def assign_group_by_size(parameters, group_size=128 * 1024 * 1024):
-    is_sparse_gradient = [False] * len(parameters)
+    # Keep any parameter whose own byte size already reaches group_size in its
+    # own group so it is not appended into an unfinished small group before
+    # closing, while letting surrounding small parameters continue packing
+    # without fragmentation.
+    is_standalone = [
+        int(np.prod(p.shape)) * core.size_of_dtype(p.dtype) >= group_size
+        for p in parameters
+    ]
 
     group_indices = core.eager_assign_group_by_size(
-        parameters, is_sparse_gradient, [group_size, group_size]
+        parameters, is_standalone, [group_size, group_size]
     )
 
     var_groups = OrderedDict()
     group_msg = []
     for group_idx, indices in enumerate(group_indices):
-        group_size = 0
+        total_numel = 0
         for index in indices:
             var_groups.setdefault(group_idx, []).append(parameters[index])
-            group_size += np.prod(parameters[index].shape)
+            total_numel += np.prod(parameters[index].shape)
         dtype = parameters[indices[0]].dtype
-        bytes = group_size * core.size_of_dtype(dtype)
-        msg = f"group_{group_idx}: {bytes / 1024**2:.4f} MB, dtype: {dtype!s}"
+        nbytes = total_numel * core.size_of_dtype(dtype)
+        msg = f"group_{group_idx}: {nbytes / 1024**2:.4f} MB, dtype: {dtype!s}"
         group_msg.append(msg)
 
     logger.info(f"Tensor Fusion Group Info:\n{group_msg}\n")
@@ -346,10 +354,12 @@ class ShardingGradView:
         self._param_buffer._clear_to_zero_allocation()
 
     def _reset_param_buffer(self, new_param_storage):
-        new_param = paddle.empty_like(self._param)
-        new_param._share_buffer_to(self._param)
         new_param_storage._share_buffer_to(self._param_buffer)
-        self._share_param_buffer()
+        param_shape = self._param.shape
+        self._param_buffer._slice(
+            self._index, self._index + self._param._numel()
+        )._share_buffer_to(self._param)
+        self._param.get_tensor()._set_dims(param_shape)
 
     def _clear_grad_buffer(self):
         if self._slice_grad is not None:
@@ -596,6 +606,17 @@ class FusedCommBuffer:
         # build_grad_comm_scheduler; None for the collective path.
         self._gin_scheduler = None
         self._gin_reported = False
+        # Extra post-reduce gradient scaling configured via
+        # sharding_opt.set_extra_grad_scale(param_scales):
+        # - _gin_extra_grad_scale: float folded into GIN FINAL_SUM, or None when
+        #   not handled in FINAL_SUM (bucket_ready treats None as 1.0).
+        # - _post_extra_grad_scale: scalar applied in apply_extra_grad_scale()
+        #   for uniform fallback (non-GIN) buckets.
+        # - _post_extra_param_scales: list of (param, scale) applied in
+        #   apply_extra_grad_scale() for mixed-scale buckets (GIN or fallback).
+        self._gin_extra_grad_scale = None
+        self._post_extra_grad_scale = None
+        self._post_extra_param_scales = None
 
     def _refresh_param_buffer_ipc_meta(self):
         meta_tensor = self._param_buffer_meta_tensor
@@ -770,18 +791,29 @@ class FusedCommBuffer:
         slice_buffer = full_buffer._slice(begin, end)
         if group.nranks == 1:
             return
-        if sync:
-            # default sync_op is False, so we need to wait here.
-            # this will call distributed_py.cc in paddle. In distributed_py.cc, there defines two all gather function, their parameters are different.
-            group.process_group.all_gather(slice_buffer, full_buffer).wait()
-        else:
-            # default sync_op is False, so we don't need to to set sync_op = false here.
-            task = group.process_group.all_gather(slice_buffer, full_buffer)
+        from paddle.distributed.fleet.meta_optimizers.sharding_event_hook import (
+            get_sharding_event_hook,
+        )
 
-            self.sync_param_task = task
-            for param in self.params:
-                assert param.name not in param2task
-                param2task[param.name] = task
+        hook = get_sharding_event_hook()
+        nbytes = (
+            full_buffer._numel() * full_buffer.element_size()
+            if hook.enabled
+            else 0
+        )
+        with hook.sync_1d_allgather(nbytes=nbytes):
+            if sync:
+                # default sync_op is False, so we need to wait here.
+                # this will call distributed_py.cc in paddle. In distributed_py.cc, there defines two all gather function, their parameters are different.
+                group.process_group.all_gather(slice_buffer, full_buffer).wait()
+            else:
+                # default sync_op is False, so we don't need to to set sync_op = false here.
+                task = group.process_group.all_gather(slice_buffer, full_buffer)
+
+                self.sync_param_task = task
+                for param in self.params:
+                    assert param.name not in param2task
+                    param2task[param.name] = task
 
     @property
     def params(self):
@@ -909,6 +941,94 @@ class FusedCommBuffer:
                 self.grad_storage.scale_(scale_factor)
 
         self._reset_params_checked_in()
+
+    def configure_extra_grad_scale(self, param_scales):
+        """Partition static per-parameter post-reduce grad scales for this bucket.
+
+        Pure-scale GIN buckets fold the factor into ``_gin_extra_grad_scale``
+        (applied in ``FINAL_SUM``). Mixed-scale buckets (GIN or fallback) and
+        uniform fallback buckets defer scaling to ``apply_extra_grad_scale()``
+        with ``_gin_extra_grad_scale`` left as ``None``.
+        """
+        self._gin_extra_grad_scale = None
+        self._post_extra_grad_scale = None
+        self._post_extra_param_scales = None
+        if not self._params or not param_scales:
+            return set()
+
+        handled = {p.name for p in self._params}
+        if not self.need_reduce_scale_sync():
+            return handled
+
+        coeffs = []
+        for p in self._params:
+            c = float(param_scales.get(p.name, 1.0))
+            if not math.isfinite(c) or c < 0.0:
+                raise ValueError(
+                    f"Extra grad scale for parameter {p.name!r} must be finite "
+                    f"and non-negative, got {c}"
+                )
+            coeffs.append(c)
+        if len(set(coeffs)) == 1:
+            c = coeffs[0]
+            if c != 1.0:
+                if self._gin_scheduler is not None:
+                    self._gin_extra_grad_scale = c
+                else:
+                    self._post_extra_grad_scale = c
+        else:
+            pairs = [(p, c) for p, c in zip(self._params, coeffs) if c != 1.0]
+            if pairs:
+                self._post_extra_param_scales = pairs
+        return handled
+
+    @imperative_base.no_grad
+    def apply_extra_grad_scale(self):
+        """Apply deferred post-reduce extra grad scales not folded into FINAL_SUM.
+
+        For ``HOOK_ACTION.REDUCE`` buckets, callers must invoke this only on the
+        owner rank (``_dst == global_rank``); non-owner ranks hold discarded
+        local gradients.
+        """
+        if not self.need_reduce_scale_sync():
+            return
+
+        if self._post_extra_grad_scale is not None:
+            if self.grad_storage is None:
+                return
+            c = self._post_extra_grad_scale
+            if self._act == HOOK_ACTION.REDUCE_SCATTER and not (
+                self._free_grads_in_comm
+                or self._comm_group is None
+                or self._comm_group.nranks <= 1
+            ):
+                nranks = self._comm_group.nranks
+                shard_size = self.grad_storage._numel() // nranks
+                begin = shard_size * max(self._comm_group.rank, 0)
+                self.grad_storage._slice(begin, begin + shard_size).scale_(c)
+            else:
+                self.grad_storage.scale_(c)
+            return
+
+        if not self._post_extra_param_scales:
+            return
+        if self._act == HOOK_ACTION.REDUCE_SCATTER and hasattr(
+            self, "_sharding_param_grad_view"
+        ):
+            for p, c in self._post_extra_param_scales:
+                view = self._sharding_param_grad_view.get(p.name)
+                grad = (
+                    view._slice_grad
+                    if view is not None
+                    else getattr(p, "main_grad", p.grad)
+                )
+                if grad is not None:
+                    grad.scale_(c)
+            return
+        for p, c in self._post_extra_param_scales:
+            grad = getattr(p, "main_grad", p.grad)
+            if grad is not None:
+                grad.scale_(c)
 
 
 def obtain_storage(
@@ -1197,6 +1317,26 @@ def fused_all_gather(buckets, fuse_mb):
     param_storage of a bucket is [rank 0 part, rank 1 part, ...], so a bucket with part_numel elements per part
     takes columns [column, column + part_numel) of each row of recv[nranks, total] and row r goes to
     param_storage[r * part_numel, (r + 1) * part_numel)."""
+    from paddle.distributed.fleet.meta_optimizers.sharding_event_hook import (
+        get_sharding_event_hook,
+    )
+
+    hook = get_sharding_event_hook()
+    if not hook.enabled:
+        return _fused_all_gather_impl(buckets, fuse_mb)
+    total_nbytes = sum(
+        ps._numel() * ps.element_size()
+        for b in buckets
+        if b.need_reduce_scale_sync()
+        and b._act == HOOK_ACTION.REDUCE_SCATTER
+        and b._comm_group.nranks > 1
+        and (ps := getattr(b, "param_storage", None)) is not None
+    )
+    with hook.sync_1d_allgather(nbytes=total_nbytes):
+        return _fused_all_gather_impl(buckets, fuse_mb)
+
+
+def _fused_all_gather_impl(buckets, fuse_mb):
     limit = fuse_mb * 2**20
     groups = {}
     for b in buckets:

@@ -20,6 +20,7 @@
 #include "paddle/phi/common/memory_utils.h"
 #include "paddle/phi/core/memory/allocation/aligned_allocator.h"
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator.h"
+#include "paddle/phi/core/memory/allocation/free_block_preference.h"
 
 PHI_DEFINE_EXPORTED_uint64(
     vmm_small_pool_size_in_mb,
@@ -359,9 +360,32 @@ phi::Allocation *VirtualMemoryAutoGrowthBestFitAllocator::AllocFromFreeBlocks(
     size_t size) {
   auto iter = free_blocks_.lower_bound(std::make_pair(size, nullptr));
   if (iter != free_blocks_.end()) {
+    const size_t offset = SelectCleanFreeBlock(
+        free_blocks_,
+        &iter,
+        size,
+        alignment_,
+        [](const auto &) { return true; },
+        [&](size_t cand_size) {
+          return NeedSplit(cand_size, alignment_, size);
+        });
     std::list<Block>::iterator block_it = iter->second;
     free_blocks_.erase(iter);
-    if (NeedSplit(block_it->size_, alignment_, size)) {
+    if (offset > 0) {
+      const size_t tail_size = block_it->size_ - offset;
+      void *tail_ptr = reinterpret_cast<uint8_t *>(block_it->ptr_) + offset;
+      auto prefix_parts = SliceBlockPartsForRange(block_it->parts_, 0, offset);
+      auto tail_parts =
+          SliceBlockPartsForRange(block_it->parts_, offset, tail_size);
+      block_it->size_ = offset;
+      block_it->parts_.swap(prefix_parts);
+      free_blocks_.emplace(std::make_pair(offset, block_it->ptr_), block_it);
+      block_it = all_blocks_.insert(std::next(block_it),
+                                    Block(tail_ptr, tail_size, true));
+      block_it->parts_ = std::move(tail_parts);
+    }
+    if (offset > 0 ? block_it->size_ > size
+                   : NeedSplit(block_it->size_, alignment_, size)) {
       void *remaining_ptr = reinterpret_cast<uint8_t *>(block_it->ptr_) + size;
       size_t remaining_size = block_it->size_ - size;
 

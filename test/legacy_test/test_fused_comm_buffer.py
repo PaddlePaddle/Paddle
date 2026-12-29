@@ -15,11 +15,15 @@
 import unittest
 from unittest import mock
 
+import numpy as np
+
 import paddle
 from paddle.distributed.fleet.utils import tensor_fusion_helper
 from paddle.distributed.fleet.utils.tensor_fusion_helper import (
     HOOK_ACTION,
     FusedCommBuffer,
+    ShardingGradView,
+    assign_group_by_size,
 )
 
 
@@ -131,6 +135,107 @@ class TestFusedCommBufferIPCMeta(unittest.TestCase):
         self.assertIsNone(buffer._param_buffer_ipc_meta)
         self.assertIsNone(buffer._param_buffer_ipc_meta_ptr)
         self.assertIsNotNone(view.reset_param_buffer_arg)
+
+
+class TestShardingGradViewResetParamBuffer(unittest.TestCase):
+    def test_reset_param_buffer_shares_slice_without_empty_like_or_assign(self):
+        param = paddle.create_parameter([4, 8], "float32", name="w_reset")
+        param.stop_gradient = False
+        param_storage = paddle.zeros([64], dtype="float32")
+        grad_storage = paddle.zeros([64], dtype="float32")
+
+        view = ShardingGradView(
+            param=param,
+            param_buffer=param_storage,
+            grad_buffer=grad_storage,
+            index=16,
+            padded_size=32,
+            sharding_degree=2,
+            rank=0,
+            use_main_grad=True,
+        )
+        view._clear_param_buffer()
+        self.assertFalse(param._is_initialized())
+
+        new_storage = paddle.arange(64, dtype="float32")
+        with (
+            mock.patch.object(
+                tensor_fusion_helper.paddle,
+                "empty_like",
+                side_effect=AssertionError("empty_like must not be called"),
+            ),
+            mock.patch.object(
+                tensor_fusion_helper.paddle,
+                "assign",
+                side_effect=AssertionError("assign must not be called"),
+            ),
+        ):
+            view._reset_param_buffer(new_storage)
+
+        self.assertTrue(view._param_buffer._is_shared_buffer_with(new_storage))
+        self.assertTrue(view._param_buffer._is_shared_buffer_with(param))
+        self.assertEqual(list(param.shape), [4, 8])
+        self.assertFalse(param.stop_gradient)
+        np.testing.assert_array_equal(
+            param.numpy(), np.arange(16, 48, dtype="float32").reshape(4, 8)
+        )
+
+
+class TestAssignGroupBySizeOversizedIsolation(unittest.TestCase):
+    """Tests for tensor_fusion_helper.assign_group_by_size oversized isolation."""
+
+    def test_isolates_oversized_params_without_fragmenting_small_neighbors(
+        self,
+    ):
+        group_size = 64 * 1024  # 64 KiB
+        s0 = paddle.create_parameter([256], "float32", name="iso_norm0")
+        s1 = paddle.create_parameter([256], "float32", name="iso_norm1")
+        big0 = paddle.create_parameter(
+            [256, 128], "float32", name="iso_embed"
+        )  # 128 KiB
+        s2 = paddle.create_parameter([256], "float32", name="iso_norm2")
+        bf16_init = paddle.nn.initializer.Constant(0.0)
+        big1 = paddle.create_parameter(
+            [256, 256],
+            "bfloat16",
+            name="iso_head",
+            default_initializer=bf16_init,
+        )  # 128 KiB in bf16
+        s3 = paddle.create_parameter(
+            [256],
+            "bfloat16",
+            name="iso_norm3",
+            default_initializer=bf16_init,
+        )
+
+        groups = assign_group_by_size([s0, s1, big0, s2, big1, s3], group_size)
+        grouped_names = [[p.name for p in ps] for ps in groups.values()]
+        # Oversized params (iso_embed, iso_head) each get their own group,
+        # while same-dtype small neighbors (iso_norm0/1/2) stay packed together
+        # instead of fragmenting into extra tiny buckets.
+        self.assertEqual(
+            grouped_names,
+            [
+                ["iso_norm0", "iso_norm1", "iso_norm2"],
+                ["iso_embed"],
+                ["iso_head"],
+                ["iso_norm3"],
+            ],
+        )
+
+    def test_no_oversized_params_matches_eager_assign_group_by_size(self):
+        group_size = 64 * 1024
+        params = [
+            paddle.create_parameter([256], "float32", name=f"small_b{i}")
+            for i in range(5)
+        ]
+        groups = assign_group_by_size(params, group_size)
+        grouped_names = [[p.name for p in ps] for ps in groups.values()]
+        self.assertEqual(grouped_names, [[p.name for p in params]])
+
+    def test_empty_parameters_returns_empty_ordered_dict(self):
+        groups = assign_group_by_size([], 64 * 1024)
+        self.assertEqual(len(groups), 0)
 
 
 if __name__ == "__main__":

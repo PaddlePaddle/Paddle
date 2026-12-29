@@ -24,6 +24,7 @@
 
 #include "glog/logging.h"
 #include "paddle/phi/core/enforce.h"
+#include "paddle/phi/core/memory/allocation/free_block_preference.h"
 #include "paddle/phi/core/memory/allocation/free_block_remap_compactor.h"
 #include "paddle/phi/core/platform/cuda_device_guard.h"
 #include "paddle/phi/core/platform/device/gpu/gpu_info.h"
@@ -908,8 +909,25 @@ phi::Allocation* VMMAutoGrowthBestFitAllocatorV2::AllocFromFreeBlocks(
     return nullptr;
   }
 
+  const size_t offset = SelectCleanFreeBlock(
+      free_blocks_,
+      &it,
+      size,
+      alignment_,
+      [this](const auto& cand) { return CanIndexFreeBlock(*cand->second); },
+      [size](size_t cand_size) { return cand_size > size; });
+
   auto block_it = it->second;
   EraseFreeBlock(block_it);
+
+  if (offset > 0) {
+    BlockV2 tail =
+        block_it->MakeMappedFreeSubBlock(offset, block_it->size_ - offset);
+    block_it->TrimToPrefix(offset);
+    auto next_it = std::next(block_it);
+    InsertFreeBlock(block_it);
+    block_it = all_blocks_.insert(next_it, std::move(tail));
+  }
 
   if (block_it->size_ > size) {
     const size_t remaining_size = block_it->size_ - size;

@@ -128,6 +128,10 @@ if(WITH_GPU)
     SRCS stream_safe_cuda_alloc_test.cu
     DEPS phi common)
   nv_test(
+    stream_safe_cross_stream_test
+    SRCS stream_safe_cross_stream_test.cu
+    DEPS phi common)
+  nv_test(
     cuda_managed_memory_test
     SRCS cuda_managed_memory_test.cu
     DEPS phi common)
@@ -155,6 +159,10 @@ if(WITH_ROCM)
     malloc_test
     SRCS malloc_test.cu
     DEPS phi)
+  hip_test(
+    stream_safe_cross_stream_test
+    SRCS stream_safe_cross_stream_test.cu
+    DEPS phi common)
   hip_test(
     cuda_managed_memory_test
     SRCS cuda_managed_memory_test.cu
@@ -258,6 +266,10 @@ if(WITH_GPU)
     nv_test(
       memory_history_hook_v2_test
       SRCS memory_history_hook_v2_test.cu
+      DEPS phi common)
+    nv_test(
+      free_block_preference_test
+      SRCS free_block_preference_test.cu
       DEPS phi common)
   endif()
 endif()

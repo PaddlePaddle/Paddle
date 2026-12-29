@@ -21,8 +21,11 @@ Layout
     grad_storage of its buckets, 256 B aligned each), a recv window (the recv pool) and a host window (the u64
     counters).
   - Recv pool: dense = [intra-node segment][inter-node segment], expert = [expert segment]. Each segment is a ring:
-    buckets take one slot each in the fixed release order and wrap to the start when the rest does not fit. The
+    buckets take one slot each in the release order and wrap to the start when the rest does not fit. The
     predecessor distance d of a slot (1..n, n = the bucket itself one step earlier) gives the credit target.
+    Step 1 starts with an estimated release order from parameter positions and records the actual bucket completion
+    order; after Step 1 finishes, the scheduler reconfigures the release order and recv-pool ring layout in place
+    without reallocating windows.
   - Host window, dense group: one signal counter per dense bucket; 16 intra-node credits; one inter-node credit per
     node; 16 intra-node arrival counters per dense bucket; the dense 2D-gather arrival counters. Expert group: one
     signal counter per expert bucket; one expert credit per group rank; the expert 2D-gather arrival counters.
@@ -30,8 +33,16 @@ Layout
     init checks it with a crc.
 Buckets have one index across both kinds: dense buckets 0..nd-1, expert buckets nd..nd+ne-1
 (``bucket._gin_bucket_index``). The layout uses the index within the kind.
+
+Configuration (``strategy.hybrid_configs["sharding_configs"]``)
+  - ``gin_overlap_contexts``: positive integer hint (>= 1) for GIN contexts requested per device communicator;
+    default ``2`` (reduced from ``8`` to lower per-GPU GDAKI QP usage).
+  - GIN connection topology: ``sharding`` (dense) uses ``NCCL_GIN_CONNECTION_RAIL``; ``moe_sharding`` (expert) uses
+    ``NCCL_GIN_CONNECTION_RAIL`` when ``ranks_per_node == 1`` and automatically uses ``NCCL_GIN_CONNECTION_FULL``
+    when ``ranks_per_node > 1``. Requires runtime NCCL >= 2.31.0.
 """
 
+import copy
 import os
 import statistics
 import zlib
@@ -54,16 +65,15 @@ GinGradCommScheduler = _LIB.GinGradCommScheduler if _LIB is not None else None
 
 _BUILD_HINT = (
     "this Paddle was built without gin_overlap (WITH_GIN_OVERLAP): it needs WITH_DISTRIBUTE, WITH_GPU and WITH_NCCL, "
-    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h, and a CUDA arch >= 9.0"
+    "CUDA >= 13.0, NCCL >= 2.30.7 with nccl_device.h (runtime NCCL >= 2.31.0 for rail-only GIN), "
+    "and a CUDA arch >= 9.0"
 )
 
-# GIN contexts requested for each device communicator (a hint).
-GIN_CONTEXTS = 8
+# Default GIN contexts requested for each device communicator (a hint; reduced from 8 to 2).
+# Configured by sharding_configs.gin_overlap_contexts.
+GIN_CONTEXTS = 2
 # Size of the mark ring of release().
 NUM_WINDOW_MARKS = 1024
-# Tail marks per step = number of buckets + TAIL_EXTRA_MARKS: one for the hand-over, one per bucket reported after
-# it, one per release_async() after it.
-TAIL_EXTRA_MARKS = 1024
 # Intra-node arrival counters per dense bucket (ranks per node <= 16).
 _MAX_RANKS_PER_NODE = 16
 
@@ -583,6 +593,28 @@ class _Layout:
         self.dense_recv_bytes = segment_bytes[0] + segment_bytes[1]
         self.expert_recv_bytes = segment_bytes[2]
 
+    def with_order(self, dense_order, expert_order):
+        """Returns a copy of this layout with updated release orders and
+        recomputed recv-pool ring offsets/predecessor distances, reusing the
+        existing send/recv/host window sizes and offsets without collectives."""
+        new_dense_order = [int(i) for i in dense_order]
+        new_expert_order = [int(i) for i in expert_order]
+        intra_offsets, intra_distance = _recv_pool_ring(
+            new_dense_order, self.segment_slots[0], self.segment_bytes[0]
+        )
+        inter_offsets, inter_distance = _recv_pool_ring(
+            new_dense_order, self.segment_slots[1], self.segment_bytes[1]
+        )
+        expert_offsets, expert_distance = _recv_pool_ring(
+            new_expert_order, self.segment_slots[2], self.segment_bytes[2]
+        )
+        reordered = copy.copy(self)
+        reordered.dense_order = new_dense_order
+        reordered.expert_order = new_expert_order
+        reordered.offsets = (intra_offsets, inter_offsets, expert_offsets)
+        reordered.distance = (intra_distance, inter_distance, expert_distance)
+        return reordered
+
     def _host_windows(self):
         """Host window layout of both groups, each from 0, every area 256 B aligned (the counters need 8 B for the
         u64 atomics; the window size is padded to 4096 B, kNCCLWindowAlignment, which AllocHostWindow also pads to).
@@ -671,14 +703,13 @@ class _Layout:
                 f"{names[i]} {self.segment_bytes[i] / 2**30:.3f} GiB ({'auto' if self.auto_sized[i] else 'set'}, lower bound "
                 f"{self.lower_bounds[i] / 2**30:.3f}, median slot {median_slot / 2**20:.1f} MiB, holds {slots_held})"
             )
-        num_buckets = (
-            len(self.dense_order),
-            len(self.dense_order),
-            len(self.expert_order),
-        )
         same_step_predecessors = [
-            sum(1 for d in self.distance[i].values() if d < num_buckets[i])
-            for i in range(3)
+            count
+            for count, _ in (
+                _same_step_ring_stats(self.dense_order, self.distance[0]),
+                _same_step_ring_stats(self.dense_order, self.distance[1]),
+                _same_step_ring_stats(self.expert_order, self.distance[2]),
+            )
         ]
         if dist.get_rank() == 0:
             logger.info(
@@ -690,13 +721,63 @@ class _Layout:
             )  # fmt: skip
 
 
+def _gin_contexts(cfg=None):
+    """GIN context count hint requested for each device communicator
+    (configured by sharding_configs.gin_overlap_contexts, default
+    GIN_CONTEXTS=2). Must be an integer >= 1."""
+    if cfg is None:
+        cfg = _sharding_configs()
+    raw = cfg.gin_overlap_contexts
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_contexts must be an "
+            f"integer >= 1, got {raw!r}"
+        )
+    if raw < 1:
+        raise ValueError(
+            "gin_overlap: sharding_configs.gin_overlap_contexts must be >= 1, "
+            f"got {raw}"
+        )
+    return raw
+
+
+def _check_gin_config_consistent(dense_layout, expert_layout, gin_contexts):
+    """Collective: verifies all ranks agree on gin_contexts before any
+    ncclDevCommCreate call (mismatched gin_contexts deadlocks inside NCCL
+    GDAKI context creation)."""
+    checks = [(gin_contexts, dense_layout.group)]
+    if expert_layout is not None:
+        checks.append((gin_contexts, expert_layout.group))
+    if not _all_ranks_same(checks, dense_layout.group):
+        raise RuntimeError(
+            f"gin_overlap: gin_contexts ({gin_contexts}) differs between "
+            "ranks (dense must match over the sharding group, expert over "
+            "the moe_sharding group); ensure "
+            "sharding_configs.gin_overlap_contexts is set identically on "
+            "every rank"
+        )
+
+
 class _GroupWindows:
     """Windows of one group (collective over the group): send and recv windows from ncclMemAlloc, registered with
     register_comm_buffer and zeroed; the host window from alloc_host_window; then the device communicator, whose LSA
     team must match the node layout."""
 
-    def __init__(self, layout, send_bytes, recv_bytes, host_bytes):
+    def __init__(
+        self,
+        layout,
+        send_bytes,
+        recv_bytes,
+        host_bytes,
+        gin_contexts=None,
+    ):
         from paddle.distributed.collective import _nccl_symmetric_empty
+
+        if gin_contexts is None:
+            gin_contexts = _gin_contexts()
+        rail_only = not (
+            layout.what == "moe_sharding" and layout.ranks_per_node > 1
+        )
 
         pg = layout.group.process_group
         self.layout = layout
@@ -717,11 +798,13 @@ class _GroupWindows:
                 f"gin_overlap: window registration of the {layout.what} group returned no window (the loaded NCCL "
                 "has no window API)"
             )
-        dev_comm = pg.get_or_create_dev_comm(GIN_CONTEXTS)
+        dev_comm = pg.get_or_create_dev_comm(gin_contexts, rail_only=rail_only)
+        actual_rail_only = bool(dev_comm.get("gin_rail_only", rail_only))
         dev_comm_usable = int(
             dev_comm["gin_context_count"] >= 1
             and dev_comm["lsa_size"] == layout.ranks_per_node
             and dev_comm["lsa_rank"] == layout.rank_in_node
+            and actual_rail_only == rail_only
         )
         # MIN of [usable, -ranks_per_node, ranks_per_node]: all usable, and the max and min of ranks_per_node agree
         usable_and_ranks_per_node = paddle.to_tensor(
@@ -738,11 +821,19 @@ class _GroupWindows:
         ) != int(usable_and_ranks_per_node[2]):
             raise RuntimeError(
                 f"gin_overlap: the device communicator of the {layout.what} group is unusable, or its LSA team "
-                f"differs from the node layout (GIN contexts {dev_comm['gin_context_count']}, lsa_rank "
-                f"{dev_comm['lsa_rank']}, lsa_size {dev_comm['lsa_size']}; from the rank list rank_in_node "
-                f"{layout.rank_in_node}, ranks_per_node {layout.ranks_per_node}; GPUs per node {layout.local_size})"
+                f"differs from the node layout (GIN contexts {dev_comm['gin_context_count']}, gin_rail_only "
+                f"{actual_rail_only}, lsa_rank {dev_comm['lsa_rank']}, lsa_size {dev_comm['lsa_size']}; from the "
+                f"rank list rank_in_node {layout.rank_in_node}, ranks_per_node {layout.ranks_per_node}; GPUs per "
+                f"node {layout.local_size})"
             )
         self.gin_contexts = dev_comm["gin_context_count"]
+        self.gin_rail_only = actual_rail_only
+        self.connected_peers = (
+            layout.num_nodes if self.gin_rail_only else layout.size
+        )
+        # Each GIN context allocates one QP per connected peer plus one
+        # loopback QP for self.
+        self.est_gdaki_qps = (self.connected_peers + 1) * self.gin_contexts
 
     def handles(self):
         return (self.send_window, self.recv_window, self.host_window)
@@ -979,6 +1070,7 @@ def build_grad_comm_scheduler(opt):
         raise ValueError(
             f"sharding_configs.gin_overlap_timeout must be positive, got {cfg.gin_overlap_timeout}"
         )
+    gin_contexts = _gin_contexts(cfg)
     hcg = opt._hcg
     pp_degree = hcg.get_pipe_parallel_world_size()
     if pp_degree > 1:
@@ -1009,6 +1101,7 @@ def build_grad_comm_scheduler(opt):
         )
     dense_layout = _GroupLayout(world, "sharding")
     expert_layout = _GroupLayout(moe_group, "moe_sharding") if expert else None
+    _check_gin_config_consistent(dense_layout, expert_layout, gin_contexts)
     order = (_release_order(opt, dense), _release_order(opt, expert))
     layout = _Layout(
         dense_layout,
@@ -1033,6 +1126,7 @@ def build_grad_comm_scheduler(opt):
         layout.dense_send_bytes,
         layout.dense_recv_bytes,
         layout.dense_host_bytes,
+        gin_contexts=gin_contexts,
     )
     expert_windows = None
     if expert:
@@ -1041,6 +1135,7 @@ def build_grad_comm_scheduler(opt):
             layout.expert_send_bytes,
             layout.expert_recv_bytes,
             layout.expert_host_bytes,
+            gin_contexts=gin_contexts,
         )
     dense_index = {id(b): i for i, b in enumerate(dense)}
     expert_index = {id(b): i for i, b in enumerate(expert)}
@@ -1077,15 +1172,17 @@ def build_grad_comm_scheduler(opt):
         credit_expert_offset=credit_expert,
         gather=gather,
         num_window_marks=NUM_WINDOW_MARKS,
-        num_tail_marks=num_dense + len(expert) + TAIL_EXTRA_MARKS,
     )
     # keep the windows alive as long as the scheduler
     scheduler_state = (layout, dense_windows, expert_windows)
+    order_recorder = []
 
     hook_kw = {"use_comm": True} if is_v2 else {}
     for b in dense + expert:
         b._gin_scheduler = new_scheduler
         b._gin_reported = False
+        b._gin_extra_grad_scale = None
+        b._gin_order_recorder = order_recorder
         for param in b._params:
             param._register_backward_hook(
                 opt._create_backward_hook(b, param, **hook_kw)
@@ -1093,13 +1190,30 @@ def build_grad_comm_scheduler(opt):
     opt._gin_scheduler = new_scheduler
     opt._gin_scheduler_state = scheduler_state
     opt._gin_buckets = dense + expert
+    opt._gin_dynamic_order_state = {
+        "recorder": order_recorder,
+        "world": world,
+        "moe_group": moe_group if expert else None,
+        "num_dense": num_dense,
+        "num_expert": len(expert),
+    }
     dist.barrier(group=world)
-    windows = "; ".join(
-        f"{group_windows.layout.what} group send {group_windows.send._numel() * 4 / 2**30:.3f} + recv "
-        f"{group_windows.recv._numel() * 4 / 2**30:.3f} GiB, host {group_windows.host_bytes} B, GIN contexts "
-        f"{group_windows.gin_contexts}"
+    active_windows = [
+        group_windows
         for group_windows in (dense_windows, expert_windows)
         if group_windows is not None
+    ]
+    total_est_qps = sum(gw.est_gdaki_qps for gw in active_windows)
+    windows = (
+        "; ".join(
+            f"{gw.layout.what} group send {gw.send._numel() * 4 / 2**30:.3f} + recv "
+            f"{gw.recv._numel() * 4 / 2**30:.3f} GiB, host {gw.host_bytes} B, "
+            f"connection={'RAIL' if gw.gin_rail_only else 'FULL'}, GIN contexts "
+            f"{gw.gin_contexts}, peers={gw.connected_peers}, "
+            f"est_gdaki_qps={gw.est_gdaki_qps}"
+            for gw in active_windows
+        )
+        + f"; total est_gdaki_qps_per_gpu={total_est_qps}"
     )
     layout.log(windows)
     if gather and dist.get_rank() == 0:
@@ -1108,13 +1222,17 @@ def build_grad_comm_scheduler(opt):
             f"expert {len(expert_2d)})"
         )
     scheduler = new_scheduler
+    from . import profiler
+
+    profiler.on_scheduler_built(opt, new_scheduler)
     return new_scheduler
 
 
 # ============================================================ calls from FusedCommBuffer and the optimizers
 def bucket_ready(bucket, reduce_op):
     """Reports a full bucket (FusedCommBuffer._comm_grads). The scale is the factor of reduce_op: 1/N for AVG, 1 for
-    SUM. A second call within the step does nothing."""
+    SUM, multiplied by ``bucket._gin_extra_grad_scale`` when not None (None means not handled in FINAL_SUM and is
+    treated as 1.0). A second call within the step does nothing."""
     if bucket._gin_reported:
         return
     grad_storage = bucket.grad_storage
@@ -1122,17 +1240,199 @@ def bucket_ready(bucket, reduce_op):
         raise RuntimeError(
             f"gin_overlap: grad_storage of bucket {bucket._gin_bucket_index} is no longer its send window range"
         )
+    extra_scale = (
+        1.0
+        if bucket._gin_extra_grad_scale is None
+        else float(bucket._gin_extra_grad_scale)
+    )
     scale = (
-        1.0 / bucket._comm_group.nranks
+        extra_scale / bucket._comm_group.nranks
         if reduce_op == dist.ReduceOp.AVG
-        else 1.0
+        else extra_scale
     )
     bucket._gin_scheduler.bucket_ready(bucket._gin_bucket_index, scale)
     bucket._gin_reported = True
+    recorder = getattr(bucket, "_gin_order_recorder", None)
+    if recorder is not None:
+        recorder.append(bucket._gin_bucket_index)
+
+
+def _order_diff_stats(old_order, new_order):
+    """Returns (moved_positions, inversions) between two permutations of the
+    same bucket ids."""
+    if not old_order:
+        return 0, 0
+    moved = sum(1 for a, b in zip(old_order, new_order) if a != b)
+    new_pos = {b: i for i, b in enumerate(new_order)}
+    ranks = [new_pos[b] for b in old_order]
+    inversions = 0
+    for i in range(len(ranks)):
+        ri = ranks[i]
+        for j in range(i + 1, len(ranks)):
+            if ri > ranks[j]:
+                inversions += 1
+    return moved, inversions
+
+
+def _same_step_ring_stats(order, distance):
+    """Returns ``(same_step_count, same_step_min_depth)`` for one recv-pool
+    segment.
+
+    A bucket at ``pos`` in ``order`` has a same-step predecessor iff its
+    predecessor distance ``d`` satisfies ``d <= pos`` (so the predecessor sits
+    at ``pos - d >= 0`` within the same step). Larger distances, such as
+    ``pos = 0`` wrapping onto the tail of the previous step with ``d = 1``,
+    are cross-step dependencies and are excluded. Returns ``-1`` for
+    ``same_step_min_depth`` when there are no same-step predecessors.
+    """
+    same_step_depths = []
+    for pos, bucket in enumerate(order):
+        d = distance.get(bucket)
+        if d is not None and d <= pos:
+            same_step_depths.append(d)
+    return len(same_step_depths), min(same_step_depths, default=-1)
+
+
+def _reconfigure_release_order(opt, state):
+    """After Step 1 completes, broadcasts rank 0's observed bucket completion
+    order over each bucket group (sharding for dense, moe_sharding for
+    expert), recomputes recv-pool ring offsets/depths, and updates the live
+    GinGradCommScheduler in place without reallocating windows or resetting
+    monotonic host counters."""
+    opt._gin_dynamic_order_state = None
+    for b in opt._gin_buckets:
+        b._gin_order_recorder = None
+
+    recorder = state["recorder"]
+    world = state["world"]
+    moe_group = state["moe_group"]
+    num_dense = state["num_dense"]
+    num_expert = state["num_expert"]
+
+    observed_dense = [idx for idx in recorder if idx < num_dense]
+    observed_expert = [idx - num_dense for idx in recorder if idx >= num_dense]
+
+    dense_payload = [observed_dense]
+    dist.broadcast_object_list(dense_payload, src=world.ranks[0], group=world)
+    new_dense_order = dense_payload[0]
+
+    if num_expert > 0:
+        expert_payload = [observed_expert]
+        dist.broadcast_object_list(
+            expert_payload, src=moe_group.ranks[0], group=moe_group
+        )
+        new_expert_order = expert_payload[0]
+    else:
+        new_expert_order = []
+
+    if (
+        len(new_dense_order) != num_dense
+        or len(new_expert_order) != num_expert
+        or sorted(new_dense_order) != list(range(num_dense))
+        or sorted(new_expert_order) != list(range(num_expert))
+    ):
+        raise RuntimeError(
+            "gin_overlap: Step-1 observed bucket order is not a valid "
+            f"permutation (dense {len(new_dense_order)}/{num_dense}: "
+            f"{new_dense_order}; expert {len(new_expert_order)}/{num_expert}: "
+            f"{new_expert_order})"
+        )
+
+    old_layout, dense_windows, expert_windows = opt._gin_scheduler_state
+    dense_changed = new_dense_order != old_layout.dense_order
+    expert_changed = new_expert_order != old_layout.expert_order
+    if not dense_changed and not expert_changed:
+        if world.rank == 0:
+            logger.info(
+                "[gin_overlap] Step-1 observed release order matches initial "
+                "order; skipping reconfigure."
+            )
+        return
+
+    new_layout = old_layout.with_order(new_dense_order, new_expert_order)
+
+    # Wait until every rank's Step-1 GPU ops (all side streams + compute
+    # stream + recv-pool reads) have globally finished before switching
+    # recv-pool slot offsets and predecessor depths for Step 2.
+    paddle.device.synchronize()
+    if dense_changed:
+        dist.barrier(group=world)
+    if expert_changed:
+        dist.barrier(group=moe_group)
+    paddle.device.synchronize()
+
+    opt._gin_scheduler.reconfigure_order(
+        buckets=new_layout.bucket_table(),
+        dense_order=new_layout.dense_order,
+        expert_order=[num_dense + i for i in new_layout.expert_order],
+    )
+    opt._gin_scheduler_state = (new_layout, dense_windows, expert_windows)
+    from . import profiler
+
+    profiler.on_order_reconfigured(
+        dense_order=new_layout.dense_order,
+        expert_order=[num_dense + i for i in new_layout.expert_order],
+    )
+
+    if world.rank == 0:
+        d_moved, d_inv = _order_diff_stats(
+            old_layout.dense_order, new_layout.dense_order
+        )
+        e_moved, e_inv = _order_diff_stats(
+            old_layout.expert_order, new_layout.expert_order
+        )
+        old_stats = [
+            _same_step_ring_stats(order, distance)
+            for order, distance in zip(
+                (
+                    old_layout.dense_order,
+                    old_layout.dense_order,
+                    old_layout.expert_order,
+                ),
+                old_layout.distance,
+            )
+        ]
+        new_stats = [
+            _same_step_ring_stats(order, distance)
+            for order, distance in zip(
+                (
+                    new_layout.dense_order,
+                    new_layout.dense_order,
+                    new_layout.expert_order,
+                ),
+                new_layout.distance,
+            )
+        ]
+        old_same_step = [count for count, _ in old_stats]
+        new_same_step = [count for count, _ in new_stats]
+        old_min_depth = [depth for _, depth in old_stats]
+        new_min_depth = [depth for _, depth in new_stats]
+        logger.info(
+            f"[gin_overlap] release order reconfigured after Step 1 "
+            f"(global rank {dist.get_rank()}): "
+            f"dense moved={d_moved}/{num_dense} inversions_fixed={d_inv} "
+            f"old={old_layout.dense_order} -> new={new_layout.dense_order}; "
+            f"expert moved={e_moved}/{num_expert} inversions_fixed={e_inv} "
+            f"old={old_layout.expert_order} -> new={new_layout.expert_order}; "
+            f"same-step predecessors (intra/inter/expert): "
+            f"{old_same_step[0]}/{old_same_step[1]}/{old_same_step[2]} -> "
+            f"{new_same_step[0]}/{new_same_step[1]}/{new_same_step[2]}; "
+            f"same-step min ring depths (intra/inter/expert): "
+            f"{old_min_depth[0]}/{old_min_depth[1]}/{old_min_depth[2]} -> "
+            f"{new_min_depth[0]}/{new_min_depth[1]}/{new_min_depth[2]}"
+        )
 
 
 def finish_step(opt):
     """End of reduce_gradients: every bucket went through _comm_grads. Waits for the step (FinishStep)."""
-    opt._gin_scheduler.finish_step(
-        float(_sharding_configs().gin_overlap_timeout)
+    from paddle.distributed.fleet.meta_optimizers.sharding_event_hook import (
+        get_sharding_event_hook,
     )
+
+    with get_sharding_event_hook().finish_step():
+        opt._gin_scheduler.finish_step(
+            float(_sharding_configs().gin_overlap_timeout)
+        )
+    state = getattr(opt, "_gin_dynamic_order_state", None)
+    if state is not None:
+        _reconfigure_release_order(opt, state)

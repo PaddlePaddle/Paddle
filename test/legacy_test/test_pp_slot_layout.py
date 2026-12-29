@@ -505,9 +505,9 @@ class TestPipelineSegmentation(unittest.TestCase):
             },
         )
 
-    def test_slot_seed_and_unit_names(self):
-        # Seeds follow the SLOT position (identical to a list that
-        # materializes the empty layers), names follow the UNIT index.
+    def test_unit_seed_and_unit_names(self):
+        # Seeds and names both follow the UNIT index: the empty slots are a
+        # load-balancing knob and take no part in either.
         units = (
             [LayerDesc(Emb)]
             + [LayerDesc(nn.Linear, 2, 2) for _ in range(4)]
@@ -524,7 +524,7 @@ class TestPipelineSegmentation(unittest.TestCase):
         # unit 1 is the first Linear; slots 1 and 2 are padding, so it
         # sits at slot 3.
         self.assertEqual(model._slot_layout.slot_of_unit(1), 3)
-        paddle.seed(model._base_seed + 3)
+        paddle.seed(model._base_seed + 1)
         expected = nn.Linear(2, 2)
         self.assertTrue(
             bool(
@@ -532,6 +532,37 @@ class TestPipelineSegmentation(unittest.TestCase):
             )
         )
         self.assertIs(model._sub_layers['1'], model.run_function[1])
+
+    def test_seed_does_not_depend_on_padding(self):
+        # The empty slots are a load-balancing knob: the same units must
+        # initialize bitwise identically with and without head / tail slots.
+        def build(seg_padding):
+            units = (
+                [LayerDesc(Emb)]
+                + [LayerDesc(nn.Linear, 2, 2) for _ in range(4)]
+                + [LayerDesc(Head)]
+            )
+            return pp_layers.PipelineLayer(
+                units,
+                num_stages=1,
+                seg_method='layer:Linear',
+                seg_padding=seg_padding,
+            )
+
+        plain = build(None)
+        padded = build([(1, 2), (5, 1)])
+        self.assertEqual(len(plain.run_function), len(padded.run_function))
+        for index, (plain_unit, padded_unit) in enumerate(
+            zip(plain.run_function, padded.run_function)
+        ):
+            plain_params = dict(plain_unit.named_parameters())
+            padded_params = dict(padded_unit.named_parameters())
+            self.assertEqual(sorted(plain_params), sorted(padded_params))
+            for name, param in plain_params.items():
+                self.assertTrue(
+                    bool(paddle.equal_all(param, padded_params[name])),
+                    f"unit {index} parameter {name} differs with padding",
+                )
 
     def test_shared_and_local_shared_construction(self):
         shared = [

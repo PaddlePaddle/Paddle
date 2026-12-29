@@ -73,6 +73,10 @@ def same_on_every_rank_all_reduce(tensor, op=None, group=None):
     """all_reduce when every rank holds this rank's values: MAX and MIN leave the tensor as it is."""
 
 
+def same_on_every_rank_broadcast_object_list(object_list, src=0, group=None):
+    """broadcast_object_list when every rank holds this rank's values: leaves object_list unchanged."""
+
+
 class FakeProcessGroup:
     """process_group of a fake group: the window API of _GroupWindows, and an all_gather whose row r is the sent
     tensor + 1000 * r (so the test can tell which rank a gathered value came from)."""
@@ -80,10 +84,12 @@ class FakeProcessGroup:
     def __init__(self, nranks, lsa_size, lsa_rank, window_handle=7):
         self.nranks = nranks
         self.dev_comm = {
-            "gin_context_count": 8,
+            "gin_context_count": None,
             "lsa_size": lsa_size,
             "lsa_rank": lsa_rank,
+            "gin_rail_only": None,
         }
+        self.dev_comm_calls = []
         self.window_handle = window_handle
         self.registered = []
         self.gathered_numels = []
@@ -95,8 +101,14 @@ class FakeProcessGroup:
     def alloc_host_window(self, nbytes):
         return self.window_handle, 0, gcs._align(nbytes, 4096)
 
-    def get_or_create_dev_comm(self, gin_contexts):
-        return self.dev_comm
+    def get_or_create_dev_comm(self, gin_contexts, rail_only=False):
+        self.dev_comm_calls.append((gin_contexts, rail_only))
+        info = dict(self.dev_comm)
+        if info["gin_context_count"] is None:
+            info["gin_context_count"] = gin_contexts
+        if info["gin_rail_only"] is None:
+            info["gin_rail_only"] = rail_only
+        return info
 
     def all_gather(self, send, recv):
         # sync_params gathers in place (send is a slice of recv): read it before any row is written
@@ -177,6 +189,7 @@ def bucket(
         recorded_addr=0,
         _gin_scheduler=None,
         _gin_reported=False,
+        _gin_extra_grad_scale=None,
     )
     fake.need_reduce_scale_sync = lambda: not frozen
     fake._record_addr = lambda: setattr(
@@ -194,6 +207,7 @@ class SingleProcessTestCase(unittest.TestCase):
         for patcher in (
             mock.patch.object(gcs, "_LIB", FAKE_LIB),
             mock.patch.object(gcs.dist, "all_reduce", same_on_every_rank_all_reduce),
+            mock.patch.object(gcs.dist, "broadcast_object_list", same_on_every_rank_broadcast_object_list),
             mock.patch.object(gcs.dist, "barrier", lambda group=None: None),
             mock.patch.object(gcs.dist, "get_rank", lambda: 0),
             mock.patch.object(gcs.dist, "in_auto_parallel_align_mode", lambda: False),
@@ -663,7 +677,7 @@ class TestAllRanksSame(unittest.TestCase):
 
 
 # The layout used by the _Layout tests, with PADDLE_LOCAL_SIZE=2:
-#   sharding group 4 ranks = 2 nodes x 2, moe_sharding group 2 ranks on one node.
+#   sharding group 4 ranks = 2 nodes x 2, moe_sharding group 2 ranks = 2 nodes x 1.
 #   dense buckets 1024 / 512 / 1536 fp32 -> shards 256 / 128 / 384 -> intra-node and inter-node slots 8 B x shard =
 #   2048 / 1024 / 3072 B; expert buckets 128 / 64 -> shards 64 / 32 -> slots 512 / 256 B. Every lower bound rounds
 #   up to 4096 B. Dense pool 8192 B -> 4096 + 4096; expert pool 4096 B.
@@ -681,7 +695,7 @@ class LayoutTestCase(SingleProcessTestCase):
     def setUp(self):
         super().setUp()
         self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
-        self.moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 2], rank=1, group_id=2, ranks_per_node=1)
         self.dense_layout = gcs._GroupLayout(self.world, "sharding")
         self.expert_layout = gcs._GroupLayout(self.moe_group, "moe_sharding")
 
@@ -822,9 +836,19 @@ class TestLayout(LayoutTestCase):
         )
         self.assertIn("median slot 0.0 MiB, holds 2", message)
         self.assertIn("expert segment 0.000 GiB (set, lower bound", message)
-        # dense: every bucket (d = 1, 1, 2 < 3 buckets); expert: none (d = 2 = number of buckets)
+        # dense order [2, 0, 1] has distances {2: 1, 0: 1, 1: 2}: bucket 2 at
+        # pos=0 wraps onto the previous step (d=1 > pos) and is excluded,
+        # leaving 2 same-step predecessors; expert has none (d=2 at pos=0, 1)
+        expected_same_step = [
+            gcs._same_step_ring_stats(order, distance)[0]
+            for order, distance in zip(
+                (layout.dense_order, layout.dense_order, layout.expert_order),
+                layout.distance,
+            )
+        ]
+        self.assertEqual(expected_same_step, [2, 2, 0])
         self.assertIn(
-            "intra-node 3 / inter-node 3 / expert 0; windows windows text",
+            "predecessors in the same step: intra-node 2 / inter-node 2 / expert 0; windows windows text",
             message,
         )
         with (
@@ -834,8 +858,46 @@ class TestLayout(LayoutTestCase):
             layout.log("windows text")
         logger.info.assert_not_called()
 
+    def test_log_excludes_cross_step_wrap_and_matches_ring_stats(self):
+        # 4 dense buckets in order [0, 1, 2, 3] with slots [2048, 1024, 1024, 2048] B
+        # in 4096 B segments: bucket 0 at pos=0 has cross-step wrap d=1 onto
+        # tail bucket 3, while only bucket 3 at pos=3 has a same-step predecessor (d=3).
+        layout = self.layout(
+            dense_numels=[1024, 512, 512, 1024],
+            expert_numels=[128, 64],
+            order=([0, 1, 2, 3], [1, 0]),
+        )
+        self.assertEqual(layout.distance[0], {0: 1, 1: 4, 2: 4, 3: 3})
+        self.assertEqual(layout.distance[1], {0: 1, 1: 4, 2: 4, 3: 3})
+        expected = [
+            gcs._same_step_ring_stats(order, distance)[0]
+            for order, distance in zip(
+                (layout.dense_order, layout.dense_order, layout.expert_order),
+                layout.distance,
+            )
+        ]
+        self.assertEqual(expected, [1, 1, 0])
+        with mock.patch.object(gcs, "logger") as logger:
+            layout.log("windows text")
+        message = logger.info.call_args[0][0]
+        self.assertIn("[gin_overlap] init:", message)
+        self.assertIn(
+            f"predecessors in the same step: intra-node {expected[0]} / "
+            f"inter-node {expected[1]} / expert {expected[2]}; windows windows text",
+            message,
+        )
+
 
 class TestGroupWindows(LayoutTestCase):
+    def setUp(self):
+        super().setUp()
+        self.config = sharding_config()
+        patcher = mock.patch.object(
+            gcs, "_sharding_configs", lambda: self.config
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_windows_are_allocated_registered_and_checked(self):
         windows = gcs._GroupWindows(self.dense_layout, 12288, 100, 4000)
         self.assertEqual(
@@ -844,9 +906,17 @@ class TestGroupWindows(LayoutTestCase):
         self.assertEqual(
             self.world.process_group.registered, [windows.send, windows.recv]
         )
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, True)])
         self.assertEqual(
-            (windows.handles(), windows.host_bytes, windows.gin_contexts),
-            ((7, 7, 7), 4096, 8),
+            (
+                windows.handles(),
+                windows.host_bytes,
+                windows.gin_contexts,
+                windows.gin_rail_only,
+                windows.connected_peers,
+                windows.est_gdaki_qps,
+            ),
+            ((7, 7, 7), 4096, 2, True, 2, 6),
         )
 
     def test_unusable_windows_raise(self):
@@ -860,6 +930,7 @@ class TestGroupWindows(LayoutTestCase):
             ("lsa_size", 4),
             ("lsa_rank", 0),
             ("gin_context_count", 0),
+            ("gin_rail_only", False),
         ):
             with self.subTest(key):
                 saved = process_group.dev_comm[key]
@@ -1133,12 +1204,16 @@ class RecordingScheduler:
         self.kwargs = kwargs
         self.ready = []
         self.finish_timeouts = []
+        self.reconfigured = []
 
     def bucket_ready(self, bucket_index, scale):
         self.ready.append((bucket_index, scale))
 
     def finish_step(self, timeout):
         self.finish_timeouts.append(timeout)
+
+    def reconfigure_order(self, **kwargs):
+        self.reconfigured.append(kwargs)
 
 
 def sharding_config(**overrides):
@@ -1147,6 +1222,7 @@ def sharding_config(**overrides):
         "accumulate_steps": 1,
         "gin_overlap_dense_recv_pool_gb": POOL_CONFIG.gin_overlap_dense_recv_pool_gb,
         "gin_overlap_expert_recv_pool_gb": POOL_CONFIG.gin_overlap_expert_recv_pool_gb,
+        "gin_overlap_contexts": 2,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -1246,7 +1322,7 @@ class BuildTestCase(LayoutTestCase):
             self.moe_group,
             act=HOOK_ACTION.REDUCE,
             grad_storage=numbered_grad_storage(63),
-            _dst=1,
+            _dst=2,
         )
         expert_2d_param.main_grad = expert_2d.grad_storage
         opt = muon_opt(
@@ -1290,7 +1366,8 @@ class TestBuildGradCommScheduler(BuildTestCase):
         )  # fmt: skip
         self.assertEqual(kwargs["gather"], [])
         self.assertEqual(kwargs["num_window_marks"], gcs.NUM_WINDOW_MARKS)
-        self.assertEqual(kwargs["num_tail_marks"], 5 + gcs.TAIL_EXTRA_MARKS)
+        self.assertNotIn("num_tail_marks", kwargs)
+        self.assertFalse(hasattr(gcs, "TAIL_EXTRA_MARKS"))
         _, dense_windows, expert_windows = opt._gin_scheduler_state
         buckets = opt._comm_buffer_list
         self.assertEqual(opt._gin_buckets, buckets)
@@ -1309,17 +1386,32 @@ class TestBuildGradCommScheduler(BuildTestCase):
                     list(range(b.grad_storage._numel())),
                 )
                 self.assertEqual(
-                    (b._gin_bucket_index, b._gin_scheduler, b._gin_reported),
-                    (index, built, False),
+                    (
+                        b._gin_bucket_index,
+                        b._gin_scheduler,
+                        b._gin_reported,
+                        b._gin_extra_grad_scale,
+                    ),
+                    (index, built, False, None),
                 )
                 p = b._params[0]
                 self.assertEqual(p.backward_hooks, [("hook", b, p.name, True)])
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, True)])
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls, [(2, True)]
+        )
         info = " ".join(call[0][0] for call in gcs.logger.info.call_args_list)
         self.assertIn(
-            "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, GIN contexts 8",
+            "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
             info,
         )
-        self.assertIn("moe_sharding group send", info)
+        self.assertIn(
+            "moe_sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
+            info,
+        )
+        self.assertIn("total est_gdaki_qps_per_gpu=12", info)
 
     def test_v2_dense_only_without_expert_parallelism(self):
         opt = self.v2_opt(
@@ -1496,6 +1588,300 @@ class TestBuildGradCommScheduler(BuildTestCase):
         self.assertIsNone(gcs.scheduler)
 
 
+class TestGinContextsAndRailMode(BuildTestCase):
+    def test_proto_defaults_on_distributed_strategy(self):
+        strategy = paddle.distributed.fleet.DistributedStrategy()
+        cfg = strategy.hybrid_configs["sharding_configs"]
+        self.assertEqual(cfg.gin_overlap_contexts, 2)
+        self.assertEqual(gcs._gin_contexts(cfg), 2)
+        cfg.gin_overlap_contexts = 8
+        self.assertEqual(gcs._gin_contexts(cfg), 8)
+
+    def test_gin_contexts_default_and_config_overrides(self):
+        self.assertEqual(gcs.GIN_CONTEXTS, 2)
+        self.assertEqual(gcs._gin_contexts(), 2)
+        for value in (1, 2, 4, 8):
+            with self.subTest(value=value):
+                cfg = sharding_config(gin_overlap_contexts=value)
+                self.assertEqual(gcs._gin_contexts(cfg), value)
+        for bad in (0, -1, -8, True, False, 2.5, "4", None):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(
+                    ValueError, r"sharding_configs\.gin_overlap_contexts"
+                ),
+            ):
+                gcs._gin_contexts(sharding_config(gin_overlap_contexts=bad))
+        # Environment variables are ignored; strategy config is the sole source.
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONTEXTS": "4", "GIN_CONTEXTS": "8"}
+        ):
+            self.assertEqual(gcs._gin_contexts(), 2)
+        with mock.patch.dict(
+            os.environ, {"PADDLE_GIN_CONTEXTS": "0", "GIN_CONTEXTS": "0"}
+        ):
+            self.assertEqual(gcs._gin_contexts(), 2)
+
+    def test_build_gin_contexts_passed_to_both_groups(self):
+        for case, overrides, expected_ctx, expected_total_qps in (
+            ("default ctx=2", {}, 2, 12),
+            ("contexts=1", {"gin_overlap_contexts": 1}, 1, 6),
+            ("contexts=4", {"gin_overlap_contexts": 4}, 4, 24),
+            ("contexts=8", {"gin_overlap_contexts": 8}, 8, 48),
+        ):
+            with self.subTest(case):
+                gcs.scheduler = None
+                self.config = sharding_config(**overrides)
+                self.world = FakeGroup(
+                    range(4), rank=1, group_id=1, ranks_per_node=2
+                )
+                self.moe_group = FakeGroup(
+                    [0, 2], rank=1, group_id=2, ranks_per_node=1
+                )
+                gcs.logger.info.reset_mock()
+                gcs.build_grad_comm_scheduler(self.v2_opt())
+                self.assertEqual(
+                    self.world.process_group.dev_comm_calls,
+                    [(expected_ctx, True)],
+                )
+                self.assertEqual(
+                    self.moe_group.process_group.dev_comm_calls,
+                    [(expected_ctx, True)],
+                )
+                info = " ".join(
+                    call[0][0] for call in gcs.logger.info.call_args_list
+                )
+                self.assertIn(
+                    f"connection=RAIL, GIN contexts {expected_ctx}",
+                    info,
+                )
+                self.assertIn(
+                    f"total est_gdaki_qps_per_gpu={expected_total_qps}", info
+                )
+
+    def test_moe_sharding_rail_and_auto_full(self):
+        # moe_sharding with ranks_per_node=1 uses RAIL.
+        expert_rpn1_group = FakeGroup(
+            [0, 2], rank=1, group_id=2, ranks_per_node=1
+        )
+        expert_rpn1_layout = gcs._GroupLayout(expert_rpn1_group, "moe_sharding")
+        win_rpn1 = gcs._GroupWindows(expert_rpn1_layout, 4096, 4096, 4096)
+        self.assertTrue(win_rpn1.gin_rail_only)
+        self.assertEqual(win_rpn1.connected_peers, 2)
+        self.assertEqual(win_rpn1.est_gdaki_qps, 6)
+        self.assertEqual(
+            expert_rpn1_group.process_group.dev_comm_calls, [(2, True)]
+        )
+
+        # Dense stays RAIL while moe_sharding with ranks_per_node=2
+        # automatically switches to FULL.
+        self.world = FakeGroup(range(4), rank=1, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 1], rank=1, group_id=2, ranks_per_node=2)
+        gcs.logger.info.reset_mock()
+        built = gcs.build_grad_comm_scheduler(self.v2_opt())
+        self.assertIsInstance(built, RecordingScheduler)
+        self.assertEqual(self.world.process_group.dev_comm_calls, [(2, True)])
+        self.assertEqual(
+            self.moe_group.process_group.dev_comm_calls, [(2, False)]
+        )
+        info = " ".join(call[0][0] for call in gcs.logger.info.call_args_list)
+        self.assertIn(
+            "sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=RAIL, GIN contexts 2, peers=2, est_gdaki_qps=6",
+            info,
+        )
+        self.assertIn(
+            "moe_sharding group send 0.000 + recv 0.000 GiB, host 4096 B, "
+            "connection=FULL, GIN contexts 2, peers=2, est_gdaki_qps=6",
+            info,
+        )
+        self.assertIn("total est_gdaki_qps_per_gpu=12", info)
+
+        # Direct _GroupWindows also auto-selects FULL for moe_sharding with
+        # ranks_per_node > 1.
+        expert_layout = gcs._GroupLayout(self.moe_group, "moe_sharding")
+        win = gcs._GroupWindows(expert_layout, 4096, 4096, 4096)
+        self.assertFalse(win.gin_rail_only)
+        self.assertEqual(win.connected_peers, 2)
+        self.assertEqual(win.est_gdaki_qps, 6)
+
+    def test_rail_mode_uses_communicator_ranks_per_node_not_global_mod(self):
+        # Consistent with NCCL ncclTeamRail (which partitions rails by
+        # comm_rank % lsa_size rather than global_rank % PADDLE_LOCAL_SIZE),
+        # non-uniform global_rank % local_size layouts with uniform
+        # communicator ranks_per_node use rail mode.
+        cases = (
+            (
+                "moe rpn=1 different global mod",
+                "2",
+                list(range(4)),
+                2,
+                [0, 3],
+                1,
+                [256],
+                [64],
+            ),
+            (
+                "dense rpn=1 different global mod",
+                "8",
+                [0, 9, 18, 27, 36, 45, 54, 63],
+                1,
+                None,
+                None,
+                [256],
+                [],
+            ),
+            (
+                "dense rpn=3 different global mod",
+                "8",
+                [0, 3, 6, 9, 12, 15],
+                3,
+                None,
+                None,
+                [240],
+                [],
+            ),
+            (
+                "dense rpn=1 rail=2",
+                "8",
+                [2, 10, 18, 26],
+                1,
+                None,
+                None,
+                [256],
+                [],
+            ),
+            (
+                "dense rpn=4 rails=(0,2,4,6)",
+                "8",
+                [0, 2, 4, 6, 8, 10, 12, 14],
+                4,
+                None,
+                None,
+                [256],
+                [],
+            ),
+        )
+        for (
+            case,
+            local_size,
+            world_ranks,
+            world_rpn,
+            moe_ranks,
+            moe_rpn,
+            dense_numels,
+            expert_numels,
+        ) in cases:
+            with (
+                self.subTest(case),
+                mock.patch.dict(os.environ, {"PADDLE_LOCAL_SIZE": local_size}),
+            ):
+                gcs.scheduler = None
+                self.world = FakeGroup(
+                    world_ranks, rank=0, group_id=1, ranks_per_node=world_rpn
+                )
+                moe = (
+                    FakeGroup(
+                        moe_ranks, rank=0, group_id=2, ranks_per_node=moe_rpn
+                    )
+                    if moe_ranks is not None
+                    else None
+                )
+                opt = self.v2_opt(
+                    dense_numels=dense_numels,
+                    expert_numels=expert_numels,
+                    hcg=FakeHcg(self.world, moe),
+                )
+                built = gcs.build_grad_comm_scheduler(opt)
+                self.assertIsInstance(built, RecordingScheduler)
+                self.assertEqual(
+                    self.world.process_group.dev_comm_calls, [(2, True)]
+                )
+                if moe is not None:
+                    self.assertEqual(
+                        moe.process_group.dev_comm_calls, [(2, True)]
+                    )
+
+    def test_mismatched_gin_contexts_across_ranks_raises_before_dev_comm(self):
+        # Verifies that differing sharding_configs.gin_overlap_contexts across
+        # ranks fails via _all_ranks_same BEFORE any get_or_create_dev_comm()
+        # call (preventing NCCL GDAKI allToAll deadlocks).
+        cases = (
+            ("mismatched gin_contexts on dense", [0, 2], 1, [4, 2]),
+            ("mismatched gin_contexts on expert", [0, 2], 1, [2, 4]),
+            ("mismatched gin_contexts dense only", None, None, [4]),
+        )
+        for case, moe_ranks, moe_rpn, peer_contexts in cases:
+            with self.subTest(case):
+                gcs.scheduler = None
+                self.config = sharding_config()
+                self.world = FakeGroup(
+                    range(4), rank=1, group_id=1, ranks_per_node=2
+                )
+                if moe_ranks is not None:
+                    self.moe_group = FakeGroup(
+                        moe_ranks, rank=1, group_id=2, ranks_per_node=moe_rpn
+                    )
+                    opt = self.v2_opt()
+                else:
+                    opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
+                with (
+                    mock.patch.object(
+                        gcs.dist,
+                        "all_reduce",
+                        two_rank_max_all_reduce(peer_contexts),
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        r"gin_contexts .* differs between ranks.*"
+                        r"sharding_configs\.gin_overlap_contexts",
+                    ),
+                ):
+                    gcs.build_grad_comm_scheduler(opt)
+                self.assertEqual(self.world.process_group.dev_comm_calls, [])
+                if moe_ranks is not None:
+                    self.assertEqual(
+                        self.moe_group.process_group.dev_comm_calls, []
+                    )
+                self.assertIsNone(gcs.scheduler)
+
+        # Matching gin_contexts across ranks pass _check_gin_config_consistent.
+        dense_layout = gcs._GroupLayout(
+            FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2),
+            "sharding",
+        )
+        expert_layout = gcs._GroupLayout(
+            FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1),
+            "moe_sharding",
+        )
+        with mock.patch.object(
+            gcs.dist,
+            "all_reduce",
+            two_rank_max_all_reduce([2, 2]),
+        ):
+            gcs._check_gin_config_consistent(dense_layout, expert_layout, 2)
+        with mock.patch.object(
+            gcs.dist,
+            "all_reduce",
+            two_rank_max_all_reduce([2]),
+        ):
+            gcs._check_gin_config_consistent(dense_layout, None, 2)
+
+    def test_invalid_config_raises_before_dev_comm(self):
+        for overrides in (
+            {"gin_overlap_contexts": 0},
+            {"gin_overlap_contexts": -1},
+        ):
+            with self.subTest(overrides=overrides):
+                self.config = sharding_config(**overrides)
+                with self.assertRaises(ValueError):
+                    gcs.build_grad_comm_scheduler(self.v2_opt())
+                self.assertEqual(self.world.process_group.dev_comm_calls, [])
+                self.assertEqual(
+                    self.moe_group.process_group.dev_comm_calls, []
+                )
+
+
 class TestShardingConfigs(unittest.TestCase):
     def test_read_from_the_fleet_strategy(self):
         config = sharding_config()
@@ -1518,6 +1904,7 @@ def owned_bucket(nranks=4, **attrs):
         "_gin_bucket_index": 3,
         "_gin_scheduler": RecordingScheduler(),
         "_gin_reported": False,
+        "_gin_extra_grad_scale": None,
         "_comm_group": FakeGroup(range(nranks)),
     }
     fields.update(attrs)
@@ -1535,6 +1922,22 @@ class TestStepCalls(unittest.TestCase):
                 gcs.bucket_ready(b, reduce_op)
                 gcs.bucket_ready(b, reduce_op)  # reported once per step
                 self.assertEqual(b._gin_scheduler.ready, [(3, scale)])
+                self.assertTrue(b._gin_reported)
+
+    def test_bucket_ready_applies_extra_grad_scale(self):
+        for reduce_op, extra_scale, expected in (
+            (gcs.dist.ReduceOp.AVG, None, 0.25),
+            (gcs.dist.ReduceOp.SUM, None, 1.0),
+            (gcs.dist.ReduceOp.AVG, 0.5, 0.125),
+            (gcs.dist.ReduceOp.SUM, 0.5, 0.5),
+            (gcs.dist.ReduceOp.AVG, 1.0, 0.25),
+            (gcs.dist.ReduceOp.SUM, 1, 1.0),
+        ):
+            with self.subTest(reduce_op=reduce_op, extra_scale=extra_scale):
+                b = owned_bucket(_gin_extra_grad_scale=extra_scale)
+                gcs.bucket_ready(b, reduce_op)
+                self.assertEqual(b._gin_scheduler.ready, [(3, expected)])
+                self.assertIsInstance(b._gin_scheduler.ready[0][1], float)
                 self.assertTrue(b._gin_reported)
 
     def test_bucket_ready_raises_when_grad_storage_moved(self):
@@ -1561,6 +1964,363 @@ class TestStepCalls(unittest.TestCase):
             gcs.finish_step(opt)
         self.assertEqual(opt._gin_scheduler.finish_timeouts, [12.0])
         self.assertIsInstance(opt._gin_scheduler.finish_timeouts[0], float)
+
+
+class TestDynamicReleaseOrder(BuildTestCase):
+    def _report_order(self, opt, order):
+        for idx in order:
+            gcs.bucket_ready(opt._gin_buckets[idx], gcs.dist.ReduceOp.AVG)
+
+    def test_order_diff_stats(self):
+        self.assertEqual(gcs._order_diff_stats([], []), (0, 0))
+        self.assertEqual(gcs._order_diff_stats([0, 1, 2], [0, 1, 2]), (0, 0))
+        self.assertEqual(gcs._order_diff_stats([2, 0, 1], [0, 1, 2]), (3, 2))
+        self.assertEqual(gcs._order_diff_stats([2, 1, 0], [0, 1, 2]), (2, 3))
+
+    def test_same_step_ring_stats(self):
+        # Empty segment (e.g. num_expert == 0) and disabled segment (empty distance)
+        self.assertEqual(gcs._same_step_ring_stats([], {}), (0, -1))
+        self.assertEqual(gcs._same_step_ring_stats([0, 1, 2], {}), (0, -1))
+        # No same-step wrap: every bucket only depends on itself from the previous step
+        self.assertEqual(
+            gcs._same_step_ring_stats([0, 1, 2], {0: 3, 1: 3, 2: 3}), (0, -1)
+        )
+        # Single bucket wrapping onto itself across steps (pos=0, d=1 > pos)
+        self.assertEqual(gcs._same_step_ring_stats([0], {0: 1}), (0, -1))
+
+        # Big bucket at pos=0 wrapped by tail bucket pos=3 (cross-step d=1),
+        # while the only same-step predecessor is pos=3 -> pos=0 (d=3).
+        order = [0, 1, 2, 3]
+        _, distance = gcs._recv_pool_ring(order, [2048, 1024, 1024, 2048], 4096)
+        self.assertEqual(distance, {0: 1, 1: 4, 2: 4, 3: 3})
+        self.assertEqual(gcs._same_step_ring_stats(order, distance), (1, 3))
+
+        # Cross-step tail wrap covering both pos=0 (d=1) and pos=1 (d=2);
+        # only pos=3 -> pos=1 (d=2) is a same-step predecessor.
+        _, distance_two = gcs._recv_pool_ring(
+            order, [1024, 1024, 1024, 2048], 4096
+        )
+        self.assertEqual(distance_two, {0: 1, 1: 2, 2: 4, 3: 2})
+        self.assertEqual(gcs._same_step_ring_stats(order, distance_two), (1, 2))
+
+        # Zero-byte slot omitted from distance is safely ignored.
+        _, distance_skip = gcs._recv_pool_ring([0, 1, 2], [2048, 0, 2048], 3072)
+        self.assertEqual(distance_skip, {0: 1, 2: 2})
+        self.assertEqual(
+            gcs._same_step_ring_stats([0, 1, 2], distance_skip), (1, 2)
+        )
+
+    def test_step1_different_order_reconfigures_once_and_clears_recorder(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        # Initial orders: dense [2, 0, 1], expert [4, 3] (kind indices [1, 0])
+        self.assertEqual(built.kwargs["dense_order"], [2, 0, 1])
+        self.assertEqual(built.kwargs["expert_order"], [4, 3])
+        # Step 1 completes in reversed order for both dense and expert
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        # Non-zero world rank does not emit the rank-0 reconfiguration log
+        mock_logger.info.assert_not_called()
+
+        self.assertEqual(len(built.reconfigured), 1)
+        reconf = built.reconfigured[0]
+        self.assertEqual(reconf["dense_order"], [0, 1, 2])
+        self.assertEqual(reconf["expert_order"], [3, 4])
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_layout.dense_order, [0, 1, 2])
+        self.assertEqual(new_layout.expert_order, [0, 1])
+        self.assertEqual(reconf["buckets"], new_layout.bucket_table())
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        for b in opt._gin_buckets:
+            self.assertIsNone(b._gin_order_recorder)
+
+        # Step 2 does not reconfigure again
+        for b in opt._gin_buckets:
+            b._gin_reported = False
+        self._report_order(opt, [2, 1, 0, 4, 3])
+        gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+
+    def test_rank0_logs_reconfigure_summary_and_matching_skip(self):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 2], rank=0, group_id=2, ranks_per_node=1)
+
+        opt = self.v2_opt()
+        gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        mock_logger.info.assert_called_once()
+        msg = mock_logger.info.call_args[0][0]
+        self.assertIn("release order reconfigured after Step 1", msg)
+        self.assertIn("dense moved=3/3 inversions_fixed=2", msg)
+        self.assertIn("expert moved=2/2 inversions_fixed=1", msg)
+        self.assertIn(
+            "same-step predecessors (intra/inter/expert): 2/2/0 -> 1/1/0", msg
+        )
+        self.assertIn(
+            "same-step min ring depths (intra/inter/expert): 1/1/-1 -> 1/1/-1",
+            msg,
+        )
+
+        # Matching initial order logs skip on world.rank == 0
+        gcs.scheduler = None
+        opt2 = self.v2_opt()
+        built2 = gcs.build_grad_comm_scheduler(opt2)
+        self._report_order(opt2, [2, 0, 1, 4, 3])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt2)
+        self.assertEqual(built2.reconfigured, [])
+        mock_logger.info.assert_called_once()
+        self.assertIn("skipping reconfigure", mock_logger.info.call_args[0][0])
+
+    def test_step1_matching_order_skips_reconfigure(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [2, 0, 1, 4, 3])
+        gcs.finish_step(opt)
+        self.assertEqual(built.reconfigured, [])
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        for b in opt._gin_buckets:
+            self.assertIsNone(b._gin_order_recorder)
+
+    def test_step1_incomplete_order_raises(self):
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 3])
+        with self.assertRaisesRegex(RuntimeError, "not a valid permutation"):
+            gcs.finish_step(opt)
+        self.assertEqual(built.reconfigured, [])
+        self.assertIsNone(opt._gin_dynamic_order_state)
+        self.assertEqual(opt._gin_scheduler_state[0].dense_order, [2, 0, 1])
+        self.assertEqual(opt._gin_scheduler_state[0].expert_order, [1, 0])
+
+    def test_step1_non_permutation_broadcast_raises(self):
+        for bad_kind in ("dense", "expert"):
+            with self.subTest(bad_kind=bad_kind):
+                gcs.scheduler = None
+                opt = self.v2_opt()
+                built = gcs.build_grad_comm_scheduler(opt)
+                self._report_order(opt, [0, 1, 2, 3, 4])
+
+                def dup(payload, src=0, group=None, kind=bad_kind):
+                    if kind == "dense" and group is self.world:
+                        payload[0] = [0, 0, 1]
+                    elif kind == "expert" and group is self.moe_group:
+                        payload[0] = [0, 0]
+
+                with (
+                    mock.patch.object(gcs.dist, "broadcast_object_list", dup),
+                    self.assertRaisesRegex(
+                        RuntimeError, "not a valid permutation"
+                    ),
+                ):
+                    gcs.finish_step(opt)
+                self.assertEqual(built.reconfigured, [])
+
+    def test_rank0_order_is_broadcast_per_group_and_barriers_match(self):
+        # Distinct world and moe_group rank-0s (e.g. moe_group spanning TP ranks)
+        self.world = FakeGroup(
+            [4, 5, 6, 7], rank=1, group_id=1, ranks_per_node=2
+        )
+        self.moe_group = FakeGroup([0, 4], rank=1, group_id=2, ranks_per_node=1)
+        opt = self.v2_opt()
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [1, 2, 0, 3, 4])
+        broadcast_calls = []
+        barrier_calls = []
+
+        def fake_broadcast(payload, src=0, group=None):
+            broadcast_calls.append((src, group))
+            if group is self.world:
+                payload[0] = [0, 2, 1]
+            elif group is self.moe_group:
+                payload[0] = [0, 1]
+
+        with (
+            mock.patch.object(
+                gcs.dist, "broadcast_object_list", fake_broadcast
+            ),
+            mock.patch.object(
+                gcs.dist,
+                "barrier",
+                lambda group=None: barrier_calls.append(group),
+            ),
+        ):
+            gcs.finish_step(opt)
+        self.assertEqual(
+            broadcast_calls,
+            [
+                (self.world.ranks[0], self.world),
+                (self.moe_group.ranks[0], self.moe_group),
+            ],
+        )
+        self.assertEqual(barrier_calls, [self.world, self.moe_group])
+        self.assertEqual(len(built.reconfigured), 1)
+        self.assertEqual(built.reconfigured[0]["dense_order"], [0, 2, 1])
+        self.assertEqual(built.reconfigured[0]["expert_order"], [3, 4])
+
+    def test_barrier_runs_only_for_changed_group(self):
+        cases = (
+            ("dense only changed", [0, 1, 2, 4, 3], [self.world]),
+            ("expert only changed", [2, 0, 1, 3, 4], [self.moe_group]),
+        )
+        for case, observed, expected_barriers in cases:
+            with self.subTest(case):
+                gcs.scheduler = None
+                opt = self.v2_opt()
+                built = gcs.build_grad_comm_scheduler(opt)
+                self._report_order(opt, observed)
+                barriers = []
+                with mock.patch.object(
+                    gcs.dist,
+                    "barrier",
+                    lambda group=None: barriers.append(group),
+                ):
+                    gcs.finish_step(opt)
+                self.assertEqual(barriers, expected_barriers)
+                self.assertEqual(len(built.reconfigured), 1)
+
+    def test_dense_only_reconfigure_without_expert_group(self):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
+        opt = self.v2_opt(expert_numels=[], hcg=FakeHcg(self.world))
+        built = gcs.build_grad_comm_scheduler(opt)
+        self._report_order(opt, [0, 1, 2])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+        self.assertEqual(built.reconfigured[0]["dense_order"], [0, 1, 2])
+        self.assertEqual(built.reconfigured[0]["expert_order"], [])
+        self.assertIsNone(opt._gin_scheduler_state[2])
+        mock_logger.info.assert_called_once()
+        msg = mock_logger.info.call_args[0][0]
+        self.assertIn("expert moved=0/0", msg)
+        self.assertIn(
+            "same-step predecessors (intra/inter/expert): 2/2/0 -> 1/1/0", msg
+        )
+        self.assertIn(
+            "same-step min ring depths (intra/inter/expert): 1/1/-1 -> 1/1/-1",
+            msg,
+        )
+
+    def test_reconfigure_log_excludes_cross_step_wrap_from_same_step_stats(
+        self,
+    ):
+        self.world = FakeGroup(range(4), rank=0, group_id=1, ranks_per_node=2)
+        self.moe_group = FakeGroup([0, 1], rank=0, group_id=2, ranks_per_node=2)
+
+        # 4 dense buckets with slots [2048, 1024, 1024, 2048] B in 4096 B intra/inter segments.
+        # Initial order [0, 3, 1, 2] -> same-step count=2, min_depth=2.
+        # Step-1 order [0, 1, 2, 3]: bucket 0 (pos=0) has cross-step d=1 from tail bucket 3,
+        # while the only same-step predecessor is bucket 3 (pos=3) -> bucket 0 (d=3).
+        dense_buckets = [
+            bucket(
+                [param(f"dense{i}")],
+                self.world,
+                grad_storage=numbered_grad_storage(n),
+            )
+            for i, n in enumerate([1024, 512, 512, 1024])
+        ]
+        expert_buckets = [
+            bucket(
+                [expert_param(f"expert{i}")],
+                self.moe_group,
+                grad_storage=numbered_grad_storage(n),
+            )
+            for i, n in enumerate(EXPERT_NUMELS)
+        ]
+        opt = DygraphShardingOptimizerV2.__new__(DygraphShardingOptimizerV2)
+        opt._inner_opt = SimpleNamespace()
+        opt._hcg = FakeHcg(self.world, self.moe_group)
+        opt._comm_buffer_list = dense_buckets + expert_buckets
+        opt._parameter_list = [
+            dense_buckets[2]._params[0],
+            dense_buckets[1]._params[0],
+            dense_buckets[3]._params[0],
+            dense_buckets[0]._params[0],
+            expert_buckets[0]._params[0],
+            expert_buckets[1]._params[0],
+        ]
+        opt._create_backward_hook = lambda b, p, use_comm: (
+            "hook",
+            b,
+            p.name,
+            use_comm,
+        )
+
+        with mock.patch.object(gcs, "logger") as init_logger:
+            gcs.build_grad_comm_scheduler(opt)
+        init_logger.info.assert_called_once()
+        init_msg = init_logger.info.call_args[0][0]
+        self.assertIn("[gin_overlap] init:", init_msg)
+        self.assertIn(
+            "predecessors in the same step: intra-node 2 / inter-node 2 / expert 0",
+            init_msg,
+        )
+        self.assertEqual(opt._gin_scheduler_state[0].dense_order, [0, 3, 1, 2])
+        self._report_order(opt, [0, 1, 2, 3, 4, 5])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt)
+
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_layout.dense_order, [0, 1, 2, 3])
+        # Verify cross-step d=1 at pos=0 is present in ring distances, yet excluded from same-step stats
+        self.assertEqual(new_layout.distance[0], {0: 1, 1: 4, 2: 4, 3: 3})
+        self.assertEqual(new_layout.distance[1], {0: 1, 1: 4, 2: 4, 3: 3})
+        mock_logger.info.assert_called_once()
+        msg = mock_logger.info.call_args[0][0]
+        self.assertIn(
+            "same-step predecessors (intra/inter/expert): 2/2/0 -> 1/1/0", msg
+        )
+        self.assertIn(
+            "same-step min ring depths (intra/inter/expert): 2/2/-1 -> 3/3/-1",
+            msg,
+        )
+
+        # Boundary: no same-step predecessors in any segment and empty expert segment (num_expert=0)
+        gcs.scheduler = None
+        opt_no_wrap = self.v2_opt(
+            dense_numels=[512, 512, 512],
+            expert_numels=[],
+            hcg=FakeHcg(self.world),
+        )
+        gcs.build_grad_comm_scheduler(opt_no_wrap)
+        self._report_order(opt_no_wrap, [0, 1, 2])
+        with mock.patch.object(gcs, "logger") as mock_logger:
+            gcs.finish_step(opt_no_wrap)
+        mock_logger.info.assert_called_once()
+        msg_no_wrap = mock_logger.info.call_args[0][0]
+        self.assertIn(
+            "same-step predecessors (intra/inter/expert): 0/0/0 -> 0/0/0",
+            msg_no_wrap,
+        )
+        self.assertIn(
+            "same-step min ring depths (intra/inter/expert): -1/-1/-1 -> -1/-1/-1",
+            msg_no_wrap,
+        )
+
+    def test_reconfigure_recomputes_recv_pool_ring_on_small_pool(self):
+        # Small intra/inter pool where order changes ring offsets and depths
+        self.config = sharding_config(
+            gin_overlap_dense_recv_pool_gb=gib(4096 + 4096),
+            gin_overlap_expert_recv_pool_gb=gib(4096),
+        )
+        opt = self.v2_opt(
+            dense_numels=[256, 1024, 512], expert_numels=[128, 256]
+        )
+        built = gcs.build_grad_comm_scheduler(opt)
+        old_table = built.kwargs["buckets"]
+        self._report_order(opt, [0, 1, 2, 3, 4])
+        gcs.finish_step(opt)
+        self.assertEqual(len(built.reconfigured), 1)
+        new_table = built.reconfigured[0]["buckets"]
+        new_layout = opt._gin_scheduler_state[0]
+        self.assertEqual(new_table, new_layout.bucket_table())
+        self.assertNotEqual(new_table, old_table)
+        # Immutable fields (kind, send_offset, signal_offset, shard_numel, arrive_offset) stay identical
+        for old_row, new_row in zip(old_table, new_table):
+            self.assertEqual(old_row[:5], new_row[:5])
 
 
 def param_storage_bucket(
@@ -1700,10 +2460,12 @@ class CallLog(list):
         return lambda *args, **kwargs: self.append(name)
 
 
-def logged_buffer(calls, name):
+def logged_buffer(calls, name, dst=0):
     return SimpleNamespace(
+        _dst=dst,
         _comm_grads=calls.recorder(f"{name}.comm"),
         scale_grads=calls.recorder(f"{name}.scale"),
+        apply_extra_grad_scale=calls.recorder(f"{name}.extra_scale"),
         sync_params=calls.recorder(f"{name}.sync"),
     )
 
@@ -1737,6 +2499,9 @@ class TestFusedCommBufferGinBranch(unittest.TestCase):
         b = real_bucket(FakeGroup(range(4)), frozen, **kwargs)
         self.assertIsNone(b._gin_scheduler)
         self.assertFalse(b._gin_reported)
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
         b.grad_storage.fill_(1.0)
         b._gin_scheduler, b._gin_bucket_index, b._gin_grad_ptr = (
             RecordingScheduler(),
@@ -1838,7 +2603,12 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
         """MuonShardingOptimizer and MixedShardingOptimizer read the same attributes: 2D buckets, 1D buckets, and
         nothing else on the gin_overlap path, so falling through it raises AttributeError on _use_fuse_gradients."""
         return SimpleNamespace(
-            comm_buffer_2d=[logged_buffer(self.calls, "2d")],
+            _fsdp_module_context=None,
+            _global_rank=0,
+            comm_buffer_2d=[
+                logged_buffer(self.calls, "2d", dst=0),
+                logged_buffer(self.calls, "2d_other", dst=1),
+            ],
             _comm_buffer_list=[logged_buffer(self.calls, "1d")],
             _gin_scheduler=RecordingScheduler() if gin else None,
             _param_allgather_fuse_mb=fuse_mb,
@@ -1850,7 +2620,20 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
 
     def test_v2_reduce_gradients(self):
         cases = (
-            ("gin", True, False, ["b0.comm", "b1.comm", "finish_step", "b0.scale", "b1.scale"]),
+            (
+                "gin",
+                True,
+                False,
+                [
+                    "b0.comm",
+                    "b1.comm",
+                    "finish_step",
+                    "b0.scale",
+                    "b1.scale",
+                    "b0.extra_scale",
+                    "b1.extra_scale",
+                ],
+            ),
             ("collective", False, False, ["b0.comm", "b0.scale", "b1.comm", "b1.scale"]),
             ("collective with comm_overlap", False, True, ["b0.scale", "b1.scale"]),
         )  # fmt: skip
@@ -1901,10 +2684,14 @@ class TestShardingOptimizerGinBranches(unittest.TestCase):
                     self.calls,
                     [
                         "2d.comm",
+                        "2d_other.comm",
                         "1d.comm",
                         "finish_step",
                         "2d.scale",
+                        "2d_other.scale",
                         "1d.scale",
+                        "2d.extra_scale",
+                        "1d.extra_scale",
                     ],
                 )
 
@@ -1991,6 +2778,277 @@ class TestHybridParallelOptimizerChoice(unittest.TestCase):
             "gin_overlap supports sharding stage1 .* got DygraphShardingOptimizer$",
         ):
             HybridParallelOptimizer(SimpleNamespace(), hcg, strategy)
+
+
+class TestExtraGradScale(unittest.TestCase):
+    """FusedCommBuffer.configure_extra_grad_scale / apply_extra_grad_scale and
+    the three sharding optimizers' set_extra_grad_scale."""
+
+    def _reduce_bucket(self, group, dst, frozen=False):
+        b = real_bucket(group, frozen=frozen)
+        b._act = HOOK_ACTION.REDUCE
+        b._dst = dst
+        del b._sharding_param_grad_view
+        return b
+
+    def _mark_gin(self, b):
+        b._gin_scheduler = RecordingScheduler()
+        b._gin_bucket_index = 2
+        b._gin_grad_ptr = b.grad_storage.data_ptr()
+        return b
+
+    def test_pure_gin_bucket_folds_into_final_sum_and_skips_tail(self):
+        b = self._mark_gin(
+            real_bucket(FakeGroup(range(4), rank=1), use_reduce_avg=True)
+        )
+        b.grad_storage.fill_(2.0)
+        scales = {p.name: 4.0 for p in b._params}
+
+        handled = b.configure_extra_grad_scale(scales)
+        self.assertEqual(handled, {p.name for p in b._params})
+        self.assertEqual(b._gin_extra_grad_scale, 4.0)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        # bucket_ready passes (extra_scale / nranks) = 4.0 / 4 = 1.0 to FINAL_SUM
+        b._comm_grads()
+        self.assertEqual(b._gin_scheduler.ready, [(2, 1.0)])
+
+        # apply_extra_grad_scale is a no-op for pure GIN buckets
+        b.apply_extra_grad_scale()
+        self.assertTrue(bool(paddle.all(b.grad_storage == 2.0)))
+
+    def test_mixed_gin_bucket_keeps_none_and_scales_local_shard_in_tail(self):
+        # Two params in one REDUCE_SCATTER bucket with different coeffs.
+        group = FakeGroup(range(4), rank=0)
+        b = self._mark_gin(real_bucket(group, use_reduce_avg=True))
+        b.grad_storage.fill_(3.0)
+        p0, p1 = b._params
+        scales = {p0.name: 4.0, p1.name: 1.0}
+
+        handled = b.configure_extra_grad_scale(scales)
+        self.assertEqual(handled, {p0.name, p1.name})
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertEqual(len(b._post_extra_param_scales), 1)
+        self.assertIs(b._post_extra_param_scales[0][0], p0)
+        self.assertEqual(b._post_extra_param_scales[0][1], 4.0)
+
+        # bucket_ready treats None as 1.0 -> 1.0 / 4 = 0.25
+        b._comm_grads()
+        self.assertEqual(b._gin_scheduler.ready, [(2, 0.25)])
+
+        # apply_extra_grad_scale scales only this rank's _slice_grad for p0
+        b.apply_extra_grad_scale()
+        v0 = b._sharding_param_grad_view[p0.name]
+        v1 = b._sharding_param_grad_view[p1.name]
+        if v0._slice_grad is not None:
+            self.assertTrue(bool(paddle.all(v0._slice_grad == 12.0)))
+        if v1._slice_grad is not None:
+            self.assertTrue(bool(paddle.all(v1._slice_grad == 3.0)))
+
+        # Non-local shards in grad_storage are untouched
+        shard_size = b.grad_storage._numel() // group.nranks
+        self.assertTrue(
+            bool(
+                paddle.all(
+                    b.grad_storage._slice(shard_size, b.grad_storage._numel())
+                    == 3.0
+                )
+            )
+        )
+
+    def test_uniform_fallback_reduce_scatter_scales_only_local_shard(self):
+        group = FakeGroup(range(4), rank=2)
+        b = real_bucket(group)
+        b.grad_storage.fill_(5.0)
+        scales = {p.name: 0.5 for p in b._params}
+
+        handled = b.configure_extra_grad_scale(scales)
+        self.assertEqual(handled, {p.name for p in b._params})
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertEqual(b._post_extra_grad_scale, 0.5)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        b.apply_extra_grad_scale()
+        numel = b.grad_storage._numel()
+        shard_size = numel // 4
+        beg, end = shard_size * 2, shard_size * 3
+        self.assertTrue(bool(paddle.all(b.grad_storage._slice(0, beg) == 5.0)))
+        self.assertTrue(
+            bool(paddle.all(b.grad_storage._slice(beg, end) == 2.5))
+        )
+        self.assertTrue(
+            bool(paddle.all(b.grad_storage._slice(end, numel) == 5.0))
+        )
+
+    def test_uniform_fallback_reduce_scatter_single_rank_and_free_grads(self):
+        # Single-rank group (e.g. ep == world_size -> moe_sharding nranks == 1)
+        b_one = real_bucket(FakeGroup([0], rank=0))
+        b_one.grad_storage.fill_(8.0)
+        b_one.configure_extra_grad_scale({p.name: 0.25 for p in b_one._params})
+        b_one.scale_grads()
+        b_one.apply_extra_grad_scale()
+        self.assertTrue(bool(paddle.all(b_one.grad_storage == 2.0)))
+
+        # _free_grads_in_comm=True shrinks grad_storage to the local shard
+        b_free = real_bucket(
+            FakeGroup(range(4), rank=1),
+            release_grads=True,
+            free_grads_in_comm=True,
+        )
+        b_free.grad_storage = paddle.full([4], 6.0, dtype="float32")
+        b_free.configure_extra_grad_scale({p.name: 2.0 for p in b_free._params})
+        b_free.apply_extra_grad_scale()
+        self.assertTrue(bool(paddle.all(b_free.grad_storage == 12.0)))
+
+    def test_fallback_reduce_2d_scales_only_on_owner_rank(self):
+        ranks = [10, 11, 12, 13]
+        dst = 12  # rank index 2 (global rank 12) is owner
+
+        for opt_cls in (MuonShardingOptimizer, MixedShardingOptimizer):
+            with self.subTest(optimizer=opt_cls.__name__):
+                b_owner = self._reduce_bucket(FakeGroup(ranks, rank=2), dst=dst)
+                b_owner.grad_storage.fill_(4.0)
+                b_other = self._reduce_bucket(FakeGroup(ranks, rank=1), dst=dst)
+                b_other.grad_storage.fill_(4.0)
+
+                b_mix_owner = self._reduce_bucket(
+                    FakeGroup(ranks, rank=2), dst=dst
+                )
+                b_mix_owner.grad_storage.fill_(3.0)
+                p0, p1 = b_mix_owner._params
+
+                b_mix_other = self._reduce_bucket(
+                    FakeGroup(ranks, rank=1), dst=dst
+                )
+                b_mix_other.grad_storage.fill_(3.0)
+                q0, q1 = b_mix_other._params
+
+                scales = {
+                    **{p.name: 0.25 for p in b_owner._params + b_other._params},
+                    p0.name: 2.0,
+                    p1.name: 1.0,
+                    q0.name: 2.0,
+                    q1.name: 1.0,
+                }
+                for b in (b_owner, b_other, b_mix_owner, b_mix_other):
+                    b._comm_grads = lambda: None
+                    b.scale_grads = lambda: None
+
+                with mock.patch.object(gcs, "finish_step", lambda opt: None):
+                    opt_owner = SimpleNamespace(
+                        _fsdp_module_context=None,
+                        _global_rank=12,
+                        _gin_scheduler=RecordingScheduler(),
+                        comm_buffer_2d=[b_owner, b_mix_owner],
+                        _comm_buffer_list=[],
+                    )
+                    opt_cls.set_extra_grad_scale(opt_owner, scales)
+                    opt_cls.reduce_gradients(opt_owner, [], None)
+
+                    opt_other = SimpleNamespace(
+                        _fsdp_module_context=None,
+                        _global_rank=11,
+                        _gin_scheduler=RecordingScheduler(),
+                        comm_buffer_2d=[b_other, b_mix_other],
+                        _comm_buffer_list=[],
+                    )
+                    opt_cls.set_extra_grad_scale(opt_other, scales)
+                    opt_cls.reduce_gradients(opt_other, [], None)
+
+                # Owner rank scales both uniform and mixed 2D buckets
+                self.assertTrue(bool(paddle.all(b_owner.grad_storage == 1.0)))
+                self.assertTrue(bool(paddle.all(p0.main_grad == 6.0)))
+                self.assertTrue(bool(paddle.all(p1.main_grad == 3.0)))
+                # Non-owner rank skips both
+                self.assertTrue(bool(paddle.all(b_other.grad_storage == 4.0)))
+                self.assertTrue(bool(paddle.all(q0.main_grad == 3.0)))
+                self.assertTrue(bool(paddle.all(q1.main_grad == 3.0)))
+
+    def test_frozen_and_reset(self):
+        b_frozen = self._mark_gin(real_bucket(FakeGroup(range(4)), frozen=True))
+        b_frozen.grad_storage.fill_(7.0)
+        handled = b_frozen.configure_extra_grad_scale(
+            {p.name: 4.0 for p in b_frozen._params}
+        )
+        self.assertEqual(handled, {p.name for p in b_frozen._params})
+        self.assertIsNone(b_frozen._gin_extra_grad_scale)
+        self.assertIsNone(b_frozen._post_extra_grad_scale)
+        b_frozen.apply_extra_grad_scale()
+        self.assertTrue(bool(paddle.all(b_frozen.grad_storage == 7.0)))
+
+        # Idempotent clear via empty dict, and uniform 1.0 leaves all fields None
+        b = self._mark_gin(real_bucket(FakeGroup(range(4))))
+        b.configure_extra_grad_scale({p.name: 4.0 for p in b._params})
+        self.assertEqual(b._gin_extra_grad_scale, 4.0)
+        self.assertEqual(b.configure_extra_grad_scale({}), set())
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        b.configure_extra_grad_scale({p.name: 1.0 for p in b._params})
+        self.assertIsNone(b._gin_extra_grad_scale)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        # Uniform 0.0 folds cleanly into _gin_extra_grad_scale
+        b.configure_extra_grad_scale({p.name: 0.0 for p in b._params})
+        self.assertEqual(b._gin_extra_grad_scale, 0.0)
+        self.assertIsNone(b._post_extra_grad_scale)
+        self.assertIsNone(b._post_extra_param_scales)
+
+        # Non-finite or negative scale raises ValueError
+        for bad in (float("nan"), float("inf"), -1.0):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                b.configure_extra_grad_scale({b._params[0].name: bad})
+
+    def test_sharding_optimizers_set_extra_grad_scale(self):
+        group = FakeGroup(range(4), rank=0)
+        b1 = self._mark_gin(real_bucket(group))
+        b2 = self._reduce_bucket(group, dst=0)
+        scales = {p.name: 4.0 for p in b1._params + b2._params}
+
+        # Active gin_overlap on V2
+        v2_on = SimpleNamespace(
+            _gin_scheduler=RecordingScheduler(), _comm_buffer_list=[b1]
+        )
+        handled_v2 = DygraphShardingOptimizerV2.set_extra_grad_scale(
+            v2_on, scales
+        )
+        self.assertEqual(handled_v2, {p.name for p in b1._params})
+        self.assertEqual(b1._gin_extra_grad_scale, 4.0)
+
+        # Inactive gin_overlap on V2 returns empty set
+        v2_off = SimpleNamespace(_gin_scheduler=None, _comm_buffer_list=[b1])
+        self.assertEqual(
+            DygraphShardingOptimizerV2.set_extra_grad_scale(v2_off, scales),
+            set(),
+        )
+
+        # Active gin_overlap on Muon / Mixed covers both 2D and 1D buckets
+        for opt_cls in (MuonShardingOptimizer, MixedShardingOptimizer):
+            with self.subTest(optimizer=opt_cls.__name__):
+                opt_on = SimpleNamespace(
+                    _gin_scheduler=RecordingScheduler(),
+                    comm_buffer_2d=[b2],
+                    _comm_buffer_list=[b1],
+                )
+                handled = opt_cls.set_extra_grad_scale(opt_on, scales)
+                self.assertEqual(
+                    handled, {p.name for p in b1._params + b2._params}
+                )
+                self.assertEqual(b1._gin_extra_grad_scale, 4.0)
+                self.assertEqual(b2._post_extra_grad_scale, 4.0)
+
+                opt_off = SimpleNamespace(
+                    _gin_scheduler=None,
+                    comm_buffer_2d=[b2],
+                    _comm_buffer_list=[b1],
+                )
+                self.assertEqual(
+                    opt_cls.set_extra_grad_scale(opt_off, scales), set()
+                )
 
 
 if __name__ == "__main__":

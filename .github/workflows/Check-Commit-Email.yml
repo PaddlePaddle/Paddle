@@ -1,0 +1,50 @@
+name: Check Commit Email
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - release/**
+
+permissions:
+  contents: read
+  # check-bypass reads the PR labels and comments through this token.
+  pull-requests: read
+
+jobs:
+  check-bypass:
+    name: Check bypass
+    if: ${{ github.repository_owner == 'PaddlePaddle' }}
+    uses: ./.github/workflows/check-bypass.yml
+    with:
+      workflow-name: 'commit-email'
+    secrets:
+      github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  check-commit-email:
+    name: Check Commit Email
+    needs: [check-bypass]
+    if: ${{ github.repository == 'PaddlePaddle/Paddle' && needs.check-bypass.outputs.can-skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Cleanup
+        run: |
+          rm -rf * .[^.]*
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Check commit author, committer and Co-authored-by emails
+        env:
+          PR_ID: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Fetch the PR head explicitly; the synthetic merge commit alone is
+          # not enough to inspect every commit in the PR (including squash and
+          # merge cases with multiple authors).
+          git fetch --no-tags origin "+refs/pull/${PR_ID}/head:refs/remotes/origin/pr-head"
+          python3 ci/hooks/check_commit_email.py \
+            --base "${PR_BASE_SHA}" \
+            --head "${PR_HEAD_SHA}"

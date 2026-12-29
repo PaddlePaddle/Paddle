@@ -22,6 +22,7 @@
 
 #include "glog/logging.h"
 #include "paddle/common/errors.h"
+#include "paddle/fluid/distributed/collective/gin_overlap/intra_copy_2d.h"
 #include "paddle/fluid/distributed/collective/gin_overlap/kernels/sum.h"
 #include "paddle/fluid/distributed/collective/process_group_nccl.h"
 #include "paddle/phi/api/include/context_pool.h"
@@ -42,12 +43,12 @@ enum State { kIdle = 0, kRun = 1, kDone = 2, kErr = 3, kAborted = 4 };
 
 // Which counter a blocked op waits for (Blocker::counter, StuckReportLocked()).
 enum Counter {
-  kCounterIntraCredit = 1,
-  kCounterIntraArrive = 2,
-  kCounterInterCredit = 3,
-  kCounterExpertCredit = 4,
-  kCounterInterSignal = 5,
-  kCounterExpertSignal = 6,
+  kCounterIntraCredit = kGinProfBlockerIntraCredit,
+  kCounterIntraArrive = kGinProfBlockerIntraArrive,
+  kCounterInterCredit = kGinProfBlockerInterCredit,
+  kCounterExpertCredit = kGinProfBlockerExpertCredit,
+  kCounterInterSignal = kGinProfBlockerInterSignal,
+  kCounterExpertSignal = kGinProfBlockerExpertSignal,
 };
 
 constexpr int kAllOps = kGinOpIntraCopy | kGinOpIntraSum | kGinOpPut |
@@ -67,9 +68,6 @@ constexpr int kFallbackIntraSumBlocks = 16;
 constexpr int kFallbackFinalSumBlocks = 64;
 // activity_ = op * kActivityScale + bucket + 1.
 constexpr int kActivityScale = 1000000;
-// slot_bucket_ entries that are not a bucket id.
-constexpr int kSlotUnused = -2;
-constexpr int kSlotMarkOnly = -1;
 // Intra-node arrival counters per dense bucket (ranks_per_node <= 16).
 constexpr int kMaxRanksPerNode = 16;
 // Buckets listed per op in StuckReportLocked().
@@ -126,11 +124,12 @@ cudaStream_t CreateStream() {
   return stream;
 }
 
-void CreateEvents(size_t count, std::vector<cudaEvent_t>* events) {
+void CreateEvents(size_t count,
+                  std::vector<cudaEvent_t>* events,
+                  unsigned int flags = cudaEventDisableTiming) {
   events->assign(count, nullptr);
   for (cudaEvent_t& event : *events) {
-    PADDLE_ENFORCE_GPU_SUCCESS(
-        cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreateWithFlags(&event, flags));
   }
 }
 
@@ -154,6 +153,22 @@ GinGradCommScheduler::GinGradCommScheduler(
           "GinGradCommScheduler needs the process group of the dense buckets "
           "(the sharding group)."));
   PADDLE_ENFORCE_GPU_SUCCESS(cudaGetDevice(&device_id_));
+  int sm_count = 0;
+  const cudaError_t attr_err = cudaDeviceGetAttribute(
+      &sm_count, cudaDevAttrMultiProcessorCount, device_id_);
+  if (attr_err == cudaSuccess && sm_count > 0) {
+    sm_count_ = sm_count;
+  } else {
+    if (attr_err != cudaSuccess) {
+      LOG(WARNING) << "[gin_overlap] Failed to query multiprocessor count on "
+                   << "device " << device_id_ << ": "
+                   << cudaGetErrorString(attr_err)
+                   << "; falling back to default tail sum block counts.";
+    }
+    sm_count_ = 0;
+  }
+  full_intra_sum_blocks_ = std::max(kFallbackIntraSumBlocks, 2 * sm_count_);
+  full_final_sum_blocks_ = std::max(kFallbackFinalSumBlocks, 4 * sm_count_);
   const int num_buckets = static_cast<int>(config.buckets.size());
   int num_dense = 0;
   int num_expert = 0;
@@ -205,9 +220,10 @@ GinGradCommScheduler::GinGradCommScheduler(
   };
   set_positions(dense_order_, kGinDenseBucket, num_dense, "dense");
   set_positions(expert_order_, kGinExpertBucket, num_expert, "expert");
-  CheckTables(config);
+  CheckTables(buckets_, expert_order_);
 
   gather_index_.assign(num_buckets, -1);
+  int num_hier_gathers = 0;
   for (size_t entry_index = 0; entry_index < config.gather.size();
        ++entry_index) {
     const GinGatherDesc& gather_desc = config.gather[entry_index];
@@ -236,21 +252,21 @@ GinGradCommScheduler::GinGradCommScheduler(
             gather_desc.bucket,
             gather_desc.owner));
     const Group& group = GroupOf(gather_desc.bucket);
+    const bool is_dense = buckets_[gather_desc.bucket].kind == kGinDenseBucket;
     GatherEntry entry;
     entry.gather_desc = gather_desc;
-    entry.is_owner = gather_desc.owner == group.rank;
-    if (entry.is_owner) {
-      for (int peer = 0; peer < group.size; ++peer) {
-        if (peer == group.rank) continue;
-        if (peer / group.ranks_per_node != group.node_index) {
-          ++entry.num_inter_senders;
-        } else {
-          entry.intra_senders.push_back(peer % group.ranks_per_node);
-        }
-      }
-    }
+    entry.route = BuildGinGatherRoute(is_dense,
+                                      group.rank,
+                                      group.num_nodes,
+                                      group.ranks_per_node,
+                                      gather_desc.owner);
+    if (entry.route.algo == GinGatherAlgo::kHierarchical) ++num_hier_gathers;
     gather_index_[gather_desc.bucket] = static_cast<int>(entry_index);
     gather_.push_back(entry);
+  }
+  if (groups_[kGinDenseBucket].rank == 0 && num_hier_gathers > 0) {
+    LOG(INFO) << "[gin_overlap] hierarchical 2D gather enabled for "
+              << num_hier_gathers << "/" << gather_.size() << " buckets";
   }
 
   ready_.assign(num_buckets, 0);
@@ -258,13 +274,14 @@ GinGradCommScheduler::GinGradCommScheduler(
   reported_.assign(num_buckets, 0);
   copy_seq_.assign(num_buckets, 0);
   targets_.assign(num_buckets, 0);
+  published_buckets_.assign(num_buckets, -1);
   published_scale_.assign(num_buckets, 1.f);
   gather_owner_step_.assign(gather_.size(), 0);
+  relay_wait_event_.assign(gather_.size(), nullptr);
   // The destructor does not run when the constructor raises, so the streams
   // and events are destroyed here on that path.
   try {
-    CreateStreamsAndEvents(config.num_window_marks, config.num_tail_marks);
-    slot_bucket_.assign(tail_marks_.size(), kSlotUnused);
+    CreateStreamsAndEvents(config.num_window_marks);
 
     proxy_ = std::thread([this] { ProxyMain(); });
     std::unique_lock<std::mutex> lock(mutex_);
@@ -309,14 +326,23 @@ void GinGradCommScheduler::DestroyStreamsAndEvents() {
                                            &event_intra_sum_,
                                            &event_put_,
                                            &event_final_sum_,
+                                           &ready_event_,
                                            &event_gather_source_,
                                            &event_gather_put_,
-                                           &window_marks_,
-                                           &tail_marks_}) {
+                                           &window_marks_}) {
     for (cudaEvent_t event : *events) {
       if (event) cudaEventDestroy(event);
     }
   }
+  if (handover_mark_) {
+    cudaEventDestroy(handover_mark_);
+    handover_mark_ = nullptr;
+  }
+  if (bwd_end_event_) {
+    cudaEventDestroy(bwd_end_event_);
+    bwd_end_event_ = nullptr;
+  }
+  DestroyProfileEvents();
 }
 
 void GinGradCommScheduler::InitGroup(int kind,
@@ -361,10 +387,24 @@ void GinGradCommScheduler::InitGroup(int kind,
   group.rank_in_node = dev_comm_info.lsa_rank;
   group.num_nodes = dev_comm_info.nranks / lsa_size;
   group.node_index = dev_comm_info.rank / lsa_size;
+  if (kind == kGinExpertBucket && dev_comm_info.gin_rail_only) {
+    PADDLE_ENFORCE_LE(
+        group.ranks_per_node,
+        1,
+        common::errors::InvalidArgument(
+            "The moe_sharding group has ranks_per_node=%d (> 1), which is "
+            "unsupported under NCCL_GIN_CONNECTION_RAIL (rail_only=true) "
+            "because expert puts and credits target all ranks in moe_sharding "
+            "including non-rail peers. Ensure the moe_sharding group has at "
+            "most 1 member per node or creates its device communicator with "
+            "rail_only=false.",
+            group.ranks_per_node));
+  }
 }
 
 void GinGradCommScheduler::CheckTables(
-    const GinGradCommSchedulerConfig& config) const {
+    const std::vector<GinBucketDesc>& buckets,
+    const std::vector<int>& expert_order) const {
   const Group& dense = groups_[kGinDenseBucket];
   const Group& expert = groups_[kGinExpertBucket];
   const int64_t ranks_per_node = dense.ranks_per_node;
@@ -384,18 +424,17 @@ void GinGradCommScheduler::CheckTables(
     bad_range << "The intra-node / inter-node credit area (sharding group host "
                  "window of "
               << dense.host_bytes << " bytes)";
-  } else if (!config.expert_order.empty() && !InWindow(credit_expert_offset_,
-                                                       expert.size,
-                                                       kCounterBytes,
-                                                       kCounterBytes,
-                                                       expert.host_bytes)) {
+  } else if (!expert_order.empty() && !InWindow(credit_expert_offset_,
+                                                expert.size,
+                                                kCounterBytes,
+                                                kCounterBytes,
+                                                expert.host_bytes)) {
     bad_range << "The expert credit area (moe_sharding group host window of "
               << expert.host_bytes << " bytes)";
   }
-  for (size_t bucket = 0;
-       bad_range.tellp() == 0 && bucket < config.buckets.size();
+  for (size_t bucket = 0; bad_range.tellp() == 0 && bucket < buckets.size();
        ++bucket) {
-    const GinBucketDesc& bucket_desc = config.buckets[bucket];
+    const GinBucketDesc& bucket_desc = buckets[bucket];
     const bool is_dense = bucket_desc.kind == kGinDenseBucket;
     const Group& group = is_dense ? dense : expert;
     const int64_t numel = bucket_desc.shard_numel;
@@ -455,8 +494,7 @@ void GinGradCommScheduler::CheckTables(
           "%s lies outside its window or is misaligned.", bad_range.str()));
 }
 
-void GinGradCommScheduler::CreateStreamsAndEvents(int num_window_marks,
-                                                  int num_tail_marks) {
+void GinGradCommScheduler::CreateStreamsAndEvents(int num_window_marks) {
   stream_intra_copy_ = CreateStream();
   stream_intra_sum_ = CreateStream();
   stream_put_ = CreateStream();
@@ -469,10 +507,14 @@ void GinGradCommScheduler::CreateStreamsAndEvents(int num_window_marks,
   CreateEvents(num_buckets, &event_intra_sum_);
   CreateEvents(num_buckets, &event_put_);
   CreateEvents(num_buckets, &event_final_sum_);
+  CreateEvents(num_buckets, &ready_event_);
   CreateEvents(gather_.size(), &event_gather_source_);
   CreateEvents(gather_.size(), &event_gather_put_);
   CreateEvents(num_window_marks, &window_marks_);
-  CreateEvents(num_tail_marks, &tail_marks_);
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventCreateWithFlags(&handover_mark_, cudaEventDisableTiming));
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventCreateWithFlags(&bwd_end_event_, cudaEventDisableTiming));
 }
 
 const GinGradCommScheduler::Group& GinGradCommScheduler::GroupOf(
@@ -635,12 +677,13 @@ bool GinGradCommScheduler::BlockedExpertFinalSum(int bucket,
 // The Submit* functions submit one op of one bucket; the remote conditions
 // were checked before. Work waits only on current_mark_ and local events.
 
-// INTRA_COPY (stream_intra_copy_): wait on the mark -> this rank's blocks of
-// column `local_rank` go to row `row` of the intra-node segment of node-local
-// rank `local_rank` -> this rank's arrival counter of the bucket on
-// `local_rank` is incremented by 1 (after
-// the copies, same stream) -> record the event. Nothing is submitted with one
-// rank per node.
+// INTRA_COPY (stream_intra_copy_): wait on the mark -> in ring-rotated peer
+// order, write this rank's `num_nodes` blocks of column `local_rank` into row
+// `row` of that peer's intra-node segment (single batched CopyToPeers when
+// num_nodes == 1, or `ranks_per_node - 1` 2D strided copies via Copy2DToPeers
+// when num_nodes > 1) -> this rank's arrival counter of the bucket on each
+// local peer is incremented by 1 (after all copies, same stream) -> record
+// the event. Nothing is submitted with one rank per node.
 void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
   const Group& group = groups_[kGinDenseBucket];
   const GinBucketDesc& bucket_desc = buckets_[bucket];
@@ -650,40 +693,66 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
   if (ranks_per_node < 2) return;
   const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_intra_copy_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_intra_copy_, current_mark_, 0));
-  std::vector<CopyToPeersArgs> copies;
+  if (step_prof_active_) {
+    RecordOpProfileStart(kGinProfIntraCopy, bucket, stream_intra_copy_);
+  }
+  const std::vector<GinIntraCopy2DSpec> specs =
+      BuildGinIntraCopy2DSpecs(group.node_index,
+                               rank_in_node,
+                               ranks_per_node,
+                               num_nodes,
+                               bucket_desc.send_offset,
+                               bucket_desc.recv_offset[0],
+                               block_bytes);
   std::vector<IncrementPeerCounterArgs> arrivals;
-  copies.reserve(static_cast<size_t>(ranks_per_node - 1) * num_nodes);
-  arrivals.reserve(static_cast<size_t>(ranks_per_node - 1));
-  for (int local_rank = 0; local_rank < ranks_per_node; ++local_rank) {
-    if (local_rank == rank_in_node) continue;
-    const int peer = group.node_index * ranks_per_node + local_rank;
-    // this rank's row on receiver local_rank
-    const int row = local_rank > rank_in_node ? rank_in_node : rank_in_node - 1;
-    for (int node = 0; node < num_nodes; ++node) {
-      CopyToPeersArgs copy;
-      copy.src_window = group.windows.send_window;
-      copy.src_offset = static_cast<size_t>(
-          bucket_desc.send_offset +
-          (static_cast<int64_t>(node) * ranks_per_node + local_rank) *
-              block_bytes);
-      copy.dst_window = group.windows.recv_window;
-      copy.dst_offset = static_cast<size_t>(
-          bucket_desc.recv_offset[0] +
-          (static_cast<int64_t>(row) * num_nodes + node) * block_bytes);
-      copy.peer = peer;
-      copy.bytes = static_cast<size_t>(block_bytes);
-      copies.push_back(copy);
-    }
+  arrivals.reserve(specs.size());
+  for (const GinIntraCopy2DSpec& spec : specs) {
     IncrementPeerCounterArgs arrival;
-    arrival.peer = peer;
+    arrival.peer = spec.peer;
     arrival.counter_window = group.windows.host_window;
     arrival.counter_offset = static_cast<size_t>(bucket_desc.arrive_offset +
                                                  kCounterBytes * rank_in_node);
     arrivals.push_back(arrival);
   }
-  group.pg->CopyToPeers(copies, stream_intra_copy_);
+  if (num_nodes > 1) {
+    std::vector<Copy2DToPeersArgs> copies;
+    copies.reserve(specs.size());
+    for (const GinIntraCopy2DSpec& spec : specs) {
+      Copy2DToPeersArgs copy;
+      copy.src_window = group.windows.send_window;
+      copy.src_offset = spec.src_offset;
+      copy.src_pitch = spec.src_pitch;
+      copy.dst_window = group.windows.recv_window;
+      copy.dst_offset = spec.dst_offset;
+      copy.dst_pitch = spec.dst_pitch;
+      copy.width = spec.width;
+      copy.height = spec.height;
+      copy.peer = spec.peer;
+      copies.push_back(copy);
+    }
+    group.pg->Copy2DToPeers(copies, stream_intra_copy_);
+  } else {
+    std::vector<CopyToPeersArgs> copies;
+    copies.reserve(specs.size());
+    for (const GinIntraCopy2DSpec& spec : specs) {
+      CopyToPeersArgs copy;
+      copy.src_window = group.windows.send_window;
+      copy.src_offset = spec.src_offset;
+      copy.dst_window = group.windows.recv_window;
+      copy.dst_offset = spec.dst_offset;
+      copy.peer = spec.peer;
+      copy.bytes = spec.width;
+      copies.push_back(copy);
+    }
+    group.pg->CopyToPeers(copies, stream_intra_copy_);
+  }
   group.pg->IncrementPeerCounter(arrivals, stream_intra_copy_);
+  if (step_prof_active_) {
+    RecordOpProfileEnd(kGinProfIntraCopy, bucket, stream_intra_copy_);
+  }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaEventRecord(event_intra_copy_[bucket], stream_intra_copy_));
 }
@@ -697,7 +766,12 @@ void GinGradCommScheduler::SubmitIntraSum(int bucket) {
   const int ranks_per_node = group.ranks_per_node;
   const int rank_in_node = group.rank_in_node;
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_intra_sum_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_intra_sum_, current_mark_, 0));
+  if (step_prof_active_) {
+    RecordOpProfileStart(kGinProfIntraSum, bucket, stream_intra_sum_);
+  }
   PADDLE_ENFORCE_GPU_SUCCESS(LaunchIntraNodeSum(
       reinterpret_cast<float*>(group.send + bucket_desc.send_offset),
       reinterpret_cast<const float*>(group.recv + bucket_desc.recv_offset[0]),
@@ -721,6 +795,10 @@ void GinGradCommScheduler::SubmitIntraSum(int bucket) {
     }
     group.pg->IncrementPeerCounter(credits, stream_intra_sum_);
   }
+  if (step_prof_active_) {
+    RecordOpProfileEnd(
+        kGinProfIntraSum, bucket, stream_intra_sum_, intra_sum_blocks_);
+  }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaEventRecord(event_intra_sum_[bucket], stream_intra_sum_));
 }
@@ -739,7 +817,12 @@ int GinGradCommScheduler::SubmitDensePut(int bucket) {
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_put_, event_intra_sum_[bucket], 0));
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_put_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_put_, current_mark_, 0));
+  if (step_prof_active_) {
+    RecordOpProfileStart(kGinProfPut, bucket, stream_put_);
+  }
   int num_signals = 0;
   if (num_nodes > 1) {
     std::vector<PutArgs> puts;
@@ -765,6 +848,9 @@ int GinGradCommScheduler::SubmitDensePut(int bucket) {
     group.pg->Put(puts, stream_put_);
     num_signals = num_nodes - 1;
   }
+  if (step_prof_active_) {
+    RecordOpProfileEnd(kGinProfPut, bucket, stream_put_);
+  }
   PADDLE_ENFORCE_GPU_SUCCESS(cudaEventRecord(event_put_[bucket], stream_put_));
   return num_signals;
 }
@@ -778,7 +864,12 @@ int GinGradCommScheduler::SubmitExpertPut(int bucket) {
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_put_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_put_, current_mark_, 0));
+  if (step_prof_active_) {
+    RecordOpProfileStart(kGinProfPut, bucket, stream_put_);
+  }
   int num_signals = 0;
   if (group.size > 1) {
     std::vector<PutArgs> puts;
@@ -801,6 +892,9 @@ int GinGradCommScheduler::SubmitExpertPut(int bucket) {
     group.pg->Put(puts, stream_put_);
     num_signals = group.size - 1;
   }
+  if (step_prof_active_) {
+    RecordOpProfileEnd(kGinProfPut, bucket, stream_put_);
+  }
   PADDLE_ENFORCE_GPU_SUCCESS(cudaEventRecord(event_put_[bucket], stream_put_));
   return num_signals;
 }
@@ -816,7 +910,12 @@ void GinGradCommScheduler::SubmitDenseFinalSum(int bucket) {
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_final_sum_, event_intra_sum_[bucket], 0));
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_final_sum_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_final_sum_, current_mark_, 0));
+  if (step_prof_active_) {
+    RecordOpProfileStart(kGinProfFinalSum, bucket, stream_final_sum_);
+  }
   const int64_t shard_index =
       static_cast<int64_t>(group.node_index) * group.ranks_per_node +
       group.rank_in_node;
@@ -844,6 +943,10 @@ void GinGradCommScheduler::SubmitDenseFinalSum(int bucket) {
     }
     group.pg->IncrementPeerCounter(credits, stream_final_sum_);
   }
+  if (step_prof_active_) {
+    RecordOpProfileEnd(
+        kGinProfFinalSum, bucket, stream_final_sum_, final_sum_blocks_);
+  }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaEventRecord(event_final_sum_[bucket], stream_final_sum_));
 }
@@ -856,7 +959,12 @@ void GinGradCommScheduler::SubmitExpertFinalSum(int bucket) {
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
   PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_final_sum_, ready_event_[bucket], 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_final_sum_, current_mark_, 0));
+  if (step_prof_active_) {
+    RecordOpProfileStart(kGinProfFinalSum, bucket, stream_final_sum_);
+  }
   PADDLE_ENFORCE_GPU_SUCCESS(LaunchFinalSum(
       reinterpret_cast<float*>(group.send + bucket_desc.send_offset +
                                group.rank * block_bytes),
@@ -881,59 +989,84 @@ void GinGradCommScheduler::SubmitExpertFinalSum(int bucket) {
     }
     group.pg->IncrementPeerCounter(credits, stream_final_sum_);
   }
+  if (step_prof_active_) {
+    RecordOpProfileEnd(
+        kGinProfFinalSum, bucket, stream_final_sum_, final_sum_blocks_);
+  }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaEventRecord(event_final_sum_[bucket], stream_final_sum_));
 }
 
 // GATHER, sender side (stream_gather_put_): wait on `wait_event` -> this
-// rank's shard goes to the same offset of the owner's send window (within the
-// node: CopyToPeers, then this rank's same-node arrival counter of the bucket
-// on the owner is incremented by 1; across nodes: one Put that increments the
-// owner's inter-node arrival counter of the bucket by 1) -> record the event.
-// Each sender sends each 2D bucket once per step, so every gather adds
-// exactly 1 to one counter of the owner.
+// rank's shard goes to the same offset of `route.send_target`'s send window
+// (within the node: CopyToPeers to owner or node relay, then this rank's
+// same-node arrival counter of the bucket on target is incremented by 1;
+// across nodes in flat mode: one Put to owner that increments the owner's
+// inter-node arrival counter of the bucket by 1) -> record the event.
 void GinGradCommScheduler::SubmitGatherPut(int entry, cudaEvent_t wait_event) {
   const GatherEntry& gather = gather_[entry];
   const int bucket = gather.gather_desc.bucket;
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const Group& group = GroupOf(bucket);
   const int64_t shard_bytes = bucket_desc.shard_numel * kFloatBytes;
-  const size_t offset =
-      static_cast<size_t>(bucket_desc.send_offset + group.rank * shard_bytes);
-  const int owner = gather.gather_desc.owner;
+  const GinGatherTransfer xfer =
+      BuildGinGatherTransfer(gather.route,
+                             group.rank,
+                             group.ranks_per_node,
+                             gather.gather_desc.owner,
+                             bucket_desc.send_offset,
+                             shard_bytes,
+                             gather.gather_desc.arrive_offset,
+                             gather.gather_desc.intra_arrive_offset,
+                             kCounterBytes);
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_gather_put_, wait_event, 0));
-  if (owner / group.ranks_per_node == group.node_index) {
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaStreamWaitEvent(stream_gather_put_, ready_event_[bucket], 0));
+  if (step_prof_active_) {
+    RecordOpProfileStart(kGinProfGather, bucket, stream_gather_put_);
+  }
+  if (xfer.is_intra) {
     CopyToPeersArgs copy;
     copy.src_window = group.windows.send_window;
-    copy.src_offset = offset;
+    copy.src_offset = static_cast<size_t>(xfer.offset);
     copy.dst_window = group.windows.send_window;
-    copy.dst_offset = offset;
-    copy.peer = owner;
-    copy.bytes = static_cast<size_t>(shard_bytes);
+    copy.dst_offset = static_cast<size_t>(xfer.offset);
+    copy.peer = xfer.peer;
+    copy.bytes = static_cast<size_t>(xfer.bytes);
     group.pg->CopyToPeers({copy}, stream_gather_put_);
     IncrementPeerCounterArgs arrival;
-    arrival.peer = owner;
+    arrival.peer = xfer.peer;
     arrival.counter_window = group.windows.host_window;
-    arrival.counter_offset =
-        static_cast<size_t>(gather.gather_desc.intra_arrive_offset +
-                            kCounterBytes * group.rank_in_node);
+    arrival.counter_offset = static_cast<size_t>(xfer.counter_offset);
     group.pg->IncrementPeerCounter({arrival}, stream_gather_put_);
   } else {
     PutArgs put;
     put.src_window = group.windows.send_window;
-    put.src_offset = offset;
+    put.src_offset = static_cast<size_t>(xfer.offset);
     put.dst_window = group.windows.send_window;
-    put.dst_offset = offset;
-    put.bytes = static_cast<size_t>(shard_bytes);
-    put.peer = owner;
+    put.dst_offset = static_cast<size_t>(xfer.offset);
+    put.bytes = static_cast<size_t>(xfer.bytes);
+    put.peer = xfer.peer;
     put.counter_window = group.windows.host_window;
-    put.counter_offset = static_cast<size_t>(gather.gather_desc.arrive_offset);
-    group.pg->Put({put}, stream_gather_put_);
+    put.counter_offset = static_cast<size_t>(xfer.counter_offset);
+    group.pg->Put({put}, stream_gather_put_, next_gather_put_ctx_offset_++);
+  }
+  if (step_prof_active_) {
+    RecordOpProfileEnd(kGinProfGather, bucket, stream_gather_put_);
   }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaEventRecord(event_gather_put_[entry], stream_gather_put_));
   gather_put_entries_.push_back(entry);
+}
+
+void GinGradCommScheduler::DispatchGather(int entry, cudaEvent_t wait_event) {
+  if (gather_[entry].route.is_relay) {
+    relay_wait_event_[entry] = wait_event;
+    relay_gather_pending_.push_back(entry);
+  } else {
+    SubmitGatherPut(entry, wait_event);
+  }
 }
 
 // `stream` waits on the final events of one bucket: INTRA_COPY, PUT and
@@ -1000,7 +1133,21 @@ bool GinGradCommScheduler::ReleaseIntraCopy() {
   return released;
 }
 
-bool GinGradCommScheduler::ReleaseIntraSum() {
+void GinGradCommScheduler::MaybeUpgradeTailSumBlocks() {
+  if (bwd_end_reached_ || !bwd_end_recorded_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const cudaError_t status = cudaEventQuery(bwd_end_event_);
+  if (status == cudaSuccess) {
+    bwd_end_reached_ = true;
+    intra_sum_blocks_ = std::max(intra_sum_blocks_, full_intra_sum_blocks_);
+    final_sum_blocks_ = std::max(final_sum_blocks_, full_final_sum_blocks_);
+  } else if (status != cudaErrorNotReady) {
+    PADDLE_ENFORCE_GPU_SUCCESS(status);
+  }
+}
+
+bool GinGradCommScheduler::ReleaseIntraSum(bool in_proxy) {
   bool released = false;
   const int num_dense = static_cast<int>(dense_order_.size());
   while (pos_intra_sum_ < num_dense) {
@@ -1010,7 +1157,10 @@ bool GinGradCommScheduler::ReleaseIntraSum() {
     if (pos_intra_sum_ >= pos_intra_copy_ || BlockedIntraSum(bucket, nullptr)) {
       break;
     }
-    Submit(kGinOpIntraSum, bucket, [&] { SubmitIntraSum(bucket); });
+    Submit(kGinOpIntraSum, bucket, [&] {
+      if (in_proxy) MaybeUpgradeTailSumBlocks();
+      SubmitIntraSum(bucket);
+    });
     ++pos_intra_sum_;
     released = true;
   }
@@ -1059,7 +1209,10 @@ bool GinGradCommScheduler::ReleaseFinalSum(bool in_proxy) {
         BlockedDenseFinalSum(bucket, nullptr)) {
       break;
     }
-    Submit(kGinOpFinalSum, bucket, [&] { SubmitDenseFinalSum(bucket); });
+    Submit(kGinOpFinalSum, bucket, [&] {
+      if (in_proxy) MaybeUpgradeTailSumBlocks();
+      SubmitDenseFinalSum(bucket);
+    });
     ++pos_dense_final_sum_;
     AfterFinalSum(bucket, in_proxy);
     released = true;
@@ -1071,7 +1224,10 @@ bool GinGradCommScheduler::ReleaseFinalSum(bool in_proxy) {
         BlockedExpertFinalSum(bucket, nullptr)) {
       break;
     }
-    Submit(kGinOpFinalSum, bucket, [&] { SubmitExpertFinalSum(bucket); });
+    Submit(kGinOpFinalSum, bucket, [&] {
+      if (in_proxy) MaybeUpgradeTailSumBlocks();
+      SubmitExpertFinalSum(bucket);
+    });
     ++pos_expert_final_sum_;
     AfterFinalSum(bucket, in_proxy);
     released = true;
@@ -1080,26 +1236,27 @@ bool GinGradCommScheduler::ReleaseFinalSum(bool in_proxy) {
 }
 
 // After the FINAL_SUM of a 2D bucket. Nothing is sent by the owner. In the
-// proxy thread the gather goes out at once and waits only on the FINAL_SUM
-// event; otherwise the bucket waits in gather_pending_ for ReleaseGather().
+// proxy thread non-relay gathers go out at once and wait only on the FINAL_SUM
+// event, while hierarchical relays defer until same-node shards arrive; outside
+// the proxy thread the bucket waits in gather_pending_ for ReleaseGather().
 void GinGradCommScheduler::AfterFinalSum(int bucket, bool in_proxy) {
   const int entry = gather_index_[bucket];
   if (entry < 0) return;
-  if (gather_[entry].is_owner) return;
+  if (gather_[entry].route.is_owner) return;
   if (in_proxy) {
     Submit(kGinOpGather, bucket, [&] {
-      SubmitGatherPut(entry, event_final_sum_[bucket]);
+      DispatchGather(entry, event_final_sum_[bucket]);
     });
   } else {
     gather_pending_.push_back(entry);
   }
 }
 
-// GATHER (caller thread only): sends the gathers of the 2D buckets whose
-// FINAL_SUM this thread released, in release order. The gate stream waits on
-// `mark` (none when null), then per bucket on its final events, and records
-// the bucket's source event, which the gather put waits on. No remote
-// condition: the target range on the owner is fixed.
+// GATHER: sends the gathers of the 2D buckets queued in gather_pending_, in
+// release order. The gate stream waits on `mark` (none when null), then per
+// bucket on its final events, and records the bucket's source event, which the
+// gather put waits on. For hierarchical relay entries, defers the inter-node
+// Put to relay_gather_pending_ until all same-node shards arrive.
 bool GinGradCommScheduler::ReleaseGather(cudaEvent_t mark) {
   if (gather_pending_.empty()) return false;
   if (mark != nullptr) {
@@ -1115,11 +1272,67 @@ bool GinGradCommScheduler::ReleaseGather(cudaEvent_t mark) {
       JoinBucket(bucket, stream_gather_gate_);
       PADDLE_ENFORCE_GPU_SUCCESS(
           cudaEventRecord(event_gather_source_[entry], stream_gather_gate_));
-      SubmitGatherPut(entry, event_gather_source_[entry]);
+      DispatchGather(entry, event_gather_source_[entry]);
     });
   }
   gather_pending_.clear();
   return true;
+}
+
+bool GinGradCommScheduler::BlockedRelayGather(int entry,
+                                              Blocker* blocker) const {
+  const GatherEntry& gather = gather_[entry];
+  const int bucket = gather.gather_desc.bucket;
+  const Group& group = GroupOf(bucket);
+  const uint64_t target = static_cast<uint64_t>(step_ + 1);
+  const GinIntraArriveCheck check = CheckGinIntraArrivals(
+      gather.route.intra_senders, target, [&](int local_rank) {
+        return HostCounter(group,
+                           gather.gather_desc.intra_arrive_offset +
+                               kCounterBytes * local_rank);
+      });
+  if (check.status == GinArriveStatus::kReady) return false;
+  if (blocker) {
+    const int peer = group.node_index * group.ranks_per_node + check.local_rank;
+    *blocker = Blocker{
+        kCounterIntraArrive, check.local_rank, peer, check.value, check.target};
+  }
+  return true;
+}
+
+bool GinGradCommScheduler::ReleaseRelayGathers() {
+  if (relay_gather_pending_.empty()) return false;
+  bool released = false;
+  std::vector<int> still_pending;
+  still_pending.reserve(relay_gather_pending_.size());
+  for (const int entry : relay_gather_pending_) {
+    Blocker blocker;
+    if (BlockedRelayGather(entry, &blocker)) {
+      if (blocker.value > blocker.target) {
+        const int bucket = gather_[entry].gather_desc.bucket;
+        Submit(kGinOpGather, bucket, [&] {
+          PADDLE_THROW(common::errors::PreconditionNotMet(
+              "gin_overlap: relay of 2D bucket %d in step %d: same-node "
+              "arrival counter of group rank %d is %d, above its target %d; "
+              "a gather was sent twice.",
+              bucket,
+              blocker.target,
+              blocker.peer,
+              blocker.value,
+              blocker.target));
+        });
+      }
+      still_pending.push_back(entry);
+      continue;
+    }
+    const int bucket = gather_[entry].gather_desc.bucket;
+    Submit(kGinOpGather, bucket, [&] {
+      SubmitGatherPut(entry, relay_wait_event_[entry]);
+    });
+    released = true;
+  }
+  relay_gather_pending_.swap(still_pending);
+  return released;
 }
 
 bool GinGradCommScheduler::IsStepDone() const {
@@ -1127,37 +1340,20 @@ bool GinGradCommScheduler::IsStepDone() const {
   const int num_expert = static_cast<int>(expert_order_.size());
   return pos_intra_copy_ >= num_dense && pos_intra_sum_ >= num_dense &&
          pos_dense_put_ >= num_dense && pos_dense_final_sum_ >= num_dense &&
-         pos_expert_put_ >= num_expert && pos_expert_final_sum_ >= num_expert;
-}
-
-// Records the next tail mark of this step on the compute stream and returns
-// its slot. The slots of a step are used in order from 0, each once.
-int GinGradCommScheduler::RecordTailMark() {
-  PADDLE_ENFORCE_LT(
-      tail_mark_index_,
-      static_cast<int>(tail_marks_.size()),
-      common::errors::ResourceExhausted(
-          "Step %d used all %d tail marks (one per hand-over, per bucket "
-          "reported after it and per ReleaseAsync() after it). Raise "
-          "num_tail_marks.",
-          step_ + 1,
-          static_cast<int>(tail_marks_.size())));
-  const int slot = tail_mark_index_;
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaEventRecord(tail_marks_[slot], ComputeStream(device_id_)));
-  ++tail_mark_index_;
-  return slot;
+         pos_expert_put_ >= num_expert && pos_expert_final_sum_ >= num_expert &&
+         gather_pending_.empty() && relay_gather_pending_.empty();
 }
 
 // Hands release over to the proxy thread (mutex_ held, state idle).
-void GinGradCommScheduler::StartProxy(int slot,
-                                      int intra_sum_blocks,
+void GinGradCommScheduler::StartProxy(int intra_sum_blocks,
                                       int final_sum_blocks) {
-  current_mark_ = tail_marks_[slot];
-  slot_bucket_[slot] = kSlotMarkOnly;
-  consumed_slot_ = slot;
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(handover_mark_, ComputeStream(device_id_)));
+  current_mark_ = handover_mark_;
   intra_sum_blocks_ = intra_sum_blocks;
   final_sum_blocks_ = final_sum_blocks;
+  prof_in_proxy_ = true;
+  prof_current_window_ = -1;
   abort_ = false;
   state_ = kRun;
   cv_proxy_.notify_all();
@@ -1180,15 +1376,7 @@ void GinGradCommScheduler::BucketReady(int bucket, float scale) {
       true,
       common::errors::PreconditionNotMet(
           "Bucket %d was reported twice in step %d.", bucket, step_ + 1));
-  if (state_ == kIdle) {
-    // The caller releases: record the bucket for a later Release().
-    reported_[bucket] = 1;
-    ++num_reported_;
-    ready_[bucket] = 1;
-    scale_[bucket] = scale;
-    return;
-  }
-  PADDLE_ENFORCE_EQ(state_ == kRun,
+  PADDLE_ENFORCE_EQ(state_ == kIdle || state_ == kRun,
                     true,
                     common::errors::PreconditionNotMet(
                         "Bucket %d was reported in step %d after the whole "
@@ -1196,13 +1384,40 @@ void GinGradCommScheduler::BucketReady(int bucket, float scale) {
                         bucket,
                         step_ + 1,
                         state_));
-  // The proxy thread releases: publish the bucket under a tail mark recorded
-  // now; the slot entry, which makes the bucket ready, is written last.
-  const int slot = RecordTailMark();
+  const cudaStream_t compute_stream = ComputeStream(device_id_);
+  if (profile_enabled_ && state_ == kIdle && !step_prof_active_) {
+    ActivateStepProfileLocked(compute_stream);
+  }
+  if (step_prof_active_) {
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaEventRecord(prof_ready_events_[bucket], compute_stream));
+    prof_ready_recorded_[bucket] = 1;
+  }
+  // Record the per-bucket ready event before exposing the bucket to Release()
+  // or the proxy thread so every subsequent stage waits on this exact point.
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(ready_event_[bucket], compute_stream));
   reported_[bucket] = 1;
   ++num_reported_;
+  if (state_ == kIdle) {
+    // The caller releases: record the bucket for a later Release().
+    ready_[bucket] = 1;
+    scale_[bucket] = scale;
+    return;
+  }
+  // The proxy thread releases: publish the bucket into the fixed-size queue
+  // after ready_event_[bucket] has been recorded.
+  PADDLE_ENFORCE_LT(
+      publish_tail_,
+      static_cast<int>(published_buckets_.size()),
+      common::errors::PreconditionNotMet(
+          "Publish queue overflow in GinGradCommScheduler::BucketReady: "
+          "tail %d reached capacity %d in step %d.",
+          publish_tail_,
+          static_cast<int>(published_buckets_.size()),
+          step_ + 1));
   published_scale_[bucket] = scale;
-  slot_bucket_[slot] = bucket;
+  published_buckets_[publish_tail_++] = bucket;
   cv_proxy_.notify_all();
 }
 
@@ -1230,17 +1445,111 @@ void GinGradCommScheduler::Release(int ops,
   if (state_ != kIdle) return;
   const int slot = window_mark_index_;
   window_mark_index_ = (slot + 1) % static_cast<int>(window_marks_.size());
+  const cudaStream_t compute_stream = ComputeStream(device_id_);
   PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaEventRecord(window_marks_[slot], ComputeStream(device_id_)));
+      cudaEventRecord(window_marks_[slot], compute_stream));
   current_mark_ = window_marks_[slot];
   intra_sum_blocks_ = intra_sum_blocks;
   final_sum_blocks_ = final_sum_blocks;
+
+  int win_id = -1;
+  int b_ic = 0;
+  int b_is = 0;
+  int b_dput = 0;
+  int b_eput = 0;
+  int b_dfsum = 0;
+  int b_efsum = 0;
+  size_t b_gather_put = 0;
+  if (step_prof_active_ || profile_enabled_) {
+    if (!step_prof_active_) {
+      ActivateStepProfileLocked(compute_stream);
+    }
+    win_id = static_cast<int>(prof_windows_.size());
+    if (win_id < kMaxProfWindows) {
+      PADDLE_ENFORCE_GPU_SUCCESS(
+          cudaEventRecord(prof_window_mark_events_[win_id], compute_stream));
+    }
+    prof_in_proxy_ = false;
+    prof_current_window_ = win_id;
+    b_ic = pos_intra_copy_;
+    b_is = pos_intra_sum_;
+    b_dput = pos_dense_put_;
+    b_eput = pos_expert_put_;
+    b_dfsum = pos_dense_final_sum_;
+    b_efsum = pos_expert_final_sum_;
+    b_gather_put = gather_put_entries_.size();
+  }
   // pipeline order
   if (ops & kGinOpIntraCopy) ReleaseIntraCopy();
-  if (ops & kGinOpIntraSum) ReleaseIntraSum();
+  if (ops & kGinOpIntraSum) ReleaseIntraSum(/*in_proxy=*/false);
   if (ops & kGinOpPut) ReleasePut();
   if (ops & kGinOpFinalSum) ReleaseFinalSum(/*in_proxy=*/false);
-  if (ops & kGinOpGather) ReleaseGather(current_mark_);
+  if (ops & kGinOpGather) {
+    ReleaseGather(current_mark_);
+    ReleaseRelayGathers();
+  }
+
+  if (step_prof_active_ && win_id >= 0) {
+    GinWindowProfile wrec;
+    wrec.window_id = win_id;
+    wrec.has_gpu_ms = (win_id < kMaxProfWindows);
+    wrec.ops_mask = ops;
+    wrec.intra_blocks = intra_sum_blocks;
+    wrec.final_blocks = final_sum_blocks;
+    wrec.released = {
+        pos_intra_copy_ - b_ic,
+        pos_intra_sum_ - b_is,
+        pos_dense_put_ - b_dput,
+        pos_expert_put_ - b_eput,
+        pos_dense_final_sum_ - b_dfsum,
+        pos_expert_final_sum_ - b_efsum,
+        static_cast<int>(gather_put_entries_.size() - b_gather_put),
+    };
+    auto inspect_blocker =
+        [&](int op_bit, bool expert, int pos, int prev_pos, OpQueue q) -> int {
+      if ((ops & op_bit) == 0) return kGinProfBlockerOpNotSelected;
+      const auto& order = expert ? expert_order_ : dense_order_;
+      const int n = static_cast<int>(order.size());
+      if (pos >= n) return kGinProfBlockerDone;
+      const int bucket = order[pos];
+      if (prev_pos < 0) {
+        if (!ready_[bucket]) return kGinProfBlockerNotReady;
+      } else {
+        if (pos >= prev_pos) return kGinProfBlockerPrevOpPending;
+      }
+      Blocker blocker;
+      const bool blocked = CheckOpQueueBlocker(q, bucket, &blocker);
+      return blocked ? blocker.counter : kGinProfBlockerDone;
+    };
+    wrec.blockers = {
+        inspect_blocker(
+            kGinOpIntraCopy, false, pos_intra_copy_, -1, OpQueue::kIntraCopy),
+        inspect_blocker(kGinOpIntraSum,
+                        false,
+                        pos_intra_sum_,
+                        pos_intra_copy_,
+                        OpQueue::kIntraSum),
+        inspect_blocker(kGinOpPut,
+                        false,
+                        pos_dense_put_,
+                        pos_intra_sum_,
+                        OpQueue::kDensePut),
+        inspect_blocker(
+            kGinOpPut, true, pos_expert_put_, -1, OpQueue::kExpertPut),
+        inspect_blocker(kGinOpFinalSum,
+                        false,
+                        pos_dense_final_sum_,
+                        pos_dense_put_,
+                        OpQueue::kDenseFinalSum),
+        inspect_blocker(kGinOpFinalSum,
+                        true,
+                        pos_expert_final_sum_,
+                        pos_expert_put_,
+                        OpQueue::kExpertFinalSum),
+    };
+    prof_windows_.push_back(wrec);
+    prof_current_window_ = -1;
+  }
 }
 
 void GinGradCommScheduler::ReleaseAsync(int intra_sum_blocks,
@@ -1253,60 +1562,58 @@ void GinGradCommScheduler::ReleaseAsync(int intra_sum_blocks,
                         intra_sum_blocks,
                         final_sum_blocks));
   std::lock_guard<std::mutex> lock(mutex_);
-  if (state_ == kIdle) {
-    StartProxy(RecordTailMark(), intra_sum_blocks, final_sum_blocks);
-  } else if (state_ == kRun) {
-    // a later point of the compute stream for the proxy thread's next
-    // submissions
-    slot_bucket_[RecordTailMark()] = kSlotMarkOnly;
-    cv_proxy_.notify_all();
+  if (state_ != kIdle) return;
+  if (profile_enabled_ && !step_prof_active_) {
+    ActivateStepProfileLocked(ComputeStream(device_id_));
   }
+  StartProxy(intra_sum_blocks, final_sum_blocks);
 }
 
-// Proxy thread, mutex_ held: takes the next tail mark slot after the last
-// one taken, in the order the slots were recorded. A slot of BucketReady()
-// makes its bucket ready with its scale; every slot becomes the mark of the
-// following submissions. Returns whether it took one.
+// Proxy thread, mutex_ held: drains all buckets published by BucketReady()
+// since the last check. current_mark_ stays fixed at handover_mark_, while
+// each bucket waits on its own ready_event_[bucket].
 bool GinGradCommScheduler::ConsumePublished() {
-  const int next_slot = consumed_slot_ + 1;
-  if (next_slot >= tail_mark_index_) return false;
-  const int bucket = slot_bucket_[next_slot];
-  if (bucket >= 0) {
+  bool consumed = false;
+  while (publish_head_ < publish_tail_) {
+    const int bucket = published_buckets_[publish_head_++];
     ready_[bucket] = 1;
     scale_[bucket] = published_scale_[bucket];
+    consumed = true;
   }
-  current_mark_ = tail_marks_[next_slot];
-  consumed_slot_ = next_slot;
-  return true;
+  return consumed;
 }
 
 // One step of the proxy thread (in kRun only this thread changes the release
-// state): take one report -> run passes until none makes progress -> return
-// kDone once everything is released. With neither a report nor progress, wait
-// on the condition variable for at most kPollIntervalUs. A pass tries
-// FINAL_SUM first, since it frees recv pool slots. CUDA calls are made outside
-// the lock.
+// state): drain published reports -> run passes until none makes progress ->
+// return kDone once everything is released. With neither a report nor
+// progress, wait on the condition variable for at most kPollIntervalUs. A pass
+// tries FINAL_SUM first, since it frees recv pool slots. CUDA calls are made
+// outside the lock.
 int GinGradCommScheduler::RunStep() {
+  // Drain any 2D gathers queued during Release() before hand-over so
+  // hierarchical relay peers do not wait until FinishStep().
+  ReleaseGather(current_mark_);
   for (;;) {
-    bool took_mark = false;
+    bool took_published = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (abort_) return kAborted;
-      took_mark = ConsumePublished();
+      took_published = ConsumePublished();
     }
     bool released = false;
     for (;;) {
       bool released_in_pass = ReleaseFinalSum(/*in_proxy=*/true);
+      released_in_pass |= ReleaseRelayGathers();
       released_in_pass |= ReleaseIntraCopy();
-      released_in_pass |= ReleaseIntraSum();
+      released_in_pass |= ReleaseIntraSum(/*in_proxy=*/true);
       released_in_pass |= ReleasePut();
       if (!released_in_pass) break;
       released = true;
     }
     if (IsStepDone()) return kDone;
-    if (took_mark || released) continue;
+    if (took_published || released) continue;
     std::unique_lock<std::mutex> lock(mutex_);
-    if (consumed_slot_ + 1 >= tail_mark_index_ && !abort_) {
+    if (publish_head_ >= publish_tail_ && !abort_) {
       cv_proxy_.wait_for(lock, std::chrono::microseconds(kPollIntervalUs));
     }
   }
@@ -1340,6 +1647,7 @@ void GinGradCommScheduler::ProxyMain() {
 }
 
 void GinGradCommScheduler::FinishStep(double timeout_s) {
+  const auto t_finish_enter = std::chrono::steady_clock::now();
   std::unique_lock<std::mutex> lock(mutex_);
   if (state_ == kErr) {
     const std::string text = ErrorText();
@@ -1368,11 +1676,18 @@ void GinGradCommScheduler::FinishStep(double timeout_s) {
         step_ + 1,
         missing.str()));
   }
+  // Record bwd_end_event_ on the compute stream before waking/waiting on the
+  // proxy thread so tail sum kernels can upgrade to full-SM block counts once
+  // GPU backward finishes.
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(bwd_end_event_, ComputeStream(device_id_)));
+  bwd_end_recorded_.store(true, std::memory_order_release);
   // Hand over here when the step never called ReleaseAsync() and the caller
   // has not released everything.
   if (state_ == kIdle && !IsStepDone()) {
-    StartProxy(
-        RecordTailMark(), kFallbackIntraSumBlocks, kFallbackFinalSumBlocks);
+    StartProxy(kFallbackIntraSumBlocks, kFallbackFinalSumBlocks);
+  } else if (state_ == kRun) {
+    cv_proxy_.notify_all();
   }
   if (state_ == kRun) {
     const auto left_run = [this] { return state_ != kRun; };
@@ -1420,7 +1735,10 @@ void GinGradCommScheduler::FinishStep(double timeout_s) {
   }
   state_ = kIdle;
   abort_ = false;
+  prof_in_proxy_ = false;
+  prof_current_window_ = -1;
   lock.unlock();
+  const auto t_proxy_done = std::chrono::steady_clock::now();
 
   // The release state is the caller's again. Gathers of 2D buckets whose
   // FINAL_SUM the caller released but no later GATHER sent go out now,
@@ -1430,7 +1748,9 @@ void GinGradCommScheduler::FinishStep(double timeout_s) {
   for (int bucket = 0; bucket < num_buckets; ++bucket) {
     JoinBucket(bucket, compute_stream);
   }
+  const auto t_gathers_start = std::chrono::steady_clock::now();
   WaitOwnedGathers(timeout_s);
+  const auto t_gathers_end = std::chrono::steady_clock::now();
   for (const int entry : gather_put_entries_) {
     PADDLE_ENFORCE_GPU_SUCCESS(
         cudaStreamWaitEvent(compute_stream, event_gather_put_[entry], 0));
@@ -1440,7 +1760,27 @@ void GinGradCommScheduler::FinishStep(double timeout_s) {
   if (!expert_order_.empty()) {
     groups_[kGinExpertBucket].pg->Flush(compute_stream);
   }
+  if (step_prof_active_) {
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaEventRecord(prof_finish_end_event_, compute_stream));
+  }
+  const auto t_finish_end = std::chrono::steady_clock::now();
   lock.lock();
+  if (step_prof_active_) {
+    auto ms = [](std::chrono::steady_clock::time_point a,
+                 std::chrono::steady_clock::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const double proxy_wait_ms = ms(t_finish_enter, t_proxy_done);
+    const double wait_gathers_ms = ms(t_gathers_start, t_gathers_end);
+    const double finish_total_ms = ms(t_finish_enter, t_finish_end);
+    const double join_flush_ms =
+        std::max(0.0, finish_total_ms - proxy_wait_ms - wait_gathers_ms);
+    SnapshotProfileLocked(
+        proxy_wait_ms, wait_gathers_ms, join_flush_ms, finish_total_ms);
+  } else {
+    last_prof_.valid = false;
+  }
   ResetStep();
   ++step_;
 }
@@ -1455,7 +1795,7 @@ void GinGradCommScheduler::FinishStep(double timeout_s) {
 void GinGradCommScheduler::WaitOwnedGathers(double timeout_s) {
   std::vector<int> pending;
   for (size_t entry = 0; entry < gather_.size(); ++entry) {
-    if (!gather_[entry].is_owner) continue;
+    if (!gather_[entry].route.is_owner) continue;
     ++gather_owner_step_[entry];
     pending.push_back(static_cast<int>(entry));
   }
@@ -1501,7 +1841,7 @@ bool GinGradCommScheduler::OwnedGatherPending(int entry,
   const Group& group = GroupOf(bucket);
   const uint64_t steps = static_cast<uint64_t>(gather_owner_step_[entry]);
   const uint64_t inter_target =
-      steps * static_cast<uint64_t>(gather.num_inter_senders);
+      steps * static_cast<uint64_t>(gather.route.num_inter_senders);
   // Whether `value` is still below `target`. A value above its target means
   // a gather was sent twice. `sender` is the group rank of a same-node
   // sender, or -1 for the inter-node counter (all senders on other nodes).
@@ -1536,14 +1876,17 @@ bool GinGradCommScheduler::OwnedGatherPending(int entry,
                    -1)) {
     return true;
   }
-  for (const int local_rank : gather.intra_senders) {
-    if (below_target(HostCounter(group,
-                                 gather.gather_desc.intra_arrive_offset +
-                                     kCounterBytes * local_rank),
-                     steps,
-                     group.node_index * group.ranks_per_node + local_rank)) {
-      return true;
-    }
+  const GinIntraArriveCheck intra = CheckGinIntraArrivals(
+      gather.route.intra_senders, steps, [&](int local_rank) {
+        return HostCounter(group,
+                           gather.gather_desc.intra_arrive_offset +
+                               kCounterBytes * local_rank);
+      });
+  if (intra.status != GinArriveStatus::kReady) {
+    return below_target(
+        intra.value,
+        intra.target,
+        group.node_index * group.ranks_per_node + intra.local_rank);
   }
   return false;
 }
@@ -1557,21 +1900,357 @@ void GinGradCommScheduler::ResetStep() {
   pos_expert_final_sum_ = 0;
   std::fill(ready_.begin(), ready_.end(), 0);
   std::fill(reported_.begin(), reported_.end(), 0);
-  std::fill(slot_bucket_.begin(), slot_bucket_.end(), kSlotUnused);
+  std::fill(published_buckets_.begin(), published_buckets_.end(), -1);
   gather_pending_.clear();
   gather_put_entries_.clear();
+  relay_gather_pending_.clear();
+  std::fill(relay_wait_event_.begin(), relay_wait_event_.end(), nullptr);
+  next_gather_put_ctx_offset_ = 0;
   num_reported_ = 0;
-  consumed_slot_ = -1;
-  tail_mark_index_ = 0;
+  publish_head_ = 0;
+  publish_tail_ = 0;
+  bwd_end_recorded_.store(false, std::memory_order_relaxed);
+  bwd_end_reached_ = false;
   current_mark_ = nullptr;
   err_op_ = 0;
   err_bucket_ = -1;
   err_what_.clear();
+  step_prof_active_ = false;
+  prof_anchor_recorded_ = false;
+  prof_bwd_end_recorded_ = false;
+  prof_in_proxy_ = false;
+  prof_current_window_ = -1;
+  if (prof_events_initialized_) {
+    std::fill(prof_ready_recorded_.begin(), prof_ready_recorded_.end(), 0);
+    for (int op = 0; op < kGinProfNumOps; ++op) {
+      std::fill(prof_op_recorded_[op].begin(), prof_op_recorded_[op].end(), 0);
+    }
+    prof_windows_.clear();
+  }
 }
 
 int64_t GinGradCommScheduler::CompletedSteps() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return step_;
+}
+
+void GinGradCommScheduler::ReconfigureOrder(
+    const std::vector<GinBucketDesc>& buckets,
+    const std::vector<int>& dense_order,
+    const std::vector<int>& expert_order) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  PADDLE_ENFORCE_EQ(
+      state_ == kIdle && num_reported_ == 0,
+      true,
+      common::errors::PreconditionNotMet(
+          "ReconfigureOrder() can only be called between steps while idle "
+          "(state=%d, num_reported=%d).",
+          state_,
+          num_reported_));
+  const int num_buckets = static_cast<int>(buckets_.size());
+  PADDLE_ENFORCE_EQ(static_cast<int>(buckets.size()),
+                    num_buckets,
+                    common::errors::InvalidArgument(
+                        "ReconfigureOrder() got %d buckets, expected %d.",
+                        static_cast<int>(buckets.size()),
+                        num_buckets));
+  const int num_dense = static_cast<int>(dense_order_.size());
+  const int num_expert = static_cast<int>(expert_order_.size());
+  for (int b = 0; b < num_buckets; ++b) {
+    const GinBucketDesc& cur = buckets_[b];
+    const GinBucketDesc& nxt = buckets[b];
+    const int kind_count = cur.kind == kGinDenseBucket ? num_dense : num_expert;
+    const bool valid_depths =
+        ((cur.depth[0] < 0) == (nxt.depth[0] < 0)) &&
+        ((cur.depth[1] < 0) == (nxt.depth[1] < 0)) &&
+        (nxt.depth[0] < 0 ||
+         (nxt.depth[0] >= 1 && nxt.depth[0] <= kind_count)) &&
+        (nxt.depth[1] < 0 || (nxt.depth[1] >= 1 && nxt.depth[1] <= kind_count));
+    PADDLE_ENFORCE_EQ(
+        cur.kind == nxt.kind && cur.send_offset == nxt.send_offset &&
+            cur.signal_offset == nxt.signal_offset &&
+            cur.shard_numel == nxt.shard_numel &&
+            cur.arrive_offset == nxt.arrive_offset && valid_depths,
+        true,
+        common::errors::InvalidArgument(
+            "ReconfigureOrder() changed immutable descriptor fields or "
+            "provided out-of-range depths for bucket %d.",
+            b));
+  }
+
+  std::vector<int> new_position(num_buckets, -1);
+  auto set_positions = [&](const std::vector<int>& order,
+                           int kind,
+                           int count,
+                           const char* name) {
+    bool is_permutation = static_cast<int>(order.size()) == count;
+    for (int position = 0; is_permutation && position < count; ++position) {
+      const int bucket = order[position];
+      is_permutation = bucket >= 0 && bucket < num_buckets &&
+                       buckets[bucket].kind == kind && new_position[bucket] < 0;
+      if (is_permutation) new_position[bucket] = position;
+    }
+    PADDLE_ENFORCE_EQ(is_permutation,
+                      true,
+                      common::errors::InvalidArgument(
+                          "ReconfigureOrder(): the %s release order is not a "
+                          "permutation of the ids of the %d %s buckets.",
+                          name,
+                          count,
+                          name));
+  };
+  set_positions(dense_order, kGinDenseBucket, num_dense, "dense");
+  set_positions(expert_order, kGinExpertBucket, num_expert, "expert");
+  CheckTables(buckets, expert_order);
+
+  buckets_ = buckets;
+  dense_order_ = dense_order;
+  expert_order_ = expert_order;
+  position_ = std::move(new_position);
+}
+
+void GinGradCommScheduler::InitProfileEventsLocked() {
+  if (prof_events_initialized_) return;
+  const size_t num_buckets = buckets_.size();
+  try {
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&prof_anchor_event_));
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&prof_bwd_end_event_));
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventCreate(&prof_finish_end_event_));
+    CreateEvents(num_buckets, &prof_ready_events_, /*flags=*/0);
+    CreateEvents(kMaxProfWindows, &prof_window_mark_events_, /*flags=*/0);
+    prof_ready_recorded_.assign(num_buckets, 0);
+    for (int op = 0; op < kGinProfNumOps; ++op) {
+      CreateEvents(num_buckets, &prof_op_start_events_[op], /*flags=*/0);
+      CreateEvents(num_buckets, &prof_op_end_events_[op], /*flags=*/0);
+      prof_op_recorded_[op].assign(num_buckets, 0);
+      prof_op_in_proxy_[op].assign(num_buckets, 0);
+      prof_op_window_[op].assign(num_buckets, -1);
+      prof_op_blocks_[op].assign(num_buckets, 0);
+    }
+    prof_windows_.reserve(128);
+    prof_events_initialized_ = true;
+  } catch (...) {
+    DestroyProfileEvents();
+    throw;
+  }
+}
+
+void GinGradCommScheduler::DestroyProfileEvents() {
+  for (cudaEvent_t ev :
+       {prof_anchor_event_, prof_bwd_end_event_, prof_finish_end_event_}) {
+    if (ev) cudaEventDestroy(ev);
+  }
+  prof_anchor_event_ = nullptr;
+  prof_bwd_end_event_ = nullptr;
+  prof_finish_end_event_ = nullptr;
+  for (cudaEvent_t ev : prof_ready_events_) {
+    if (ev) cudaEventDestroy(ev);
+  }
+  for (cudaEvent_t ev : prof_window_mark_events_) {
+    if (ev) cudaEventDestroy(ev);
+  }
+  for (int op = 0; op < kGinProfNumOps; ++op) {
+    for (cudaEvent_t ev : prof_op_start_events_[op]) {
+      if (ev) cudaEventDestroy(ev);
+    }
+    for (cudaEvent_t ev : prof_op_end_events_[op]) {
+      if (ev) cudaEventDestroy(ev);
+    }
+  }
+  prof_ready_events_.clear();
+  prof_window_mark_events_.clear();
+  prof_ready_recorded_.clear();
+  prof_windows_.clear();
+  for (int op = 0; op < kGinProfNumOps; ++op) {
+    prof_op_start_events_[op].clear();
+    prof_op_end_events_[op].clear();
+    prof_op_recorded_[op].clear();
+    prof_op_in_proxy_[op].clear();
+    prof_op_window_[op].clear();
+    prof_op_blocks_[op].clear();
+  }
+  prof_events_initialized_ = false;
+}
+
+void GinGradCommScheduler::ActivateStepProfileLocked(
+    cudaStream_t compute_stream, bool record_anchor) {
+  if (!prof_events_initialized_) {
+    InitProfileEventsLocked();
+  }
+  // Invalidate any previous step snapshot before overwriting live GPU events.
+  last_prof_.valid = false;
+  step_prof_active_ = true;
+  if (record_anchor && !prof_anchor_recorded_) {
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaEventRecord(prof_anchor_event_, compute_stream));
+    prof_anchor_recorded_ = true;
+  }
+}
+
+void GinGradCommScheduler::RecordOpProfileStart(int op_idx,
+                                                int bucket,
+                                                cudaStream_t stream) {
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(prof_op_start_events_[op_idx][bucket], stream));
+}
+
+void GinGradCommScheduler::RecordOpProfileEnd(int op_idx,
+                                              int bucket,
+                                              cudaStream_t stream,
+                                              int blocks) {
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(prof_op_end_events_[op_idx][bucket], stream));
+  prof_op_recorded_[op_idx][bucket] = 1;
+  prof_op_in_proxy_[op_idx][bucket] = prof_in_proxy_ ? 1 : 0;
+  prof_op_window_[op_idx][bucket] = prof_current_window_;
+  prof_op_blocks_[op_idx][bucket] = blocks;
+}
+
+void GinGradCommScheduler::SnapshotProfileLocked(
+    double proxy_wait_cpu_ms,
+    double wait_owned_gathers_cpu_ms,
+    double join_flush_cpu_ms,
+    double finish_total_cpu_ms) {
+  last_prof_.valid = prof_anchor_recorded_;
+  last_prof_.step = step_ + 1;
+  last_prof_.bwd_end_recorded = prof_bwd_end_recorded_;
+  last_prof_.proxy_wait_cpu_ms = proxy_wait_cpu_ms;
+  last_prof_.wait_owned_gathers_cpu_ms = wait_owned_gathers_cpu_ms;
+  last_prof_.join_flush_cpu_ms = join_flush_cpu_ms;
+  last_prof_.finish_total_cpu_ms = finish_total_cpu_ms;
+  last_prof_.ready_recorded = prof_ready_recorded_;
+  for (int op = 0; op < kGinProfNumOps; ++op) {
+    last_prof_.op_recorded[op] = prof_op_recorded_[op];
+    last_prof_.op_in_proxy[op] = prof_op_in_proxy_[op];
+    last_prof_.op_window[op] = prof_op_window_[op];
+    last_prof_.op_blocks[op] = prof_op_blocks_[op];
+  }
+  last_prof_.windows = prof_windows_;
+}
+
+void GinGradCommScheduler::SetProfiling(bool enabled) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (enabled && state_ == kIdle && !prof_events_initialized_) {
+    InitProfileEventsLocked();
+  }
+  profile_enabled_ = enabled;
+}
+
+bool GinGradCommScheduler::IsProfiling() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return profile_enabled_;
+}
+
+void GinGradCommScheduler::RecordProfileAnchor() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!profile_enabled_ || state_ != kIdle) return;
+  const cudaStream_t compute_stream = ComputeStream(device_id_);
+  ActivateStepProfileLocked(compute_stream, /*record_anchor=*/false);
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(prof_anchor_event_, compute_stream));
+  prof_anchor_recorded_ = true;
+}
+
+void GinGradCommScheduler::RecordProfileBwdEnd() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!step_prof_active_ || !prof_events_initialized_) return;
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(prof_bwd_end_event_, ComputeStream(device_id_)));
+  prof_bwd_end_recorded_ = true;
+}
+
+GinStepProfile GinGradCommScheduler::GetStepProfile() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  GinStepProfile out;
+  if (!last_prof_.valid || !prof_events_initialized_ || step_prof_active_) {
+    return out;
+  }
+
+  // Ensure all step events on compute & side streams have completed.
+  PADDLE_ENFORCE_GPU_SUCCESS(cudaEventSynchronize(prof_finish_end_event_));
+
+  auto elapsed_from_anchor = [&](cudaEvent_t ev) -> float {
+    float ms = 0.f;
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaEventElapsedTime(&ms, prof_anchor_event_, ev));
+    return ms;
+  };
+
+  out.valid = true;
+  out.step = last_prof_.step;
+  const int num_buckets = static_cast<int>(buckets_.size());
+  out.num_buckets = num_buckets;
+  out.num_dense = static_cast<int>(dense_order_.size());
+  out.num_expert = static_cast<int>(expert_order_.size());
+  out.dense_ranks_per_node = groups_[kGinDenseBucket].ranks_per_node;
+  out.dense_num_nodes = groups_[kGinDenseBucket].num_nodes;
+  out.expert_size = out.num_expert > 0 ? groups_[kGinExpertBucket].size : 0;
+  out.has_bwd_end = last_prof_.bwd_end_recorded;
+  if (out.has_bwd_end) {
+    out.bwd_end_ms = elapsed_from_anchor(prof_bwd_end_event_);
+  }
+  out.finish_end_ms = elapsed_from_anchor(prof_finish_end_event_);
+  out.proxy_wait_cpu_ms = last_prof_.proxy_wait_cpu_ms;
+  out.wait_owned_gathers_cpu_ms = last_prof_.wait_owned_gathers_cpu_ms;
+  out.join_flush_cpu_ms = last_prof_.join_flush_cpu_ms;
+  out.finish_total_cpu_ms = last_prof_.finish_total_cpu_ms;
+
+  out.buckets.resize(num_buckets);
+  for (int b = 0; b < num_buckets; ++b) {
+    GinBucketProfile& bp = out.buckets[b];
+    const GinBucketDesc& desc = buckets_[b];
+    const Group& grp = GroupOf(b);
+    bp.bucket = b;
+    bp.kind = desc.kind;
+    bp.shard_bytes = desc.shard_numel * kFloatBytes;
+    bp.total_bytes = bp.shard_bytes * grp.size;
+    const int gidx = gather_index_[b];
+    bp.is_2d = (gidx >= 0);
+    bp.is_owner = (gidx >= 0 && gather_[gidx].route.is_owner);
+    bp.has_ready = (last_prof_.ready_recorded[b] != 0);
+    if (bp.has_ready) {
+      bp.ready_ms = elapsed_from_anchor(prof_ready_events_[b]);
+    }
+    for (int op = 0; op < kGinProfNumOps; ++op) {
+      if (last_prof_.op_recorded[op][b] != 0) {
+        GinOpProfile& opp = bp.ops[op];
+        opp.recorded = true;
+        opp.start_ms = elapsed_from_anchor(prof_op_start_events_[op][b]);
+        opp.end_ms = elapsed_from_anchor(prof_op_end_events_[op][b]);
+        opp.in_proxy = (last_prof_.op_in_proxy[op][b] != 0);
+        opp.window_id = last_prof_.op_window[op][b];
+        opp.blocks = last_prof_.op_blocks[op][b];
+      }
+    }
+  }
+
+  out.windows = last_prof_.windows;
+  for (GinWindowProfile& wp : out.windows) {
+    if (wp.has_gpu_ms && wp.window_id < kMaxProfWindows) {
+      wp.gpu_ms = elapsed_from_anchor(prof_window_mark_events_[wp.window_id]);
+    }
+  }
+  return out;
+}
+
+bool GinGradCommScheduler::CheckOpQueueBlocker(OpQueue queue,
+                                               int bucket,
+                                               Blocker* blocker) const {
+  switch (queue) {
+    case OpQueue::kIntraCopy:
+      return BlockedIntraCopy(bucket, blocker);
+    case OpQueue::kIntraSum:
+      return BlockedIntraSum(bucket, blocker);
+    case OpQueue::kDensePut:
+      return BlockedDensePut(bucket, blocker);
+    case OpQueue::kDenseFinalSum:
+      return BlockedDenseFinalSum(bucket, blocker);
+    case OpQueue::kExpertPut:
+      return BlockedExpertPut(bucket, blocker);
+    case OpQueue::kExpertFinalSum:
+      return BlockedExpertFinalSum(bucket, blocker);
+  }
+  return false;
 }
 
 // Per op: "released/buckets", the next bucket of the fixed order when it has
@@ -1585,35 +2264,45 @@ std::string GinGradCommScheduler::StuckReportLocked() const {
     int position;
     int previous;  // position of the previous op, -1 = use ready_
     const char* not_reached;
-    int which;
+    OpQueue queue;
   };
   const OpRow rows[] = {
-      {"dense intra copy", false, pos_intra_copy_, -1, "is not ready yet", 0},
+      {"dense intra copy",
+       false,
+       pos_intra_copy_,
+       -1,
+       "is not ready yet",
+       OpQueue::kIntraCopy},
       {"dense intra sum",
        false,
        pos_intra_sum_,
        pos_intra_copy_,
        "has not had its intra copy released",
-       1},
+       OpQueue::kIntraSum},
       {"dense put",
        false,
        pos_dense_put_,
        pos_intra_sum_,
        "has not had its intra sum released",
-       2},
+       OpQueue::kDensePut},
       {"dense final sum",
        false,
        pos_dense_final_sum_,
        pos_dense_put_,
        "has not had its put released",
-       3},
-      {"expert put", true, pos_expert_put_, -1, "is not ready yet", 4},
+       OpQueue::kDenseFinalSum},
+      {"expert put",
+       true,
+       pos_expert_put_,
+       -1,
+       "is not ready yet",
+       OpQueue::kExpertPut},
       {"expert final sum",
        true,
        pos_expert_final_sum_,
        pos_expert_put_,
        "has not had its put released",
-       5},
+       OpQueue::kExpertFinalSum},
   };
   std::ostringstream text;
   bool first_row = true;
@@ -1641,26 +2330,7 @@ std::string GinGradCommScheduler::StuckReportLocked() const {
     for (int item_index = 0; item_index < listed; ++item_index) {
       const int bucket = reached_buckets[item_index];
       Blocker blocker;
-      switch (row.which) {
-        case 0:
-          BlockedIntraCopy(bucket, &blocker);
-          break;
-        case 1:
-          BlockedIntraSum(bucket, &blocker);
-          break;
-        case 2:
-          BlockedDensePut(bucket, &blocker);
-          break;
-        case 3:
-          BlockedDenseFinalSum(bucket, &blocker);
-          break;
-        case 4:
-          BlockedExpertPut(bucket, &blocker);
-          break;
-        default:
-          BlockedExpertFinalSum(bucket, &blocker);
-          break;
-      }
+      CheckOpQueueBlocker(row.queue, bucket, &blocker);
       text << (item_index == 0 ? ": " : ", ") << "bucket " << bucket;
       if (blocker.counter == 0) {
         // remote condition met, it only queues behind the previous bucket
@@ -1680,6 +2350,31 @@ std::string GinGradCommScheduler::StuckReportLocked() const {
     }
     if (static_cast<int>(reached_buckets.size()) > listed) {
       text << ", ... " << static_cast<int>(reached_buckets.size()) - listed
+           << " more";
+    }
+  }
+  if (!relay_gather_pending_.empty()) {
+    text << "; relay gather pending " << relay_gather_pending_.size();
+    const int listed = std::min(static_cast<int>(relay_gather_pending_.size()),
+                                kStuckMaxItems);
+    for (int i = 0; i < listed; ++i) {
+      const int entry = relay_gather_pending_[i];
+      const int bucket = gather_[entry].gather_desc.bucket;
+      Blocker blocker;
+      BlockedRelayGather(entry, &blocker);
+      text << (i == 0 ? ": " : ", ") << "bucket " << bucket;
+      if (blocker.counter == 0) {
+        text << " is ready";
+      } else {
+        text << " waits for " << CounterName(blocker.counter)
+             << " (node-local sender " << blocker.sender
+             << ") of peer group rank " << blocker.peer << ": current "
+             << blocker.value << " / target " << blocker.target;
+      }
+    }
+    if (static_cast<int>(relay_gather_pending_.size()) > listed) {
+      text << ", ... "
+           << static_cast<int>(relay_gather_pending_.size()) - listed
            << " more";
     }
   }

@@ -142,6 +142,8 @@ message DygraphShardingConfig {
   // parameters, independent of the gradient bucket size comm_buffer_size_MB.
   // <= 0: the partition uses comm_buffer_size_MB.
   optional double muon_owner_partition_mb = 22 [ default = 0.0 ];
+  // Number of NCCL GIN contexts requested per device communicator (>= 1).
+  optional int32 gin_overlap_contexts = 23 [ default = 2 ];
 }
 
 message HybridConfig {

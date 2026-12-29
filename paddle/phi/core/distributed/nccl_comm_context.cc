@@ -53,6 +53,7 @@ struct NCCLCommContext::DeviceApiState {
   std::unordered_map<void*, std::vector<void*>> lsa_window_bases;
   bool has_dev_comm{false};
   int requested_gin_context_count{0};
+  bool requested_gin_rail_only{false};
   NCCLDevCommInfo dev_comm_info;
 #ifdef PADDLE_WITH_GIN_OVERLAP
   ncclDevComm dev_comm{};
@@ -127,6 +128,7 @@ void NCCLCommContext::CreateNCCLComm(
     FreeAllHostWindowMemory();
     device_api_->has_dev_comm = false;
     device_api_->requested_gin_context_count = 0;
+    device_api_->requested_gin_rail_only = false;
     device_api_->dev_comm_info = NCCLDevCommInfo{};
   }
   if (param > 0 && phi::dynload::ncclCommInitRank2.IsValid()) {
@@ -303,7 +305,8 @@ bool NCCLCommContext::IsDevCommSupported() {
 #endif
 }
 
-NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
+NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count,
+                                                    bool rail_only) {
 #ifdef PADDLE_WITH_GIN_OVERLAP
   DeviceApiState& device_api = *device_api_;
   if (device_api.has_dev_comm) {
@@ -315,6 +318,14 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
             "hint of %d, but got %d.",
             device_api.requested_gin_context_count,
             gin_context_count));
+    PADDLE_ENFORCE_EQ(
+        rail_only,
+        device_api.requested_gin_rail_only,
+        common::errors::InvalidArgument(
+            "The device communicator was created with rail_only=%s, "
+            "but got rail_only=%s.",
+            device_api.requested_gin_rail_only ? "true" : "false",
+            rail_only ? "true" : "false"));
     return device_api.dev_comm_info;
   }
   PADDLE_ENFORCE_EQ(
@@ -324,7 +335,23 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
           "The loaded NCCL library is older than 2.30.7 or does not provide "
           "the device API entry points (ncclDevCommCreate, "
           "ncclDevCommDestroy, ncclGetLsaDevicePointer, "
-          "ncclCommWindowRegister); NCCL 2.30.7 or newer is required."));
+          "ncclCommWindowRegister); NCCL 2.30.7 or newer is required "
+          "(runtime NCCL 2.31.0 or newer for rail_only=true)."));
+  if (rail_only) {
+    // GDAKI rankStride support (honoring NCCL_GIN_CONNECTION_RAIL instead of
+    // silently falling back to full-mesh QPs) was introduced in NCCL 2.31.0.
+    int nccl_version = 0;
+    NCCL_CHECK(phi::dynload::ncclGetVersion(&nccl_version));
+    if (nccl_version < 23100) {
+      PADDLE_THROW(common::errors::Unimplemented(
+          "Rail-only GIN (NCCL_GIN_CONNECTION_RAIL) requires runtime NCCL "
+          "2.31.0 or newer (version code >= 23100), because older NCCL "
+          "versions ignore rankStride in GDAKI and silently fall back to "
+          "NCCL_GIN_CONNECTION_FULL, but the loaded NCCL version code is %d. "
+          "Please upgrade NCCL to 2.31.0 or newer.",
+          nccl_version));
+    }
+  }
   PADDLE_ENFORCE_NOT_NULL(
       nccl_comm_,
       common::errors::PreconditionNotMet(
@@ -337,14 +364,26 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
                         gin_context_count));
   ncclDevCommRequirements_t requirements =
       NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
-  requirements.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+  requirements.ginConnectionType =
+      rail_only ? NCCL_GIN_CONNECTION_RAIL : NCCL_GIN_CONNECTION_FULL;
   requirements.ginContextCount = gin_context_count;
   requirements.ginSignalCount = 1;
   requirements.ginCounterCount = 0;
-  NCCL_CHECK(phi::dynload::ncclDevCommCreate(
-      nccl_comm_, &requirements, &device_api.dev_comm));
+  const ncclResult_t dev_comm_res = phi::dynload::ncclDevCommCreate(
+      nccl_comm_, &requirements, &device_api.dev_comm);
+  if (dev_comm_res != ncclSuccess) {
+    PADDLE_THROW(common::errors::External(
+        "ncclDevCommCreate failed with %s (rail_only=%s, "
+        "gin_context_count=%d): %s. Check that the cluster, NCCL version, and "
+        "GPU Direct RDMA / GIN network configuration support NCCL GIN.",
+        rail_only ? "NCCL_GIN_CONNECTION_RAIL" : "NCCL_GIN_CONNECTION_FULL",
+        rail_only ? "true" : "false",
+        gin_context_count,
+        phi::dynload::ncclGetErrorString(dev_comm_res)));
+  }
   device_api.has_dev_comm = true;
   device_api.requested_gin_context_count = gin_context_count;
+  device_api.requested_gin_rail_only = rail_only;
   device_api.dev_comm_info.dev_comm = &device_api.dev_comm;
   device_api.dev_comm_info.rank = device_api.dev_comm.rank;
   device_api.dev_comm_info.nranks = device_api.dev_comm.nRanks;
@@ -352,18 +391,20 @@ NCCLDevCommInfo NCCLCommContext::GetOrCreateDevComm(int gin_context_count) {
   device_api.dev_comm_info.lsa_size = device_api.dev_comm.lsaSize;
   device_api.dev_comm_info.gin_context_count =
       static_cast<int>(device_api.dev_comm.ginContextCount);
+  device_api.dev_comm_info.gin_rail_only = rail_only;
   VLOG(3) << "Created NCCL device communicator: rank "
           << device_api.dev_comm_info.rank << "/"
           << device_api.dev_comm_info.nranks << ", lsa rank "
           << device_api.dev_comm_info.lsa_rank << "/"
           << device_api.dev_comm_info.lsa_size << ", "
-          << device_api.dev_comm_info.gin_context_count << " GIN contexts";
+          << device_api.dev_comm_info.gin_context_count << " GIN contexts"
+          << ", connection=" << (rail_only ? "RAIL" : "FULL");
   return device_api.dev_comm_info;
 #else
   PADDLE_THROW(common::errors::Unavailable(
       "Paddle was not built with PADDLE_WITH_GIN_OVERLAP (the NCCL device "
-      "API: NCCL 2.30.7 or newer with nccl_device.h, CUDA 13.0 or newer, "
-      "sm_90 or newer)."));
+      "API: NCCL 2.30.7 or newer with nccl_device.h, runtime NCCL 2.31.0 or "
+      "newer for rail_only=true, CUDA 13.0 or newer, sm_90 or newer)."));
 #endif
 }
 
@@ -387,6 +428,7 @@ void NCCLCommContext::DestroyDevComm() {
 #endif
   device_api_->has_dev_comm = false;
   device_api_->requested_gin_context_count = 0;
+  device_api_->requested_gin_rail_only = false;
   device_api_->dev_comm_info = NCCLDevCommInfo{};
 }
 

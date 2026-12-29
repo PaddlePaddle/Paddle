@@ -34,7 +34,8 @@ class NCCLConfig {
       const int nchannels = -1,
       const std::string& algoStr = "",
       const std::string& protoStr = "",
-      const int cta_policy = -1);
+      const int cta_policy = -1,
+      const int num_rma_ctx = -1);
   ncclConfig_t* GetOrigin();
   ncclMemOptConfig_t* GetMemOpt();
 
@@ -46,7 +47,8 @@ class NCCLConfig {
              const int nchannels,
              const std::string& algoStr,
              const std::string& protoStr,
-             const int cta_policy = -1);
+             const int cta_policy = -1,
+             const int num_rma_ctx = -1);
   ~NCCLConfig();
 
  private:
@@ -63,6 +65,10 @@ class NCCLConfig {
   // NCCL 2.30.7 or newer and only takes effect for buffers registered as
   // symmetric memory windows.
   const int cta_policy_;
+  // Number of Host RMA proxy contexts (ncclConfig_t.numRmaCtx), or -1 to leave
+  // the decision to NCCL (NCCL_CONFIG_UNDEF_INT). Setting 0 disables the Host
+  // RMA proxy thread and RMA QP setup for this communicator.
+  const int num_rma_ctx_;
 
   ncclMemOptConfig_t* nccl_memopt_config_ptr{nullptr};
 

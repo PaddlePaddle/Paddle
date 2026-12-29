@@ -45,10 +45,11 @@
 //
 // Ops of a dense bucket (rank (node_index, rank_in_node) owns column
 // rank_in_node, i.e. blocks {n * ranks_per_node + rank_in_node}):
-//   1. INTRA_COPY: CopyToPeers writes this rank's blocks of column l into this
-//      rank's row of the intra-node segment of node-local rank l, then
-//      IncrementPeerCounter adds 1 to this rank's intra-node arrival counter
-//      of the bucket on l.
+//   1. INTRA_COPY: writes this rank's blocks of column l into this rank's row
+//      of the intra-node segment of node-local rank l in ring-rotated peer
+//      order (via CopyToPeers when num_nodes == 1, or Copy2DToPeers when
+//      num_nodes > 1), then IncrementPeerCounter adds 1 to this rank's
+//      intra-node arrival counter of the bucket on l.
 //   2. INTRA_SUM: each block of this rank's column becomes the sum over the
 //      node (LaunchIntraNodeSum, in place), then IncrementPeerCounter returns
 //      an intra-node credit to the other ranks of the node.
@@ -60,9 +61,13 @@
 // An expert bucket has PUT (to every other rank of the expert group) and
 // FINAL_SUM (with an expert credit). A Muon 2D bucket also has GATHER: after
 // FINAL_SUM this rank's shard is written to the same offset of the owner's
-// send window (CopyToPeers + IncrementPeerCounter within the node, Put across
-// nodes; each adds 1 to an arrival counter of the owner); the owner waits for
-// all shards in FinishStep().
+// send window. For multi-node, multi-rank-per-node dense 2D buckets, each
+// non-owner node first copies its shards intra-node to the local rank
+// matching the owner's rank_in_node (the relay), which then sends one
+// contiguous same-rail Put of ranks_per_node shards to the owner; otherwise
+// each rank writes directly to the owner (CopyToPeers within the node, Put
+// across nodes). Each arrival adds 1 to a counter, and the owner waits for all
+// shards in FinishStep().
 //
 // Rules
 //   - Each op starts at the next unreleased bucket of the fixed release order
@@ -80,6 +85,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -91,6 +97,7 @@
 #include <vector>
 
 #include "paddle/common/macros.h"
+#include "paddle/fluid/distributed/collective/gin_overlap/gather_route.h"
 
 namespace paddle {
 namespace distributed {
@@ -177,10 +184,89 @@ struct GinGradCommSchedulerConfig {
   int64_t credit_expert_offset{0};
   // Muon 2D buckets; empty without Muon.
   std::vector<GinGatherDesc> gather;
-  // Size of the mark ring of Release() and of the per-step tail mark ring of
-  // the proxy thread.
+  // Size of the mark ring of Release().
   int num_window_marks{1024};
-  int num_tail_marks{1024};
+};
+
+// Op index ordering across profiling arrays returned by GetStepProfile().
+enum GinProfOp : int {
+  kGinProfIntraCopy = 0,
+  kGinProfIntraSum = 1,
+  kGinProfPut = 2,
+  kGinProfFinalSum = 3,
+  kGinProfGather = 4,
+  kGinProfNumOps = 5,
+};
+
+struct GinOpProfile {
+  bool recorded{false};
+  float start_ms{0.f};
+  float end_ms{0.f};
+  bool in_proxy{false};
+  int window_id{-1};
+  int blocks{0};
+};
+
+struct GinBucketProfile {
+  int bucket{0};
+  int kind{kGinDenseBucket};
+  int64_t shard_bytes{0};
+  int64_t total_bytes{0};
+  bool is_2d{false};
+  bool is_owner{false};
+  bool has_ready{false};
+  float ready_ms{0.f};
+  std::array<GinOpProfile, kGinProfNumOps> ops;
+};
+
+// Blocker codes stored in GinWindowProfile::blockers (1..6 match remote
+// counters: intra_credit, intra_arrive, inter_credit, expert_credit,
+// inter_signal, expert_signal).
+enum GinProfBlocker : int {
+  kGinProfBlockerDone = -1,
+  kGinProfBlockerNotReady = 0,
+  kGinProfBlockerIntraCredit = 1,
+  kGinProfBlockerIntraArrive = 2,
+  kGinProfBlockerInterCredit = 3,
+  kGinProfBlockerExpertCredit = 4,
+  kGinProfBlockerInterSignal = 5,
+  kGinProfBlockerExpertSignal = 6,
+  kGinProfBlockerPrevOpPending = 7,
+  kGinProfBlockerOpNotSelected = 8,
+};
+
+struct GinWindowProfile {
+  int window_id{0};
+  bool has_gpu_ms{false};
+  float gpu_ms{0.f};
+  int ops_mask{0};
+  int intra_blocks{0};
+  int final_blocks{0};
+  // [intra_copy, intra_sum, dense_put, expert_put, dense_final_sum,
+  //  expert_final_sum, gather]
+  std::array<int, 7> released{};
+  // First GinProfBlocker code per queue [ic, is, dput, eput, dfsum, efsum].
+  std::array<int, 6> blockers{};
+};
+
+struct GinStepProfile {
+  bool valid{false};
+  int64_t step{0};
+  int num_buckets{0};
+  int num_dense{0};
+  int num_expert{0};
+  int dense_ranks_per_node{1};
+  int dense_num_nodes{1};
+  int expert_size{0};
+  bool has_bwd_end{false};
+  float bwd_end_ms{0.f};
+  float finish_end_ms{0.f};
+  double proxy_wait_cpu_ms{0.0};
+  double wait_owned_gathers_cpu_ms{0.0};
+  double join_flush_cpu_ms{0.0};
+  double finish_total_cpu_ms{0.0};
+  std::vector<GinBucketProfile> buckets;
+  std::vector<GinWindowProfile> windows;
 };
 
 class GinGradCommScheduler {
@@ -190,9 +276,10 @@ class GinGradCommScheduler {
 
   // Bucket `bucket` is complete. `scale` is the factor of the reduce op (1/N
   // for AVG, 1 for SUM), applied in its FINAL_SUM. Raises on a second report
-  // of the same bucket in this step. While idle it only records the bucket;
-  // while the proxy thread runs it also records a mark on the compute stream
-  // that the bucket's ops wait on, and wakes the proxy thread.
+  // of the same bucket in this step. Records `ready_event_[bucket]` on the
+  // compute stream in both idle and running states so every op of the bucket
+  // waits on its own ready event; while the proxy thread runs it also
+  // publishes the bucket and wakes the proxy thread.
   void BucketReady(int bucket, float scale);
 
   // Records a mark on the compute stream and tries the selected ops once each
@@ -203,27 +290,47 @@ class GinGradCommScheduler {
   // Raises with the op and bucket when a submission fails.
   void Release(int ops, int intra_sum_blocks, int final_sum_blocks);
 
-  // Hands release over to the proxy thread, which loops over the ops until
-  // the step is released; its INTRA_SUM / FINAL_SUM kernels use
-  // intra_sum_blocks / final_sum_blocks blocks. Called again while the proxy
-  // thread runs, it gives the proxy thread a new mark and leaves the block
-  // counts unchanged.
+  // Hands release over to the proxy thread under a fixed handover mark
+  // recorded on the compute stream; the proxy thread loops over the ops until
+  // the step is released, using intra_sum_blocks / final_sum_blocks for
+  // INTRA_SUM / FINAL_SUM until FinishStep() signals that GPU backward has
+  // completed. Does nothing unless idle.
   void ReleaseAsync(int intra_sum_blocks, int final_sum_blocks);
 
-  // Ends the step: checks that every bucket was reported, hands over to the
-  // proxy thread if that has not happened (its sums then use 16 / 64 blocks,
-  // the counts of the pre window), and waits for the step to be
-  // released (raises with a per-op report after timeout_s seconds). Then the
-  // owner waits for its 2D buckets, the compute stream waits on the final
-  // events of every bucket and on this step's gathers, the GIN contexts of
-  // both groups are flushed on the compute stream, and the next step begins.
-  // When FinishStep() raises, the per-step state is not reset and the
-  // scheduler cannot be used again: the caller must stop training instead of
-  // calling BucketReady() / FinishStep() for another step.
+  // Ends the step: checks that every bucket was reported, records
+  // `bwd_end_event_` on the compute stream so the proxy thread can upgrade
+  // tail sum kernels to full-SM block counts once GPU backward completes,
+  // hands over to the proxy thread if that has not happened (its sums start
+  // at 16 / 64 blocks before upgrading once `bwd_end_event_` completes), and
+  // waits for the step to be released (raises with a per-op report after
+  // timeout_s seconds). Then the owner waits for its 2D buckets, the compute
+  // stream waits on the final events of every bucket and on this step's
+  // gathers, the GIN contexts of both groups are flushed on the compute
+  // stream, and the next step begins. When FinishStep() raises, the per-step
+  // state is not reset and the scheduler cannot be used again: the caller
+  // must stop training instead of calling BucketReady() / FinishStep() for
+  // another step.
   void FinishStep(double timeout_s);
 
   // Number of steps finished by FinishStep().
   int64_t CompletedSteps() const;
+
+  // Reconfigures the release orders and per-bucket recv-pool slots / depths
+  // between steps (must be called while idle after FinishStep() and after a
+  // global device sync + barrier over each affected group so no peer is still
+  // reading old recv slots). Only recv_offset and depth fields of `buckets`
+  // may change; monotonic host-window counters and step_ are preserved.
+  void ReconfigureOrder(const std::vector<GinBucketDesc>& buckets,
+                        const std::vector<int>& dense_order,
+                        const std::vector<int>& expert_order);
+
+  // Dynamic per-step GPU-event profiling API (disabled by default; events are
+  // lazily allocated on first enable).
+  void SetProfiling(bool enabled);
+  bool IsProfiling() const;
+  void RecordProfileAnchor();
+  void RecordProfileBwdEnd();
+  GinStepProfile GetStepProfile();
 
  private:
   DISABLE_COPY_AND_ASSIGN(GinGradCommScheduler);
@@ -256,18 +363,15 @@ class GinGradCommScheduler {
 
   struct GatherEntry {
     GinGatherDesc gather_desc;
-    bool is_owner{false};
-    // Owner only: senders on other nodes and node-local indices of the
-    // senders on this node.
-    int num_inter_senders{0};
-    std::vector<int> intra_senders;
+    GinGatherRoute route;
   };
 
   void InitGroup(int kind,
                  ProcessGroupNCCL* pg,
                  const GinGroupWindows& windows);
-  void CheckTables(const GinGradCommSchedulerConfig& config) const;
-  void CreateStreamsAndEvents(int num_window_marks, int num_tail_marks);
+  void CheckTables(const std::vector<GinBucketDesc>& buckets,
+                   const std::vector<int>& expert_order) const;
+  void CreateStreamsAndEvents(int num_window_marks);
   void DestroyStreamsAndEvents();
 
   const Group& GroupOf(int bucket) const;
@@ -288,21 +392,24 @@ class GinGradCommScheduler {
   void SubmitDenseFinalSum(int bucket);
   void SubmitExpertFinalSum(int bucket);
   void SubmitGatherPut(int entry, cudaEvent_t wait_event);
+  void DispatchGather(int entry, cudaEvent_t wait_event);
   void JoinBucket(int bucket, cudaStream_t stream) const;
   void Submit(int op, int bucket, const std::function<void()>& submit);
 
   // The per-op release functions; the only place the release rules live.
   // Each returns whether it released anything.
   bool ReleaseIntraCopy();
-  bool ReleaseIntraSum();
+  bool ReleaseIntraSum(bool in_proxy);
   bool ReleasePut();
   bool ReleaseFinalSum(bool in_proxy);
   bool ReleaseGather(cudaEvent_t mark);
+  bool BlockedRelayGather(int entry, Blocker* blocker) const;
+  bool ReleaseRelayGathers();
   void AfterFinalSum(int bucket, bool in_proxy);
+  void MaybeUpgradeTailSumBlocks();
 
   bool IsStepDone() const;
-  int RecordTailMark();
-  void StartProxy(int slot, int intra_sum_blocks, int final_sum_blocks);
+  void StartProxy(int intra_sum_blocks, int final_sum_blocks);
   bool ConsumePublished();
   int RunStep();
   void ProxyMain();
@@ -311,9 +418,35 @@ class GinGradCommScheduler {
   void ResetStep();
   void Fail(int op, int bucket, const std::string& what);
   std::string ErrorText() const;
+  enum class OpQueue : int {
+    kIntraCopy = 0,
+    kIntraSum = 1,
+    kDensePut = 2,
+    kDenseFinalSum = 3,
+    kExpertPut = 4,
+    kExpertFinalSum = 5,
+  };
+
+  bool CheckOpQueueBlocker(OpQueue queue, int bucket, Blocker* blocker) const;
   std::string StuckReportLocked() const;
+  void InitProfileEventsLocked();
+  void DestroyProfileEvents();
+  void ActivateStepProfileLocked(cudaStream_t compute_stream,
+                                 bool record_anchor = true);
+  void RecordOpProfileStart(int op_idx, int bucket, cudaStream_t stream);
+  void RecordOpProfileEnd(int op_idx,
+                          int bucket,
+                          cudaStream_t stream,
+                          int blocks = 0);
+  void SnapshotProfileLocked(double proxy_wait_cpu_ms,
+                             double wait_owned_gathers_cpu_ms,
+                             double join_flush_cpu_ms,
+                             double finish_total_cpu_ms);
 
   int device_id_{0};
+  int sm_count_{0};
+  int full_intra_sum_blocks_{0};
+  int full_final_sum_blocks_{0};
   Group groups_[2];
   int64_t credit_intra_offset_{0};
   int64_t credit_inter_offset_{0};
@@ -339,13 +472,19 @@ class GinGradCommScheduler {
   std::vector<cudaEvent_t> event_intra_sum_;
   std::vector<cudaEvent_t> event_put_;
   std::vector<cudaEvent_t> event_final_sum_;
+  // Per bucket, recorded on the compute stream by BucketReady().
+  std::vector<cudaEvent_t> ready_event_;
   // Per gather entry.
   std::vector<cudaEvent_t> event_gather_source_;
   std::vector<cudaEvent_t> event_gather_put_;
   std::vector<cudaEvent_t> window_marks_;
   int window_mark_index_{0};
-  std::vector<cudaEvent_t> tail_marks_;
-  int tail_mark_index_{0};
+  // Recorded once on the compute stream at StartProxy() and kept fixed for the
+  // entire kRun tail.
+  cudaEvent_t handover_mark_{nullptr};
+  // Recorded on the compute stream at FinishStep() entry; once completed on
+  // the GPU, the proxy thread upgrades tail sum kernels to full-SM blocks.
+  cudaEvent_t bwd_end_event_{nullptr};
 
   // ---- accumulate across steps
   int64_t step_{0};
@@ -370,9 +509,12 @@ class GinGradCommScheduler {
   cudaEvent_t current_mark_{nullptr};
   int intra_sum_blocks_{0};
   int final_sum_blocks_{0};
-  int consumed_slot_{-1};
+  bool bwd_end_reached_{false};
   std::vector<int> gather_pending_;
   std::vector<int> gather_put_entries_;
+  int next_gather_put_ctx_offset_{0};
+  std::vector<cudaEvent_t> relay_wait_event_;
+  std::vector<int> relay_gather_pending_;
   // ---- per-step, caller thread only
   std::vector<unsigned char> reported_;
   int num_reported_{0};
@@ -386,18 +528,66 @@ class GinGradCommScheduler {
   bool stop_{false};
   bool proxy_started_{false};
   int proxy_device_status_{0};
-  // Per tail mark slot of this step: the bucket BucketReady() reported with
-  // it, kSlotMarkOnly for the hand-over and ReleaseAsync() marks, or
-  // kSlotUnused. The proxy thread takes the slots in order.
-  std::vector<int> slot_bucket_;
+  // Fixed-size publish queue (length == buckets_.size()) for buckets reported
+  // while the proxy thread runs. Main thread writes at publish_tail_; proxy
+  // reads from publish_head_.
+  std::vector<int> published_buckets_;
+  int publish_head_{0};
+  int publish_tail_{0};
   // Scale of a bucket reported while the proxy thread runs.
   std::vector<float> published_scale_;
+  // Set with release semantics after FinishStep() records bwd_end_event_;
+  // read with acquire semantics by the proxy thread before querying it.
+  std::atomic<bool> bwd_end_recorded_{false};
   // Failure recorded by a release function.
   int err_op_{0};
   int err_bucket_{-1};
   std::string err_what_;
   // Submission in progress: op * activity scale + bucket + 1, 0 = none.
   std::atomic<int> activity_{0};
+
+  // ---- dynamic GPU-event profiling state (lazily allocated on first enable)
+  static constexpr int kMaxProfWindows = 512;
+  bool profile_enabled_{false};
+  bool step_prof_active_{false};
+  bool prof_events_initialized_{false};
+  bool prof_anchor_recorded_{false};
+  bool prof_bwd_end_recorded_{false};
+  bool prof_in_proxy_{false};
+  int prof_current_window_{-1};
+
+  cudaEvent_t prof_anchor_event_{nullptr};
+  cudaEvent_t prof_bwd_end_event_{nullptr};
+  cudaEvent_t prof_finish_end_event_{nullptr};
+  std::vector<cudaEvent_t> prof_ready_events_;
+  std::array<std::vector<cudaEvent_t>, kGinProfNumOps> prof_op_start_events_;
+  std::array<std::vector<cudaEvent_t>, kGinProfNumOps> prof_op_end_events_;
+  std::vector<cudaEvent_t> prof_window_mark_events_;
+
+  // Live per-step profiling metadata (single writer while proxy runs).
+  std::vector<unsigned char> prof_ready_recorded_;
+  std::array<std::vector<unsigned char>, kGinProfNumOps> prof_op_recorded_;
+  std::array<std::vector<unsigned char>, kGinProfNumOps> prof_op_in_proxy_;
+  std::array<std::vector<int>, kGinProfNumOps> prof_op_window_;
+  std::array<std::vector<int>, kGinProfNumOps> prof_op_blocks_;
+  std::vector<GinWindowProfile> prof_windows_;
+
+  // Snapshot saved at end of FinishStep() for GetStepProfile() to read.
+  struct ProfSnapshot {
+    bool valid{false};
+    int64_t step{0};
+    bool bwd_end_recorded{false};
+    double proxy_wait_cpu_ms{0.0};
+    double wait_owned_gathers_cpu_ms{0.0};
+    double join_flush_cpu_ms{0.0};
+    double finish_total_cpu_ms{0.0};
+    std::vector<unsigned char> ready_recorded;
+    std::array<std::vector<unsigned char>, kGinProfNumOps> op_recorded;
+    std::array<std::vector<unsigned char>, kGinProfNumOps> op_in_proxy;
+    std::array<std::vector<int>, kGinProfNumOps> op_window;
+    std::array<std::vector<int>, kGinProfNumOps> op_blocks;
+    std::vector<GinWindowProfile> windows;
+  } last_prof_;
 
   std::thread proxy_;
 };

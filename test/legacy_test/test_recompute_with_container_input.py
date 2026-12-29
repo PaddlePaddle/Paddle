@@ -14,16 +14,25 @@
 
 """Recompute parameter-scan regression: containers in the segment call.
 
-``recompute`` (reentrant) flattens the whole call -- dataclasses, dicts,
-nested tuples, namedtuples and ``__recompute_tree__`` objects -- and gives every
-Tensor its own gradient slot (see ``_rc_flatten``). These tests assert that the
-flattened path is elementwise identical to the eager (no-recompute) baseline for
-every container shape, including the residual shape where a container Tensor is
-consumed both inside the segment and directly in the outer loss.
+``recompute`` (reentrant) does NOT flatten nested containers by default: a
+dict / dataclass / list / tuple / namedtuple is kept by reference as a constant
+slot (preserving object identity across replay and allocating no gradient-slot
+buffers for its tensors). Only a top-level tuple's direct Tensor elements are
+expanded. Flattening is opt-in: objects implementing
+``__recompute_tree__`` are flattened by default, while generic containers opt
+in via ``__recompute_flatten__ = True`` or ``recompute(..., flatten_containers=True)``.
+Once flattened, every reachable grad-requiring (``stop_gradient=False``) Tensor
+gets its own gradient slot while ``stop_gradient=True`` Tensors stay by
+reference (no slot / ``save_for_backward`` hold, identity preserved); the
+flattened path must be elementwise identical to the eager (no-recompute)
+baseline, including the residual shape where a container Tensor is consumed
+both inside the segment and directly in the outer loss.
 """
 
 import dataclasses
+import gc
 import unittest
+import weakref
 from collections import namedtuple
 
 import numpy as np
@@ -147,6 +156,27 @@ def _seg(q, k, v, core_ctx, extra, const):
 
 
 class TestRecomputeContainerInput(unittest.TestCase):
+    def test_input_released_without_cyclic_gc(self):
+        def run():
+            x = paddle.to_tensor([2.0, 3.0], stop_gradient=False)
+            y = recompute(
+                lambda hidden_states: hidden_states.square(),
+                hidden_states=x,
+                preserve_rng_state=False,
+            )
+            y.sum().backward()
+            self.assertEqual(x.grad.tolist(), [4.0, 6.0])
+            return weakref.ref(x)
+
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            ref = run()
+            self.assertIsNone(ref())
+        finally:
+            if was_enabled:
+                gc.enable()
+
     def _run(self, use_recompute, dual_consumer=False):
         paddle.seed(0)
         x_src = paddle.rand([2, 4, 8])
@@ -171,7 +201,16 @@ class TestRecomputeContainerInput(unittest.TestCase):
         )
         extra = {"e": e, "n": 2}
         if use_recompute:
-            out = recompute(lambda *a: _seg(*a), q, k, k, core_ctx, extra, 1)
+            out = recompute(
+                lambda *a: _seg(*a),
+                q,
+                k,
+                k,
+                core_ctx,
+                extra,
+                1,
+                flatten_containers=True,
+            )
         else:
             out = _seg(q, k, k, core_ctx, extra, 1)
         loss = out.sum()
@@ -211,7 +250,9 @@ class TestRecomputeContainerInput(unittest.TestCase):
         q.stop_gradient = False
         x = paddle.rand([2, 4, 8])
         x.stop_gradient = False
-        rope = paddle.ones([2, 4, 8])  # stop_gradient=True -> slot returns None
+        rope = paddle.ones(
+            [2, 4, 8]
+        )  # stop_gradient=True -> kept by reference, grad stays None
         ctx = _CoreCtx(
             layer_number=0,
             indexer=_IndexerCtx(x=x, qr=rope, input_ids=None),
@@ -227,18 +268,20 @@ class TestRecomputeContainerInput(unittest.TestCase):
             q,
             q,
             ctx,
+            flatten_containers=True,
         )
         out.sum().backward()
         self.assertIsNotNone(q.grad)
         self.assertIsNotNone(x.grad)
         self.assertIsNone(rope.grad)
 
-    def test_unread_tensor_in_container_requires_stop_gradient(self):
-        """A ``stop_gradient=False`` tensor inside a dataclass / dict that the
-        segment never reads receives a zero gradient in backward (value-wise
+    def test_unread_tensor_in_container_zero_grad_fallback(self):
+        """An unread ``stop_gradient=False`` tensor inside a flattened
+        dataclass / dict receives a zero gradient in backward (value-wise
         equivalent to eager's no contribution), and its producer gets zero
-        grad. Marking the unused tensor ``stop_gradient=True`` behaves the same
-        and read-input gradients still match the eager baseline."""
+        grad. Marking the unused tensor ``stop_gradient=True`` instead leaves
+        its producer with no grad at all. In both cases the read inputs still
+        match the eager baseline."""
 
         @dataclasses.dataclass
         class _Ctx:
@@ -270,7 +313,13 @@ class TestRecomputeContainerInput(unittest.TestCase):
             ctx = _Ctx(read=r, unused=u)
             extra = {"read": r * 4.0}
             if use_recompute:
-                out = recompute(lambda *a: seg(*a), q, ctx, extra)
+                out = recompute(
+                    lambda *a: seg(*a),
+                    q,
+                    ctx,
+                    extra,
+                    flatten_containers=True,
+                )
             else:
                 out = seg(q, ctx, extra)
             out.sum().backward()
@@ -317,7 +366,7 @@ class TestRecomputeContainerInput(unittest.TestCase):
         self.assertIsNone(rc["u_src"])
         self.assertIsNone(eager["u_src"])
 
-    def test_gradless_leaf_slot_matches_eager_or_rejects(self):
+    def test_gradless_leaf_slot_matches_eager(self):
         """A ``stop_gradient=False`` leaf the segment produces no gradient for
         -- never read, read only through an internal ``.detach()`` / a
         non-differentiable op, or only reaching a ``stop_gradient=True``
@@ -452,7 +501,14 @@ class TestRecomputeContainerInput(unittest.TestCase):
             _FrozenCtx(layer_number=3, indexer=idx),
             _CtxWithInitVar(layer_number=3, indexer=idx),
         ):
-            out = recompute(lambda *a: seg(*a), q, q, q, ctx)
+            out = recompute(
+                lambda *a: seg(*a),
+                q,
+                q,
+                q,
+                ctx,
+                flatten_containers=True,
+            )
             out.sum().backward()
             self.assertIsNotNone(q.grad)
             self.assertIsNotNone(x.grad)
@@ -493,7 +549,14 @@ class TestRecomputeContainerInput(unittest.TestCase):
             mkw = kw * 7.0
             if use_recompute:
                 out = recompute(
-                    _seg_containers, q_src, k_src, pair, tup, lst, mykw=mkw
+                    _seg_containers,
+                    q_src,
+                    k_src,
+                    pair,
+                    tup,
+                    lst,
+                    mykw=mkw,
+                    flatten_containers=True,
                 )
             else:
                 out = _seg_containers(q_src, k_src, pair, tup, lst, mykw=mkw)
@@ -526,8 +589,10 @@ class TestRecomputeContainerInput(unittest.TestCase):
     def test_dict_subclass_rebuild(self):
         """defaultdict / Counter as recompute inputs: ``type(node)(generator)``
         would raise TypeError / mis-treat them as plain elements; the
-        copy+clear+rebuild-by-key path must preserve ``default_factory`` and
-        the counts."""
+        copy+clear+rebuild-by-key path must preserve the subclass type,
+        ``default_factory`` and the counts. The rebuilt objects are handed to
+        ``seg`` on the backward replay, so the asserts inside ``seg`` fail if
+        the rebuild drops any of these (e.g. falls back to a plain dict)."""
         from collections import Counter, defaultdict
 
         paddle.seed(0)
@@ -539,9 +604,17 @@ class TestRecomputeContainerInput(unittest.TestCase):
         cnt = Counter({"scale": 3})
 
         def seg(qq, extra, counter):
+            # Rebuild fidelity: subclass type, default_factory and counts must
+            # survive; a missing key must still yield default_factory().
+            self.assertIs(type(extra), defaultdict)
+            self.assertIs(extra.default_factory, float)
+            self.assertEqual(extra["n"], 2)
+            self.assertEqual(extra["missing"], 0.0)
+            self.assertIs(type(counter), Counter)
+            self.assertEqual(counter["scale"], 3)
             return qq + extra["e"] * extra["n"] + qq * counter["scale"]
 
-        out = recompute(seg, q, dd, cnt)
+        out = recompute(seg, q, dd, cnt, flatten_containers=True)
         out.sum().backward()
         self.assertIsNotNone(q.grad)
         self.assertIsNotNone(e.grad)
@@ -617,7 +690,11 @@ class TestRecomputeContainerInput(unittest.TestCase):
             w = paddle.rand([2, 4, 8])
             w.stop_gradient = False
             if use_recompute:
-                kw = {"offload_indices": [2]} if offload else {}
+                kw = (
+                    {"offload_indices": [2], "flatten_containers": True}
+                    if offload
+                    else {"flatten_containers": True}
+                )
                 out = recompute(_seg_offload, q, [a, b], w, **kw)
             else:
                 out = _seg_offload(q, [a, b], w)
@@ -637,6 +714,378 @@ class TestRecomputeContainerInput(unittest.TestCase):
                 atol=1e-7,
                 err_msg=f"{name} offload recompute != eager",
             )
+
+    def test_offload_indices_out_of_range_rejected(self):
+        """``offload_indices`` indexes the flattened leaf list. An index that
+        was valid for the old (unflattened) argument list but exceeds
+        ``len(leaves)`` must raise ``ValueError`` up front, not silently no-op
+        in forward then crash with IndexError in backward."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        a = paddle.rand([2, 4, 8])
+        a.stop_gradient = False
+        w = paddle.rand([2, 4, 8])
+        w.stop_gradient = False
+        # leaves of recompute(_seg_offload, q, [a], w) == [q, a, w] -> 3 slots.
+        with self.assertRaises(ValueError):
+            recompute(
+                _seg_offload,
+                q,
+                [a],
+                w,
+                offload_indices=[3],
+                flatten_containers=True,
+            )
+
+    def test_default_container_not_flattened_preserves_identity(self):
+        """Default (no flatten): a plain dict / dataclass is kept by reference
+        across forward and backward replay instead of being rebuilt from
+        leaves, so container-level state and tensor object identity survive."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        e = paddle.rand([2, 4, 8])
+        e.stop_gradient = False
+        extra = {"e": e, "n": 2}
+        seen = []
+
+        def seg(qq, d):
+            seen.append(d)
+            return qq + d["e"] * d["n"]
+
+        out = recompute(seg, q, extra)
+        out.sum().backward()
+        self.assertEqual(len(seen), 2)  # forward + backward replay
+        self.assertIs(seen[0], seen[1])
+        self.assertIsNotNone(q.grad)
+        np.testing.assert_allclose(
+            e.grad.numpy(),
+            np.full([2, 4, 8], 2.0, dtype="float32"),
+            rtol=1e-5,
+            atol=1e-7,
+        )
+
+    def test_default_unread_nested_tensor_has_no_grad_slot(self):
+        """Default (no flatten): an unread tensor inside an unmarked container
+        is not a PyLayer leaf, so no zero-gradient fallback buffer is allocated
+        and its producer receives no gradient (eager semantics)."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        u_src = paddle.rand([2, 4, 8])
+        u_src.stop_gradient = False
+        unused = u_src * 3.0
+
+        def seg(qq, d):
+            return qq.sum(-1, keepdim=True)
+
+        out = recompute(seg, q, {"unused": unused})
+        out.sum().backward()
+        self.assertIsNotNone(q.grad)
+        self.assertIsNone(u_src.grad)
+
+    def test_container_opt_in_marker(self):
+        """Manual opt-in: ``__recompute_flatten__ = True`` on a dataclass class
+        or a dict subclass flattens that container's tensors into leaf slots
+        without a call-level flag."""
+
+        @dataclasses.dataclass
+        class _MarkedCtx:
+            __recompute_flatten__ = True
+            x: paddle.Tensor
+
+        class _MarkedDict(dict):
+            __recompute_flatten__ = True
+
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        x_src = paddle.rand([2, 4, 8])
+        x_src.stop_gradient = False
+        d_src = paddle.rand([2, 4, 8])
+        d_src.stop_gradient = False
+        ctx = _MarkedCtx(x=x_src * 2.0)
+        d = _MarkedDict(e=d_src * 3.0)
+
+        def seg(qq, c, dd):
+            return qq + c.x + dd["e"]
+
+        out = recompute(seg, q, ctx, d)
+        out.sum().backward()
+        self.assertIsNotNone(q.grad)
+        np.testing.assert_allclose(
+            x_src.grad.numpy(),
+            np.full([2, 4, 8], 2.0, dtype="float32"),
+            rtol=1e-5,
+            atol=1e-7,
+        )
+        np.testing.assert_allclose(
+            d_src.grad.numpy(),
+            np.full([2, 4, 8], 3.0, dtype="float32"),
+            rtol=1e-5,
+            atol=1e-7,
+        )
+
+    def test_flattened_container_skips_stop_gradient_leaves(self):
+        """When a container is flattened, only grad-requiring tensors become
+        PyLayer leaves; ``stop_gradient=True`` tensors have no gradient to
+        carry and stay by reference in the rebuilt structure (same object
+        across replay, no slot / ``save_for_backward`` hold)."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        x_src = paddle.rand([2, 4, 8])
+        x_src.stop_gradient = False
+        x = x_src * 2.0
+        const = paddle.ones([2, 4, 8])  # stop_gradient=True
+        ctx = _CoreCtx(
+            layer_number=3,
+            indexer=_IndexerCtx(x=x, qr=const, input_ids=const),
+            rope=const,
+        )
+        seen = []
+
+        def seg(qq, cctx):
+            seen.append(cctx.rope)
+            seen.append(cctx.indexer.qr)
+            return (
+                (cctx.indexer.x * qq).sum(-1, keepdim=True)
+                + cctx.rope * 0.0
+                + cctx.indexer.qr * 0.0
+            )
+
+        out = recompute(seg, q, ctx, flatten_containers=True)
+        out.sum().backward()
+        self.assertEqual(len(seen), 4)  # forward + backward replay
+        for t in seen:
+            self.assertIs(t, const)
+        self.assertIsNotNone(q.grad)
+        self.assertIsNotNone(x_src.grad)
+        self.assertIsNone(const.grad)
+
+    def test_recompute_tree_skips_stop_gradient_leaf(self):
+        """``__recompute_tree__`` exposed tensors follow the same rule: a
+        ``stop_gradient=True`` tensor is rebuilt by reference, not detached
+        into a leaf slot."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+        const = paddle.ones([2, 4, 8])  # stop_gradient=True
+        holder = _TensorHolder(const)
+        seen = []
+
+        def seg(qq, h):
+            seen.append(h.t)
+            return qq + h.t * 0.0
+
+        out = recompute(seg, q, holder)
+        out.sum().backward()
+        self.assertEqual(len(seen), 2)
+        self.assertIs(seen[0], const)
+        self.assertIs(seen[1], const)
+        self.assertIsNotNone(q.grad)
+        self.assertIsNone(const.grad)
+
+    def test_nested_tuple_flattened_only_with_opt_in(self):
+        """A plain tuple nested inside a top-level tuple is kept by reference by
+        default: only the top-level tuple's direct Tensor elements become leaf
+        slots, the nested tuple is not flattened. With ``flatten_containers=True``
+        the nested tuple's Tensors are expanded into leaf slots too. Either way
+        the gradients match the eager baseline; the difference is the leaf /
+        slot count (a by-reference constant still carries gradient through the
+        recompute replay, it just holds no dedicated slot)."""
+
+        from paddle.distributed.fleet.recompute.recompute import _rc_flatten
+
+        a = paddle.rand([2, 4, 8])
+        a.stop_gradient = False
+        b = paddle.rand([2, 4, 8])
+        b.stop_gradient = False
+        c = paddle.rand([2, 4, 8])
+        c.stop_gradient = False
+        # Default: only the direct top-level tuple element `a` is a leaf. The
+        # single argument is the tuple (a, (b, c)); _rc_flatten takes the arg
+        # tuple, so it is wrapped as ((a, (b, c)),).
+        leaves, _ = _rc_flatten(((a, (b, c)),), {}, flatten_containers=False)
+        self.assertEqual(len(leaves), 1)
+        self.assertIs(leaves[0], a)
+        # Opt-in: the nested tuple's Tensors are expanded into leaves too.
+        leaves, _ = _rc_flatten(((a, (b, c)),), {}, flatten_containers=True)
+        self.assertEqual(len(leaves), 3)
+
+        def run(use_recompute, flatten):
+            paddle.seed(0)
+            a_src = paddle.rand([2, 4, 8])
+            a_src.stop_gradient = False
+            b_src = paddle.rand([2, 4, 8])
+            b_src.stop_gradient = False
+            c_src = paddle.rand([2, 4, 8])
+            c_src.stop_gradient = False
+            a = a_src * 2.0
+            b = b_src * 3.0
+            c = c_src * 4.0
+
+            def seg(top):
+                a_, (b_, c_) = top
+                return (
+                    a_.sum(-1, keepdim=True)
+                    + b_.sum(-1, keepdim=True)
+                    + c_.sum(-1, keepdim=True)
+                )
+
+            if use_recompute:
+                out = recompute(seg, (a, (b, c)), flatten_containers=flatten)
+            else:
+                out = seg((a, (b, c)))
+            out.sum().backward()
+            return {
+                "a_src": a_src.grad.numpy(),
+                "b_src": b_src.grad.numpy(),
+                "c_src": c_src.grad.numpy(),
+            }
+
+        eager = run(use_recompute=False, flatten=False)
+        for flatten in (False, True):
+            rc = run(use_recompute=True, flatten=flatten)
+            for name in ("a_src", "b_src", "c_src"):
+                np.testing.assert_allclose(
+                    rc[name],
+                    eager[name],
+                    rtol=1e-5,
+                    atol=1e-7,
+                    err_msg=f"{name} nested-tuple(flatten={flatten}) != eager",
+                )
+
+    def test_cyclic_container_raises_value_error(self):
+        """A container that directly or transitively contains itself is
+        rejected with a clear ``ValueError`` when flattening is requested,
+        rather than a ``RecursionError`` from unbounded recursion."""
+        paddle.seed(0)
+        q = paddle.rand([2, 4, 8])
+        q.stop_gradient = False
+
+        # dict that contains itself under a second key.
+        d = {"q": q}
+        d["self"] = d
+        with self.assertRaises(ValueError):
+            recompute(
+                lambda qq, dd: qq + dd["q"],
+                q,
+                d,
+                flatten_containers=True,
+            )
+
+        # list that contains itself as its own element.
+        lst = [q]
+        lst.append(lst)
+        with self.assertRaises(ValueError):
+            recompute(
+                lambda qq, ll: qq + ll[0],
+                q,
+                lst,
+                flatten_containers=True,
+            )
+
+    def test_shared_container_reachable_by_two_paths(self):
+        """A container reachable through two sibling paths (a DAG) is flattened
+        in both, and a Tensor shared by both paths is deduped to a single
+        gradient slot (one hold, same object). Gradients match the eager
+        baseline."""
+        seen = []
+
+        def run(use_recompute):
+            paddle.seed(0)
+            q_src = paddle.rand([2, 4, 8])
+            q_src.stop_gradient = False
+            s_src = paddle.rand([2, 4, 8])
+            s_src.stop_gradient = False
+            q = q_src * 2.0
+            shared = s_src * 3.0
+            box = {"v": shared}  # the same dict reachable via both elements
+
+            def seg(qq, top):
+                left, right = top
+                if use_recompute:
+                    seen.append((left, right))
+                return (
+                    qq.sum(-1, keepdim=True)
+                    + left["v"].sum(-1, keepdim=True)
+                    + right["v"].sum(-1, keepdim=True)
+                )
+
+            if use_recompute:
+                out = recompute(seg, q, (box, box), flatten_containers=True)
+            else:
+                out = seg(q, (box, box))
+            out.sum().backward()
+            return {
+                "q_src": q_src.grad.numpy(),
+                "s_src": s_src.grad.numpy(),
+            }
+
+        eager = run(False)
+        rc = run(True)
+        for name in ("q_src", "s_src"):
+            np.testing.assert_allclose(
+                rc[name],
+                eager[name],
+                rtol=1e-5,
+                atol=1e-7,
+                err_msg=f"{name} shared-container recompute != eager",
+            )
+        # forward + backward replay: the Tensor shared by both paths is the
+        # same object (deduped to a single gradient slot), not two copies.
+        self.assertEqual(len(seen), 2)
+        for left, right in seen:
+            self.assertIs(left["v"], right["v"])
+
+    def test_top_level_tensor_deduped_with_container_member(self):
+        """A grad-requiring Tensor passed both as a top-level argument and
+        inside a flattened container shares the id()-keyed dedup cache: one
+        gradient slot / one hold, not two (which would double the
+        save_for_backward hold for a large tensor). A ``stop_gradient=True``
+        top-level Tensor still keeps its own legacy slot."""
+        from paddle.distributed.fleet.recompute.recompute import _rc_flatten
+
+        x = paddle.rand([2, 4, 8])
+        x.stop_gradient = False
+        # top-level arg + flattened dict member -> a single slot.
+        leaves, _ = _rc_flatten((x, {"x": x}), {}, flatten_containers=True)
+        self.assertEqual(len(leaves), 1)
+        self.assertIs(leaves[0], x)
+        # top-level arg + top-level tuple element -> still a single slot.
+        leaves, _ = _rc_flatten((x, (x,)), {}, flatten_containers=True)
+        self.assertEqual(len(leaves), 1)
+        # stop_gradient=True top-level Tensors keep the legacy per-arg slot.
+        c = paddle.ones([2, 4, 8])  # stop_gradient=True
+        leaves, _ = _rc_flatten((c, c), {}, flatten_containers=False)
+        self.assertEqual(len(leaves), 2)
+
+        # End to end: gradients still match the eager baseline.
+
+        def run(use_recompute):
+            paddle.seed(0)
+            x_src = paddle.rand([2, 4, 8])
+            x_src.stop_gradient = False
+            x = x_src * 2.0
+            box = {"x": x}  # same Tensor as the top-level arg
+
+            def seg(t, d):
+                return t.sum(-1, keepdim=True) + d["x"].sum(-1, keepdim=True)
+
+            if use_recompute:
+                out = recompute(seg, x, box, flatten_containers=True)
+            else:
+                out = seg(x, box)
+            out.sum().backward()
+            return x_src.grad.numpy()
+
+        eager = run(False)
+        rc = run(True)
+        np.testing.assert_allclose(
+            rc, eager, rtol=1e-5, atol=1e-7, err_msg="dedup recompute != eager"
+        )
 
 
 if __name__ == "__main__":

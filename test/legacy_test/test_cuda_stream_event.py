@@ -204,6 +204,25 @@ class TestRawStream(unittest.TestCase):
             self.assertEqual(cuda_stream, stream.stream_base.cuda_stream)
             self.assertEqual(cuda_stream, stream.stream_base.raw_stream)
 
+    def test_blocking_copy_syncs_non_blocking_stream(self):
+        if paddle.is_compiled_with_cuda() and paddle.cuda.is_available():
+            side_stream = paddle.device.Stream()
+            with paddle.device.stream_guard(side_stream):
+                x = paddle.zeros([4096, 128], dtype="float32")
+                for _ in range(16):
+                    x = x + 1.0
+                # Blocking D2H via .numpy() and .item() without manual sync.
+                arr = x.numpy()
+                np.testing.assert_allclose(arr, 16.0)
+                val = float(x[0, 0].item())
+                self.assertAlmostEqual(val, 16.0)
+
+                # Small blocking H2D write followed by non-blocking stream read.
+                small = np.full((64,), 3.5, dtype=np.float32)
+                t = paddle.to_tensor(small)
+                out = t + 2.0
+                np.testing.assert_allclose(out.numpy(), 5.5)
+
 
 if __name__ == "__main__":
     unittest.main()

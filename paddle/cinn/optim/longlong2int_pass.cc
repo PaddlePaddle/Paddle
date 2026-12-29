@@ -41,6 +41,24 @@ void CastVarWithBound(cinn::ir::Var& var) {  // NOLINT
   if (var->lower_bound.defined()) ir::ElevateInt64ToInt32_(var->lower_bound);
   if (var->lower_bound.defined()) ir::ElevateInt64ToInt32_(var->lower_bound);
 }
+
+Expr CastToInt64(Expr expr) {
+  auto node = cinn::common::make_shared<ir::Cast>();
+  node->v() = expr;
+  node->set_type(cinn::common::Int(64));
+  return Expr(node);
+}
+
+void UnifyIntTypes(Expr* a, Expr* b) {
+  if ((*a)->type() == cinn::common::Int(32) &&
+      (*b)->type() == cinn::common::Int(64)) {
+    *a = CastToInt64(*a);
+  } else if ((*b)->type() == cinn::common::Int(32) &&
+             (*a)->type() == cinn::common::Int(64)) {
+    *b = CastToInt64(*b);
+  }
+}
+
 void CastBufferMeta(cinn::ir::Buffer& bf) {  // NOLINT
   if (!bf.defined()) return;
   ir::ElevateInt64ToInt32_(bf->shape);
@@ -135,6 +153,8 @@ class CastLonglong2IntMutator : public ir::IRMutator<> {
     }
     ir::IRMutator<>::Visit(&node->true_value, &node->true_value);
     ir::IRMutator<>::Visit(&node->false_value, &node->false_value);
+    UnifyIntTypes(&node->true_value, &node->false_value);
+    node->set_type(node->true_value.type());
   }
   void Visit(const ir::Min* op, Expr* expr) override {
     auto node = expr->As<ir::Min>();
@@ -151,6 +171,8 @@ class CastLonglong2IntMutator : public ir::IRMutator<> {
       ir::IRMutator<>::Visit(&node->a(), &node->a());
       ir::IRMutator<>::Visit(&node->b(), &node->b());
     }
+    UnifyIntTypes(&node->a(), &node->b());
+    node->set_type(node->a().type());
   }
   void Visit(const ir::Max* op, Expr* expr) override {
     auto node = expr->As<ir::Max>();
@@ -161,6 +183,8 @@ class CastLonglong2IntMutator : public ir::IRMutator<> {
       ir::IRMutator<>::Visit(&node->a(), &node->a());
       ir::IRMutator<>::Visit(&node->b(), &node->b());
     }
+    UnifyIntTypes(&node->a(), &node->b());
+    node->set_type(node->a().type());
   }
   void Visit(const ir::Call* op, Expr* expr) override {
     auto node = expr->As<ir::Call>();

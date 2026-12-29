@@ -185,37 +185,60 @@ void CinnCustomDevicePlugin::InitWrappers(C_CinnInterface* cif) {
 }
 
 // 2. Implement GetInstance
+//
+// Locking contract: instances_mutex guards only the map lookup and
+// publication steps. The construction path (DeviceManager::GetDeviceWithPlace,
+// GetCinnInterface, InitWrappers) runs OUTSIDE the lock to avoid holding
+// instances_mutex across phi's internal device-registry read-write lock
+// (paddle/phi/backends/device_manager.cc acquires
+// _global_device_manager_rw_lock). Holding both locks in that order would
+// create an undeclared CINN→phi lock dependency and risk an ABBA deadlock if
+// any future phi write-lock path ever calls back into GetInstance.
+//
+// Race resolution: construction is idempotent (pure reads from DeviceManager
+// and C_CinnInterface). If two threads concurrently reach the slow path for
+// the same device_type, only one try_emplace wins. The loser discards its
+// locally-constructed plugin and returns the winner's already-published
+// instance, which is correct because both constructions produce equivalent
+// objects.
 CinnCustomDevicePlugin& CinnCustomDevicePlugin::GetInstance(
     const phi::Place& place) {
+  static std::mutex instances_mutex;
   static std::unordered_map<std::string,
                             std::unique_ptr<CinnCustomDevicePlugin>>
       instances;
   std::string device_type = place.GetDeviceType();
 
-  if (instances.find(device_type) == instances.end()) {
-    // A. Retrieve the base device pointer
-    auto* device_base = phi::DeviceManager::GetDeviceWithPlace(place);
-    PADDLE_ENFORCE_NOT_NULL(
-        device_base,
-        phi::errors::NotFound("Device for %s not found.", place.DebugString()));
-
-    // B. Cast to CustomDevice and retrieve the CINN-specific C interface
-    C_CinnInterface* cif = device_base->GetCinnInterface();
-
-    // C. Check if the interface exists
-    if (cif == nullptr) {
-      LOG(FATAL) << "Custom Device [" << device_type
-                 << "] does not support CINN (C_CinnInterface is null).";
+  // Fast path: instance already published — read under lock and return.
+  {
+    std::lock_guard<std::mutex> lock(instances_mutex);
+    auto it = instances.find(device_type);
+    if (it != instances.end()) {
+      return *(it->second);
     }
-
-    // D. Create and initialize the plugin
-    auto plugin_ptr = std::make_unique<CinnCustomDevicePlugin>();
-    plugin_ptr->InitWrappers(cif);
-
-    instances[device_type] = std::move(plugin_ptr);
   }
 
-  return *instances[device_type];
+  // Slow path: construct outside the lock (may cross phi DeviceManager lock).
+  auto* device_base = phi::DeviceManager::GetDeviceWithPlace(place);
+  PADDLE_ENFORCE_NOT_NULL(
+      device_base,
+      phi::errors::NotFound("Device for %s not found.", place.DebugString()));
+
+  C_CinnInterface* cif = device_base->GetCinnInterface();
+  if (cif == nullptr) {
+    LOG(FATAL) << "Custom Device [" << device_type
+               << "] does not support CINN (C_CinnInterface is null).";
+  }
+
+  auto plugin_ptr = std::make_unique<CinnCustomDevicePlugin>();
+  plugin_ptr->InitWrappers(cif);
+
+  // Publish under lock. try_emplace is a no-op if another thread already
+  // inserted while we were constructing; `.first` then refers to the winner's
+  // entry and the locally built plugin_ptr is destroyed on return.
+  std::lock_guard<std::mutex> lock(instances_mutex);
+  auto it = instances.try_emplace(device_type, std::move(plugin_ptr)).first;
+  return *(it->second);
 }
 
 // ============================================================

@@ -30,7 +30,8 @@ std::shared_ptr<NCCLConfig> NCCLConfig::CreateNCCLConfig(
     const int nchannels,
     const std::string& algoStr,
     const std::string& protoStr,
-    const int cta_policy) {
+    const int cta_policy,
+    const int num_rma_ctx) {
   return std::make_shared<NCCLConfig>(commName,
                                       ll_buffsize,
                                       ll128_buffsize,
@@ -39,7 +40,8 @@ std::shared_ptr<NCCLConfig> NCCLConfig::CreateNCCLConfig(
                                       nchannels,
                                       algoStr,
                                       protoStr,
-                                      cta_policy);
+                                      cta_policy,
+                                      num_rma_ctx);
 }
 
 NCCLConfig::NCCLConfig(const std::string& commName,
@@ -50,7 +52,8 @@ NCCLConfig::NCCLConfig(const std::string& commName,
                        const int nchannels,
                        const std::string& algoStr,
                        const std::string& protoStr,
-                       const int cta_policy)
+                       const int cta_policy,
+                       const int num_rma_ctx)
     : commName_(commName),
       ll_buffsize_(ll_buffsize),
       ll128_buffsize_(ll128_buffsize),
@@ -60,7 +63,14 @@ NCCLConfig::NCCLConfig(const std::string& commName,
       algoStr_(algoStr),
       protoStr_(protoStr),
       cta_policy_(cta_policy),
+      num_rma_ctx_(num_rma_ctx),
       nccl_memopt_config_ptr(nullptr) {
+  PADDLE_ENFORCE_GE(
+      num_rma_ctx_,
+      -1,
+      common::errors::InvalidArgument(
+          "num_rma_ctx must be >= 0 (or -1 to leave unset), but got %d.",
+          num_rma_ctx_));
   if (phi::dynload::ncclCommGenMemOptConfig.IsValid()) {
     nccl_memopt_config_ptr = phi::dynload::ncclCommGenMemOptConfig(
         commName_.empty() ? nullptr : commName_.c_str(),
@@ -89,11 +99,31 @@ NCCLConfig::NCCLConfig(const std::string& commName,
     VLOG(3) << "NCCLConfig " << commName_ << " requests CTAPolicy "
             << cta_policy_;
   }
+  if (num_rma_ctx_ >= 0) {
+    int runtime_version = 0;
+    NCCL_CHECK(phi::dynload::ncclGetVersion(&runtime_version));
+    PADDLE_ENFORCE_GE(runtime_version,
+                      23007,
+                      common::errors::Unavailable(
+                          "num_rma_ctx needs NCCL 2.30.7 or newer, but the "
+                          "loaded library reports version %d.",
+                          runtime_version));
+    nccl_config_.numRmaCtx = num_rma_ctx_;
+    has_origin_config_ = true;
+    VLOG(3) << "NCCLConfig " << commName_ << " requests numRmaCtx "
+            << num_rma_ctx_;
+  }
 #else
   PADDLE_ENFORCE_LT(cta_policy_,
                     0,
                     common::errors::Unavailable(
                         "cta_policy needs Paddle to be compiled against NCCL "
+                        "2.30.7 or newer, but NCCL_VERSION_CODE is %d.",
+                        NCCL_VERSION_CODE));
+  PADDLE_ENFORCE_LT(num_rma_ctx_,
+                    0,
+                    common::errors::Unavailable(
+                        "num_rma_ctx needs Paddle to be compiled against NCCL "
                         "2.30.7 or newer, but NCCL_VERSION_CODE is %d.",
                         NCCL_VERSION_CODE));
 #endif
