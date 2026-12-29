@@ -50,6 +50,11 @@ std::shared_ptr<Allocation> AllocShared(const Place& place,
 }
 
 std::shared_ptr<Allocation> AllocShared(const Place& place, size_t size) {
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+  if (const auto* stream = TryGetActiveCUDAStream(place)) {
+    return AllocShared(place, size, Stream(stream->id()));
+  }
+#endif
   return MemoryUtils::Instance().AllocShared(place, size);
 }
 

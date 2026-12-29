@@ -258,11 +258,15 @@ TEST(StreamSafeCrossStreamTest, MemoryUtilsAllocUsesCurrentStream) {
     ScopedContextStreamGuard guard(ctx, &side, original);
     EXPECT_EQ(GetStream(phi::memory_utils::Alloc(place, 256)),
               side.raw_stream());
+    EXPECT_EQ(GetStream(phi::memory_utils::AllocShared(place, 256)),
+              side.raw_stream());
     EXPECT_EQ(GetStream(phi::memory_utils::Alloc(
                   place, 256, phi::Stream(original->id()))),
               original->raw_stream());
   }
   EXPECT_EQ(GetStream(phi::memory_utils::Alloc(place, 256)),
+            original->raw_stream());
+  EXPECT_EQ(GetStream(phi::memory_utils::AllocShared(place, 256)),
             original->raw_stream());
 }
 
