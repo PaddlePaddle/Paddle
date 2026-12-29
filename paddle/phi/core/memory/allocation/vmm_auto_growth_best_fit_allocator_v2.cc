@@ -23,11 +23,15 @@
 #include <limits>
 
 #include "glog/logging.h"
+#include "paddle/common/flags.h"
+#include "paddle/phi/backends/gpu/cuda/cuda_graph.h"
 #include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/memory/allocation/free_block_remap_compactor.h"
 #include "paddle/phi/core/platform/cuda_device_guard.h"
 #include "paddle/phi/core/platform/device/gpu/gpu_info.h"
 #include "paddle/phi/core/scope_guard.h"
+
+COMMON_DECLARE_bool(vmm_v2_sync_before_remap);
 
 namespace paddle {
 namespace memory {
@@ -525,6 +529,17 @@ size_t VMMAutoGrowthBestFitAllocatorV2::RemapForAllocation(
           place.DebugString(),
           Place(place_).DebugString()));
   platform::CUDADeviceGuard device_guard(place_.device);
+  if (FLAGS_vmm_v2_sync_before_remap) {
+    // Device sync is illegal during capture. Skip rather than remap unsynced.
+    if (phi::backends::gpu::CUDAGraph::IsThisThreadCapturing()) {
+      return 0;
+    }
+    // Wait before taking the pool lock and querying block/page readiness.
+    VLOG(3) << "VMM V2 sync before remap: device="
+            << static_cast<int>(place_.device)
+            << " requested=" << requested_size;
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaDeviceSynchronize());
+  }
   const auto lock_start = Clock::now();
   std::lock_guard<SpinLock> guard(spinlock_);
   const uint64_t lock_wait_us = ElapsedMicros(lock_start, Clock::now());
