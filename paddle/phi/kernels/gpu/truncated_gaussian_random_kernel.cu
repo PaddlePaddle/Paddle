@@ -348,6 +348,7 @@ void RejectionSampleFromNormal(const Context& dev_ctx,
                                double std,
                                double a,
                                double b,
+                               int seed,
                                DenseTensor* out) {
   using MT = typename MPTypeTrait<T>::Type;
   int64_t numel = out->numel();
@@ -355,7 +356,17 @@ void RejectionSampleFromNormal(const Context& dev_ctx,
   funcs::normal_distribution<MT> dist;
   funcs::normal_transform<MT> trans(static_cast<MT>(mean),
                                     static_cast<MT>(std));
-  funcs::distribution_and_transform<T>(dev_ctx, out, dist, trans);
+  uint64_t local_offset = 0;
+  auto draw = [&](DenseTensor* dst) {
+    if (seed == 0) {
+      funcs::distribution_and_transform<T>(dev_ctx, dst, dist, trans);
+    } else {
+      T* dst_data = dev_ctx.template Alloc<T>(dst);
+      local_offset += funcs::deterministic_distribution_and_transform<T>(
+          dev_ctx, dst_data, dst->numel(), dist, trans, seed, local_offset);
+    }
+  };
+  draw(out);
 
   // torch compares against bounds that were first rounded to the output dtype.
   MT lo = static_cast<MT>(static_cast<T>(a));
@@ -379,7 +390,7 @@ void RejectionSampleFromNormal(const Context& dev_ctx,
   T* fresh_data = dev_ctx.template Alloc<T>(&fresh);
   int vec_size = GetTruncatedNormalVecSize<T>(out_data, fresh_data);
   while (true) {
-    funcs::distribution_and_transform<T>(dev_ctx, &fresh, dist, trans);
+    draw(&fresh);
     flag.Reset();
     LAUNCH_WITH_VEC_SIZE(ReplaceOutOfRangeKernel,
                          vec_size,
@@ -403,6 +414,7 @@ void RejectionSampleFromUniform(const Context& dev_ctx,
                                 double std,
                                 double a,
                                 double b,
+                                int seed,
                                 DenseTensor* out) {
   using MT = typename MPTypeTrait<T>::Type;
   int64_t numel = out->numel();
@@ -423,6 +435,17 @@ void RejectionSampleFromUniform(const Context& dev_ctx,
   funcs::uniform_real_transform<MT, T> accept_trans(
       static_cast<MT>(static_cast<T>(0.0)),
       static_cast<MT>(static_cast<T>(1.0)));
+  uint64_t local_offset = 0;
+  auto draw = [&](DenseTensor* dst,
+                  const funcs::uniform_real_transform<MT, T>& tr) {
+    if (seed == 0) {
+      funcs::distribution_and_transform<T>(dev_ctx, dst, dist, tr);
+    } else {
+      T* dst_data = dev_ctx.template Alloc<T>(dst);
+      local_offset += funcs::deterministic_distribution_and_transform<T>(
+          dev_ctx, dst_data, dst->numel(), dist, tr, seed, local_offset);
+    }
+  };
 
   DenseTensor accept_rand;
   accept_rand.Resize(out->dims());
@@ -436,9 +459,8 @@ void RejectionSampleFromUniform(const Context& dev_ctx,
   T* out_data = out->data<T>();
 
   // First round proposes directly into `out`, as torch does.
-  funcs::distribution_and_transform<T>(dev_ctx, out, dist, proposal_trans);
-  funcs::distribution_and_transform<T>(
-      dev_ctx, &accept_rand, dist, accept_trans);
+  draw(out, proposal_trans);
+  draw(&accept_rand, accept_trans);
   flag.Reset();
   {
     int vec_size = std::min(GetTruncatedNormalVecSize<T>(out_data, accept_data),
@@ -467,10 +489,8 @@ void RejectionSampleFromUniform(const Context& dev_ctx,
                            GetTruncatedNormalVecSize<T>(proposal_data),
                            GetTruncatedNormalVecSize<bool>(pending_data)});
   while (true) {
-    funcs::distribution_and_transform<T>(
-        dev_ctx, &proposal, dist, proposal_trans);
-    funcs::distribution_and_transform<T>(
-        dev_ctx, &accept_rand, dist, accept_trans);
+    draw(&proposal, proposal_trans);
+    draw(&accept_rand, accept_trans);
     flag.Reset();
     LAUNCH_WITH_VEC_SIZE(AcceptRejectKernel,
                          vec_size,
@@ -511,7 +531,7 @@ void TruncatedGaussianRandomKernel(const Context& dev_ctx,
     return;
   }
 
-  if (seed != 0) {
+  if (seed != 0 && !funcs::IsDeterministicRNG()) {
     // use OP seed, keeping the legacy inverse-CDF sampling
     thrust::counting_iterator<int64_t> index_sequence_begin(0);
     thrust::transform(index_sequence_begin,
@@ -526,18 +546,19 @@ void TruncatedGaussianRandomKernel(const Context& dev_ctx,
     return;
   }
 
-  // use global Generator seed. Both branches below reproduce torch's
-  // `torch.nn.init.trunc_normal_` bit-for-bit, including which of the two
-  // rejection schemes is picked.
+  // Use global Generator seed (seed == 0), or deterministic Philox rejection
+  // sampling with explicit seed when FLAGS_deterministic_rng is enabled. Both
+  // branches below reproduce torch's `torch.nn.init.trunc_normal_` bit-for-bit,
+  // including which of the two rejection schemes is picked.
   auto normal_cdf = [](double x) {
     return (1.0 + std::erf(x / std::sqrt(2.0))) / 2.0;
   };
   double p = normal_cdf((b - mean) / std) - normal_cdf((a - mean) / std);
 
   if (p > 0.3) {
-    RejectionSampleFromNormal<T, Context>(dev_ctx, mean, std, a, b, out);
+    RejectionSampleFromNormal<T, Context>(dev_ctx, mean, std, a, b, seed, out);
   } else {
-    RejectionSampleFromUniform<T, Context>(dev_ctx, mean, std, a, b, out);
+    RejectionSampleFromUniform<T, Context>(dev_ctx, mean, std, a, b, seed, out);
   }
 }
 
