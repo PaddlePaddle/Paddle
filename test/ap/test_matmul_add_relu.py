@@ -31,10 +31,10 @@ def GetPirProgram(fused_func, tensor_args):
 
 
 def IsSupportDevice():
-    # Keep this in sync with `CompileCommandGenerator.supports("matmul")`:
-    # on CUDA the matmul backend is compiled with `-arch=sm_80`, so only
-    # compute capability 8.0 can run it; on DCU the hytlass backend is used
-    # and every device is supported.
+    # Keep this in sync with CompileCommandGenerator.supports("matmul").
+    # The CUDA kernel and its autotuning configurations have only been
+    # validated on compute capability 8.0. Some configurations require
+    # 160 KiB of shared memory per block.
     if paddle.is_compiled_with_rocm():
         return True
     if not paddle.is_compiled_with_cuda():
@@ -96,8 +96,6 @@ class TestMatmulEpilogue(unittest.TestCase):
             for dy_out, ap_out in zip(dy_outs, ap_outs):
                 np.testing.assert_allclose(dy_out, ap_out, atol=1e-1)
         else:
-            # The matmul backend is compiled for sm_80 only, so any other
-            # device has to keep the subgraph on the phi kernels.
             self.assertNotIn('pd_op.ap_variadic', generated_pir_program)
 
 

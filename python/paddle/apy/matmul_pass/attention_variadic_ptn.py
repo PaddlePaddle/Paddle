@@ -82,7 +82,13 @@ class AttentionEpilogueFusion(variadic_mixin.VariadicEpilogueFusionBase):
         #   constant the generated kernel supports, see
         #   `_has_supported_head_dim`.
         # - no optional bias / variable seqlen in the first version.
-        return self._is_bmhk_layout(t) and self._has_supported_head_dim(t)
+        return self._has_supported_dtype(t) and (
+            self._is_bmhk_layout(t) and self._has_supported_head_dim(t)
+        )
+
+    def _has_supported_dtype(self, t):
+        dtype = t.input0.dtype
+        return (dtype == ap.DataType.float16) or (dtype == ap.DataType.bfloat16)
 
     def _is_bmhk_layout(self, t):
         query_shape = t.input0.symbolic_shape_to_list()
