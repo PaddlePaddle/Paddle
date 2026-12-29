@@ -377,32 +377,29 @@ void LaunchDepthwiseConv2dBackwardCompatible(const Context& dev_ctx,
     size_t smem =
         (block.x / CUDA_WARP_SIZE) * sizeof(typename MPTypeTrait<T>::Type);
 
-    constexpr int64_t kIntMax = std::numeric_limits<int>::max();
-    auto bwd_weight_coord_fits_int32 = [&](int64_t out_size,
-                                           int64_t k_size,
-                                           int stride,
-                                           int pad,
-                                           int dilation) -> bool {
-      if (pad < 0 || stride <= 0 || dilation <= 0) return false;
-      const int64_t max_out = out_size > 0 ? out_size - 1 : 0;
-      const int64_t max_k = k_size > 0 ? k_size - 1 : 0;
-      const int64_t max_out_term = max_out * stride;
-      const int64_t max_k_term = max_k * dilation;
-      return max_out_term <= kIntMax && max_k_term <= kIntMax &&
-             max_out_term + max_k_term <= kIntMax && pad <= kIntMax;
-    };
     const int64_t nwarps = block.x / CUDA_WARP_SIZE;
     const int64_t image_elements = h_out * w_out;
-    const int64_t max_batch_tail =
-        (batchSize > 0 ? batchSize - 1 : 0) + nwarps;
+    const int64_t max_batch_tail = (batchSize > 0 ? batchSize - 1 : 0) + nwarps;
     const int64_t max_image_tail =
         (image_elements > 0 ? image_elements - 1 : 0) + CUDA_WARP_SIZE;
     const bool use_int32_weight_kernel =
-        input_nchw.numel() <= kIntMax && out_grad_nchw.numel() <= kIntMax &&
-        filter_grad_nchw_ptr->numel() <= kIntMax &&
-        max_batch_tail <= kIntMax && max_image_tail <= kIntMax &&
-        bwd_weight_coord_fits_int32(h_out, kH, strideH, padH, dH) &&
-        bwd_weight_coord_fits_int32(w_out, kW, strideW, padW, dW);
+        DepthwiseConv2dCanUseInt32Index(input_nchw.numel(),
+                                        out_grad_nchw.numel(),
+                                        filter_grad_nchw_ptr->numel(),
+                                        h_in,
+                                        w_in,
+                                        h_out,
+                                        w_out,
+                                        kH,
+                                        kW,
+                                        strideH,
+                                        strideW,
+                                        padH,
+                                        padW,
+                                        dH,
+                                        dW) &&
+        max_batch_tail <= kDepthwiseConvInt32Max &&
+        max_image_tail <= kDepthwiseConvInt32Max;
 
     auto launch_weight_kernel = [&](auto index_zero) {
       using IndexT = decltype(index_zero);
@@ -443,26 +440,28 @@ void LaunchDepthwiseConv2dBackwardCompatible(const Context& dev_ctx,
     const T* weight_ptr = filter_nchw.data<T>();
 
     uint32_t blocks = GET_BLOCKS(dev_ctx, totalElements, CUDA_NUM_THREADS);
-    constexpr int64_t kIntMax = std::numeric_limits<int>::max();
     const int64_t input_grad_step =
         static_cast<int64_t>(blocks) * CUDA_NUM_THREADS;
     const int64_t max_input_tail =
         (totalElements > 0 ? totalElements - 1 : 0) + input_grad_step;
-    auto bwd_input_coord_fits_int32 = [&](int64_t in_size,
-                                          int64_t k_size,
-                                          int pad,
-                                          int dilation) -> bool {
-      if (pad < 0 || dilation <= 0) return false;
-      const int64_t max_in = in_size > 0 ? in_size - 1 : 0;
-      const int64_t max_k = k_size > 0 ? k_size - 1 : 0;
-      return max_in + pad <= kIntMax && max_k * dilation <= kIntMax;
-    };
     const bool use_int32_input_kernel =
-        totalElements <= kIntMax && out_grad_nchw.numel() <= kIntMax &&
-        filter_nchw.numel() <= kIntMax && input_grad_step <= kIntMax &&
-        max_input_tail <= kIntMax &&
-        bwd_input_coord_fits_int32(h_in, kH, padH, dH) &&
-        bwd_input_coord_fits_int32(w_in, kW, padW, dW);
+        DepthwiseConv2dCanUseInt32Index(totalElements,
+                                        out_grad_nchw.numel(),
+                                        filter_nchw.numel(),
+                                        h_in,
+                                        w_in,
+                                        h_out,
+                                        w_out,
+                                        kH,
+                                        kW,
+                                        strideH,
+                                        strideW,
+                                        padH,
+                                        padW,
+                                        dH,
+                                        dW) &&
+        input_grad_step <= kDepthwiseConvInt32Max &&
+        max_input_tail <= kDepthwiseConvInt32Max;
 
 #define LAUNCH_INPUT_KERNEL(K, S)                                             \
   if (use_int32_input_kernel) {                                               \

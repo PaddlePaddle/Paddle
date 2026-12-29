@@ -121,6 +121,49 @@ struct DWConvParams {
   }
 };
 
+constexpr int64_t kDepthwiseConvInt32Max = std::numeric_limits<int>::max();
+
+inline bool DepthwiseConv2dCoordFitsInt32(int64_t in_size,
+                                          int64_t out_size,
+                                          int64_t k_size,
+                                          int stride,
+                                          int pad,
+                                          int dilation) {
+  if (pad < 0 || stride <= 0 || dilation <= 0) {
+    return false;
+  }
+  const int64_t max_out = out_size > 0 ? out_size - 1 : 0;
+  const int64_t max_k = k_size > 0 ? k_size - 1 : 0;
+  const int64_t max_out_term = max_out * stride;
+  const int64_t max_k_term = max_k * dilation;
+  return max_out_term <= kDepthwiseConvInt32Max - 1 &&
+         max_k_term <= kDepthwiseConvInt32Max - 1 &&
+         max_out_term + max_k_term <= kDepthwiseConvInt32Max - 1 &&
+         static_cast<int64_t>(pad) + in_size <= kDepthwiseConvInt32Max;
+}
+
+inline bool DepthwiseConv2dCanUseInt32Index(int64_t input_numel,
+                                            int64_t output_numel,
+                                            int64_t filter_numel,
+                                            int64_t h_in,
+                                            int64_t w_in,
+                                            int64_t h_out,
+                                            int64_t w_out,
+                                            int64_t kH,
+                                            int64_t kW,
+                                            int strideH,
+                                            int strideW,
+                                            int padH,
+                                            int padW,
+                                            int dH,
+                                            int dW) {
+  return input_numel <= kDepthwiseConvInt32Max &&
+         output_numel <= kDepthwiseConvInt32Max &&
+         filter_numel <= kDepthwiseConvInt32Max &&
+         DepthwiseConv2dCoordFitsInt32(h_in, h_out, kH, strideH, padH, dH) &&
+         DepthwiseConv2dCoordFitsInt32(w_in, w_out, kW, strideW, padW, dW);
+}
+
 template <typename Context>
 bool UseCudnnDepthwiseCompatible(const Context& dev_ctx,
                                  const DenseTensor& input,
@@ -138,9 +181,9 @@ bool UseCudnnDepthwiseCompatible(const Context& dev_ctx,
   // Align torch 2.12's dispatch behavior for tensors beyond 32-bit indexing.
   // This only picks the backend; whether such a tensor actually runs is
   // decided by the size checks of the cuDNN path it lands on.
-  constexpr int64_t kIntMax = std::numeric_limits<int>::max();
-  if (input.numel() >= kIntMax || filter.numel() >= kIntMax ||
-      output.numel() >= kIntMax) {
+  if (input.numel() >= kDepthwiseConvInt32Max ||
+      filter.numel() >= kDepthwiseConvInt32Max ||
+      output.numel() >= kDepthwiseConvInt32Max) {
     if (input.dtype() == DataType::FLOAT64) {
       return false;
     }
