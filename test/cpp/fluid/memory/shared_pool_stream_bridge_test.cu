@@ -18,15 +18,24 @@
 
 #include <cstdint>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "paddle/phi/backends/context_pool.h"
+#include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/common/place.h"
+#include "paddle/phi/core/cuda_stream.h"
+#include "paddle/phi/core/memory/allocation/allocator_facade.h"
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator.h"
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator_v2.h"
+#include "paddle/phi/core/memory/allocation/stream_safe_cuda_allocator.h"
 #include "paddle/phi/core/memory/allocation/virtual_memory_auto_growth_best_fit_allocator.h"
+#include "paddle/phi/core/memory/allocation/vmm_allocator_v2_types.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_allocator_v2.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_multi_pool_allocator_v2.h"
+#include "paddle/phi/core/memory/mem_visitor.h"
+#include "paddle/phi/core/memory/stats.h"
 
 namespace paddle::memory::allocation {
 namespace {
@@ -188,9 +197,310 @@ TEST(SharedPoolStreamBridgeTest, LifecycleRingCapAndCaptureGuard) {
   EXPECT_EQ(bridge->attached_stream_count(), 1U);
   p0->Release(place);  // Single-stream clean passthrough (no sync).
   EXPECT_ANY_THROW(p1->Allocate(4096));
+
+  // SetPrimaryStream validation and capture-safe DetachStream paths.
+  bridge->SetPrimaryStream(s0);  // Same-stream no-op.
+  bridge->SetPrimaryStream(s1);  // Single-stream rebind.
+  bridge->SetPrimaryStream(s0);
+  (void)bridge->AttachStream(s1);
+  EXPECT_ANY_THROW(bridge->SetPrimaryStream(s1));
+  bool synced = true;
+  ASSERT_EQ(cudaStreamBeginCapture(s1, cudaStreamCaptureModeRelaxed),
+            cudaSuccess);
+  EXPECT_TRUE(bridge->DetachStream(s1, /*allow_during_capture=*/true, &synced));
+  EXPECT_FALSE(synced);
+  cudaGraph_t cap_graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(s1, &cap_graph), cudaSuccess);
+  if (cap_graph != nullptr) cudaGraphDestroy(cap_graph);
+
+  {
+    auto late_bridge = SharedPoolStreamBridge::Create(pool, place, nullptr);
+    (void)late_bridge->AttachStream(s1);
+    EXPECT_ANY_THROW(late_bridge->SetPrimaryStream(s1));
+    late_bridge->SetPrimaryStream(s0);
+    EXPECT_TRUE(late_bridge->DetachStream(s1));
+  }
+
+  // BlockV2::ClearRemapStream and VMM V2 OOM DrainBridgeAndReclaim paths.
+  auto blk = BlockV2::MakeMappedBlock(
+      BlockType::kFree, nullptr, 4096, PoolType::kLarge);
+  blk.ClearRemapStream(nullptr, false);
+  blk.SetRemapSafety(s0, nullptr);
+  blk.AppendRemapSafety(s1, nullptr);
+  blk.ClearRemapStream(s1, /*synchronized=*/false);
+  EXPECT_TRUE(blk.HasUnknownRemapSafety());
+  blk.ClearRemapStream(s0, /*synchronized=*/true);
+
+  {
+    class FailingVmmV2Pool : public VMMAutoGrowthBestFitMultiPoolAllocatorV2 {
+     public:
+      using VMMAutoGrowthBestFitMultiPoolAllocatorV2::
+          VMMAutoGrowthBestFitMultiPoolAllocatorV2;
+      int fail_remaining{0};
+
+     protected:
+      phi::Allocation* AllocateImpl(size_t size) override {
+        if (fail_remaining > 0) {
+          --fail_remaining;
+          throw BadAlloc("deterministic OOM", __FILE__, __LINE__);
+        }
+        return VMMAutoGrowthBestFitMultiPoolAllocatorV2::AllocateImpl(size);
+      }
+    };
+    constexpr size_t kH = 2ULL << 20;
+    auto sp = std::make_shared<VMMAutoGrowthBestFitAllocatorV2>(
+        std::make_shared<CUDAVirtualMemAllocatorV2>(
+            place, kH, PoolType::kSmall),
+        256,
+        place,
+        PoolType::kSmall);
+    auto lp = std::make_shared<VMMAutoGrowthBestFitAllocatorV2>(
+        std::make_shared<CUDAVirtualMemAllocatorV2>(
+            place, kH, PoolType::kLarge),
+        256,
+        place,
+        PoolType::kLarge);
+    auto oom_vmm = std::make_shared<FailingVmmV2Pool>(sp, lp, kH, place);
+    oom_vmm->ClearRemapStream(nullptr, true);
+    auto oom_bridge = SharedPoolStreamBridge::Create(oom_vmm, place, s0);
+    auto ss0 = std::make_shared<StreamSafeCUDAAllocator>(
+        oom_bridge->primary_port(), place, s0, false);
+    auto ss1 = std::make_shared<StreamSafeCUDAAllocator>(
+        oom_bridge->AttachStream(s1), place, s1, false);
+    {
+      auto tmp = ss1->Allocate(1ULL << 20);
+      ASSERT_NE(tmp->ptr(), nullptr);
+    }
+    oom_vmm->fail_remaining =
+        2;  // Recovers on post-DrainBridgeAndReclaim retry.
+    {
+      auto recovered = ss0->Allocate(1ULL << 20);
+      ASSERT_NE(recovered->ptr(), nullptr);
+    }
+    oom_vmm->fail_remaining =
+        10;  // Exercises catch(BadAlloc) + Release fallback.
+    EXPECT_THROW((void)ss0->Allocate(1ULL << 20), BadAlloc);
+    oom_vmm->fail_remaining = 0;
+    EXPECT_TRUE(oom_bridge->DetachStream(s1));
+  }
+
   cudaFree(d_err);
   cudaStreamDestroy(s1);
   cudaStreamDestroy(s0);
+}
+
+phi::GPUContext* EnsureGPUContext(const phi::GPUPlace& place) {
+  if (!phi::DeviceContextPool::IsInitialized())
+    phi::DeviceContextPool::Init({phi::CPUPlace(), place});
+  return static_cast<phi::GPUContext*>(
+      phi::DeviceContextPool::Instance().Get(place));
+}
+
+phi::CUDAStream MakeStream(const phi::GPUPlace& place) {
+  return phi::CUDAStream(
+      place, 0, phi::CUDAStream::StreamFlag::kStreamNonBlocking);
+}
+
+TEST(AllocatorFacadeSharedPoolTest, AttachBeforeDefaultContextInit) {
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  phi::GPUPlace place(0);
+  auto& facade = AllocatorFacade::Instance();
+  auto bridge = facade.GetSharedPoolBridge(place);
+  if (bridge == nullptr) return;
+  gpuStream_t raw_early = nullptr;
+  {
+    auto s_early = MakeStream(place);
+    raw_early = s_early.raw_stream();
+    ASSERT_TRUE(facade.AttachSharedPoolStream(place, raw_early));
+    auto* ctx = EnsureGPUContext(place);
+    EXPECT_TRUE(facade.IsSharedPoolStream(place, ctx->stream()));
+    EXPECT_TRUE(facade.IsSharedPoolStream(place, raw_early));
+    EXPECT_EQ(bridge->CollectStats().attached_streams, 2UL);
+  }
+  EXPECT_FALSE(facade.IsSharedPoolStream(place, raw_early));
+  EXPECT_EQ(bridge->CollectStats().attached_streams, 1UL);
+}
+
+TEST(AllocatorFacadeSharedPoolTest, AttachReuseCrossStreamAndRelease) {
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  phi::GPUPlace place(0);
+  auto* ctx = EnsureGPUContext(place);
+  auto& facade = AllocatorFacade::Instance();
+  auto bridge = facade.GetSharedPoolBridge(place);
+  if (bridge == nullptr) return;
+  phi::CUDAStream* def_stream = ctx->cuda_stream_or_null();
+  ASSERT_NE(def_stream, nullptr);
+  EXPECT_TRUE(facade.IsSharedPoolStream(place, ctx->stream()));
+  EXPECT_TRUE(facade.AttachSharedPoolStream(place, ctx->stream()));
+
+  int* d_err = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_err, sizeof(int)), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_err, 0, sizeof(int)), cudaSuccess);
+  constexpr size_t kBytes = 8ULL << 20;
+  gpuStream_t raw_s2 = nullptr;
+  {
+    auto s2 = MakeStream(place);
+    raw_s2 = s2.raw_stream();
+    EXPECT_FALSE(facade.IsSharedPoolStream(place, raw_s2));
+
+    paddle::memory::AllBlocksInfoVisitor before_vis, after_vis;
+    facade.Accept(place, &before_vis);
+    ASSERT_TRUE(facade.AttachSharedPoolStream(place, raw_s2));
+    EXPECT_TRUE(facade.AttachSharedPoolStream(place, raw_s2));
+    EXPECT_EQ(bridge->CollectStats().attached_streams, 2UL);
+    facade.Accept(place, &after_vis);
+    EXPECT_EQ(after_vis.GetAllBlocksInfo().size(),
+              before_vis.GetAllBlocksInfo().size());
+
+    auto a1 = facade.AllocShared(place, kBytes, phi::Stream(def_stream->id()));
+    FillAndVerifyKernel<<<1, 1, 0, ctx->stream()>>>(
+        static_cast<uint64_t*>(a1->ptr()), 2048, 0x1100ULL, 1200000ULL, d_err);
+    ctx->SetCUDAStream(&s2, /*clear=*/false);
+    a1.reset();
+    auto a2 = facade.AllocShared(place, kBytes, phi::Stream(s2.id()));
+    FillAndVerifyKernel<<<1, 1, 0, raw_s2>>>(
+        static_cast<uint64_t*>(a2->ptr()), 2048, 0x2200ULL, 1200000ULL, d_err);
+    ctx->SetCUDAStream(def_stream, /*clear=*/false);
+    a2.reset();
+    facade.Release(place);
+  }
+  EXPECT_FALSE(facade.IsSharedPoolStream(place, raw_s2));
+  EXPECT_EQ(bridge->CollectStats().attached_streams, 1UL);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  int h_err = -1;
+  ASSERT_EQ(cudaMemcpy(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(h_err, 0);
+  ASSERT_EQ(cudaFree(d_err), cudaSuccess);
+  EXPECT_EQ(paddle::memory::DeviceMemoryStatCurrentValue("Allocated", 0), 0);
+}
+
+TEST(AllocatorFacadeSharedPoolTest,
+     DedicatedStreamRejectsAttachAndDestroyAutoDetaches) {
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  phi::GPUPlace place(0);
+  auto* ctx = EnsureGPUContext(place);
+  phi::CUDAStream* def_stream = ctx->cuda_stream_or_null();
+  auto& facade = AllocatorFacade::Instance();
+  auto bridge = facade.GetSharedPoolBridge(place);
+  if (bridge == nullptr) return;
+
+  // Destroyed dedicated stream whose CUstream_st* handle is recycled:
+  // (1) allocating on a new dedicated stream clears the destroyed latch and
+  //     still rejects attach;
+  // (2) attaching before allocating retires the dead dedicated slot cleanly.
+  {
+    auto dedicated = MakeStream(place);
+    {
+      auto a =
+          facade.AllocShared(place, 1ULL << 20, phi::Stream(dedicated.id()));
+      ASSERT_NE(a->ptr(), nullptr);
+    }
+    EXPECT_THROW(facade.AttachSharedPoolStream(place, dedicated.raw_stream()),
+                 common::enforce::EnforceNotMet);
+  }
+  {
+    auto dedicated2 = MakeStream(place);
+    {
+      auto a =
+          facade.AllocShared(place, 1ULL << 20, phi::Stream(dedicated2.id()));
+      ASSERT_NE(a->ptr(), nullptr);
+    }
+    EXPECT_THROW(facade.AttachSharedPoolStream(place, dedicated2.raw_stream()),
+                 common::enforce::EnforceNotMet);
+  }
+  {
+    auto reused = MakeStream(place);
+    ASSERT_TRUE(facade.AttachSharedPoolStream(place, reused.raw_stream()));
+    auto a = facade.AllocShared(place, 1ULL << 20, phi::Stream(reused.id()));
+    ASSERT_NE(a->ptr(), nullptr);
+  }
+
+  // Direct ~CUDAStream(), deferred GPUContext stream destroy, and
+  // set_raw_stream() all auto-detach and clear VMM V2 remap state.
+  gpuStream_t raw1 = nullptr;
+  {
+    auto s1 = MakeStream(place);
+    raw1 = s1.raw_stream();
+    ASSERT_TRUE(facade.AttachSharedPoolStream(place, raw1));
+    ctx->SetCUDAStream(&s1, /*clear=*/false);
+    (void)ctx->eigen_device();
+    ASSERT_NE(facade.AllocShared(place, 4ULL << 20, phi::Stream(s1.id())),
+              nullptr);
+    ctx->SetCUDAStream(def_stream, /*clear=*/false);
+  }
+  EXPECT_FALSE(facade.IsSharedPoolStream(place, raw1));
+  EXPECT_NO_THROW(facade.Compact(place));
+
+  cudaStream_t ext = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&ext, cudaStreamNonBlocking),
+            cudaSuccess);
+  {
+    auto s2 = MakeStream(place);
+    gpuStream_t old_raw = s2.raw_stream();
+    ASSERT_TRUE(facade.AttachSharedPoolStream(place, old_raw));
+    s2.set_raw_stream(ext);
+    EXPECT_FALSE(facade.IsSharedPoolStream(place, old_raw));
+  }
+  EXPECT_EQ(bridge->CollectStats().attached_streams, 1UL);
+}
+
+TEST(AllocatorFacadeSharedPoolTest,
+     PostDestroyCrossStreamSafetyAndConcurrency) {
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  phi::GPUPlace place(0);
+  auto* ctx = EnsureGPUContext(place);
+  phi::CUDAStream* def_stream = ctx->cuda_stream_or_null();
+  auto& facade = AllocatorFacade::Instance();
+  if (facade.GetSharedPoolBridge(place) == nullptr) return;
+
+  int* d_err = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_err, sizeof(int)), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_err, 0, sizeof(int)), cudaSuccess);
+  {
+    auto s3 = MakeStream(place);
+    ASSERT_TRUE(facade.AttachSharedPoolStream(place, s3.raw_stream()));
+    std::shared_ptr<phi::Allocation> x;
+    {
+      auto s2 = MakeStream(place);
+      ASSERT_TRUE(facade.AttachSharedPoolStream(place, s2.raw_stream()));
+      x = facade.AllocShared(place, 4ULL << 20, phi::Stream(s2.id()));
+      FillAndVerifyKernel<<<1, 1, 0, s3.raw_stream()>>>(
+          static_cast<uint64_t*>(x->ptr()), 1024, 0x3300ULL, 1500000ULL, d_err);
+    }
+    ctx->SetCUDAStream(&s3, /*clear=*/false);
+    x.reset();
+    ctx->SetCUDAStream(def_stream, /*clear=*/false);
+    auto y =
+        facade.AllocShared(place, 4ULL << 20, phi::Stream(def_stream->id()));
+    FillAndVerifyKernel<<<1, 1, 0, ctx->stream()>>>(
+        static_cast<uint64_t*>(y->ptr()), 1024, 0x4400ULL, 100000ULL, d_err);
+    y.reset();
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  int h_err = -1;
+  ASSERT_EQ(cudaMemcpy(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(h_err, 0);
+  ASSERT_EQ(cudaFree(d_err), cudaSuccess);
+
+  std::thread worker([&]() {
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    for (int i = 0; i < 16; ++i) {
+      auto s = MakeStream(place);
+      ASSERT_TRUE(facade.AttachSharedPoolStream(place, s.raw_stream()));
+      auto a = facade.AllocShared(place, 2ULL << 20, phi::Stream(s.id()));
+      ASSERT_NE(a->ptr(), nullptr);
+      a.reset();
+    }
+  });
+  for (int i = 0; i < 16; ++i) {
+    paddle::memory::AllBlocksInfoVisitor vis;
+    facade.Accept(place, &vis);
+    if (i % 4 == 0) facade.Release(place);
+  }
+  worker.join();
+  EXPECT_EQ(paddle::memory::DeviceMemoryStatCurrentValue("Allocated", 0), 0);
 }
 
 }  // namespace

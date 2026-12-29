@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -310,6 +311,25 @@ struct BlockV2 {
     }
   }
   bool HasUnknownRemapSafety() const { return remap_safety_unknown_; }
+  void ClearRemapStream(gpuStream_t stream, bool synchronized) {
+    if (stream == nullptr) return;
+    bool matched = false;
+    if (owning_stream_ == stream) {
+      owning_stream_ = nullptr;
+      remap_safe_event_.reset();
+      matched = true;
+    }
+    const size_t before = remap_pending_states_.size();
+    remap_pending_states_.erase(
+        std::remove_if(remap_pending_states_.begin(),
+                       remap_pending_states_.end(),
+                       [stream](const VMMBlockRemapState& state) {
+                         return state.stream == stream;
+                       }),
+        remap_pending_states_.end());
+    if (remap_pending_states_.size() != before) matched = true;
+    if (matched && !synchronized) remap_safety_unknown_ = true;
+  }
 
   gpuStream_t owning_stream_{nullptr};
   std::shared_ptr<CUDAEventGuard> remap_safe_event_;

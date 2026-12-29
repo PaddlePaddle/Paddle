@@ -43,11 +43,13 @@
 #include "paddle/phi/core/platform/device/gpu/gpu_info.h"
 
 #if defined(PADDLE_WITH_CUDA)
+#include <atomic>
 #include "paddle/phi/backends/dynload/cuda_driver.h"
 #include "paddle/phi/backends/gpu/cuda/cuda_graph.h"
 #include "paddle/phi/core/memory/allocation/cuda_malloc_async_allocator.h"
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator.h"
 #include "paddle/phi/core/memory/allocation/cuda_virtual_mem_allocator_v2.h"
+#include "paddle/phi/core/memory/allocation/shared_pool_stream_bridge.h"
 #include "paddle/phi/core/memory/allocation/virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_allocator_v2.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_multi_pool_allocator_v2.h"
@@ -168,6 +170,20 @@ namespace paddle::memory::allocation {
 namespace {
 
 constexpr size_t kVMMV2SmallPoolHandleSize = 2UL << 20;
+
+#if defined(PADDLE_WITH_CUDA)
+std::atomic<bool> g_allocator_facade_initialized{false};
+
+bool IsVMMBackedAllocator(const std::shared_ptr<Allocator>& allocator) {
+  if (allocator == nullptr) return false;
+  return dynamic_cast<VMMAutoGrowthBestFitMultiPoolAllocatorV2*>(
+             allocator.get()) != nullptr ||
+         dynamic_cast<VirtualMemoryAutoGrowthBestFitMultiScalePoolAllocator*>(
+             allocator.get()) != nullptr ||
+         dynamic_cast<VirtualMemoryAutoGrowthBestFitAllocator*>(
+             allocator.get()) != nullptr;
+}
+#endif
 
 }  // namespace
 
@@ -427,6 +443,11 @@ class AllocatorFacadePrivate {
       WrapCUDAGraphAllocator();
     }
 #endif
+#if defined(PADDLE_WITH_CUDA)
+    if (allow_free_idle_chunk) {
+      g_allocator_facade_initialized.store(true, std::memory_order_release);
+    }
+#endif
   }
 
   inline const AllocatorMap& GetAutoGrowthAllocatorMap() {
@@ -556,6 +577,12 @@ class AllocatorFacadePrivate {
                             allocator->GetDefaultStream(),
                             stream));
 
+#if defined(PADDLE_WITH_CUDA)
+      if (auto bridge = FindBridge(place)) {
+        std::unique_lock<std::shared_timed_mutex> lock(cuda_allocator_mutex_);
+        bridge->SetPrimaryStream(stream);
+      }
+#endif
       allocator->SetDefaultStream(stream);
       VLOG(8) << "Set default stream to " << stream
               << " for StreamSafeCUDAAllocator(" << allocator.get() << ") in "
@@ -641,6 +668,183 @@ class AllocatorFacadePrivate {
                phi::DeviceContextPool::Instance().Get(allocation->place()))
         ->stream();
   }
+
+#if defined(PADDLE_WITH_CUDA)
+  // Both maps are populated once during AllocatorFacade singleton construction
+  // (happens-before all Instance() callers) and remain immutable thereafter.
+  std::shared_ptr<SharedPoolStreamBridge> FindBridge(
+      const GPUPlace& place) const {
+    auto it = shared_pool_bridges_.find(place);
+    return it == shared_pool_bridges_.end() ? nullptr : it->second;
+  }
+
+  std::shared_ptr<StreamSafeCUDAAllocator> FindDefaultStreamSafe(
+      const GPUPlace& place) const {
+    auto it = default_stream_safe_cuda_allocators_.find(place);
+    return it == default_stream_safe_cuda_allocators_.end() ? nullptr
+                                                            : it->second;
+  }
+
+  static std::shared_ptr<StreamSafeCUDAAllocator> UnwrapStreamSafeCUDAAllocator(
+      const std::shared_ptr<Allocator>& alloc) {
+    for (std::shared_ptr<Allocator> cur = alloc; cur != nullptr;) {
+      if (auto ss = std::dynamic_pointer_cast<StreamSafeCUDAAllocator>(cur))
+        return ss;
+      if (auto* stat = dynamic_cast<StatAllocator*>(cur.get())) {
+        cur = stat->GetUnderLyingAllocator();
+      } else if (auto* retry = dynamic_cast<RetryAllocator*>(cur.get())) {
+        cur = retry->GetUnderLyingAllocator();
+      } else {
+        break;
+      }
+    }
+    return nullptr;
+  }
+
+  std::shared_ptr<SharedPoolStreamBridge> GetSharedPoolBridge(
+      const GPUPlace& place) const {
+    if (!is_stream_safe_cuda_allocator_used_ || FLAGS_use_system_allocator ||
+        !allow_free_idle_chunk_ || IsCUDAGraphCapturing()) {
+      return nullptr;
+    }
+    return FindBridge(place);
+  }
+
+  bool IsSharedPoolStream(const GPUPlace& place, gpuStream_t stream) const {
+    auto bridge = GetSharedPoolBridge(place);
+    return bridge != nullptr && bridge->HasStream(stream);
+  }
+
+  bool AttachSharedPoolStream(const GPUPlace& place, gpuStream_t stream) {
+#if defined(_WIN32)
+    (void)place;
+    (void)stream;
+    return false;
+#else
+    auto bridge = GetSharedPoolBridge(place);
+    if (bridge == nullptr) return false;
+    std::shared_ptr<StreamSafeCUDAAllocator> retired_dedicated_ss;
+    {
+      std::unique_lock<std::shared_timed_mutex> lock(cuda_allocator_mutex_);
+      if (stream == GetDefaultStream(place) || bridge->HasStream(stream)) {
+        return true;
+      }
+      if (auto pit = cuda_allocators_.find(place);
+          pit != cuda_allocators_.end()) {
+        if (auto sit = pit->second.find(stream); sit != pit->second.end()) {
+          retired_dedicated_ss = UnwrapStreamSafeCUDAAllocator(sit->second);
+          if (retired_dedicated_ss == nullptr ||
+              !retired_dedicated_ss->IsStreamDestroyed()) {
+            PADDLE_THROW(common::errors::PreconditionNotMet(
+                "Cannot attach stream %p on %s to the shared memory pool "
+                "because a dedicated allocator already exists for this stream. "
+                "Call _attach_shared_pool() before using the stream for "
+                "allocation.",
+                stream,
+                place));
+          }
+        }
+      }
+      auto port = bridge->AttachStream(stream);
+      if (retired_dedicated_ss != nullptr) {
+        auto& place_map = cuda_allocators_[place];
+        auto sit = place_map.find(stream);
+        if (sit != place_map.end()) {
+          // Keep the destroyed dedicated allocator stack alive (refcount > 0)
+          // so no destructor runs under cuda_allocator_mutex_; its private VMM
+          // pool remains reachable by Release(place) via allocator_map_.
+          retired_dedicated_ss->MarkStreamDetached();
+          retired_cuda_allocators_.push_back(std::move(sit->second));
+          place_map.erase(sit);
+        }
+      }
+      try {
+        auto ss = std::make_shared<StreamSafeCUDAAllocator>(
+            port, place, stream, /* in_cuda_graph_capturing = */ false);
+        ss->SetAutoRecordCrossStreamFree(true);
+        cuda_allocators_[place][stream] = ss;
+        if (FLAGS_gpu_allocator_retry_time > 0) {
+          WrapCUDARetryAllocator(place, stream, FLAGS_gpu_allocator_retry_time);
+        }
+        WrapStatAllocator(place, stream);
+      } catch (...) {
+        cuda_allocators_[place].erase(stream);
+        try {
+          bridge->DetachStream(stream, /*allow_during_capture=*/true);
+        } catch (...) {
+        }
+        throw;
+      }
+      if (auto def_ss = FindDefaultStreamSafe(place)) {
+        def_ss->SetAutoRecordCrossStreamFree(true);
+      }
+    }
+    if (retired_dedicated_ss != nullptr) {
+      // retired_dedicated_ss owns its own private VMM V2 pool (per-instance,
+      // disjoint from the shared pool), and the previous owner of `stream` was
+      // destroyed without synchronization before CUDA recycled this handle.
+      if (auto* vmm = retired_dedicated_ss->GetVMMV2Allocator()) {
+        vmm->ClearRemapStream(stream, /*synchronized=*/false);
+      }
+      retired_dedicated_ss->ReclaimCompletedPending();
+    }
+    return true;
+#endif
+  }
+
+  void OnStreamDestroy(const GPUPlace& place, gpuStream_t stream) {
+    auto bridge = FindBridge(place);
+    if (!is_stream_safe_cuda_allocator_used_ || !allow_free_idle_chunk_ ||
+        bridge == nullptr || stream == GetDefaultStream(place)) {
+      return;
+    }
+    if (!bridge->HasStream(stream)) {
+      // Non-shared stream: keep its map slot intact so subsequent dedicated
+      // streams reusing this CUstream_st* handle keep reusing the private pool,
+      // and only record liveness via an atomic latch under shared_lock.
+      std::shared_lock<std::shared_timed_mutex> lock(cuda_allocator_mutex_);
+      if (auto pit = cuda_allocators_.find(place);
+          pit != cuda_allocators_.end()) {
+        if (auto sit = pit->second.find(stream); sit != pit->second.end()) {
+          if (auto ss = UnwrapStreamSafeCUDAAllocator(sit->second)) {
+            ss->MarkStreamDestroyed();
+          }
+        }
+      }
+      return;
+    }
+    std::shared_ptr<StreamSafeCUDAAllocator> detached_ss;
+    auto default_ss = FindDefaultStreamSafe(place);
+    bool synced = false;
+    {
+      std::unique_lock<std::shared_timed_mutex> lock(cuda_allocator_mutex_);
+      if (!bridge->DetachStream(
+              stream, /*allow_during_capture=*/true, &synced)) {
+        return;
+      }
+      auto pit = cuda_allocators_.find(place);
+      if (pit != cuda_allocators_.end()) {
+        if (auto sit = pit->second.find(stream); sit != pit->second.end()) {
+          detached_ss = UnwrapStreamSafeCUDAAllocator(sit->second);
+          if (detached_ss != nullptr) detached_ss->MarkStreamDetached();
+          // Keep the lightweight wrapper stack alive (0 GPU bytes) so raw
+          // pointers in GPUContext and StreamSafeCUDAAllocator::allocator_map_
+          // never dangle while freeing the map slot for future handle reuse.
+          retired_cuda_allocators_.push_back(std::move(sit->second));
+          pit->second.erase(sit);
+        }
+      }
+      if (default_ss != nullptr && bridge->attached_stream_count() <= 1) {
+        default_ss->SetAutoRecordCrossStreamFree(false);
+      }
+    }
+    if (default_ss != nullptr && default_ss->GetVMMV2Allocator() != nullptr) {
+      default_ss->GetVMMV2Allocator()->ClearRemapStream(stream, synced);
+    }
+    if (detached_ss != nullptr) detached_ss->ReclaimCompletedPending();
+    if (default_ss != nullptr) default_ss->ReclaimCompletedPending();
+  }
+#endif
 #endif
 
 #ifdef PADDLE_WITH_XPU
@@ -1262,9 +1466,18 @@ class AllocatorFacadePrivate {
     for (auto& pair : allocators_) {
       auto& place = pair.first;
       if (phi::is_gpu_place(place)) {
+        std::shared_ptr<Allocator> underlying = pair.second;
+#if defined(PADDLE_WITH_CUDA)
+        if (allow_free_idle_chunk_ && IsVMMBackedAllocator(underlying)) {
+          auto bridge = SharedPoolStreamBridge::Create(
+              underlying, GPUPlace(place.GetDeviceId()), nullptr);
+          shared_pool_bridges_[place] = bridge;
+          underlying = bridge->primary_port();
+        }
+#endif
         std::shared_ptr<StreamSafeCUDAAllocator>&& allocator =
             std::make_shared<StreamSafeCUDAAllocator>(
-                pair.second,
+                underlying,
                 place,
                 /* default_stream = */ nullptr,
                 /* in_cuda_graph_capturing = */ !allow_free_idle_chunk_);
@@ -1714,12 +1927,14 @@ class AllocatorFacadePrivate {
   std::map<Place, std::shared_ptr<StreamSafeCUDAAllocator>>
       default_stream_safe_cuda_allocators_;
   CUDAAllocatorMap cuda_allocators_;
-  std::shared_timed_mutex cuda_allocator_mutex_;
+  mutable std::shared_timed_mutex cuda_allocator_mutex_;
 #endif
 
 #if defined(PADDLE_WITH_CUDA)
   std::map<Place, std::shared_ptr<CUDAMallocAsyncAllocator>>
       default_cuda_malloc_async_allocators_;
+  std::map<Place, std::shared_ptr<SharedPoolStreamBridge>> shared_pool_bridges_;
+  std::vector<std::shared_ptr<Allocator>> retired_cuda_allocators_;
 #endif
 
 #ifdef PADDLE_WITH_XPU
@@ -1998,6 +2213,44 @@ void AllocatorFacade::SetDefaultStream(const GPUPlace& place,
     m_->SetDefaultStream(place, stream);
   }
 }
+
+#if defined(PADDLE_WITH_CUDA)
+bool AllocatorFacade::AttachSharedPoolStream(const GPUPlace& place,
+                                             gpuStream_t stream) {
+  if (phi::DeviceContextPool::IsInitialized()) {
+    const auto& ctx_map = phi::DeviceContextPool::Instance().device_contexts();
+    if (ctx_map.find(place) != ctx_map.end()) {
+      (void)phi::DeviceContextPool::Instance().Get(place);
+    }
+  }
+  return GetPrivate()->AttachSharedPoolStream(place, stream);
+}
+
+bool AllocatorFacade::IsSharedPoolStream(const GPUPlace& place,
+                                         gpuStream_t stream) const {
+  return GetPrivate()->IsSharedPoolStream(place, stream);
+}
+
+std::shared_ptr<SharedPoolStreamBridge> AllocatorFacade::GetSharedPoolBridge(
+    const GPUPlace& place) const {
+  return GetPrivate()->GetSharedPoolBridge(place);
+}
+
+void AllocatorFacade::OnStreamDestroy(const GPUPlace& place,
+                                      gpuStream_t stream) noexcept {
+  if (stream == nullptr ||
+      !g_allocator_facade_initialized.load(std::memory_order_acquire)) {
+    return;
+  }
+  try {
+    AllocatorFacade::Instance().m_->OnStreamDestroy(place, stream);
+  } catch (const std::exception& e) {
+    VLOG(4) << "OnStreamDestroy cleanup failed for stream " << stream << " on "
+            << place << ": " << e.what();
+  } catch (...) {
+  }
+}
+#endif
 #elif defined(PADDLE_WITH_XPU)
 void AllocatorFacade::PrepareMemoryPoolForXPUGraph(int64_t id) {
   PADDLE_ENFORCE_EQ(GetAllocatorStrategy(),

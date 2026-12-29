@@ -20,6 +20,9 @@ limitations under the License. */
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/backends/gpu/no_throw_gpu_device_guard.h"
 #include "paddle/phi/core/cuda_stream.h"
+#if defined(PADDLE_WITH_CUDA)
+#include "paddle/phi/core/memory/allocation/allocator_facade.h"
+#endif
 #endif
 
 #include "glog/logging.h"
@@ -147,6 +150,10 @@ void CUDAStream::set_raw_stream(gpuStream_t stream) {
     return;
   }
   if (owned_ && stream_.id() != 0) {
+#if defined(PADDLE_WITH_CUDA)
+    paddle::memory::allocation::AllocatorFacade::OnStreamDestroy(
+        GPUPlace(place_.device), raw_stream());
+#endif
     backends::gpu::GPUDeviceGuard guard(place_.device);
 #ifdef PADDLE_WITH_HIP
     PADDLE_ENFORCE_GPU_SUCCESS(hipStreamDestroy(raw_stream()));
@@ -209,6 +216,10 @@ CUDAStream::~CUDAStream() {
       }
     }
     if (!deferred) {
+#if defined(PADDLE_WITH_CUDA)
+      paddle::memory::allocation::AllocatorFacade::OnStreamDestroy(
+          GPUPlace(place_.device), raw_stream());
+#endif
       backends::gpu::NoThrowGPUDeviceGuard guard(place_.device);
       if (guard.ok()) {
 #ifdef PADDLE_WITH_HIP

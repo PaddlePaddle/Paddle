@@ -43,6 +43,9 @@ namespace allocation {
 // NOTE(yy): To create a stable ABI and make compilation faster. Here we use
 // a Pimpl trick;
 class AllocatorFacadePrivate;
+#if defined(PADDLE_WITH_CUDA)
+class SharedPoolStreamBridge;
+#endif
 class AllocatorFacade {
  public:
   using Allocation = phi::Allocation;
@@ -112,6 +115,18 @@ class AllocatorFacade {
                                                             gpuStream_t stream);
   gpuStream_t GetStream(const std::shared_ptr<Allocation>& allocation) const;
   void SetDefaultStream(const GPUPlace& place, gpuStream_t stream);
+#if defined(PADDLE_WITH_CUDA)
+  // Opt-in secondary CUDA stream sharing of the place's VMM memory pool.
+  PADDLE_API bool AttachSharedPoolStream(const GPUPlace& place,
+                                         gpuStream_t stream);
+  PADDLE_API bool IsSharedPoolStream(const GPUPlace& place,
+                                     gpuStream_t stream) const;
+  PADDLE_API std::shared_ptr<SharedPoolStreamBridge> GetSharedPoolBridge(
+      const GPUPlace& place) const;
+  // Detaches a shared-pool stream before cudaStreamDestroy.
+  PADDLE_API static void OnStreamDestroy(const GPUPlace& place,
+                                         gpuStream_t stream) noexcept;
+#endif
 #elif defined(PADDLE_WITH_XPU)
   PADDLE_API const std::shared_ptr<Allocator>& GetAllocator(const Place& place,
                                                             XPUStream stream);

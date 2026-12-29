@@ -105,6 +105,7 @@ class VMMAutoGrowthBestFitAllocatorV2 : public Allocator {
   bool SetBlockRemapEvent(BlockListIt block_it,
                           gpuStream_t stream,
                           std::shared_ptr<CUDAEventGuard> event);
+  void ClearRemapStream(gpuStream_t stream, bool synchronized);
 
   // Compacts mapped-free VMM backing for a failed allocation request and
   // optionally reports whether remap was attempted. A zero request performs
