@@ -64,12 +64,14 @@ PART_A_CASE = "fused_all_gather_and_owner_partition"
 GIN_ADAMW_CASE = "gin_adamw"
 GIN_ADAMW_RECV_POOL_WRAP_CASE = "gin_adamw_recv_pool_wrap"
 GIN_ADAMW_EXPERT_PUT_CASE = "gin_adamw_expert_put"
+GIN_ADAMW_TAIL_FULL_SM_CASE = "gin_adamw_tail_full_sm"
 GIN_MUON_CASE = "gin_muon"
 GIN_MUON_EXTRA_GRAD_SCALE_CASE = "gin_muon_extra_grad_scale"
 GIN_CASES = (
     GIN_ADAMW_CASE,
     GIN_ADAMW_RECV_POOL_WRAP_CASE,
     GIN_ADAMW_EXPERT_PUT_CASE,
+    GIN_ADAMW_TAIL_FULL_SM_CASE,
     GIN_MUON_CASE,
     GIN_MUON_EXTRA_GRAD_SCALE_CASE,
 )
@@ -114,6 +116,7 @@ class RunConfig:
     expert_recv_pool_gb: float | None = None
     use_extra_grad_scales: bool = False
     use_expert_buckets: bool = False
+    tail_full_sm_profile: bool = False
 
 
 @dataclass
@@ -449,7 +452,11 @@ def _train(config, initial_weights, micro_batches, moe_group=None):
             else None
         )
         if scheduler is not None:
-            if step_index == 0:
+            if config.tail_full_sm_profile:
+                scheduler.set_profiling(True)
+                assert scheduler.is_profiling()
+                scheduler.record_profile_anchor()
+            elif step_index == 0:
                 assert not scheduler.is_profiling()
             elif step_index == 1:
                 scheduler.set_profiling(True)
@@ -459,9 +466,24 @@ def _train(config, initial_weights, micro_batches, moe_group=None):
                 scheduler.set_profiling(False)
                 assert not scheduler.is_profiling()
         for micro_index, inputs in enumerate(step_inputs):
+            if (
+                scheduler is not None
+                and config.tail_full_sm_profile
+                and step_index == 1
+                and micro_index == len(step_inputs) - 1
+            ):
+                # Enter kRun before the final micro-batch reports buckets, and
+                # verify repeated release_async() calls while kRun are no-ops.
+                scheduler.release_async(32, 32)
+                for _ in range(1500):
+                    scheduler.release_async(8, 8)
             loss = model(paddle.to_tensor(inputs)).square().mean()
             loss.backward()
-            if scheduler is not None and step_index == 1:
+            if (
+                scheduler is not None
+                and not config.tail_full_sm_profile
+                and step_index == 1
+            ):
                 gin_core = paddle.base.core.gin_overlap
                 if micro_index == 0:
                     # Partial mask before buckets are full: exercises window
@@ -478,8 +500,23 @@ def _train(config, initial_weights, micro_batches, moe_group=None):
                         | gin_core.GATHER
                     )
                     scheduler.release(all_ops, 16, 64)
-        if scheduler is not None and step_index == 1:
+        if scheduler is not None and config.tail_full_sm_profile:
+            # Drain backward kernels on the compute stream before recording
+            # prof_bwd_end_event_ and entering FinishStep(). On step 1
+            # (release_async), any op finishing before bwd_end_ms is causally
+            # guaranteed to have launched before FinishStep().
+            paddle.device.synchronize()
+            if step_index == 1:
+                dist.barrier()
             scheduler.record_profile_bwd_end()
+            paddle.device.synchronize()
+        elif scheduler is not None and step_index == 1:
+            scheduler.record_profile_bwd_end()
+        step_layout = (
+            record.sharding_optimizer._gin_scheduler_state[0]
+            if scheduler is not None and config.tail_full_sm_profile
+            else None
+        )
         if extra_scales is not None and not config.gin_overlap:
             with paddle.no_grad():
                 for param in model.parameters():
@@ -491,7 +528,14 @@ def _train(config, initial_weights, micro_batches, moe_group=None):
         optimizer.clear_grad()
         if scheduler is not None:
             prof = scheduler.get_step_profile()
-            if step_index == 1:
+            if config.tail_full_sm_profile:
+                _assert_tail_full_sm_profile(
+                    prof,
+                    expected_step=step_index + 1,
+                    layout=step_layout,
+                    expect_upgraded=(step_index != 1),
+                )
+            elif step_index == 1:
                 _assert_step_profile(
                     prof,
                     expected_step=step_index + 1,
@@ -504,6 +548,126 @@ def _train(config, initial_weights, micro_batches, moe_group=None):
         record.all_gather_batches.append(list(_current_all_gather_batches))
         record.params.append([param.numpy() for param in model.parameters()])
     return record
+
+
+def _assert_tail_full_sm_profile(prof, expected_step, layout, expect_upgraded):
+    """Checks pre-FinishStep vs FinishStep full-SM block counts across steps.
+
+    FinishStep() records bwd_end_event_ without blocking the host, and the
+    proxy thread upgrades tail sum blocks lazily when cudaEventQuery returns
+    cudaSuccess. Under direct FinishStep() handover (expect_upgraded=True) with
+    intra-node recv-pool slot reuse, any bucket at or after the first same-step
+    predecessor in layout.dense_order can only launch after the peer returns a
+    credit for an earlier bucket's INTRA_COPY, which waited on handover_mark_
+    recorded after bwd_end_event_ on the compute stream. That causal chain
+    guarantees bwd_end_event_ has completed on the GPU, so every such bucket
+    must strictly use the upgraded full-SM block counts, while earlier buckets
+    may legally use either the initial or upgraded counts monotonically. Under
+    release_async(32, 32) (expect_upgraded=False), every bucket must stay in
+    {32, upgraded} (proving repeated release_async calls while kRun are
+    no-ops), upgrade monotonically, and any op completing before bwd_end_ms
+    must strictly use 32 blocks.
+    """
+    assert prof is not None, "expected step profile when profiling is enabled"
+    assert prof["step"] == expected_step, prof["step"]
+    dense_order = layout.dense_order
+    num_buckets = len(dense_order)
+    assert prof["num_buckets"] == num_buckets, prof["num_buckets"]
+    assert len(prof["buckets"]) == num_buckets, len(prof["buckets"])
+    assert prof["bwd_end_ms"] is not None, prof
+    bwd_end_ms = prof["bwd_end_ms"]
+
+    sm_count = paddle.device.cuda.get_device_properties().multi_processor_count
+    full_intra = max(16, 2 * sm_count)
+    full_final = max(64, 4 * sm_count)
+    if expect_upgraded:
+        init_intra, init_final = 16, 64
+        upgraded_intra, upgraded_final = full_intra, full_final
+        intra_distance = layout.distance[0]
+        first_same_step_pos = next(
+            (
+                pos
+                for pos, bucket_id in enumerate(dense_order)
+                if intra_distance[bucket_id] <= pos
+            ),
+            None,
+        )
+        assert first_same_step_pos is not None, (dense_order, intra_distance)
+    else:
+        init_intra, init_final = 32, 32
+        upgraded_intra = max(32, full_intra)
+        upgraded_final = max(32, full_final)
+        first_same_step_pos = None
+
+    buckets_by_id = {bp["b"]: bp for bp in prof["buckets"]}
+    saw_intra_upgrade = False
+    saw_final_upgrade = False
+    for pos, bucket_id in enumerate(dense_order):
+        bp = buckets_by_id[bucket_id]
+        ops = bp["ops"]
+        assert "intra_sum" in ops and "final_sum" in ops, bp
+        intra_rec = ops["intra_sum"]
+        final_rec = ops["final_sum"]
+        intra_blocks = intra_rec[4]
+        final_blocks = final_rec[4]
+        assert intra_rec[2] == 1 and final_rec[2] == 1, bp
+        assert intra_blocks in (init_intra, upgraded_intra), (
+            expected_step,
+            expect_upgraded,
+            sm_count,
+            pos,
+            bp,
+        )
+        assert final_blocks in (init_final, upgraded_final), (
+            expected_step,
+            expect_upgraded,
+            sm_count,
+            pos,
+            bp,
+        )
+        if saw_intra_upgrade:
+            assert intra_blocks == upgraded_intra, (expected_step, pos, bp)
+        if saw_final_upgrade:
+            assert final_blocks == upgraded_final, (expected_step, pos, bp)
+        if intra_blocks == upgraded_intra and upgraded_intra > init_intra:
+            saw_intra_upgrade = True
+            assert final_blocks == upgraded_final, (expected_step, pos, bp)
+        if final_blocks == upgraded_final and upgraded_final > init_final:
+            saw_final_upgrade = True
+
+        if expect_upgraded:
+            if pos >= first_same_step_pos:
+                assert intra_blocks == upgraded_intra, (
+                    expected_step,
+                    sm_count,
+                    pos,
+                    first_same_step_pos,
+                    bp,
+                )
+                assert final_blocks == upgraded_final, (
+                    expected_step,
+                    sm_count,
+                    pos,
+                    first_same_step_pos,
+                    bp,
+                )
+                assert intra_blocks >= 2 * sm_count, bp
+                assert final_blocks >= 4 * sm_count, bp
+        else:
+            if intra_rec[1] < bwd_end_ms:
+                assert intra_blocks == init_intra, (
+                    expected_step,
+                    bwd_end_ms,
+                    pos,
+                    bp,
+                )
+            if final_rec[1] < bwd_end_ms:
+                assert final_blocks == init_final, (
+                    expected_step,
+                    bwd_end_ms,
+                    pos,
+                    bp,
+                )
 
 
 def _assert_step_profile(
@@ -951,8 +1115,16 @@ def run_gin(case, initial_weights, micro_batches):
     baseline = _train(
         RunConfig(optimizer, optimizer), initial_weights, micro_batches
     )
-    gin_config = RunConfig(f"{optimizer} gin_overlap", optimizer, True)
-    expect_slot_reuse = case == GIN_ADAMW_RECV_POOL_WRAP_CASE
+    gin_config = RunConfig(
+        f"{optimizer} gin_overlap",
+        optimizer,
+        True,
+        tail_full_sm_profile=(case == GIN_ADAMW_TAIL_FULL_SM_CASE),
+    )
+    expect_slot_reuse = case in (
+        GIN_ADAMW_RECV_POOL_WRAP_CASE,
+        GIN_ADAMW_TAIL_FULL_SM_CASE,
+    )
     if expect_slot_reuse:
         gin_config.name += " small recv pool"
         gin_config.dense_recv_pool_gb = (
