@@ -43,9 +43,11 @@ namespace paddle::memory::allocation {
 // - Stream affinity: allocations from a Port must only be accessed on that
 //   Port's stream (cross-stream access must be guarded by an upper layer such
 //   as StreamSafeCUDAAllocator::RecordStream / AutoRecordCrossStreamFree).
-// - Capture frees: frees issued while a stream is capturing are deferred in
+// - Capture frees: on the multi-stream path (`attached_stream_count() > 1`),
+//   frees issued while a stream is capturing are deferred in
 //   `deferred_capture_frees_` and returned to the underlying pool on
-//   DrainAllStreams(), Release(), Compact(), or bridge destruction.
+//   DrainAllStreams(), Release(), Compact(), or bridge destruction (single-
+//   stream mode is a direct passthrough guarded by upper/lower layers).
 // - Standalone layer: not instantiated on default allocator paths until wired
 //   into AllocatorFacade by a follow-up integration PR.
 class PADDLE_API SharedPoolStreamBridge
@@ -116,15 +118,17 @@ class PADDLE_API SharedPoolStreamBridge
   }
   size_t attached_stream_count() const {
     std::shared_lock<std::shared_mutex> g(attach_mu_);
-    return active_port_count_;
+    return stream_states_.size();
   }
-  void DrainAllStreams() {
+  bool DrainAllStreams() {
     std::unique_lock<std::shared_mutex> g(attach_mu_);
-    DrainAllStreamsLocked();
+    return DrainAllStreamsLocked();
   }
   Stats CollectStats() const;
 
  private:
+  static constexpr size_t kMinGcThreshold = 256;
+
   struct DirtyInterval {
     uintptr_t end{0};
     uint64_t owner_uid{0};
@@ -141,7 +145,7 @@ class PADDLE_API SharedPoolStreamBridge
       const std::shared_ptr<Port::StreamState>& state);
   phi::Allocation* AllocateForPort(Port* port, size_t size);
   void FreeForPort(Port* port, phi::Allocation* allocation);
-  bool DrainAllStreamsLocked(bool skip_if_single_clean = false);
+  bool DrainAllStreamsLocked();
   static bool FindCleanOffsetCallback(void* ctx,
                                       void* ptr,
                                       size_t block_size,
@@ -161,13 +165,12 @@ class PADDLE_API SharedPoolStreamBridge
   std::shared_ptr<Allocator> underlying_;
   GPUPlace place_;
   mutable std::shared_mutex attach_mu_;
-  size_t active_port_count_{0};
   uint64_t next_stream_uid_{1};
   std::shared_ptr<Port::StreamState> primary_state_;
   std::unordered_map<gpuStream_t, std::shared_ptr<Port::StreamState>>
       stream_states_;
   mutable std::mutex state_mu_;
-  size_t gc_next_threshold_{256};
+  size_t gc_next_threshold_{kMinGcThreshold};
   IntervalMap dirty_intervals_;
   std::atomic<size_t> total_dirty_intervals_{0};
   std::atomic<int64_t> peer_poll_countdown_{0};

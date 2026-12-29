@@ -34,7 +34,6 @@
 namespace paddle::memory::allocation {
 namespace {
 
-constexpr size_t kMinGcThreshold = 256;
 constexpr size_t kMaxEventsPerStream = 1024;
 constexpr uint32_t kWatermarkPollInterval = 16;
 
@@ -89,7 +88,6 @@ struct SharedPoolStreamBridge::Port::StreamState {
   std::array<cudaEvent_t, kMaxEventsPerStream> events{};
   uint64_t next_seq{1};
   uint64_t completed_seq{0};
-  uint32_t coalesce_reprobe_countdown{0};
 
   ~StreamState() { DestroyAllEvents(); }
   void DestroyAllEvents() {
@@ -141,27 +139,21 @@ phi::Allocation* SharedPoolStreamBridge::Port::AllocateImpl(size_t size) {
 }
 
 void SharedPoolStreamBridge::Port::FreeImpl(phi::Allocation* allocation) {
-  // UnpinGuard drops the final self-pin after FreeForPort returns with no
-  // locks held; no members of `this` are touched afterward.
-  struct UnpinGuard {
-    Port* p;
-    ~UnpinGuard() { (void)p->UnpinLiveAlloc(); }
-  } unpin_guard{this};
+  std::shared_ptr<Port> keep_alive = shared_from_this();
+  (void)UnpinLiveAlloc();
   bridge_->FreeForPort(this, allocation);
 }
 
 uint64_t SharedPoolStreamBridge::Port::ReleaseImpl(const Place& place) {
   std::unique_lock<std::shared_mutex> guard(bridge_->attach_mu_);
-  return bridge_->DrainAllStreamsLocked(true)
-             ? bridge_->underlying_->Release(place)
-             : 0;
+  return bridge_->DrainAllStreamsLocked() ? bridge_->underlying_->Release(place)
+                                          : 0;
 }
 
 size_t SharedPoolStreamBridge::Port::CompactImpl(const Place& place) {
   std::unique_lock<std::shared_mutex> guard(bridge_->attach_mu_);
-  return bridge_->DrainAllStreamsLocked(true)
-             ? bridge_->underlying_->Compact(place)
-             : 0;
+  return bridge_->DrainAllStreamsLocked() ? bridge_->underlying_->Compact(place)
+                                          : 0;
 }
 
 std::shared_ptr<SharedPoolStreamBridge> SharedPoolStreamBridge::Create(
@@ -182,7 +174,6 @@ std::shared_ptr<SharedPoolStreamBridge> SharedPoolStreamBridge::Create(
   st->is_primary = true;
   bridge->primary_state_ = st;
   bridge->stream_states_[primary_stream] = std::move(st);
-  bridge->active_port_count_ = 1;
   return bridge;
 }
 
@@ -196,8 +187,7 @@ SharedPoolStreamBridge::~SharedPoolStreamBridge() {
     std::lock_guard<std::mutex> guard(state_mu_);
     dirty_intervals_.clear();
     total_dirty_intervals_.store(0, std::memory_order_release);
-    for (auto& kv : stream_states_)
-      if (kv.second) kv.second->DestroyAllEvents();
+    for (auto& kv : stream_states_) kv.second->DestroyAllEvents();
     stream_states_.clear();
     primary_state_.reset();
     deferred.swap(deferred_capture_frees_);
@@ -232,7 +222,7 @@ std::shared_ptr<Allocator> SharedPoolStreamBridge::AttachStream(
     std::lock_guard<std::mutex> state_guard(state_mu_);
     for (const auto& kv : stream_states_) {
       Port::StreamState* existing = kv.second.get();
-      if (existing == nullptr || existing->detached) continue;
+      if (existing->detached) continue;
       const uint64_t seq = RecordEventLocked(existing);
       PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(
           stream, existing->events[seq % kMaxEventsPerStream], 0));
@@ -242,7 +232,6 @@ std::shared_ptr<Allocator> SharedPoolStreamBridge::AttachStream(
   state->uid = next_stream_uid_++;
   state->stream = stream;
   stream_states_[stream] = state;
-  ++active_port_count_;
   return GetOrCreatePortLocked(state);
 }
 
@@ -262,12 +251,12 @@ bool SharedPoolStreamBridge::DetachStream(gpuStream_t stream) {
   state->cached_port.reset();
   state->DestroyAllEvents();
   stream_states_.erase(it);
-  if (--active_port_count_ <= 1) EraseDirtyIntervalsLocked(0);
+  if (stream_states_.size() <= 1) EraseDirtyIntervalsLocked(0);
   return true;
 }
 
-bool SharedPoolStreamBridge::DrainAllStreamsLocked(bool skip_if_single_clean) {
-  if (skip_if_single_clean && active_port_count_ <= 1 &&
+bool SharedPoolStreamBridge::DrainAllStreamsLocked() {
+  if (stream_states_.size() <= 1 &&
       total_dirty_intervals_.load(std::memory_order_acquire) == 0) {
     std::lock_guard<std::mutex> state_guard(state_mu_);
     if (deferred_capture_frees_.empty()) return true;
@@ -284,7 +273,7 @@ bool SharedPoolStreamBridge::DrainAllStreamsLocked(bool skip_if_single_clean) {
     std::lock_guard<std::mutex> state_guard(state_mu_);
     EraseDirtyIntervalsLocked(0);
     for (const auto& kv : stream_states_)
-      if (kv.second) kv.second->completed_seq = kv.second->next_seq - 1;
+      kv.second->completed_seq = kv.second->next_seq - 1;
     deferred.swap(deferred_capture_frees_);
   }
   for (phi::Allocation* a : deferred) underlying_->Free(a);
@@ -295,7 +284,7 @@ SharedPoolStreamBridge::Stats SharedPoolStreamBridge::CollectStats() const {
   std::shared_lock<std::shared_mutex> attach_guard(attach_mu_);
   std::lock_guard<std::mutex> state_guard(state_mu_);
   Stats out = stats_;
-  out.attached_streams = active_port_count_;
+  out.attached_streams = stream_states_.size();
   out.dirty_interval_count = dirty_intervals_.size();
   return out;
 }
@@ -308,7 +297,7 @@ phi::Allocation* SharedPoolStreamBridge::AllocateForPort(Port* port,
       st->detached,
       false,
       common::errors::PreconditionNotMet("Port %p is detached.", st->stream));
-  if (LIKELY(active_port_count_ <= 1))
+  if (LIKELY(stream_states_.size() <= 1))
     return underlying_->Allocate(size).release();
   EnforceNotCapturing(place_.device, st->stream, "Allocate");
 
@@ -321,7 +310,7 @@ phi::Allocation* SharedPoolStreamBridge::AllocateForPort(Port* port,
     std::lock_guard<std::mutex> state_guard(state_mu_);
     for (const auto& kv : stream_states_) {
       Port::StreamState* peer = kv.second.get();
-      if (peer != nullptr && peer->uid != st->uid &&
+      if (peer->uid != st->uid &&
           peer->dirty_interval_count.load(std::memory_order_relaxed) > 0) {
         AdvanceStreamWatermarkLocked(peer);
       }
@@ -352,20 +341,18 @@ phi::Allocation* SharedPoolStreamBridge::AllocateForPort(Port* port,
 void SharedPoolStreamBridge::FreeForPort(Port* port,
                                          phi::Allocation* allocation) {
   std::shared_lock<std::shared_mutex> attach_guard(attach_mu_);
-  struct FreeGuard {
-    Allocator* u;
-    phi::Allocation* a;
-    ~FreeGuard() {
-      if (a != nullptr) u->Free(a);
-    }
-  } free_guard{underlying_.get(), allocation};
-  if (!allocation || !allocation->ptr() || allocation->size() == 0) return;
+  if (!allocation || !allocation->ptr() || allocation->size() == 0) {
+    underlying_->Free(allocation);
+    return;
+  }
   Port::StreamState* st = port->state_.get();
-  if (UNLIKELY(st->detached) || LIKELY(active_port_count_ <= 1)) return;
+  if (UNLIKELY(st->detached) || LIKELY(stream_states_.size() <= 1)) {
+    underlying_->Free(allocation);
+    return;
+  }
   try {
     if (UNLIKELY(IsStreamCapturing(place_.device, st->stream))) {
       LOG(WARNING) << "FreeForPort deferred during capture on " << st->stream;
-      free_guard.a = nullptr;  // Never return to shared pool during capture.
       std::lock_guard<std::mutex> state_guard(state_mu_);
       deferred_capture_frees_.push_back(allocation);
       return;
@@ -380,8 +367,7 @@ void SharedPoolStreamBridge::FreeForPort(Port* port,
 
     if (dirty_intervals_.size() >= gc_next_threshold_) {
       for (const auto& kv : stream_states_) {
-        if (kv.second &&
-            kv.second->dirty_interval_count.load(std::memory_order_relaxed) > 0)
+        if (kv.second->dirty_interval_count.load(std::memory_order_relaxed) > 0)
           AdvanceStreamWatermarkLocked(kv.second.get());
       }
       for (auto it = dirty_intervals_.begin(); it != dirty_intervals_.end();) {
@@ -393,9 +379,10 @@ void SharedPoolStreamBridge::FreeForPort(Port* port,
           std::max(kMinGcThreshold, dirty_intervals_.size() * 2);
     }
   } catch (...) {
-    free_guard.a = nullptr;
     LOG(ERROR) << "FreeForPort failed; retaining block to avoid UAF.";
+    return;
   }
+  underlying_->Free(allocation);
 }
 
 bool SharedPoolStreamBridge::FindCleanOffsetCallback(void* ctx,
@@ -442,14 +429,8 @@ bool SharedPoolStreamBridge::FindCleanOffsetCallback(void* ctx,
 uint64_t SharedPoolStreamBridge::RecordEventLocked(Port::StreamState* st) {
   uint64_t inflight = (st->next_seq - 1) - st->completed_seq;
   if (inflight >= kMaxEventsPerStream) {
-    if (st->coalesce_reprobe_countdown == 0) {
-      AdvanceStreamWatermarkLocked(st);
-      inflight = (st->next_seq - 1) - st->completed_seq;
-      if (inflight >= kMaxEventsPerStream)
-        st->coalesce_reprobe_countdown = kWatermarkPollInterval;
-    } else {
-      --st->coalesce_reprobe_countdown;
-    }
+    AdvanceStreamWatermarkLocked(st);
+    inflight = (st->next_seq - 1) - st->completed_seq;
   }
   if (inflight < kMaxEventsPerStream) {
     const uint64_t seq = st->next_seq;
@@ -486,13 +467,18 @@ bool SharedPoolStreamBridge::AdvanceStreamWatermarkLocked(
     return false;
   };
   if (query_seq(latest)) return true;
-  if (latest > lo && query_seq(latest - 1)) return true;
-  uint64_t offset = (latest - lo) / 2;
-  while (true) {
-    if (query_seq(lo + offset)) return true;
-    if (offset == 0) return false;
-    offset /= 2;
+  if (latest == lo || !query_seq(lo)) return false;
+  uint64_t l = lo;
+  uint64_t r = latest;
+  while (l + 1 < r) {
+    const uint64_t mid = l + (r - l) / 2;
+    if (query_seq(mid)) {
+      l = mid;
+    } else {
+      r = mid;
+    }
   }
+  return true;
 }
 
 void SharedPoolStreamBridge::InsertDirtyItLocked(uintptr_t start,
@@ -530,12 +516,7 @@ void SharedPoolStreamBridge::ConsumeOverlapsAndWaitLocked(
   auto first_it = FindFirstOverlap(&dirty_intervals_, start);
   if (first_it == dirty_intervals_.end() || first_it->first >= end) return;
 
-  struct PendingWait {
-    Port::StreamState* owner;
-    uint64_t seq;
-    bool completed;
-  };
-  std::vector<PendingWait> waits;
+  std::vector<std::pair<Port::StreamState*, uint64_t>> waits;
   for (auto it = first_it; it != dirty_intervals_.end() && it->first < end;
        ++it) {
     const DirtyInterval& iv = it->second;
@@ -545,23 +526,24 @@ void SharedPoolStreamBridge::ConsumeOverlapsAndWaitLocked(
     }
     bool merged = false;
     for (auto& w : waits) {
-      if (w.owner->uid == iv.owner_uid) {
-        w.seq = std::max(w.seq, iv.seq);
+      if (w.first->uid == iv.owner_uid) {
+        w.second = std::max(w.second, iv.seq);
         merged = true;
         break;
       }
     }
-    if (!merged) waits.push_back({iv.owner_state, iv.seq, false});
+    if (!merged) waits.emplace_back(iv.owner_state, iv.seq);
   }
 
   uint64_t issued = 0;
   if (!waits.empty()) {
     platform::CUDADeviceGuard dev_guard(place_.device);
-    for (auto& w : waits) {
-      cudaEvent_t ev = w.owner->events[w.seq % kMaxEventsPerStream];
+    for (const auto& w : waits) {
+      cudaEvent_t ev = w.first->events[w.second % kMaxEventsPerStream];
       cudaError_t q = cudaEventQuery(ev);
       if (q == cudaSuccess) {
-        w.completed = true;
+        if (w.second > w.first->completed_seq)
+          w.first->completed_seq = w.second;
         continue;
       }
       if (q != cudaErrorNotReady) PADDLE_ENFORCE_GPU_SUCCESS(q);
@@ -571,9 +553,6 @@ void SharedPoolStreamBridge::ConsumeOverlapsAndWaitLocked(
   }
 
   CutIntervalsLocked(start, end);
-  for (const auto& w : waits)
-    if (w.completed && w.seq > w.owner->completed_seq)
-      w.owner->completed_seq = w.seq;
   stats_.cross_stream_waits += issued;
 }
 
@@ -582,8 +561,7 @@ void SharedPoolStreamBridge::EraseDirtyIntervalsLocked(
   if (owner_uid_filter == 0) {
     dirty_intervals_.clear();
     for (auto& kv : stream_states_)
-      if (kv.second)
-        kv.second->dirty_interval_count.store(0, std::memory_order_relaxed);
+      kv.second->dirty_interval_count.store(0, std::memory_order_relaxed);
     total_dirty_intervals_.store(0, std::memory_order_release);
     gc_next_threshold_ = kMinGcThreshold;
     return;
