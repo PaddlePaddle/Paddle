@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// sum.cu: the sum kernel declared in sum.h. It has two uses:
-//   - intra-node sum: SumKernel<..., false, true, true>, 512 threads, through
-//     LaunchIntraNodeSum; the sources are the ranks of the node.
-//   - final sum: SumKernel<..., true, false, false>, 256 threads, through
-//     LaunchFinalSum; the sources are the nodes (dense bucket,
-//     self_index = node index) or the ranks of the expert group (expert
-//     bucket, self_index = rank in the group).
+// sum.cu: unified sum kernel for the launch functions declared in sum.h:
+//   - intra-node sum (in-place): LaunchIntraNodeSum -> <false, true, true,
+//     false>, 512 threads.
+//   - final sum (in-place, scaled): LaunchFinalSum -> <true, false, false,
+//     false>, 256 threads.
+//   - 2D-mesh intra-node sum (out-of-place + [R][C] -> [C][R] transpose):
+//     LaunchMeshIntraSum -> <false, true, true, true>, 512 threads.
+//   - 2D-mesh row / final sum (out-of-place, skip-self):
+//     LaunchMeshSum<false> -> <false, true, false, false>, 256 threads.
+//     LaunchMeshSum<true>  -> <true, true, false, false>, 256 threads.
 //
 // Constraints
 //   - Summation order: ring order, starting at self_index + 1 and going once
@@ -96,7 +99,7 @@ struct RowOffsets7 {
 };
 
 // Precomputes the 7 recv row offsets in ring order for the 8-source kSkipSelf
-// specialization (LaunchIntraNodeSum with 8 ranks per node).
+// specialization (LaunchIntraNodeSum / LaunchMeshIntraSum with 8 ranks/node).
 __device__ __forceinline__ RowOffsets7 MakeRowOffsets7(int self_index,
                                                        size_t recv_row_stride) {
   RowOffsets7 res;
@@ -171,9 +174,9 @@ __device__ __forceinline__ void AccumulateVec(Float8* sum,
   Accumulate8<kScale>(sum, value, scale);
 }
 
-// Specialized 8-source ring-order sum (LaunchIntraNodeSum with 8 ranks per
-// node). Float8 splits loads into two 4-source groups to bound register
-// pressure while keeping exact ring summation order.
+// Specialized 8-source ring-order sum (LaunchIntraNodeSum / LaunchMeshIntraSum
+// with 8 ranks per node). Float8 splits loads into two 4-source groups to
+// bound register pressure while keeping exact ring summation order.
 template <typename VecT, bool kScale>
 __device__ __forceinline__ VecT RingSumFixed8(const VecT* self_element,
                                               const VecT* recv_element,
@@ -374,13 +377,26 @@ inline bool ShouldUseFloat8(size_t size_bits,
          total_vec8 >= grid_threads;
 }
 
-template <typename VecT, bool kScale, bool kSkip, bool kMulti, int kFixed>
-__global__ void SumKernel(float* self_values_raw,
+// dst_raw and self_values_raw intentionally omit __restrict__ because in-place
+// launches pass dst_raw == self_values_raw.
+template <typename VecT,
+          bool kScale,
+          bool kSkip,
+          bool kMulti,
+          int kFixed,
+          bool kMeshTranspose = false>
+__global__ void SumKernel(float* dst_raw,
+                          const float* self_values_raw,
                           const float* __restrict__ recv_raw,
                           SumLayout layout,
+                          size_t dst_shard_stride,
+                          FastDivMod32 mesh_rows_div,
+                          int mesh_cols,
                           float scale,
                           FastDivMod32 numel_div,
                           bool use_fast_div) {
+  static_assert(!kMeshTranspose || kMulti,
+                "kMeshTranspose == true requires kMulti == true");
   constexpr size_t kVecWidth = sizeof(VecT) / sizeof(float);
   const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   const size_t first_index =
@@ -392,10 +408,12 @@ __global__ void SumKernel(float* self_values_raw,
   const size_t total_v = num_shards * numel_v;
   if (first_index >= total_v) return;
 
+  const size_t dst_shard_stride_v = dst_shard_stride / kVecWidth;
   const size_t self_shard_stride_v = layout.self_shard_stride / kVecWidth;
   const size_t recv_row_stride_v = layout.recv_row_stride / kVecWidth;
   const size_t recv_shard_stride_v = layout.recv_shard_stride / kVecWidth;
-  VecT* self_values = reinterpret_cast<VecT*>(self_values_raw);
+  VecT* dst = reinterpret_cast<VecT*>(dst_raw);
+  const VecT* self_values = reinterpret_cast<const VecT*>(self_values_raw);
   const VecT* recv = reinterpret_cast<const VecT*>(recv_raw);
 
   RowOffsets7 row_off = {};
@@ -404,16 +422,32 @@ __global__ void SumKernel(float* self_values_raw,
     row_off = MakeRowOffsets7(self_index, recv_row_stride_v);
   }
 
-  auto reduce_at = [&](size_t shard, size_t element) {
-    VecT* self_element = self_values + shard * self_shard_stride_v + element;
-    const VecT* recv_element = recv + shard * recv_shard_stride_v + element;
-    *self_element = RingSumVec<VecT, kScale, kSkip, kFixed>(self_element,
-                                                            recv_element,
-                                                            recv_row_stride_v,
-                                                            num_sources,
-                                                            self_index,
-                                                            scale,
-                                                            row_off);
+  auto reduce_at = [&](size_t out_shard, size_t element) {
+    size_t in_shard = out_shard;
+    if constexpr (kMeshTranspose) {
+      uint32_t out_col = 0;
+      uint32_t out_row = 0;
+      mesh_rows_div.DivMod(
+          static_cast<uint32_t>(out_shard), &out_col, &out_row);
+      in_shard = static_cast<size_t>(out_row) * static_cast<size_t>(mesh_cols) +
+                 static_cast<size_t>(out_col);
+    } else {
+      (void)mesh_rows_div;
+      (void)mesh_cols;
+    }
+    const VecT* self_element =
+        self_values + in_shard * self_shard_stride_v + element;
+    const VecT* recv_element =
+        num_sources > 1 ? (recv + in_shard * recv_shard_stride_v + element)
+                        : nullptr;
+    dst[out_shard * dst_shard_stride_v + element] =
+        RingSumVec<VecT, kScale, kSkip, kFixed>(self_element,
+                                                recv_element,
+                                                recv_row_stride_v,
+                                                num_sources,
+                                                self_index,
+                                                scale,
+                                                row_off);
   };
 
   if constexpr (!kMulti) {
@@ -440,34 +474,54 @@ __global__ void SumKernel(float* self_values_raw,
   }
 }
 
-}  // namespace
-
-template <bool kScale, bool kSkipSelf, bool kMultiShard>
-cudaError_t LaunchSum(float* self_values,
-                      const float* recv,
-                      const SumLayout& layout,
-                      float scale,
-                      int num_blocks,
-                      cudaStream_t stream,
-                      int num_threads) {
+template <bool kScale, bool kSkipSelf, bool kMultiShard, bool kMeshTranspose>
+cudaError_t LaunchSumImpl(float* dst,
+                          const float* self_values,
+                          const float* recv,
+                          const SumLayout& layout,
+                          size_t dst_shard_stride,
+                          int mesh_rows,
+                          int mesh_cols,
+                          float scale,
+                          int num_blocks,
+                          cudaStream_t stream,
+                          int num_threads) {
   if (layout.num_sources < 1 || layout.self_index < 0 ||
       layout.self_index >= layout.num_sources || layout.num_shards < 1 ||
       (!kMultiShard && layout.num_shards != 1)) {
     return cudaErrorInvalidValue;
+  }
+  if constexpr (kMeshTranspose) {
+    if (mesh_rows < 1 || mesh_cols < 1 ||
+        static_cast<size_t>(mesh_rows) * static_cast<size_t>(mesh_cols) !=
+            static_cast<size_t>(layout.num_shards)) {
+      return cudaErrorInvalidValue;
+    }
   }
   if (num_blocks < 1 || num_threads < 1) {
     return cudaErrorInvalidConfiguration;
   }
   if (layout.numel == 0) return cudaSuccess;
 
-  size_t size_bits = layout.numel | layout.recv_row_stride;
-  if constexpr (kMultiShard) {
-    size_bits |= layout.self_shard_stride | layout.recv_shard_stride;
+  size_t size_bits = layout.numel;
+  if (layout.num_sources > 1) {
+    size_bits |= layout.recv_row_stride;
   }
-  const uintptr_t addr_bits = reinterpret_cast<uintptr_t>(self_values) |
-                              reinterpret_cast<uintptr_t>(recv);
+  if constexpr (kMultiShard) {
+    size_bits |= layout.self_shard_stride | dst_shard_stride;
+    if (layout.num_sources > 1) {
+      size_bits |= layout.recv_shard_stride;
+    }
+  }
+  const uintptr_t addr_bits =
+      reinterpret_cast<uintptr_t>(dst) |
+      reinterpret_cast<uintptr_t>(self_values) |
+      (layout.num_sources > 1 ? reinterpret_cast<uintptr_t>(recv) : 0);
   const size_t num_shards =
       kMultiShard ? static_cast<size_t>(layout.num_shards) : 1;
+  const FastDivMod32 mesh_rows_div =
+      kMeshTranspose ? FastDivMod32::Create(static_cast<uint32_t>(mesh_rows))
+                     : FastDivMod32::Create(1);
 
   auto launch = [&](auto vec_tag) -> cudaError_t {
     using VecT = decltype(vec_tag);
@@ -483,15 +537,31 @@ cudaError_t LaunchSum(float* self_values,
                      : FastDivMod32::Create(1);
     if constexpr (kMultiShard && !kScale && kSkipSelf) {
       if (layout.num_sources == 8) {
-        SumKernel<VecT, kScale, kSkipSelf, kMultiShard, 8>
-            <<<effective_blocks, num_threads, 0, stream>>>(
-                self_values, recv, layout, scale, numel_div, use_fast_div);
+        SumKernel<VecT, kScale, kSkipSelf, kMultiShard, 8, kMeshTranspose>
+            <<<effective_blocks, num_threads, 0, stream>>>(dst,
+                                                           self_values,
+                                                           recv,
+                                                           layout,
+                                                           dst_shard_stride,
+                                                           mesh_rows_div,
+                                                           mesh_cols,
+                                                           scale,
+                                                           numel_div,
+                                                           use_fast_div);
         return cudaGetLastError();
       }
     }
-    SumKernel<VecT, kScale, kSkipSelf, kMultiShard, 0>
-        <<<effective_blocks, num_threads, 0, stream>>>(
-            self_values, recv, layout, scale, numel_div, use_fast_div);
+    SumKernel<VecT, kScale, kSkipSelf, kMultiShard, 0, kMeshTranspose>
+        <<<effective_blocks, num_threads, 0, stream>>>(dst,
+                                                       self_values,
+                                                       recv,
+                                                       layout,
+                                                       dst_shard_stride,
+                                                       mesh_rows_div,
+                                                       mesh_cols,
+                                                       scale,
+                                                       numel_div,
+                                                       use_fast_div);
     return cudaGetLastError();
   };
 
@@ -508,6 +578,122 @@ cudaError_t LaunchSum(float* self_values,
   return launch(float{});
 }
 
+SumLayout MakeIntraNodeLayout(size_t numel,
+                              int ranks_per_node,
+                              int num_nodes,
+                              int rank_in_node) {
+  SumLayout layout;
+  layout.num_sources = ranks_per_node;
+  layout.self_index = rank_in_node;
+  layout.num_shards = num_nodes;
+  layout.numel = numel;
+  layout.self_shard_stride = static_cast<size_t>(ranks_per_node) * numel;
+  layout.recv_row_stride = static_cast<size_t>(num_nodes) * numel;
+  layout.recv_shard_stride = numel;
+  return layout;
+}
+
+SumLayout MakeSingleShardLayout(size_t numel, int num_sources, int self_index) {
+  SumLayout layout;
+  layout.num_sources = num_sources;
+  layout.self_index = self_index;
+  layout.num_shards = 1;
+  layout.numel = numel;
+  layout.self_shard_stride = 0;
+  layout.recv_row_stride = numel;
+  layout.recv_shard_stride = 0;
+  return layout;
+}
+
+template <bool kMeshTranspose>
+cudaError_t LaunchIntraNodeSumImpl(float* dst,
+                                   const float* grad,
+                                   const float* intra_recv,
+                                   size_t numel,
+                                   int ranks_per_node,
+                                   int mesh_rows,
+                                   int mesh_cols,
+                                   int rank_in_node,
+                                   int num_blocks,
+                                   cudaStream_t stream,
+                                   int num_threads) {
+  if (ranks_per_node < 1 || rank_in_node < 0 ||
+      rank_in_node >= ranks_per_node || mesh_rows < 1 || mesh_cols < 1 ||
+      mesh_rows > std::numeric_limits<int>::max() / mesh_cols) {
+    return cudaErrorInvalidValue;
+  }
+  const int num_nodes = mesh_rows * mesh_cols;
+  const SumLayout layout =
+      MakeIntraNodeLayout(numel, ranks_per_node, num_nodes, rank_in_node);
+  const float* self_values =
+      grad != nullptr ? grad + static_cast<size_t>(rank_in_node) * numel
+                      : nullptr;
+  const size_t dst_shard_stride =
+      kMeshTranspose ? numel : layout.self_shard_stride;
+  return LaunchSumImpl<false, true, true, kMeshTranspose>(
+      dst,
+      self_values,
+      intra_recv,
+      layout,
+      dst_shard_stride,
+      kMeshTranspose ? mesh_rows : 0,
+      kMeshTranspose ? mesh_cols : 0,
+      1.f,
+      num_blocks,
+      stream,
+      num_threads);
+}
+
+template <bool kScale, bool kSkipSelf>
+cudaError_t LaunchSingleShardSum(float* dst,
+                                 const float* self_values,
+                                 const float* recv,
+                                 size_t numel,
+                                 int num_sources,
+                                 int self_index,
+                                 float scale,
+                                 int num_blocks,
+                                 cudaStream_t stream,
+                                 int num_threads) {
+  const SumLayout layout =
+      MakeSingleShardLayout(numel, num_sources, self_index);
+  return LaunchSumImpl<kScale, kSkipSelf, false, false>(dst,
+                                                        self_values,
+                                                        recv,
+                                                        layout,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        scale,
+                                                        num_blocks,
+                                                        stream,
+                                                        num_threads);
+}
+
+}  // namespace
+
+template <bool kScale, bool kSkipSelf, bool kMultiShard>
+cudaError_t LaunchSum(float* self_values,
+                      const float* recv,
+                      const SumLayout& layout,
+                      float scale,
+                      int num_blocks,
+                      cudaStream_t stream,
+                      int num_threads) {
+  return LaunchSumImpl<kScale, kSkipSelf, kMultiShard, false>(
+      self_values,
+      self_values,
+      recv,
+      layout,
+      layout.self_shard_stride,
+      0,
+      0,
+      scale,
+      num_blocks,
+      stream,
+      num_threads);
+}
+
 template cudaError_t LaunchSum<false, true, true>(
     float*, const float*, const SumLayout&, float, int, cudaStream_t, int);
 template cudaError_t LaunchSum<true, false, false>(
@@ -522,17 +708,24 @@ cudaError_t LaunchIntraNodeSum(float* grad,
                                int num_blocks,
                                cudaStream_t stream,
                                int num_threads) {
-  SumLayout layout;
-  layout.num_sources = ranks_per_node;
-  layout.self_index = rank_in_node;
-  layout.num_shards = num_nodes;
-  layout.numel = numel;
-  layout.self_shard_stride = static_cast<size_t>(ranks_per_node) * numel;
-  layout.recv_row_stride = static_cast<size_t>(num_nodes) * numel;
-  layout.recv_shard_stride = numel;
-  float* self_values = grad + static_cast<size_t>(rank_in_node) * numel;
-  return LaunchSum<false, true, true>(
-      self_values, intra_recv, layout, 1.f, num_blocks, stream, num_threads);
+  if (ranks_per_node < 1 || rank_in_node < 0 ||
+      rank_in_node >= ranks_per_node) {
+    return cudaErrorInvalidValue;
+  }
+  float* dst = grad != nullptr
+                   ? grad + static_cast<size_t>(rank_in_node) * numel
+                   : nullptr;
+  return LaunchIntraNodeSumImpl<false>(dst,
+                                       grad,
+                                       intra_recv,
+                                       numel,
+                                       ranks_per_node,
+                                       /*mesh_rows=*/1,
+                                       /*mesh_cols=*/num_nodes,
+                                       rank_in_node,
+                                       num_blocks,
+                                       stream,
+                                       num_threads);
 }
 
 cudaError_t LaunchFinalSum(float* shard,
@@ -544,17 +737,85 @@ cudaError_t LaunchFinalSum(float* shard,
                            int num_blocks,
                            cudaStream_t stream,
                            int num_threads) {
-  SumLayout layout;
-  layout.num_sources = num_sources;
-  layout.self_index = self_index;
-  layout.num_shards = 1;
-  layout.numel = numel;
-  layout.self_shard_stride = 0;
-  layout.recv_row_stride = numel;
-  layout.recv_shard_stride = 0;
-  return LaunchSum<true, false, false>(
-      shard, recv, layout, scale, num_blocks, stream, num_threads);
+  return LaunchSingleShardSum<true, false>(shard,
+                                           shard,
+                                           recv,
+                                           numel,
+                                           num_sources,
+                                           self_index,
+                                           scale,
+                                           num_blocks,
+                                           stream,
+                                           num_threads);
 }
+
+cudaError_t LaunchMeshIntraSum(float* row_send,
+                               const float* grad,
+                               const float* intra_recv,
+                               size_t numel,
+                               int ranks_per_node,
+                               int mesh_rows,
+                               int mesh_cols,
+                               int rank_in_node,
+                               int num_blocks,
+                               cudaStream_t stream,
+                               int num_threads) {
+  return LaunchIntraNodeSumImpl<true>(row_send,
+                                      grad,
+                                      intra_recv,
+                                      numel,
+                                      ranks_per_node,
+                                      mesh_rows,
+                                      mesh_cols,
+                                      rank_in_node,
+                                      num_blocks,
+                                      stream,
+                                      num_threads);
+}
+
+template <bool kScale>
+cudaError_t LaunchMeshSum(float* dst,
+                          const float* self_values,
+                          const float* recv,
+                          size_t numel,
+                          int num_sources,
+                          int self_index,
+                          float scale,
+                          int num_blocks,
+                          cudaStream_t stream,
+                          int num_threads) {
+  return LaunchSingleShardSum<kScale, true>(dst,
+                                            self_values,
+                                            recv,
+                                            numel,
+                                            num_sources,
+                                            self_index,
+                                            scale,
+                                            num_blocks,
+                                            stream,
+                                            num_threads);
+}
+
+template cudaError_t LaunchMeshSum<false>(float*,
+                                          const float*,
+                                          const float*,
+                                          size_t,
+                                          int,
+                                          int,
+                                          float,
+                                          int,
+                                          cudaStream_t,
+                                          int);
+template cudaError_t LaunchMeshSum<true>(float*,
+                                         const float*,
+                                         const float*,
+                                         size_t,
+                                         int,
+                                         int,
+                                         float,
+                                         int,
+                                         cudaStream_t,
+                                         int);
 
 }  // namespace distributed
 }  // namespace paddle
