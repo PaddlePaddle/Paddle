@@ -102,16 +102,29 @@ GATE_CPP_DIRS=(
     "paddle/cinn"
 )
 
-# Whether any file changed by the PR lives in a gate directory. Shards only
-# keep gcda for PR-changed C++ files, so an empty extract means either no
-# changed file is in the gate scope (skip the gate) or a gate-scope file has
-# no coverage data at all (a real error that must not be hidden).
+# Whether the PR changes an existing C++ source file under a gate directory.
+# Shards only keep gcda for PR-changed C++ files, so an empty extract means:
+# - PR touches no gate-scope C++ source (e.g. only headers, deleted files or
+#   code outside the gate directories) -> skip the gate, or
+# - PR touches gate-scope C++ sources but none of them produced coverage data
+#   while other changed files did -> real missing data, fail the collect job.
+# When no shard produced any C++ coverage data at all (cpp_reports empty), the
+# gate is still skipped below, preserving the existing behavior for PRs whose
+# changed C++ files are not exercised by any test.
 PR_TOUCHES_GATE_CPP=0
 function detect_pr_gate_cpp_changes() {
     local changed_files changed_file gate_dir
     changed_files="$(python "${PADDLE_ROOT}/ci/coverage_pull_request.py" files "${PR_ID}")" || return 1
     while IFS= read -r changed_file; do
         [ -n "${changed_file}" ] || continue
+        # Only existing C++ sources can produce gcda/SF records: headers and
+        # other files never do, and files deleted by the PR are absent from
+        # the checkout.
+        case "${changed_file}" in
+            *.c|*.cc|*.cpp|*.cxx|*.cu) ;;
+            *) continue ;;
+        esac
+        [ -f "${changed_file}" ] || continue
         for gate_dir in "${GATE_CPP_DIRS[@]}"; do
             case "${changed_file}" in
                 "${PADDLE_ROOT}/${gate_dir}/"*)
