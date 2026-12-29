@@ -41,8 +41,9 @@ namespace paddle::memory::allocation {
 //
 // Preconditions & capture protocol:
 // - Stream affinity: allocations from a Port must only be accessed on that
-//   Port's stream (cross-stream access must be guarded by an upper layer such
-//   as StreamSafeCUDAAllocator::RecordStream / AutoRecordCrossStreamFree).
+//   Port's stream (cross-stream access must be guarded by an upper layer via
+//   StreamSafeCUDAAllocation::RecordStream(gpuStream_t) or by enabling
+//   StreamSafeCUDAAllocator::SetAutoRecordCrossStreamFree(true)).
 // - Capture frees: on the multi-stream path (`attached_stream_count() > 1`),
 //   frees issued while a stream is capturing are deferred in
 //   `deferred_capture_frees_` and returned to the underlying pool on
@@ -52,6 +53,9 @@ namespace paddle::memory::allocation {
 //   into AllocatorFacade by a follow-up integration PR.
 class PADDLE_API SharedPoolStreamBridge
     : public std::enable_shared_from_this<SharedPoolStreamBridge> {
+ private:
+  struct PrivateTag {};
+
  public:
   class Port;
 
@@ -65,6 +69,9 @@ class PADDLE_API SharedPoolStreamBridge
                           public std::enable_shared_from_this<Port> {
    public:
     struct StreamState;
+    Port(PrivateTag,
+         std::shared_ptr<SharedPoolStreamBridge> bridge,
+         std::shared_ptr<StreamState> state);
     bool IsAllocThreadSafe() const override { return true; }
     void Accept(AllocatorVisitor* v) override {
       bridge_->underlying_->Accept(v);
@@ -84,8 +91,6 @@ class PADDLE_API SharedPoolStreamBridge
 
    private:
     friend class SharedPoolStreamBridge;
-    Port(std::shared_ptr<SharedPoolStreamBridge> bridge,
-         std::shared_ptr<StreamState> state);
     void PinLiveAlloc();
     std::shared_ptr<Port> UnpinLiveAlloc();
 
@@ -101,6 +106,9 @@ class PADDLE_API SharedPoolStreamBridge
       const GPUPlace& place,
       gpuStream_t primary_stream);
 
+  SharedPoolStreamBridge(PrivateTag,
+                         std::shared_ptr<Allocator> underlying,
+                         const GPUPlace& place);
   ~SharedPoolStreamBridge();
   SharedPoolStreamBridge(const SharedPoolStreamBridge&) = delete;
   SharedPoolStreamBridge& operator=(const SharedPoolStreamBridge&) = delete;
@@ -137,8 +145,6 @@ class PADDLE_API SharedPoolStreamBridge
   };
   using IntervalMap = std::map<uintptr_t, DirtyInterval>;
 
-  SharedPoolStreamBridge(std::shared_ptr<Allocator> underlying,
-                         const GPUPlace& place);
   // Lock order (acyclic): attach_mu_ -> underlying_->spinlock_
   // -> state_mu_ (try_lock inside FindCleanOffsetCallback).
   std::shared_ptr<Port> GetOrCreatePortLocked(

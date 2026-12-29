@@ -52,10 +52,14 @@ bool IsStreamCapturing(int device, gpuStream_t stream) {
 }
 
 void EnforceNotCapturing(int device, gpuStream_t stream, const char* op) {
-  PADDLE_ENFORCE_EQ(IsStreamCapturing(device, stream),
-                    false,
-                    common::errors::Unimplemented(
-                        "%s unsupported during capture (%p).", op, stream));
+  PADDLE_ENFORCE_EQ(
+      IsStreamCapturing(device, stream),
+      false,
+      common::errors::Unimplemented(
+          "SharedPoolStreamBridge::%s is not supported while CUDA stream %p is "
+          "capturing a CUDA graph.",
+          op,
+          stream));
 }
 
 uintptr_t AlignUpAddr(uintptr_t v, size_t align) {
@@ -103,6 +107,7 @@ struct SharedPoolStreamBridge::Port::StreamState {
 };
 
 SharedPoolStreamBridge::Port::Port(
+    PrivateTag,
     std::shared_ptr<SharedPoolStreamBridge> bridge,
     std::shared_ptr<StreamState> state)
     : bridge_(std::move(bridge)), state_(std::move(state)) {}
@@ -161,13 +166,18 @@ std::shared_ptr<SharedPoolStreamBridge> SharedPoolStreamBridge::Create(
     const GPUPlace& place,
     gpuStream_t primary_stream) {
   PADDLE_ENFORCE_NOT_NULL(
-      underlying, common::errors::InvalidArgument("Underlying pool is null."));
+      underlying,
+      common::errors::InvalidArgument(
+          "The underlying memory pool passed to SharedPoolStreamBridge::Create "
+          "must not be nullptr."));
   PADDLE_ENFORCE_EQ(
       underlying->IsAllocThreadSafe(),
       true,
-      common::errors::PreconditionNotMet("Underlying pool not thread-safe."));
-  std::shared_ptr<SharedPoolStreamBridge> bridge(
-      new SharedPoolStreamBridge(std::move(underlying), place));
+      common::errors::PreconditionNotMet(
+          "The underlying memory pool passed to SharedPoolStreamBridge::Create "
+          "must be thread-safe."));
+  auto bridge = std::make_shared<SharedPoolStreamBridge>(
+      PrivateTag{}, std::move(underlying), place);
   auto st = std::make_shared<Port::StreamState>();
   st->uid = bridge->next_stream_uid_++;
   st->stream = primary_stream;
@@ -178,7 +188,7 @@ std::shared_ptr<SharedPoolStreamBridge> SharedPoolStreamBridge::Create(
 }
 
 SharedPoolStreamBridge::SharedPoolStreamBridge(
-    std::shared_ptr<Allocator> underlying, const GPUPlace& place)
+    PrivateTag, std::shared_ptr<Allocator> underlying, const GPUPlace& place)
     : underlying_(std::move(underlying)), place_(place) {}
 
 SharedPoolStreamBridge::~SharedPoolStreamBridge() {
@@ -199,7 +209,7 @@ std::shared_ptr<SharedPoolStreamBridge::Port>
 SharedPoolStreamBridge::GetOrCreatePortLocked(
     const std::shared_ptr<Port::StreamState>& state) {
   if (auto existing = state->cached_port.lock()) return existing;
-  std::shared_ptr<Port> port(new Port(shared_from_this(), state));
+  auto port = std::make_shared<Port>(PrivateTag{}, shared_from_this(), state);
   state->cached_port = port;
   return port;
 }
@@ -296,7 +306,10 @@ phi::Allocation* SharedPoolStreamBridge::AllocateForPort(Port* port,
   PADDLE_ENFORCE_EQ(
       st->detached,
       false,
-      common::errors::PreconditionNotMet("Port %p is detached.", st->stream));
+      common::errors::PreconditionNotMet(
+          "Cannot allocate from SharedPoolStreamBridge::Port because stream %p "
+          "has already been detached.",
+          st->stream));
   if (LIKELY(stream_states_.size() <= 1))
     return underlying_->Allocate(size).release();
   EnforceNotCapturing(place_.device, st->stream, "Allocate");
