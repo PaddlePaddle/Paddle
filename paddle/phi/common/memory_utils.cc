@@ -14,6 +14,10 @@
 
 #include "paddle/phi/common/memory_utils.h"
 
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+#include "paddle/phi/core/cuda_stream.h"
+#endif
+
 namespace phi {
 MemoryUtils& MemoryUtils::Instance() {
   static MemoryUtils g_memory_utils;
@@ -30,6 +34,12 @@ Allocator::AllocationPtr Alloc(const Place& place,
 }
 
 Allocator::AllocationPtr Alloc(const Place& place, size_t size) {
+#if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
+  // Avoid initializing a device context recursively during allocation.
+  if (const auto* stream = TryGetActiveCUDAStream(place)) {
+    return Alloc(place, size, Stream(stream->id()));
+  }
+#endif
   return MemoryUtils::Instance().Alloc(place, size);
 }
 
