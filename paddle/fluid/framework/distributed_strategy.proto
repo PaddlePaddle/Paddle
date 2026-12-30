@@ -144,6 +144,23 @@ message DygraphShardingConfig {
   optional double muon_owner_partition_mb = 22 [ default = 0.0 ];
   // Number of NCCL GIN contexts requested per device communicator (>= 1).
   optional int32 gin_overlap_contexts = 23 [ default = 2 ];
+  // Inter-node reduce_scatter / gather strategy: "auto", "direct", or
+  // "mesh2d". Until 2D mesh execution is wired into GinGradCommScheduler,
+  // a resolved 2D mesh falls back to "direct" with a warning under "auto"
+  // (empty mesh_shape) and raises NotImplementedError when requested via
+  // "mesh2d" or a non-empty gin_overlap_mesh_shape (explicit "mesh2d"
+  // raises ValueError if dense node count cannot be factored).
+  optional string gin_overlap_inter_algo = 24 [ default = "auto" ];
+  // Node-count threshold (>= 1) above which inter_algo="auto" resolves a
+  // 2D mesh (currently falls back to "direct" with a warning until 2D mesh
+  // execution is wired into GinGradCommScheduler).
+  optional int32 gin_overlap_mesh_threshold = 25 [ default = 32 ];
+  // Optional "RxC" (R >= 2, C >= 2) mesh shape override for the sharding
+  // (dense) group (empty = auto; ignored with a warning when
+  // inter_algo="direct", raises ValueError on node-count mismatch, and
+  // currently raises NotImplementedError when a 2D mesh is resolved until
+  // 2D mesh execution is wired into GinGradCommScheduler).
+  optional string gin_overlap_mesh_shape = 26 [ default = "" ];
 }
 
 message HybridConfig {
