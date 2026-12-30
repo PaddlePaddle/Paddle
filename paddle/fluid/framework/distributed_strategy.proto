@@ -125,11 +125,20 @@ message DygraphShardingConfig {
   optional bool gin_overlap = 17 [ default = false ];
   // Seconds the end of reduce_gradients waits for the step to be released.
   optional double gin_overlap_timeout = 18 [ default = 300.0 ];
-  // Recv pool sizes (GiB): dense = intra-node + inter-node segments of the
-  // sharding group (split in proportion to their lower bounds), expert =
-  // expert segment of the moe_sharding group. <= 0: auto, 2 x the largest
-  // bucket of the kind (numel x 4 B, max over the group), rounded up to a
-  // whole GiB.
+  // Recv pool sizes (GiB).
+  // Direct mode: dense = intra-node + inter-node segments of the sharding
+  // group (split in proportion to their lower bounds); expert = expert
+  // segment of the moe_sharding group. <= 0: auto, 2 x the largest bucket of
+  // the kind (numel x 4 B, max over the group), rounded up to a whole GiB.
+  // 2D mesh mode (mesh2d): budgets the row_group recv window only (dense
+  // row-major = intra + row_send + row_recv segments, split in proportion to
+  // their lower bounds; expert column-major, no row_send = row_recv segment).
+  // <= 0: auto, 2 x max(largest bucket, sum of row-group segment lower
+  // bounds), rounded up to a whole GiB (so every row-group segment holds at
+  // least 2 slots). In mesh2d, each col_group allocates an additional
+  // separate recv window (col_work + col_recv, sized proportionally to the
+  // paired row_group segments) that is not deducted from
+  // gin_overlap_dense_recv_pool_gb / gin_overlap_expert_recv_pool_gb.
   optional double gin_overlap_dense_recv_pool_gb = 19 [ default = 0.0 ];
   optional double gin_overlap_expert_recv_pool_gb = 20 [ default = 0.0 ];
   // Sharding stage1 (DygraphShardingOptimizerV2, MuonShardingOptimizer,
@@ -145,21 +154,15 @@ message DygraphShardingConfig {
   // Number of NCCL GIN contexts requested per device communicator (>= 1).
   optional int32 gin_overlap_contexts = 23 [ default = 2 ];
   // Inter-node reduce_scatter / gather strategy: "auto", "direct", or
-  // "mesh2d". Until 2D mesh execution is wired into GinGradCommScheduler,
-  // a resolved 2D mesh falls back to "direct" with a warning under "auto"
-  // (empty mesh_shape) and raises NotImplementedError when requested via
-  // "mesh2d" or a non-empty gin_overlap_mesh_shape (explicit "mesh2d"
-  // raises ValueError if dense node count cannot be factored).
+  // "mesh2d". Explicit "mesh2d" raises ValueError if dense node count
+  // cannot be factored into R x C (R >= 2, C >= 2).
   optional string gin_overlap_inter_algo = 24 [ default = "auto" ];
-  // Node-count threshold (>= 1) above which inter_algo="auto" resolves a
-  // 2D mesh (currently falls back to "direct" with a warning until 2D mesh
-  // execution is wired into GinGradCommScheduler).
+  // Node-count threshold (>= 1) above which inter_algo="auto" switches
+  // to "mesh2d".
   optional int32 gin_overlap_mesh_threshold = 25 [ default = 32 ];
   // Optional "RxC" (R >= 2, C >= 2) mesh shape override for the sharding
   // (dense) group (empty = auto; ignored with a warning when
-  // inter_algo="direct", raises ValueError on node-count mismatch, and
-  // currently raises NotImplementedError when a 2D mesh is resolved until
-  // 2D mesh execution is wired into GinGradCommScheduler).
+  // inter_algo="direct", raises ValueError on node-count mismatch).
   optional string gin_overlap_mesh_shape = 26 [ default = "" ];
 }
 
