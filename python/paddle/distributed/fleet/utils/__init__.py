@@ -72,7 +72,11 @@ def recompute(
                 flattening, top-level tuple Tensor elements) to offload to CPU
                 in forward and restore in backward.
             offload_async (bool, default False, reentrant only): with
-                offload_indices, make the offload copies not block the host.
+                offload_indices, issue offload copies for eligible GPU tensors
+                asynchronously without blocking the host; ineligible tensors
+                fall back to synchronous offload, and the host may block on
+                in-flight copy throttling, cross-device restore, or backward
+                cleanup (not supported under CUDA graph capture).
             flatten_containers (bool, default False, reentrant only): recursively
                 flatten every generic container so each reachable
                 grad-requiring Tensor gets its own slot.

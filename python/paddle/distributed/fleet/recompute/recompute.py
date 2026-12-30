@@ -1035,10 +1035,9 @@ class RecomputeFunction(PyLayer):
                 for i in ctx.offload_indices
                 if _async_offload_manager.eligible(leaves[i])
             }
-        if async_indices:
-            ctx._async_offload_state = _async_offload_manager.begin_offload(
-                {i: leaves[i] for i in sorted(async_indices)}
-            )
+        # Run sync fallbacks before launching async D2H: a blocking GPU->pinned
+        # copy issued after begin_offload waits for the in-flight side-stream
+        # D2H (copy-engine serialization), negating the async benefit.
         for i, leaf in enumerate(leaves):
             if i in ctx.offload_indices and i not in async_indices:
                 cpu_arg = (
@@ -1047,6 +1046,10 @@ class RecomputeFunction(PyLayer):
                     else leaf.cpu()
                 )
                 cpu_arg._share_buffer_to(leaf)
+        if async_indices:
+            ctx._async_offload_state = _async_offload_manager.begin_offload(
+                {i: leaves[i] for i in sorted(async_indices)}
+            )
 
         ctx.save_for_backward(*leaves)
 
@@ -1410,8 +1413,11 @@ def recompute(function, *args, **kwargs):
             containers, plus top-level tuple Tensor elements) whose tensors are offloaded to CPU during
             forward and restored in backward, saving device memory.
             The key-value pair of offload_async is only meaningful together with offload_indices and
-            use_reentrant=True: when True, the offload copies do not block the host (not supported under
-            CUDA graph capture). Its default value is False.
+            use_reentrant=True: when True, offload copies for eligible GPU tensors (eager, non-dist,
+            initialized, contiguous, non-empty, on the current device) are issued asynchronously without
+            blocking the host, while ineligible tensors fall back to synchronous offload. The host may still
+            block when the in-flight D2H limit is reached, when restoring on a different device, or when
+            backward finishes (not supported under CUDA graph capture). Its default value is False.
             The key-value pair of flatten_containers is only meaningful when use_reentrant=True: when True,
             recursively flattens every generic container (dict / list / tuple / namedtuple / dataclass) passed
             to the call so each reachable grad-requiring Tensor gets its own gradient slot; stop_gradient=True
