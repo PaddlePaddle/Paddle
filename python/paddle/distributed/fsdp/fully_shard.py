@@ -162,6 +162,7 @@ def _fully_shard_manual_parallel(
     stage1_optimizer=None,
     fsdp_degree=None,
     merge_small_groups_mb=None,
+    balance_keep_whole=False,
 ):
     layers = module._layers if isinstance(module, MetaParallelBase) else module
     fsdp_module_groups = None
@@ -226,6 +227,7 @@ def _fully_shard_manual_parallel(
         keep_non_unit_gathered=keep_non_unit_gathered,
         hsdp_outer=hsdp_outer,
         merge_small_groups_mb=merge_small_groups_mb,
+        balance_keep_whole=balance_keep_whole,
     )
     layers._fsdp_context.set_grad_accum_steps(grad_accum_steps)
     if stage1_optimizer is not None:
@@ -290,6 +292,7 @@ def fully_shard(
     stage1_optimizer: MixedInnerOptimizer | None = None,
     fsdp_degree: int | None = None,
     merge_small_groups_mb: float | None = None,
+    balance_keep_whole: bool = False,
 ) -> paddle.nn.Layer:
     """
     Apply fully sharded data parallel (FSDP) to the given module.
@@ -387,6 +390,12 @@ def fully_shard(
             reduce-scatter then sums a different message, so results are not
             bitwise identical to the default. ``None`` or ``0`` disables it.
             Defaults to None.
+        balance_keep_whole (bool, optional): In manual parallel mode, regroup
+            eligible dense ``keep_whole`` matrices across units by size to
+            balance optimizer work across ranks. Only takes effect for full
+            models with ``keep_non_unit_gathered=True``, multiple FSDP ranks
+            and no outer group. Regrouping can change floating-point reduction
+            order and produce different results. Defaults to False.
 
     Returns:
         module: A wrapper module that applies FSDP to the input module.
@@ -449,6 +458,10 @@ def fully_shard(
             raise NotImplementedError(
                 "merge_small_groups_mb is manual parallel only."
             )
+        if balance_keep_whole:
+            raise NotImplementedError(
+                "balance_keep_whole is manual parallel only."
+            )
         return _fully_shard_auto_parallel(*args)
     else:
         return _fully_shard_manual_parallel(
@@ -460,4 +473,5 @@ def fully_shard(
             stage1_optimizer=stage1_optimizer,
             fsdp_degree=fsdp_degree,
             merge_small_groups_mb=merge_small_groups_mb,
+            balance_keep_whole=balance_keep_whole,
         )

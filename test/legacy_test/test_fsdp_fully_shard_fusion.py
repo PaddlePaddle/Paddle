@@ -1883,13 +1883,41 @@ class TestBalanceKeepWhole(unittest.TestCase):
             layer.weight.keep_whole = True
         return layers
 
+    def test_fully_shard_opt_in(self):
+        import importlib
+
+        fs = importlib.import_module("paddle.distributed.fsdp.fully_shard")
+        with (
+            mock.patch.object(fs, "in_auto_parallel_mode", return_value=False),
+            mock.patch.object(fs, "FullyShardFusion") as fusion,
+        ):
+            model = self._model([2, 2])
+            fs.fully_shard(model, keep_non_unit_gathered=True)
+            self.assertFalse(fusion.call_args.kwargs["balance_keep_whole"])
+            fs.fully_shard(
+                model, keep_non_unit_gathered=True, balance_keep_whole=True
+            )
+            self.assertTrue(fusion.call_args.kwargs["balance_keep_whole"])
+        with (
+            mock.patch.object(fs, "in_auto_parallel_mode", return_value=True),
+            self.assertRaisesRegex(NotImplementedError, "balance_keep_whole"),
+        ):
+            fs.fully_shard(model, balance_keep_whole=True)
+
     def test_contiguous_balanced_owners(self):
         layers = self._model([2, 6, 8, 3, 1, 4, 8])
         hcg = _FakeHcg(4, 1)
-        original = _build_manager(layers, hcg, fsdp_unit_layers=["Linear"])
-        groups = [g for g in original.buffer_groups if g.keep_whole]
-        self.assertEqual(len(groups), len(layers))
-        self.assertTrue(all(g.fsdp_unit_id is not None for g in groups))
+        for options in (
+            {"keep_non_unit_gathered": True},
+            {"balance_keep_whole": True},
+        ):
+            original = _build_manager(
+                layers, hcg, fsdp_unit_layers=["Linear"], **options
+            )
+            groups = [g for g in original.buffer_groups if g.keep_whole]
+            self.assertEqual(len(groups), len(layers))
+            self.assertTrue(all(g.fsdp_unit_id is not None for g in groups))
+            self.assertFalse(original.balanced_whole)
 
         bm = _build_manager(
             layers,
@@ -1897,6 +1925,7 @@ class TestBalanceKeepWhole(unittest.TestCase):
             _OffsetFusionBuffer,
             fsdp_unit_layers=["Linear"],
             keep_non_unit_gathered=True,
+            balance_keep_whole=True,
         )
         groups = [g for g in bm.buffer_groups if g.keep_whole]
         self.assertEqual([g.whole_owner_rank for g in groups], list(range(4)))
@@ -1932,6 +1961,7 @@ class TestBalanceKeepWhole(unittest.TestCase):
             _OffsetFusionBuffer,
             fsdp_unit_layers=["Linear"],
             keep_non_unit_gathered=True,
+            balance_keep_whole=True,
         )
         for i, layer in enumerate(layers):
             group = bm.buffer_groups[bm.param_to_buffer_id[layer.weight.name]]
@@ -1946,6 +1976,7 @@ class TestBalanceKeepWhole(unittest.TestCase):
             _FakeHcg(4, 1),
             _OffsetFusionBuffer,
             keep_non_unit_gathered=True,
+            balance_keep_whole=True,
         )
         groups = [g for g in bm.buffer_groups if g.keep_whole]
         self.assertEqual([len(g.params) for g in groups], [1, 1, 1])

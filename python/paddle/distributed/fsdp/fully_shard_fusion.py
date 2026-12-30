@@ -539,6 +539,7 @@ class FSDPBufferManager:
         fsdp_module_groups=None,
         merge_small_groups_mb=None,
         keep_non_unit_gathered=False,
+        balance_keep_whole=False,
     ):
         self.model = model
         self.grad_comm_dtype = grad_comm_dtype
@@ -680,7 +681,8 @@ class FSDPBufferManager:
         self.balanced_whole = False
         # Cross-unit buckets must stay bound until the step ends.
         if (
-            keep_non_unit_gathered
+            balance_keep_whole
+            and keep_non_unit_gathered
             and self.is_full_model
             and self.hcg.get_fsdp_outer_group() is None
             and self._fsdp_group.nranks > 1
@@ -2308,6 +2310,7 @@ class FullyShardFusion:
         hsdp_outer="no_shard",
         fsdp_module_groups=None,
         merge_small_groups_mb=None,
+        balance_keep_whole=False,
     ):
         if merge_small_groups_mb and not keep_non_unit_gathered:
             raise ValueError(
@@ -2328,6 +2331,7 @@ class FullyShardFusion:
             fsdp_module_groups=fsdp_module_groups,
             merge_small_groups_mb=merge_small_groups_mb,
             keep_non_unit_gathered=keep_non_unit_gathered,
+            balance_keep_whole=balance_keep_whole,
         )
         self.comm_manager = FSDPCommManager(
             self.buffer_manager,
