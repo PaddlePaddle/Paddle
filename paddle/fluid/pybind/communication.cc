@@ -156,6 +156,7 @@ void BindNCCLConfig(py::module *m) {
                   py::arg("algoStr") = "",
                   py::arg("protoStr") = "",
                   py::arg("cta_policy") = -1,
+                  py::arg("num_rma_ctx") = -1,
                   py::call_guard<py::gil_scoped_release>());
 }
 #endif

@@ -92,23 +92,77 @@ if [ ${#cpp_reports[@]} -eq 0 ] && [ ${#python_lcov_args[@]} -eq 0 ]; then
     exit 101
 fi
 
+# Directories covered by the C++ diff coverage gate. Keep in sync with the
+# extract patterns in gen_full_report below.
+GATE_CPP_DIRS=(
+    "paddle/fluid/framework"
+    "paddle/fluid/imperative"
+    "paddle/fluid/inference"
+    "paddle/fluid/memory"
+    "paddle/fluid/operators"
+    "paddle/fluid/eager"
+    "paddle/fluid/pir"
+    "paddle/fluid/ir_adaptor"
+    "paddle/phi"
+    "paddle/pir"
+    "paddle/ap"
+    "paddle/common"
+    "paddle/utils"
+    "paddle/cinn"
+)
+
+# Whether the PR changes an existing C++ source file under a gate directory.
+# Shards only keep gcda for PR-changed C++ files, so an empty extract means:
+# - PR touches no gate-scope C++ source (e.g. only headers, deleted files or
+#   code outside the gate directories) -> skip the gate, or
+# - PR touches gate-scope C++ sources but none of them produced coverage data
+#   while other changed files did -> real missing data, fail the collect job.
+# When no shard produced any C++ coverage data at all (cpp_reports empty), the
+# gate is still skipped below, preserving the existing behavior for PRs whose
+# changed C++ files are not exercised by any test.
+PR_TOUCHES_GATE_CPP=0
+function detect_pr_gate_cpp_changes() {
+    local changed_files changed_file gate_dir
+    changed_files="$(python "${PADDLE_ROOT}/ci/coverage_pull_request.py" files "${PR_ID}")" || return 1
+    while IFS= read -r changed_file; do
+        [ -n "${changed_file}" ] || continue
+        # Only existing C++ sources can produce gcda/SF records: headers and
+        # other files never do, and files deleted by the PR are absent from
+        # the checkout.
+        case "${changed_file}" in
+            *.c|*.cc|*.cpp|*.cxx|*.cu) ;;
+            *) continue ;;
+        esac
+        [ -f "${changed_file}" ] || continue
+        for gate_dir in "${GATE_CPP_DIRS[@]}"; do
+            case "${changed_file}" in
+                "${PADDLE_ROOT}/${gate_dir}/"*)
+                    PR_TOUCHES_GATE_CPP=1
+                    ;;
+            esac
+        done
+    done <<< "${changed_files}"
+    return 0
+}
+
 function gen_full_report() {
+    local extract_patterns=()
+    local gate_dir
+    for gate_dir in "${GATE_CPP_DIRS[@]}"; do
+        extract_patterns+=("${PADDLE_ROOT}/${gate_dir}/*")
+    done
     lcov --extract coverage.info \
-        "${PADDLE_ROOT}/paddle/fluid/framework/*" \
-        "${PADDLE_ROOT}/paddle/fluid/imperative/*" \
-        "${PADDLE_ROOT}/paddle/fluid/inference/*" \
-        "${PADDLE_ROOT}/paddle/fluid/memory/*" \
-        "${PADDLE_ROOT}/paddle/fluid/operators/*" \
-        "${PADDLE_ROOT}/paddle/fluid/eager/*" \
-        "${PADDLE_ROOT}/paddle/fluid/pir/*" \
-        "${PADDLE_ROOT}/paddle/fluid/ir_adaptor/*" \
-        "${PADDLE_ROOT}/paddle/phi/*" \
-        "${PADDLE_ROOT}/paddle/pir/*" \
-        "${PADDLE_ROOT}/paddle/ap/*" \
-        "${PADDLE_ROOT}/paddle/common/*" \
-        "${PADDLE_ROOT}/paddle/utils/*" \
-        "${PADDLE_ROOT}/paddle/cinn/*" \
+        "${extract_patterns[@]}" \
         -o coverage-full.tmp --rc lcov_branch_coverage=0 || return 1
+    if ! grep -q '^SF:' coverage-full.tmp; then
+        rm -f coverage-full.tmp coverage-full.info
+        if [ "${PR_TOUCHES_GATE_CPP}" = "1" ]; then
+            echo "ERROR: PR changed C++ files under the coverage gate directories, but none of them has coverage data"
+            return 1
+        fi
+        echo "WARNING: PR changed no C++ files under the coverage gate directories; skip C++ gate"
+        return 2
+    fi
     mv -f coverage-full.tmp coverage-full.info || return 1
     lcov --remove coverage-full.info \
         "${PADDLE_ROOT}/paddle/fluid/framework/*_test*" \
@@ -130,8 +184,17 @@ if [ ${#cpp_reports[@]} -gt 0 ]; then
         lcov_args+=("-a" "${report}")
     done
     lcov "${lcov_args[@]}" -o coverage.info --rc lcov_branch_coverage=0 || exit 101
-    gen_full_report || exit 101
-    echo "true" >"${cpp_gate_file}" || exit 101
+    detect_pr_gate_cpp_changes || exit 101
+    gen_full_report
+    gen_rc=$?
+    if [ "${gen_rc}" -eq 0 ]; then
+        echo "true" >"${cpp_gate_file}" || exit 101
+    elif [ "${gen_rc}" -eq 2 ]; then
+        echo "false" >"${cpp_gate_file}" || exit 101
+        NO_CPP_COVERAGE_DATA=1
+    else
+        exit 101
+    fi
 else
     echo "WARNING: no shard produced C++ coverage data; skip C++ merge and gate"
     echo "false" >"${cpp_gate_file}" || exit 101

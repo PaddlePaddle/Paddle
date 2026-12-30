@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "paddle/fluid/distributed/collective/gin_overlap/kernels/comm_args.h"
@@ -37,6 +38,23 @@
 
 namespace paddle {
 namespace distributed {
+
+// ProcessGroupNCCL::Copy2DToPeers: a 2D strided copy of `height` rows of
+// `width` bytes each, with source row pitch `src_pitch` and destination row
+// pitch `dst_pitch`, from `src_offset` of this rank's `src_window` to
+// `dst_offset` of `dst_window` on `peer`, which must be in this rank's LSA
+// team.
+struct Copy2DToPeersArgs {
+  void* src_window{nullptr};
+  size_t src_offset{0};
+  size_t src_pitch{0};
+  void* dst_window{nullptr};
+  size_t dst_offset{0};
+  size_t dst_pitch{0};
+  size_t width{0};
+  size_t height{0};
+  int peer{0};
+};
 
 class ProcessGroupNCCL final : public ProcessGroupWithStream {
  public:
@@ -223,7 +241,8 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // primitive except AllocHostWindow needs it. It raises when
   // the LSA team of the device communicator does not match node-major rank
   // order (lsa_rank != rank % lsa_size).
-  phi::distributed::NCCLDevCommInfo GetOrCreateDevComm(int gin_context_count);
+  phi::distributed::NCCLDevCommInfo GetOrCreateDevComm(int gin_context_count,
+                                                       bool rail_only = false);
 
   // Properties of the device communicator. Raises when GetOrCreateDevComm()
   // has not been called.
@@ -236,15 +255,13 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // Issues GIN puts on `stream`. Each put increments its counter after its
   // data has been written, so a peer that sees its counter reach a value knows
   // the data of that many puts has arrived. The source must not be changed
-  // before Flush() on a later point of the stream. num_blocks is the number of
-  // thread blocks per launch; 0 means one block per put. A launch takes at
-  // most 32 puts; longer lists are split into launches on the same stream.
-  // context_offset shifts the starting GIN context index modulo the
-  // communicator's context count so consecutive small puts can spread across
-  // contexts.
+  // before Flush() on a later point of the stream. A launch takes at most 32
+  // puts (<<<1, 32>>>, one thread per put); longer lists are split into
+  // launches on the same stream. context_offset shifts the starting GIN
+  // context index modulo the communicator's context count so consecutive small
+  // puts can spread across contexts.
   void Put(const std::vector<PutArgs>& puts,
            gpuStream_t stream,
-           int num_blocks = 0,
            int context_offset = 0);
 
   // Increments peer counters on `stream`: through an LSA atomic add
@@ -260,6 +277,11 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // cudaMemcpyBatchAsync for the whole list.
   void CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
                    gpuStream_t stream);
+
+  // Issues 2D strided copies to windows of peers in this rank's LSA team on
+  // `stream`, using cudaMemcpy2DAsync for each entry.
+  void Copy2DToPeers(const std::vector<Copy2DToPeersArgs>& copies,
+                     gpuStream_t stream);
 
   // Flushes every GIN context on `stream`: after it, the sources of the puts
   // issued so far may be reused.
@@ -333,6 +355,21 @@ class ProcessGroupNCCL final : public ProcessGroupWithStream {
   // is in another LSA team. Raises when `peer` is not a rank of this group.
   int PeerToLsaIndex(const phi::distributed::NCCLDevCommInfo& dev_comm_info,
                      int peer) const;
+
+  // Validates an LSA peer copy (LSA membership, non-self peer, and source /
+  // destination window bounds for byte spans `src_span` and `dst_span`) and
+  // returns {local_src_ptr, remote_lsa_dst_ptr}.
+  std::pair<const void*, void*> ResolveLsaCopyPointers(
+      phi::distributed::NCCLCommContext* comm_context,
+      const phi::distributed::NCCLDevCommInfo& dev_comm_info,
+      int peer,
+      void* src_window,
+      size_t src_offset,
+      size_t src_span,
+      void* dst_window,
+      size_t dst_offset,
+      size_t dst_span,
+      const char* op_name) const;
 
  private:
   std::shared_ptr<phi::distributed::Store> store_;

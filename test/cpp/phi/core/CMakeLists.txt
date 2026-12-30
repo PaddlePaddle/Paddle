@@ -56,10 +56,18 @@ if(WITH_GPU)
     test_dim
     SRCS test_dim.cu
     DEPS phi common)
+  nv_test(
+    test_tensor_utils_copy
+    SRCS test_tensor_utils_copy.cu
+    DEPS phi common)
 elseif(WITH_ROCM)
   hip_test(
     test_dim
     SRCS test_dim.cu
+    DEPS phi common)
+  hip_test(
+    test_tensor_utils_copy
+    SRCS test_tensor_utils_copy.cu
     DEPS phi common)
 endif()
 
@@ -110,6 +118,15 @@ endif()
 
 if(NOT WIN32)
   paddle_test(test_c_tcp_store SRCS test_tcp_store.cc DEPS phi common)
+endif()
+
+if(WITH_GPU
+   AND WITH_NCCL
+   AND NOT WITH_ROCM
+   AND NOT WIN32
+   AND NOT WITH_GIN_OVERLAP)
+  paddle_test(test_nccl_comm_context SRCS test_nccl_comm_context.cc DEPS phi
+              common)
 endif()
 
 if(WITH_XPU)

@@ -15,6 +15,7 @@
 #include "paddle/fluid/distributed/collective/process_group_nccl.h"
 
 #include <cstring>
+#include <optional>
 
 #include "glog/logging.h"
 #include "paddle/common/flags.h"
@@ -35,6 +36,7 @@
 #include "paddle/utils/string/string_helper.h"
 
 #ifdef PADDLE_WITH_GIN_OVERLAP
+#include "paddle/fluid/distributed/collective/gin_overlap/intra_copy_2d.h"
 #include "paddle/fluid/distributed/collective/gin_overlap/kernels/comm.h"
 #endif
 
@@ -78,11 +80,11 @@ void CheckGinSupported() {
           "available. They need Paddle built with PADDLE_WITH_GIN_OVERLAP "
           "(WITH_DISTRIBUTE, WITH_GPU and WITH_NCCL for an arch of sm_90 or "
           "newer, CUDA 13.0 or newer and NCCL 2.30.7 or newer with "
-          "nccl_device.h), a GPU of compute capability 9.0 or newer, and a "
+          "nccl_device.h, or runtime NCCL 2.31.0 or newer for rail_only=true), "
+          "a GPU of compute capability 9.0 or newer, and a "
           "loaded NCCL library that provides the device API."));
 }
 
-#ifdef PADDLE_WITH_GIN_OVERLAP
 // Checks that [offset, offset + bytes) lies in `window` and that `offset` is
 // a multiple of `alignment`, and returns the start of the window's buffer.
 // `range_name` names the argument in the error.
@@ -122,6 +124,7 @@ void* CheckWindowRange(phi::distributed::NCCLCommContext* comm_context,
   return window_base;
 }
 
+#ifdef PADDLE_WITH_GIN_OVERLAP
 // Size and alignment of a counter.
 constexpr size_t kCounterBytes = sizeof(uint64_t);
 #endif
@@ -1566,12 +1569,12 @@ int ProcessGroupNCCL::PeerToLsaIndex(
 }
 
 phi::distributed::NCCLDevCommInfo ProcessGroupNCCL::GetOrCreateDevComm(
-    int gin_context_count) {
+    int gin_context_count, bool rail_only) {
   CheckGinSupported();
   auto* comm_context = GetOrCreateCommContext(
       phi::GPUPlace(phi::backends::gpu::GetCurrentDeviceId()));
   const auto dev_comm_info =
-      comm_context->GetOrCreateDevComm(gin_context_count);
+      comm_context->GetOrCreateDevComm(gin_context_count, rail_only);
   PADDLE_ENFORCE_EQ(
       dev_comm_info.rank == rank_ && dev_comm_info.nranks == size_,
       true,
@@ -1622,15 +1625,9 @@ phi::distributed::NCCLHostWindow ProcessGroupNCCL::AllocHostWindow(
 
 void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
                            gpuStream_t stream,
-                           int num_blocks,
                            int context_offset) {
   CheckGinSupported();
 #ifdef PADDLE_WITH_GIN_OVERLAP
-  PADDLE_ENFORCE_GE(
-      num_blocks,
-      0,
-      common::errors::InvalidArgument(
-          "num_blocks must not be negative, but got %d.", num_blocks));
   PADDLE_ENFORCE_GE(
       context_offset,
       0,
@@ -1647,6 +1644,20 @@ void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
                       rank_,
                       common::errors::InvalidArgument(
                           "Put() cannot target this rank (%d).", rank_));
+    if (dev_comm_info.gin_rail_only) {
+      PADDLE_ENFORCE_EQ(
+          dev_comm_info.lsa_size > 0 &&
+              (put.peer % dev_comm_info.lsa_size) == dev_comm_info.lsa_rank,
+          true,
+          common::errors::InvalidArgument(
+              "Put() with rail-only GIN (NCCL_GIN_CONNECTION_RAIL) can only "
+              "target rail-aligned peers (peer %% lsa_size == lsa_rank), but "
+              "rank %d (lsa_rank=%d, lsa_size=%d) targeted peer %d.",
+              rank_,
+              dev_comm_info.lsa_rank,
+              dev_comm_info.lsa_size,
+              put.peer));
+    }
     PADDLE_ENFORCE_GT(
         put.bytes,
         static_cast<size_t>(0),
@@ -1667,15 +1678,17 @@ void ProcessGroupNCCL::Put(const std::vector<PutArgs>& puts,
                      "counter");
   }
   gin_overlap::PutBatch batch{};
-  batch.context_offset = context_offset;
+  batch.context_offset = context_offset % dev_comm_info.gin_context_count;
   auto launch_batch = [&]() {
-    const int grid_blocks = num_blocks > 0 ? num_blocks : batch.count;
     PADDLE_ENFORCE_GPU_SUCCESS(
         gin_overlap::LaunchPut(dev_comm_info.dev_comm,
                                batch,
                                dev_comm_info.gin_context_count,
-                               grid_blocks,
                                stream));
+    batch.context_offset = static_cast<int>(
+        (static_cast<unsigned>(batch.context_offset) +
+         static_cast<unsigned>(batch.count)) %
+        static_cast<unsigned>(dev_comm_info.gin_context_count));
     batch.count = 0;
   };
   for (const auto& put : puts) {
@@ -1703,13 +1716,30 @@ void ProcessGroupNCCL::IncrementPeerCounter(
   std::vector<int> lsa_indices;
   lsa_indices.reserve(increments.size());
   for (const auto& increment : increments) {
-    lsa_indices.push_back(PeerToLsaIndex(dev_comm_info, increment.peer));
+    const int lsa_index = PeerToLsaIndex(dev_comm_info, increment.peer);
+    lsa_indices.push_back(lsa_index);
     PADDLE_ENFORCE_NE(increment.peer,
                       rank_,
                       common::errors::InvalidArgument(
                           "IncrementPeerCounter() cannot target this rank "
                           "(%d).",
                           rank_));
+    if (dev_comm_info.gin_rail_only && lsa_index < 0) {
+      PADDLE_ENFORCE_EQ(
+          dev_comm_info.lsa_size > 0 &&
+              (increment.peer % dev_comm_info.lsa_size) ==
+                  dev_comm_info.lsa_rank,
+          true,
+          common::errors::InvalidArgument(
+              "IncrementPeerCounter() with rail-only GIN "
+              "(NCCL_GIN_CONNECTION_RAIL) can only target rail-aligned "
+              "inter-node peers (peer %% lsa_size == lsa_rank), but rank %d "
+              "(lsa_rank=%d, lsa_size=%d) targeted peer %d.",
+              rank_,
+              dev_comm_info.lsa_rank,
+              dev_comm_info.lsa_size,
+              increment.peer));
+    }
     CheckWindowRange(comm_context,
                      increment.counter_window,
                      increment.counter_offset,
@@ -1746,6 +1776,42 @@ void ProcessGroupNCCL::IncrementPeerCounter(
 #endif
 }
 
+std::pair<const void*, void*> ProcessGroupNCCL::ResolveLsaCopyPointers(
+    phi::distributed::NCCLCommContext* comm_context,
+    const phi::distributed::NCCLDevCommInfo& dev_comm_info,
+    int peer,
+    void* src_window,
+    size_t src_offset,
+    size_t src_span,
+    void* dst_window,
+    size_t dst_offset,
+    size_t dst_span,
+    const char* op_name) const {
+  const int lsa_index = PeerToLsaIndex(dev_comm_info, peer);
+  PADDLE_ENFORCE_GE(
+      lsa_index,
+      0,
+      common::errors::InvalidArgument(
+          "%s() needs a peer in the LSA team of "
+          "rank %d (ranks %d to %d), but got %d.",
+          op_name,
+          rank_,
+          rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size,
+          rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size +
+              dev_comm_info.lsa_size - 1,
+          peer));
+  PADDLE_ENFORCE_NE(peer,
+                    rank_,
+                    common::errors::InvalidArgument(
+                        "%s() cannot target this rank (%d).", op_name, rank_));
+  const void* src_window_base = CheckWindowRange(
+      comm_context, src_window, src_offset, src_span, 1, "source");
+  CheckWindowRange(
+      comm_context, dst_window, dst_offset, dst_span, 1, "destination");
+  return {static_cast<const char*>(src_window_base) + src_offset,
+          comm_context->LsaPointer(dst_window, lsa_index, dst_offset)};
+}
+
 void ProcessGroupNCCL::CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
                                    gpuStream_t stream) {
   CheckGinSupported();
@@ -1762,42 +1828,22 @@ void ProcessGroupNCCL::CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
   srcs.reserve(copies.size());
   sizes.reserve(copies.size());
   for (const auto& copy : copies) {
-    const int lsa_index = PeerToLsaIndex(dev_comm_info, copy.peer);
-    PADDLE_ENFORCE_GE(
-        lsa_index,
-        0,
-        common::errors::InvalidArgument(
-            "CopyToPeers() needs a peer in the LSA team of "
-            "rank %d (ranks %d to %d), but got %d.",
-            rank_,
-            rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size,
-            rank_ / dev_comm_info.lsa_size * dev_comm_info.lsa_size +
-                dev_comm_info.lsa_size - 1,
-            copy.peer));
-    PADDLE_ENFORCE_NE(
-        copy.peer,
-        rank_,
-        common::errors::InvalidArgument(
-            "CopyToPeers() cannot target this rank (%d).", rank_));
     PADDLE_ENFORCE_GT(
         copy.bytes,
         static_cast<size_t>(0),
         common::errors::InvalidArgument("A copy must move at least one byte."));
-    const void* src_window_base = CheckWindowRange(comm_context,
-                                                   copy.src_window,
-                                                   copy.src_offset,
-                                                   copy.bytes,
-                                                   1,
-                                                   "source");
-    CheckWindowRange(comm_context,
-                     copy.dst_window,
-                     copy.dst_offset,
-                     copy.bytes,
-                     1,
-                     "destination");
-    dsts.push_back(
-        comm_context->LsaPointer(copy.dst_window, lsa_index, copy.dst_offset));
-    srcs.push_back(static_cast<const char*>(src_window_base) + copy.src_offset);
+    const auto ptrs = ResolveLsaCopyPointers(comm_context,
+                                             dev_comm_info,
+                                             copy.peer,
+                                             copy.src_window,
+                                             copy.src_offset,
+                                             copy.bytes,
+                                             copy.dst_window,
+                                             copy.dst_offset,
+                                             copy.bytes,
+                                             "CopyToPeers");
+    srcs.push_back(ptrs.first);
+    dsts.push_back(ptrs.second);
     sizes.push_back(copy.bytes);
   }
   cudaMemcpyAttributes copy_attrs;
@@ -1814,6 +1860,70 @@ void ProcessGroupNCCL::CopyToPeers(const std::vector<CopyToPeersArgs>& copies,
                                                   &attr_start_copy,
                                                   1,
                                                   stream));
+#endif
+}
+
+void ProcessGroupNCCL::Copy2DToPeers(
+    const std::vector<Copy2DToPeersArgs>& copies, gpuStream_t stream) {
+  CheckGinSupported();
+#ifdef PADDLE_WITH_GIN_OVERLAP
+  if (copies.empty()) {
+    return;
+  }
+  auto* comm_context = GetGinCommContext();
+  const auto& dev_comm_info = comm_context->GetDevCommInfo();
+  std::vector<void*> dsts;
+  std::vector<const void*> srcs;
+  dsts.reserve(copies.size());
+  srcs.reserve(copies.size());
+  for (const auto& copy : copies) {
+    const std::optional<size_t> src_span =
+        ComputeCopy2DSpan(copy.width, copy.height, copy.src_pitch);
+    PADDLE_ENFORCE_EQ(
+        src_span.has_value(),
+        true,
+        common::errors::InvalidArgument(
+            "Copy2DToPeers() requires width > 0, height > 0, src_pitch >= "
+            "width, and non-overflowing source span (got width=%d, height=%d, "
+            "src_pitch=%d).",
+            copy.width,
+            copy.height,
+            copy.src_pitch));
+    const std::optional<size_t> dst_span =
+        ComputeCopy2DSpan(copy.width, copy.height, copy.dst_pitch);
+    PADDLE_ENFORCE_EQ(
+        dst_span.has_value(),
+        true,
+        common::errors::InvalidArgument(
+            "Copy2DToPeers() requires width > 0, height > 0, dst_pitch >= "
+            "width, and non-overflowing destination span (got width=%d, "
+            "height=%d, dst_pitch=%d).",
+            copy.width,
+            copy.height,
+            copy.dst_pitch));
+    const auto ptrs = ResolveLsaCopyPointers(comm_context,
+                                             dev_comm_info,
+                                             copy.peer,
+                                             copy.src_window,
+                                             copy.src_offset,
+                                             *src_span,
+                                             copy.dst_window,
+                                             copy.dst_offset,
+                                             *dst_span,
+                                             "Copy2DToPeers");
+    srcs.push_back(ptrs.first);
+    dsts.push_back(ptrs.second);
+  }
+  for (size_t i = 0; i < copies.size(); ++i) {
+    phi::backends::gpu::GpuMemcpy2DAsync(dsts[i],
+                                         copies[i].dst_pitch,
+                                         srcs[i],
+                                         copies[i].src_pitch,
+                                         copies[i].width,
+                                         copies[i].height,
+                                         phi::gpuMemcpyDeviceToDevice,
+                                         stream);
+  }
 #endif
 }
 

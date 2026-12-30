@@ -763,6 +763,8 @@ struct GPUContext::Impl {
     return stream_;
   }
 
+  CUDAStream* cuda_stream_or_null() const noexcept { return stream_; }
+
   void InitEigenDeviceFor(StreamResources* res, gpuStream_t target_stream) {
     PADDLE_ENFORCE_NOT_NULL(
         allocator_,
@@ -1225,6 +1227,10 @@ bool GPUContext::ReleaseStreamResources(gpuStream_t stream,
 }
 
 CUDAStream* GPUContext::cuda_stream() const { return impl_->cuda_stream(); }
+
+CUDAStream* GPUContext::cuda_stream_or_null() const noexcept {
+  return impl_ ? impl_->cuda_stream_or_null() : nullptr;
+}
 
 dnnHandle_t GPUContext::cudnn_handle() const { return impl_->GetDnnHandle(); }
 

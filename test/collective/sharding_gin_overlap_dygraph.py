@@ -63,11 +63,15 @@ CASE_ENV = "SHARDING_GIN_OVERLAP_CASE"
 PART_A_CASE = "fused_all_gather_and_owner_partition"
 GIN_ADAMW_CASE = "gin_adamw"
 GIN_ADAMW_RECV_POOL_WRAP_CASE = "gin_adamw_recv_pool_wrap"
+GIN_ADAMW_EXPERT_PUT_CASE = "gin_adamw_expert_put"
+GIN_ADAMW_TAIL_FULL_SM_CASE = "gin_adamw_tail_full_sm"
 GIN_MUON_CASE = "gin_muon"
 GIN_MUON_EXTRA_GRAD_SCALE_CASE = "gin_muon_extra_grad_scale"
 GIN_CASES = (
     GIN_ADAMW_CASE,
     GIN_ADAMW_RECV_POOL_WRAP_CASE,
+    GIN_ADAMW_EXPERT_PUT_CASE,
+    GIN_ADAMW_TAIL_FULL_SM_CASE,
     GIN_MUON_CASE,
     GIN_MUON_EXTRA_GRAD_SCALE_CASE,
 )
@@ -91,13 +95,17 @@ MUON_OWNER_PARTITION_MB = 64.0
 # weights of the hidden layers have different shapes, so Muon
 # orthogonalizes each of them on its own whatever the owner partition.
 HIDDEN_SIZES = (512, 768, 512, 512)
+# Expert MLP width (2 MiB fp32 per weight -> 1 MiB shard per rank on 2 GPUs,
+# exercising SubmitExpertPut -> LaunchPut -> PutKernel<<<1, 32>>>
+# (ncclCoopThread) transfers on a single node).
+EXPERT_INTERMEDIATE_SIZE = 1024
 HEAD_SIZE = 256
 
 
 @dataclass
 class RunConfig:
-    """One training run. dense_recv_pool_gb None keeps the configured
-    gin_overlap_dense_recv_pool_gb (by default auto-sized)."""
+    """One training run. dense_recv_pool_gb / expert_recv_pool_gb None keeps
+    the configured pool size (by default auto-sized)."""
 
     name: str
     optimizer: str  # "adamw" or "muon"
@@ -105,7 +113,10 @@ class RunConfig:
     param_allgather_fuse_mb: float = 0.0
     muon_owner_partition_mb: float = 0.0
     dense_recv_pool_gb: float | None = None
+    expert_recv_pool_gb: float | None = None
     use_extra_grad_scales: bool = False
+    use_expert_buckets: bool = False
+    tail_full_sm_profile: bool = False
 
 
 @dataclass
@@ -154,6 +165,20 @@ class SmallMLP(paddle.nn.Layer):
                     ),
                 )
             )
+        self.expert_layers = None
+        if "expert" in initial_weights:
+            self.expert_layers = paddle.nn.LayerList()
+            for weight in initial_weights["expert"]:
+                self.expert_layers.append(
+                    paddle.nn.Linear(
+                        weight.shape[0],
+                        weight.shape[1],
+                        weight_attr=paddle.ParamAttr(
+                            initializer=paddle.nn.initializer.Assign(weight)
+                        ),
+                        bias_attr=False,
+                    )
+                )
         head_weight = initial_weights["head"]
         self.head = paddle.nn.Linear(
             head_weight.shape[0],
@@ -167,10 +192,15 @@ class SmallMLP(paddle.nn.Layer):
     def forward(self, x):
         for layer in self.hidden_layers:
             x = paddle.tanh(layer(x))
+        if self.expert_layers is not None:
+            expert_x = x
+            for layer in self.expert_layers:
+                expert_x = paddle.tanh(layer(expert_x))
+            x = x + expert_x
         return self.head(x)
 
 
-def _initial_weights():
+def _initial_weights(include_expert=False):
     random_state = np.random.RandomState(2026)
     hidden = []
     for fan_in, fan_out in zip(HIDDEN_SIZES[:-1], HIDDEN_SIZES[1:]):
@@ -180,7 +210,19 @@ def _initial_weights():
     head = random_state.normal(
         0, HIDDEN_SIZES[-1] ** -0.5, (HIDDEN_SIZES[-1], HEAD_SIZE)
     )
-    return {"hidden": hidden, "head": head.astype("float32")}
+    weights = {"hidden": hidden, "head": head.astype("float32")}
+    if include_expert:
+        expert_dims = (
+            (HIDDEN_SIZES[-1], EXPERT_INTERMEDIATE_SIZE),
+            (EXPERT_INTERMEDIATE_SIZE, HIDDEN_SIZES[-1]),
+        )
+        weights["expert"] = [
+            random_state.normal(0, fan_in**-0.5, (fan_in, fan_out)).astype(
+                "float32"
+            )
+            for fan_in, fan_out in expert_dims
+        ]
+    return weights
 
 
 def _micro_batches(rank):
@@ -211,6 +253,9 @@ def _init_fleet():
     sharding_configs.split_param = True
     sharding_configs.accumulate_steps = ACCUMULATE_STEPS
     sharding_configs.comm_buffer_size_MB = COMM_BUFFER_SIZE_MB
+    assert sharding_configs.gin_overlap_contexts == 2, (
+        sharding_configs.gin_overlap_contexts
+    )
     fleet.init(is_collective=True, strategy=strategy)
 
 
@@ -227,11 +272,19 @@ def _apply_run_config(config):
         sharding_configs.gin_overlap_dense_recv_pool_gb = (
             config.dense_recv_pool_gb
         )
+    if config.expert_recv_pool_gb is not None:
+        sharding_configs.gin_overlap_expert_recv_pool_gb = (
+            config.expert_recv_pool_gb
+        )
 
 
-def _build(config, initial_weights):
+def _build(config, initial_weights, moe_group=None):
     _apply_run_config(config)
     model = SmallMLP(initial_weights)
+    if config.use_expert_buckets:
+        assert moe_group is not None and model.expert_layers is not None
+        for param in model.expert_layers.parameters():
+            param.color = {"color": "moe_expert", "group": moe_group}
     if config.use_extra_grad_scales:
         # Mark one 2D hidden weight with a no-hook color so it becomes a
         # fallback (non-GIN) synchronous REDUCE bucket while the other 2D
@@ -373,10 +426,10 @@ def _extra_grad_scales(model):
     return scales
 
 
-def _train(config, initial_weights, micro_batches):
+def _train(config, initial_weights, micro_batches, moe_group=None):
     rank = dist.get_rank()
     record = RunRecord(config)
-    model, optimizer = _build(config, initial_weights)
+    model, optimizer = _build(config, initial_weights, moe_group=moe_group)
     record.sharding_optimizer = _sharding_optimizer(optimizer)
     _record_reduce(record, record.sharding_optimizer, rank)
     if config.optimizer == "muon":
@@ -399,7 +452,11 @@ def _train(config, initial_weights, micro_batches):
             else None
         )
         if scheduler is not None:
-            if step_index == 0:
+            if config.tail_full_sm_profile:
+                scheduler.set_profiling(True)
+                assert scheduler.is_profiling()
+                scheduler.record_profile_anchor()
+            elif step_index == 0:
                 assert not scheduler.is_profiling()
             elif step_index == 1:
                 scheduler.set_profiling(True)
@@ -409,9 +466,24 @@ def _train(config, initial_weights, micro_batches):
                 scheduler.set_profiling(False)
                 assert not scheduler.is_profiling()
         for micro_index, inputs in enumerate(step_inputs):
+            if (
+                scheduler is not None
+                and config.tail_full_sm_profile
+                and step_index == 1
+                and micro_index == len(step_inputs) - 1
+            ):
+                # Enter kRun before the final micro-batch reports buckets, and
+                # verify repeated release_async() calls while kRun are no-ops.
+                scheduler.release_async(32, 32)
+                for _ in range(1500):
+                    scheduler.release_async(8, 8)
             loss = model(paddle.to_tensor(inputs)).square().mean()
             loss.backward()
-            if scheduler is not None and step_index == 1:
+            if (
+                scheduler is not None
+                and not config.tail_full_sm_profile
+                and step_index == 1
+            ):
                 gin_core = paddle.base.core.gin_overlap
                 if micro_index == 0:
                     # Partial mask before buckets are full: exercises window
@@ -428,8 +500,23 @@ def _train(config, initial_weights, micro_batches):
                         | gin_core.GATHER
                     )
                     scheduler.release(all_ops, 16, 64)
-        if scheduler is not None and step_index == 1:
+        if scheduler is not None and config.tail_full_sm_profile:
+            # Drain backward kernels on the compute stream before recording
+            # prof_bwd_end_event_ and entering FinishStep(). On step 1
+            # (release_async), any op finishing before bwd_end_ms is causally
+            # guaranteed to have launched before FinishStep().
+            paddle.device.synchronize()
+            if step_index == 1:
+                dist.barrier()
             scheduler.record_profile_bwd_end()
+            paddle.device.synchronize()
+        elif scheduler is not None and step_index == 1:
+            scheduler.record_profile_bwd_end()
+        step_layout = (
+            record.sharding_optimizer._gin_scheduler_state[0]
+            if scheduler is not None and config.tail_full_sm_profile
+            else None
+        )
         if extra_scales is not None and not config.gin_overlap:
             with paddle.no_grad():
                 for param in model.parameters():
@@ -441,12 +528,20 @@ def _train(config, initial_weights, micro_batches):
         optimizer.clear_grad()
         if scheduler is not None:
             prof = scheduler.get_step_profile()
-            if step_index == 1:
+            if config.tail_full_sm_profile:
+                _assert_tail_full_sm_profile(
+                    prof,
+                    expected_step=step_index + 1,
+                    layout=step_layout,
+                    expect_upgraded=(step_index != 1),
+                )
+            elif step_index == 1:
                 _assert_step_profile(
                     prof,
                     expected_step=step_index + 1,
                     num_buckets=len(record.sharding_optimizer._gin_buckets),
                     expect_2d=(config.optimizer == "muon"),
+                    expect_expert=config.use_expert_buckets,
                 )
             else:
                 assert prof is None, (step_index, prof)
@@ -455,7 +550,129 @@ def _train(config, initial_weights, micro_batches):
     return record
 
 
-def _assert_step_profile(prof, expected_step, num_buckets, expect_2d):
+def _assert_tail_full_sm_profile(prof, expected_step, layout, expect_upgraded):
+    """Checks pre-FinishStep vs FinishStep full-SM block counts across steps.
+
+    FinishStep() records bwd_end_event_ without blocking the host, and the
+    proxy thread upgrades tail sum blocks lazily when cudaEventQuery returns
+    cudaSuccess. Under direct FinishStep() handover (expect_upgraded=True) with
+    intra-node recv-pool slot reuse, any bucket at or after the first same-step
+    predecessor in layout.dense_order can only launch after the peer returns a
+    credit for an earlier bucket's INTRA_COPY, which waited on handover_mark_
+    recorded after bwd_end_event_ on the compute stream. That causal chain
+    guarantees bwd_end_event_ has completed on the GPU, so every such bucket
+    must strictly use the upgraded full-SM block counts, while earlier buckets
+    may legally use either the initial or upgraded counts monotonically. Under
+    release_async(32, 32) (expect_upgraded=False), every bucket must stay in
+    {32, upgraded} (proving repeated release_async calls while kRun are
+    no-ops), upgrade monotonically, and any op completing before bwd_end_ms
+    must strictly use 32 blocks.
+    """
+    assert prof is not None, "expected step profile when profiling is enabled"
+    assert prof["step"] == expected_step, prof["step"]
+    dense_order = layout.dense_order
+    num_buckets = len(dense_order)
+    assert prof["num_buckets"] == num_buckets, prof["num_buckets"]
+    assert len(prof["buckets"]) == num_buckets, len(prof["buckets"])
+    assert prof["bwd_end_ms"] is not None, prof
+    bwd_end_ms = prof["bwd_end_ms"]
+
+    sm_count = paddle.device.cuda.get_device_properties().multi_processor_count
+    full_intra = max(16, 2 * sm_count)
+    full_final = max(64, 4 * sm_count)
+    if expect_upgraded:
+        init_intra, init_final = 16, 64
+        upgraded_intra, upgraded_final = full_intra, full_final
+        intra_distance = layout.distance[0]
+        first_same_step_pos = next(
+            (
+                pos
+                for pos, bucket_id in enumerate(dense_order)
+                if intra_distance[bucket_id] <= pos
+            ),
+            None,
+        )
+        assert first_same_step_pos is not None, (dense_order, intra_distance)
+    else:
+        init_intra, init_final = 32, 32
+        upgraded_intra = max(32, full_intra)
+        upgraded_final = max(32, full_final)
+        first_same_step_pos = None
+
+    buckets_by_id = {bp["b"]: bp for bp in prof["buckets"]}
+    saw_intra_upgrade = False
+    saw_final_upgrade = False
+    for pos, bucket_id in enumerate(dense_order):
+        bp = buckets_by_id[bucket_id]
+        ops = bp["ops"]
+        assert "intra_sum" in ops and "final_sum" in ops, bp
+        intra_rec = ops["intra_sum"]
+        final_rec = ops["final_sum"]
+        intra_blocks = intra_rec[4]
+        final_blocks = final_rec[4]
+        assert intra_rec[2] == 1 and final_rec[2] == 1, bp
+        assert intra_blocks in (init_intra, upgraded_intra), (
+            expected_step,
+            expect_upgraded,
+            sm_count,
+            pos,
+            bp,
+        )
+        assert final_blocks in (init_final, upgraded_final), (
+            expected_step,
+            expect_upgraded,
+            sm_count,
+            pos,
+            bp,
+        )
+        if saw_intra_upgrade:
+            assert intra_blocks == upgraded_intra, (expected_step, pos, bp)
+        if saw_final_upgrade:
+            assert final_blocks == upgraded_final, (expected_step, pos, bp)
+        if intra_blocks == upgraded_intra and upgraded_intra > init_intra:
+            saw_intra_upgrade = True
+            assert final_blocks == upgraded_final, (expected_step, pos, bp)
+        if final_blocks == upgraded_final and upgraded_final > init_final:
+            saw_final_upgrade = True
+
+        if expect_upgraded:
+            if pos >= first_same_step_pos:
+                assert intra_blocks == upgraded_intra, (
+                    expected_step,
+                    sm_count,
+                    pos,
+                    first_same_step_pos,
+                    bp,
+                )
+                assert final_blocks == upgraded_final, (
+                    expected_step,
+                    sm_count,
+                    pos,
+                    first_same_step_pos,
+                    bp,
+                )
+                assert intra_blocks >= 2 * sm_count, bp
+                assert final_blocks >= 4 * sm_count, bp
+        else:
+            if intra_rec[1] < bwd_end_ms:
+                assert intra_blocks == init_intra, (
+                    expected_step,
+                    bwd_end_ms,
+                    pos,
+                    bp,
+                )
+            if final_rec[1] < bwd_end_ms:
+                assert final_blocks == init_final, (
+                    expected_step,
+                    bwd_end_ms,
+                    pos,
+                    bp,
+                )
+
+
+def _assert_step_profile(
+    prof, expected_step, num_buckets, expect_2d, expect_expert=False
+):
     """Checks the GPU-event step profile returned by get_step_profile()."""
     gin_core = paddle.base.core.gin_overlap
     partial_mask = gin_core.INTRA_COPY | gin_core.INTRA_SUM
@@ -491,15 +708,27 @@ def _assert_step_profile(prof, expected_step, num_buckets, expect_2d):
     assert w1["intra_blocks"] == 16 and w1["final_blocks"] == 64, w1
     assert len(w1["released"]) == 7 and len(w1["blockers"]) == 6, w1
     assert 1 <= w1["released"][0] <= num_buckets, w1
-    assert w1["blockers"][3] == gin_core.PROF_BLOCKER_DONE, w1
-    assert w1["blockers"][5] == gin_core.PROF_BLOCKER_DONE, w1
+    if expect_expert:
+        assert prof["num_expert"] == 2, prof
+        assert prof["expert_size"] == SHARDING_DEGREE, prof
+        assert w1["released"][3] >= 1, w1
+    else:
+        assert w1["blockers"][3] == gin_core.PROF_BLOCKER_DONE, w1
+        assert w1["blockers"][5] == gin_core.PROF_BLOCKER_DONE, w1
     assert len(prof["buckets"]) == num_buckets, len(prof["buckets"])
     saw_2d = False
+    saw_expert = False
     for bp in prof["buckets"]:
         assert bp["ready_ms"] is not None and bp["ready_ms"] >= 0.0, bp
         ops = bp["ops"]
-        assert "intra_copy" in ops and "intra_sum" in ops, bp
-        assert "put" in ops and "final_sum" in ops, bp
+        if bp["kind"] == gin_core.EXPERT_BUCKET:
+            saw_expert = True
+            assert "intra_copy" not in ops and "intra_sum" not in ops, bp
+            assert "put" in ops and "final_sum" in ops, bp
+            assert bp["shard_bytes"] >= 1024 * 1024, bp
+        else:
+            assert "intra_copy" in ops and "intra_sum" in ops, bp
+            assert "put" in ops and "final_sum" in ops, bp
         for op_name, rec in ops.items():
             expected_len = 5 if op_name in ("intra_sum", "final_sum") else 4
             assert len(rec) == expected_len, (op_name, rec)
@@ -512,6 +741,8 @@ def _assert_step_profile(prof, expected_step, num_buckets, expect_2d):
                 assert "gather" in ops, bp
     if expect_2d:
         assert saw_2d, "expected at least one 2D bucket in Muon profile"
+    if expect_expert:
+        assert saw_expert, "expected expert buckets in profile"
 
 
 def _assert_bitwise_equal(actual, expected, what):
@@ -550,22 +781,30 @@ def _assert_same_params(run, baseline):
             )
 
 
-def _gin_order_reference(local_grads_by_rank, rank):
+def _gin_order_reference(local_grads_by_rank, rank, is_expert=False):
     """The reduced gradients as gin_overlap computes them on `rank` (sum.h):
-    the intra-node sum from 0 over the sources in ring order starting at
-    rank + 1 (here the peer, then this rank), then the final sum over the
-    single node from 0, each term __fadd_rn(sum, __fmul_rn(value, 1/2)).
+    for dense buckets on one node, the intra-node sum from 0 over the sources
+    in ring order starting at rank + 1 (here the peer, then this rank), then
+    the final sum over the single node from 0, each term
+    __fadd_rn(sum, __fmul_rn(value, 1/2)). For expert buckets, no intra-node
+    sum runs: each rank puts its peer shard via PutKernel and runs final sum
+    over the expert group in ring order starting at rank + 1.
     numpy float32 additions and multiplications round to nearest like
     __fadd_rn / __fmul_rn. With two sources the order cannot change a bit
     (IEEE addition is commutative), so the same formula holds for the
     shards of a 2D bucket that the other rank reduced before the gather."""
     zero = np.float32(0)
     peer = (rank + 1) % SHARDING_DEGREE
+    scale = np.float32(1.0 / SHARDING_DEGREE)
+    if is_expert:
+        return (zero + local_grads_by_rank[peer] * scale) + (
+            local_grads_by_rank[rank] * scale
+        )
     node_sum = (zero + local_grads_by_rank[peer]) + local_grads_by_rank[rank]
-    return zero + node_sum * np.float32(1.0 / SHARDING_DEGREE)
+    return zero + node_sum * scale
 
 
-def _assert_reduced_grads_match_reference(run, baseline):
+def _assert_reduced_grads_match_reference(run, baseline, moe_group=None):
     """The reduced gradients of `run` against the gin-order reference built
     from the gradients of every rank recorded by `baseline` (the run without
     gin_overlap, whose local gradients are the same as long as the
@@ -582,8 +821,14 @@ def _assert_reduced_grads_match_reference(run, baseline):
         ), (run.config.name, step, sorted(reduced))
         for index, values in reduced.items():
             begin, end = _reduced_range(buckets[index], rank)
+            is_expert = (
+                moe_group is not None
+                and buckets[index]._comm_group.id == moe_group.id
+            )
             reference = _gin_order_reference(
-                [grads[begin:end] for grads in local_grads[index]], rank
+                [grads[begin:end] for grads in local_grads[index]],
+                rank,
+                is_expert=is_expert,
             )
             _assert_bitwise_equal(
                 values,
@@ -705,7 +950,31 @@ def _dense_recv_pool_lower_bound(sharding_optimizer):
     return round_up(largest_slot, 4096)
 
 
-def _assert_gin_run(run, expect_slot_reuse):
+def _expert_recv_pool_lower_bound(sharding_optimizer, moe_group):
+    """Smallest expert recv pool gin_overlap accepts for expert buckets:
+    the largest expert slot (expert_size rows of shard_numel floats, 256 B
+    aligned), rounded up to 4 KB."""
+
+    def round_up(nbytes, alignment):
+        return (nbytes + alignment - 1) // alignment * alignment
+
+    largest_slot = max(
+        round_up(
+            SHARDING_DEGREE * (_bucket_numel(bucket) // SHARDING_DEGREE) * 4,
+            256,
+        )
+        for bucket in _buckets(sharding_optimizer)
+        if bucket._comm_group.id == moe_group.id
+    )
+    return round_up(largest_slot, 4096)
+
+
+def _assert_gin_run(
+    run,
+    expect_slot_reuse,
+    expect_expert=False,
+    expect_expert_slot_reuse=False,
+):
     """The run went through gin_overlap: every bucket is in its scheduler,
     which completed every step; the intra-node recv segment reuses slots
     within a step only when the pool is that small."""
@@ -717,7 +986,9 @@ def _assert_gin_run(run, expect_slot_reuse):
     assert {id(b) for b in sharding_optimizer._gin_buckets} == {
         id(b) for b in buckets
     }
-    layout = sharding_optimizer._gin_scheduler_state[0]
+    layout, dense_windows, _ = sharding_optimizer._gin_scheduler_state
+    assert dense_windows.gin_rail_only is True, dense_windows.gin_rail_only
+    assert 1 <= dense_windows.gin_contexts <= 2, dense_windows.gin_contexts
     num_dense = len(layout.dense_order)
     intra_distance = layout.distance[0]
     assert len(intra_distance) == num_dense > 1, intra_distance
@@ -727,6 +998,18 @@ def _assert_gin_run(run, expect_slot_reuse):
     else:
         assert layout.auto_sized[0], layout.auto_sized
         assert set(intra_distance.values()) == {num_dense}, intra_distance
+    if expect_expert:
+        num_expert = len(layout.expert_order)
+        assert num_expert == 2, layout.expert_order
+        assert all(
+            n // SHARDING_DEGREE * 4 >= 1024 * 1024
+            for n in layout.expert_numels
+        ), layout.expert_numels
+        expert_distance = layout.distance[2]
+        assert len(expert_distance) == num_expert, expert_distance
+        if expect_expert_slot_reuse:
+            assert not layout.auto_sized[2], layout.auto_sized
+            assert min(expert_distance.values()) < num_expert, expert_distance
 
 
 def _assert_gin_extra_grad_scale_run(run):
@@ -785,12 +1068,63 @@ def run_gin(case, initial_weights, micro_batches):
         _assert_same_params(gin_run, baseline)
         return
 
+    if case == GIN_ADAMW_EXPERT_PUT_CASE:
+        moe_group = dist.new_group(list(range(SHARDING_DEGREE)))
+        hcg = fleet.get_hybrid_communicate_group()
+        hcg.get_moe_sharding_parallel_group = lambda: moe_group
+        baseline = _train(
+            RunConfig("adamw expert", "adamw", use_expert_buckets=True),
+            initial_weights,
+            micro_batches,
+            moe_group=moe_group,
+        )
+        expert_pool_gb = (
+            _expert_recv_pool_lower_bound(
+                baseline.sharding_optimizer, moe_group
+            )
+            / 2**30
+        )
+        gin_run = _train(
+            RunConfig(
+                "adamw gin_overlap expert put",
+                "adamw",
+                gin_overlap=True,
+                expert_recv_pool_gb=expert_pool_gb,
+                use_expert_buckets=True,
+            ),
+            initial_weights,
+            micro_batches,
+            moe_group=moe_group,
+        )
+        _assert_gin_run(
+            gin_run,
+            expect_slot_reuse=False,
+            expect_expert=True,
+            expect_expert_slot_reuse=True,
+        )
+        _assert_reduced_grads_match_reference(
+            baseline, baseline, moe_group=moe_group
+        )
+        _assert_reduced_grads_match_reference(
+            gin_run, baseline, moe_group=moe_group
+        )
+        _assert_same_params(gin_run, baseline)
+        return
+
     optimizer = "muon" if case == GIN_MUON_CASE else "adamw"
     baseline = _train(
         RunConfig(optimizer, optimizer), initial_weights, micro_batches
     )
-    gin_config = RunConfig(f"{optimizer} gin_overlap", optimizer, True)
-    expect_slot_reuse = case == GIN_ADAMW_RECV_POOL_WRAP_CASE
+    gin_config = RunConfig(
+        f"{optimizer} gin_overlap",
+        optimizer,
+        True,
+        tail_full_sm_profile=(case == GIN_ADAMW_TAIL_FULL_SM_CASE),
+    )
+    expect_slot_reuse = case in (
+        GIN_ADAMW_RECV_POOL_WRAP_CASE,
+        GIN_ADAMW_TAIL_FULL_SM_CASE,
+    )
     if expect_slot_reuse:
         gin_config.name += " small recv pool"
         gin_config.dense_recv_pool_gb = (
@@ -807,7 +1141,9 @@ def main():
     case = os.environ[CASE_ENV]
     _init_fleet()
     rank = dist.get_rank()
-    initial_weights = _initial_weights()
+    initial_weights = _initial_weights(
+        include_expert=(case == GIN_ADAMW_EXPERT_PUT_CASE)
+    )
     micro_batches = _micro_batches(rank)
     if case == PART_A_CASE:
         run_fused_all_gather_and_owner_partition(initial_weights, micro_batches)

@@ -43,7 +43,7 @@ import math
 import os
 import re
 import warnings
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from functools import partial
 
 import paddle
@@ -64,6 +64,43 @@ from ..pp_utils.forward_backward_overlap_utils import (
 from .spec_utils import LayerSpec, build_spec_layer
 
 __all__ = []
+
+
+def _write_aliased_param(root_module, full_name, source_param):
+    """Point the parameter registered at ``full_name`` in ``root_module`` at
+    ``source_param``.
+
+    Both alias scopes write the same way; only the module the name is relative
+    to differs.
+    """
+    name_parts = full_name.split(".")
+    parent_module = root_module
+    for submodule_name in name_parts[:-1]:
+        parent_module = getattr(parent_module, submodule_name)
+    leaf_param_name = name_parts[-1]
+    if leaf_param_name in parent_module._parameters:
+        parent_module._parameters[leaf_param_name] = source_param
+    else:
+        setattr(parent_module, leaf_param_name, source_param)
+
+
+def _format_alias_failures(dest_layer, src_layer, aliased, failures, scope):
+    """Report an alias that could not alias every parameter of ``scope``.
+
+    ``failures`` holds ``(attr, param_name, reason)`` triples. Both alias
+    scopes report the same way -- counts per reason plus a few examples -- and
+    only name a different scope; what they raise is up to the caller.
+    """
+    counts = Counter(reason for _, _, reason in failures)
+    examples = ", ".join(
+        f"{attr}.{name}: {reason}" for attr, name, reason in failures[:3]
+    )
+    return (
+        f"{dest_layer} can't be aliased to {src_layer} through {scope}: "
+        f"{aliased} parameters aliased, {len(failures)} failed "
+        f"({', '.join(f'{r}:{c}' for r, c in sorted(counts.items()))})."
+        f" Examples: {examples}"
+    )
 
 
 class LayerDesc:
@@ -455,7 +492,11 @@ class PipelineLayerChunk(nn.Layer):
         # For 1f1b scheduler, it will call append method of a List.
         # For interleave scheduler, it will call append method of this class.
         if isinstance(sublayer, nn.Layer):
-            self.add_sublayer(str(len(self.run_function)), sublayer)
+            # A shared layer that occurs twice in one chunk (the same instance
+            # replayed by a later desc) must be registered once: a second name
+            # would put the same tensors in the state dict twice.
+            if not any(sublayer is sub for sub in self._sub_layers.values()):
+                self.add_sublayer(str(len(self.run_function)), sublayer)
         self.run_function.append(sublayer)
 
     def extend(self, layer_list):
@@ -918,6 +959,11 @@ class PipelineLayer(nn.Layer):
                             )
                             hcg = fleet.get_hybrid_communicate_group()
                             # shared_weight_name is set by the user, must be unique globally
+                            # param_name is the parameter's name inside the attribute, so
+                            # the pp sync list can order the parameters of one attribute
+                            # the same way on every stage (an attribute returning
+                            # named_parameters() gives them all the same comm key and
+                            # attribute name).
                             if isinstance(shared_param, paddle.Tensor):
                                 # Single Tensor shared attr (e.g. embedding/lm_head weight):
                                 # keep the original behavior.
@@ -925,13 +971,15 @@ class PipelineLayer(nn.Layer):
                                     "color": f"{SHARED_WEIGHT_SYNC_PREFIX}_{comm_key}",
                                     "group": hcg.get_sharding_parallel_group(),
                                     "shared_weight_name": weight_attr,
+                                    "comm_key": comm_key,
+                                    "param_name": "",
                                     "broadcast_group": group,
                                 }
                             else:
                                 # named_parameters() generator: (name, param) pairs,
                                 # e.g. transformer_layer_weights for mtp_shared_last_layer,
                                 # which may mix dense params and MoE expert params.
-                                for _, param in list(shared_param):
+                                for param_name, param in list(shared_param):
                                     if getattr(param, 'is_moe_param', False):
                                         # MoE expert shared parameter: it must already carry a
                                         # color dict whose 'group' (moe_grad_group) is assigned
@@ -960,6 +1008,8 @@ class PipelineLayer(nn.Layer):
                                         moe_color["shared_weight_name"] = (
                                             weight_attr
                                         )
+                                        moe_color["comm_key"] = comm_key
+                                        moe_color["param_name"] = param_name
                                         moe_color["broadcast_group"] = group
                                     else:
                                         # Dense param inside the shared layer: no pre-existing
@@ -967,6 +1017,8 @@ class PipelineLayer(nn.Layer):
                                             "color": f"{SHARED_WEIGHT_SYNC_PREFIX}_share_dense_{comm_key}",
                                             "group": hcg.get_sharding_parallel_group(),
                                             "shared_weight_name": weight_attr,
+                                            "comm_key": comm_key,
+                                            "param_name": param_name,
                                             "broadcast_group": group,
                                         }
         return shared_comm
@@ -1219,49 +1271,142 @@ class PipelineLayer(nn.Layer):
         paddle.set_rng_state(orig_rng_state)
         get_rng_state_tracker().set_states_tracker(orig_rng_tracker)
 
-    def _alias_shared_layer(self, dest_layer, src_layer):
+    def _alias_shared_layer(self, dest_layer, src_layer, attrs=None):
         """Alias parameters of layer to share weights with src_layer.
 
-        Replaces all parameters in layer.transformer_layer with the corresponding
-        parameters from src_layer, matched by name and shape. This makes both layers
-        share the same parameter memory. Asserts that all parameters are successfully
-        aliased.
+        ``attrs`` holds the ``shared_weight_attr`` names the destination
+        descriptor declares, and the only production call site
+        (``_build_layer_impl``) always passes it: both sides are resolved
+        through the same attribute, so the names line up whatever the two
+        layers are -- an MTP layer's ``transformer_layer_weights`` is relative
+        to its ``transformer_layer`` while a backbone layer's is relative to
+        the layer itself. An attribute the source does not carry is skipped --
+        ``shared_comm`` synchronizes that one across stages instead.
+
+        ``attrs=None`` is a compatibility entry, kept only for engines and
+        overrides that still call this with two arguments. It uses the legacy
+        scope: all parameters in layer.transformer_layer with the corresponding
+        parameters from src_layer, matched by name and shape. This makes both
+        layers share the same parameter memory. Asserts that all parameters are
+        successfully aliased.
 
         Args:
-            layer: Destination layer whose transformer_layer parameters will be replaced.
+            dest_layer: Destination layer whose shared parameters will be replaced.
             src_layer: Source layer providing the shared parameters.
+            attrs: ``shared_weight_attr`` names of the destination descriptor.
         """
+        if attrs is not None:
+            self._alias_shared_layer_by_attrs(dest_layer, src_layer, attrs)
+            return
+
         source_params = dict(src_layer.named_parameters())
 
         dest_module = dest_layer.transformer_layer
         dest_named_params = list(dest_module.named_parameters())
         aliased_count = 0
-        shape_mismatch_count = 0
-        missing_count = 0
+        failures = []
         for param_name, dest_param in dest_named_params:
             source_param = source_params.get(param_name)
             if source_param is None:
-                missing_count += 1
+                failures.append(
+                    ("transformer_layer", param_name, "name_missing")
+                )
                 continue
             if tuple(source_param.shape) != tuple(dest_param.shape):
-                shape_mismatch_count += 1
+                failures.append(
+                    ("transformer_layer", param_name, "shape_mismatch")
+                )
                 continue
 
-            name_parts = param_name.split(".")
-            parent_module = dest_module
-            for submodule_name in name_parts[:-1]:
-                parent_module = getattr(parent_module, submodule_name)
-            leaf_param_name = name_parts[-1]
-            if leaf_param_name in parent_module._parameters:
-                parent_module._parameters[leaf_param_name] = source_param
-            else:
-                setattr(parent_module, leaf_param_name, source_param)
+            _write_aliased_param(dest_module, param_name, source_param)
             aliased_count += 1
 
         total_params = len(dest_named_params)
-        assert total_params == aliased_count, (
-            f"{dest_layer} can't be aliased to {src_layer}, miss parameters:{missing_count}, wrong shape parameters:{shape_mismatch_count}"
+        assert total_params == aliased_count, _format_alias_failures(
+            dest_layer,
+            src_layer,
+            aliased_count,
+            failures,
+            "transformer_layer",
         )
+
+    def _alias_shared_layer_by_attrs(self, dest_layer, src_layer, attrs):
+        """Alias every parameter the destination declares through ``attrs``.
+
+        The attribute decides the scope on both sides, so the names are in the
+        same namespace whatever the layers are. The destination parameter is
+        located by identity in the layer's own tree, which keeps the write
+        independent of how deep the attribute's names start.
+        """
+        if isinstance(attrs, str):
+            attrs = [attrs]
+        # Aliasing one attribute twice would look up parameters the first pass
+        # already replaced and report them as missing.
+        attrs = list(dict.fromkeys(attrs))
+
+        full_name_of = {
+            id(param): name for name, param in dest_layer.named_parameters()
+        }
+        # Two attributes may reach the same destination parameter (one returns
+        # a Tensor, another returns named_parameters() that contains it). Once
+        # the first one replaced it, the destination slot holds that attribute's
+        # source parameter, so the second one enumerates the source parameter
+        # and can no longer find it in the layer tree. Remember which source
+        # parameters were written: the same source again is idempotent, a
+        # different one is a conflict.
+        written_sources = {}
+        aliased = 0
+        failures = []
+        for attr in attrs:
+            src_obj = getattr(src_layer, attr, None)
+            if src_obj is None:
+                # The source does not carry this attribute: shared_comm keeps it
+                # in sync across stages instead of the alias.
+                continue
+            dst_obj = getattr(dest_layer, attr, None)
+            if dst_obj is None:
+                raise AttributeError(
+                    f"{dest_layer} declares shared attribute '{attr}' in "
+                    f"shared_weight_attr but does not have it, while "
+                    f"{src_layer} does. The first shared instance raises the "
+                    f"same error, so the alias must not skip it silently."
+                )
+            source_params = (
+                {attr: src_obj}
+                if isinstance(src_obj, paddle.Tensor)
+                else dict(src_obj)
+            )
+            dest_named = (
+                [(attr, dst_obj)]
+                if isinstance(dst_obj, paddle.Tensor)
+                else list(dst_obj)
+            )
+            for param_name, dest_param in dest_named:
+                source_param = source_params.get(param_name)
+                if id(dest_param) in written_sources:
+                    if written_sources[id(dest_param)] is not source_param:
+                        failures.append((attr, param_name, "already_aliased"))
+                    continue
+                if source_param is None:
+                    failures.append((attr, param_name, "name_missing"))
+                    continue
+                if tuple(source_param.shape) != tuple(dest_param.shape):
+                    failures.append((attr, param_name, "shape_mismatch"))
+                    continue
+                full_name = full_name_of.get(id(dest_param))
+                if full_name is None:
+                    failures.append((attr, param_name, "not_in_layer_tree"))
+                    continue
+                _write_aliased_param(dest_layer, full_name, source_param)
+                written_sources[id(source_param)] = source_param
+                aliased += 1
+
+        if failures:
+            raise RuntimeError(
+                _format_alias_failures(
+                    dest_layer, src_layer, aliased, failures, attrs
+                )
+            )
 
     def _build_layer_impl(self, start, end):
         if self._num_virtual_pipeline_stages > 1 or self._use_dualpipev:
@@ -1336,7 +1481,9 @@ class PipelineLayer(nn.Layer):
                         if self._num_virtual_pipeline_stages == 1:
                             self.add_sublayer(str(layer_index), instance)
                         self._alias_shared_layer(
-                            instance, self.shared_layers[layer.layer_name]
+                            instance,
+                            self.shared_layers[layer.layer_name],
+                            layer.shared_weight_attr,
                         )
                     run_function.append(instance)
                 else:
