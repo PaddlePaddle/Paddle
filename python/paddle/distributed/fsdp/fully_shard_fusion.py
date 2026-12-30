@@ -538,6 +538,7 @@ class FSDPBufferManager:
         hsdp_outer="no_shard",
         fsdp_module_groups=None,
         merge_small_groups_mb=None,
+        keep_non_unit_gathered=False,
     ):
         self.model = model
         self.grad_comm_dtype = grad_comm_dtype
@@ -675,6 +676,17 @@ class FSDPBufferManager:
                 keyed_params, merge_small_groups_mb
             )
 
+        group_items = keyed_params.items()
+        self.balanced_whole = False
+        # Cross-unit buckets must stay bound until the step ends.
+        if (
+            keep_non_unit_gathered
+            and self.is_full_model
+            and self.hcg.get_fsdp_outer_group() is None
+            and self._fsdp_group.nranks > 1
+        ):
+            group_items = self._balance_whole_groups(keyed_params)
+
         def sort_key(item):
             (
                 _,
@@ -727,7 +739,7 @@ class FSDPBufferManager:
                 clip_attrs,
                 _,
                 cp_replicated,
-            ), params in sorted(keyed_params.items(), key=sort_key)
+            ), params in sorted(group_items, key=sort_key)
         ]
 
         self.param_to_buffer_id = {}
@@ -995,6 +1007,69 @@ class FSDPBufferManager:
                 quantize_fp8_shard(group.params_buffer)
                 group.params_buffer.data_buffer._clear_data()
 
+    def _balance_whole_groups(self, keyed_params):
+        """Partition dense whole matrices in model order before assigning owners."""
+        dense = self.hcg.get_fsdp_inner_group()
+        matrix_keys = {}
+        other = []
+        for key, params in keyed_params.items():
+            _, trainable, _, expert, pg, tie, _, whole, _, hb, _, fp8, _ = key
+            if (
+                whole
+                and trainable
+                and not expert
+                and not tie
+                and pg is dense
+                and hb is None
+                and fp8 is None
+                and all(
+                    len(getattr(p, 'original_shape', None) or p.shape) == 2
+                    for p in params
+                )
+            ):
+                # Only drop the unit id. Optimizer, dtype, clip and CP boundaries
+                # can still require separate buffers within the same bucket.
+                shared_key = (*key[:2], None, *key[3:])
+                for p in params:
+                    matrix_keys[p.name] = shared_key
+            else:
+                other.append((key, params))
+
+        count = min(dense.nranks, len(matrix_keys))
+        if count < 2:
+            return keyed_params.items()
+        # Revisit registration order because grouping by key may interleave layers.
+        matrices = [
+            (p, p._numel())
+            for p in self.model.parameters()
+            if p.name in matrix_keys
+        ]
+        total = sum(size for _, size in matrices)
+        buckets = defaultdict(list)
+        bucket = used = 0
+        for i, (param, size) in enumerate(matrices):
+            # Cut at the nearest matrix boundary to each cumulative target.
+            # Leave at least one matrix for every remaining bucket.
+            if (
+                i
+                and bucket + 1 < count
+                and (
+                    (2 * used + size) * count > 2 * total * (bucket + 1)
+                    or len(matrices) - i == count - bucket - 1
+                )
+            ):
+                bucket += 1
+            buckets[bucket, matrix_keys[param.name]].append(param)
+            used += size
+        self.balanced_whole = True
+        if paddle.distributed.get_rank() == 0:
+            logger.info(
+                f"FSDP balance_keep_whole: {len(matrices)} matrices, "
+                f"{count} buckets, {len(buckets)} buffers."
+            )
+        other.extend((key, params) for (_, key), params in buckets.items())
+        return other
+
     @staticmethod
     def _merge_small_unit_groups(keyed_params, max_mb):
         """Move small per-unit groups out of their unit.
@@ -1131,10 +1206,11 @@ class FSDPCommManager:
         self.buffer_manager = buffer_manager
         self._is_full_model = getattr(buffer_manager, "is_full_model", False)
         self._cached_sharded_params = None
-        # merge_small_groups_mb: a unit's params may span merged non-unit
-        # groups, so unit bookkeeping and prefetch follow its unit groups.
+        # A unit may span merged or balanced non-unit groups. Bookkeeping
+        # and prefetch must still follow the remaining unit groups.
         self._unit_gids_only = bool(
             getattr(buffer_manager, "merge_small_groups_mb", None)
+            or getattr(buffer_manager, "balanced_whole", False)
         )
         self.enable_overlap = enable_overlap
         self.reshard_policy = reshard_policy
@@ -2251,6 +2327,7 @@ class FullyShardFusion:
             hsdp_outer=hsdp_outer,
             fsdp_module_groups=fsdp_module_groups,
             merge_small_groups_mb=merge_small_groups_mb,
+            keep_non_unit_gathered=keep_non_unit_gathered,
         )
         self.comm_manager = FSDPCommManager(
             self.buffer_manager,
