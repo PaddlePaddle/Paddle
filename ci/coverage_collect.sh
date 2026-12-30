@@ -55,6 +55,15 @@ if [ -n "${ut_failed_shards}" ]; then
     echo "Persistent unit test failures detected in:${ut_failed_shards}"
 fi
 
+# Aggregate the list of shards whose unit tests failed persistently so the
+# "Check unit test failures" step can point to the exact shard jobs; the
+# failed test names themselves are in each shard's Test step log.
+ut_failed_list="${PADDLE_ROOT}/build/ut-failed-shards.txt"
+: >"${ut_failed_list}" || exit 101
+for tok in ${ut_failed_shards}; do
+    echo "${tok}" >>"${ut_failed_list}"
+done
+
 # C++ coverage: a shard without coverage.info simply ran no test that touched a
 # PR changed C++ file (its gcda were cleaned before capture).
 cpp_reports=()
@@ -184,5 +193,7 @@ cp coverage_files/* "/home/data/cfs/coverage/${PR_ID}/${COMMIT_ID}/"
 # persistent unit test failures so they do not go unnoticed.
 if [ -n "${ut_failed_shards}" ]; then
     echo "Coverage report has been produced; failing the pipeline due to persistent unit test failures."
+    echo "Unit tests failed persistently in these shard jobs:${ut_failed_shards}"
+    echo "Check the 'Test' step logs of the listed shard jobs for the failed test names."
     exit 8
 fi

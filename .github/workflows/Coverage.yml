@@ -590,6 +590,12 @@ jobs:
         run: |
           echo "Unit tests failed persistently in the coverage pipeline."
           echo "The coverage report has been generated and uploaded before this check."
+          echo "### Unit test failures (check the Test step logs of these shard jobs for details)" >> "${GITHUB_STEP_SUMMARY}"
+          if [ -f build/ut-failed-shards.txt ]; then
+            cat build/ut-failed-shards.txt | tee -a "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "Failed shard list not available; check shard jobs." | tee -a "${GITHUB_STEP_SUMMARY}"
+          fi
           exit 8
 
       - name: Terminate and delete the container
