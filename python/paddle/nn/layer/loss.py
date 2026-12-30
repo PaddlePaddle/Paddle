@@ -555,7 +555,9 @@ class HSigmoidLoss(Layer):
 
     Parameters:
         feature_size (int): The number of features.
-        num_classes (int): The number of classes or the size of word dict, must be greater than 2.
+        num_classes (int): The number of classes or the size of word dict. With the default tree
+            (:attr:`is_custom` is set to False) it must be at least 2, so binary classification
+            (``num_classes=2``) is supported; smaller values raise a ``ValueError``.
             If the default tree is used (:attr:`is_custom` is set to False), :attr:`num_classes`
             should not be None. If the custom tree is used (:attr:`is_custom` is set to True),
             :attr:`num_classes` should be the number of non-leaf nodes, which indicates the num of
