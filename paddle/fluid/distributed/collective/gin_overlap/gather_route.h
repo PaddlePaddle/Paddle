@@ -21,9 +21,8 @@ namespace paddle {
 namespace distributed {
 
 // Algorithm used by GinGradCommScheduler for 2D gradient bucket gather.
-// Note: kMesh2D routing/transfer helpers below are unit-tested here and wired
-// into GinGradCommScheduler in a follow-up PR; callers using kMesh2D must
-// dispatch on route.algo and route.WaitsForArrivals() (not route.is_relay).
+// Callers using kMesh2D dispatch on route.algo and route.WaitsForArrivals()
+// (not route.is_relay).
 enum class GinGatherAlgo {
   kFlat = 0,
   kHierarchical = 1,
@@ -209,8 +208,7 @@ inline GinGatherRoute BuildGinGatherRoute(
 // ranks_per_node). Leaves `route.is_relay` false so kMesh2D routes are never
 // misclassified as direct kHierarchical relays; callers check
 // `route.WaitsForArrivals()` to defer sending and dispatch on `route.algo` to
-// `BuildGinMesh2DGatherTransfer()`. (Not yet wired into GinGradCommScheduler;
-// scheduler integration lands in a follow-up PR.)
+// `BuildGinMesh2DGatherTransfer()`.
 inline GinGatherRoute BuildGinMesh2DGatherRoute(int rank,
                                                 const GinMeshLayout& layout,
                                                 int owner) {
