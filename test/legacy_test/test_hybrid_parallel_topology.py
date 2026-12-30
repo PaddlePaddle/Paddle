@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -618,6 +619,77 @@ class TestFSDPGroups(unittest.TestCase):
                 ValueError, "Invalid fsdp_outer_degree"
             ):
                 self.build(self.dense_hcg, 8, degree)
+
+
+class TestNCCLConfigProtoNumRmaCtx(unittest.TestCase):
+    def test_message2nccl_config_num_rma_ctx(self):
+        from paddle.distributed.fleet.proto import distributed_strategy_pb2
+
+        created = []
+
+        def fake_create(**kwargs):
+            created.append(dict(kwargs))
+            return dict(kwargs)
+
+        with (
+            mock.patch.object(
+                paddle.distributed.collective, "_default_backend", "nccl"
+            ),
+            mock.patch.object(
+                paddle.base.core,
+                "NCCLConfig",
+                SimpleNamespace(create=fake_create),
+                create=True,
+            ),
+        ):
+            unset_msg = distributed_strategy_pb2.NCCLConfig()
+            self.assertFalse(unset_msg.HasField("num_rma_ctx"))
+            got_unset = tp.message2nccl_config(unset_msg, "sharding")
+            self.assertEqual(got_unset, {"commName": "sharding"})
+            self.assertNotIn("num_rma_ctx", got_unset)
+
+            zero_msg = distributed_strategy_pb2.NCCLConfig(num_rma_ctx=0)
+            self.assertTrue(zero_msg.HasField("num_rma_ctx"))
+            got_zero = tp.message2nccl_config(zero_msg, "sharding")
+            self.assertEqual(
+                got_zero, {"commName": "sharding", "num_rma_ctx": 0}
+            )
+
+            pos_msg = distributed_strategy_pb2.NCCLConfig(num_rma_ctx=2)
+            self.assertTrue(pos_msg.HasField("num_rma_ctx"))
+            got_pos = tp.message2nccl_config(pos_msg, "moe_sharding")
+            self.assertEqual(
+                got_pos, {"commName": "moe_sharding", "num_rma_ctx": 2}
+            )
+
+            strategy = fleet.DistributedStrategy()
+            strategy.hybrid_configs[
+                "sharding_configs"
+            ].nccl_config.num_rma_ctx = 0
+            strategy.hybrid_configs[
+                "moe_sharding_configs"
+            ].nccl_config.num_rma_ctx = 0
+            self.assertEqual(
+                tp.message2nccl_config(
+                    strategy.hybrid_configs["sharding_configs"].nccl_config,
+                    "sharding",
+                ),
+                {"commName": "sharding", "num_rma_ctx": 0},
+            )
+            self.assertEqual(
+                tp.message2nccl_config(
+                    strategy.hybrid_configs["moe_sharding_configs"].nccl_config,
+                    "moe_sharding",
+                ),
+                {"commName": "moe_sharding", "num_rma_ctx": 0},
+            )
+            self.assertEqual(
+                tp.message2nccl_config(
+                    strategy.hybrid_configs["dp_configs"].nccl_config, "dp"
+                ),
+                {"commName": "dp"},
+            )
+            self.assertEqual(len(created), 6)
 
 
 if __name__ == '__main__':
