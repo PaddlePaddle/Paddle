@@ -241,7 +241,7 @@ class TestRecomputeEarlyReplay(unittest.TestCase):
         x.stop_gradient = w.stop_gradient = False
         leaves, spec = _rc_flatten((x, w), {})
         out = RecomputeFunction.apply(
-            paddle.matmul, True, True, [], None, None, spec, *leaves
+            paddle.matmul, True, True, [], False, None, None, spec, *leaves
         )
         out.sum().backward()
         self.assertIsNotNone(x.grad)
