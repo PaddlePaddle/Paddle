@@ -118,16 +118,18 @@ class TestChannelShuffleAPI(unittest.TestCase):
                     name="x", shape=[2, 9, 4, 4], dtype="float64"
                 )
                 out_1 = F.channel_shuffle(x_1, 3)
+                out_alias = F.channel_shuffle(input=x_1, groups=3)
 
                 exe = paddle.static.Executor(place=place)
-                res_1 = exe.run(
+                res_1, res_alias = exe.run(
                     paddle.static.default_main_program(),
                     feed={"x": self.x_1_np},
-                    fetch_list=out_1,
+                    fetch_list=[out_1, out_alias],
                     use_prune=True,
                 )
 
-                np.testing.assert_allclose(res_1[0], self.out_1_np)
+                np.testing.assert_allclose(res_1, self.out_1_np)
+                np.testing.assert_allclose(res_alias, self.out_1_np)
 
     # same test between layer and functional in this op.
 
@@ -264,6 +266,14 @@ class TestChannelShuffleAPI(unittest.TestCase):
 
     def test_dygraph2(self):
         self.run_dygraph(3, "NHWC")
+
+    def test_dygraph_input_alias(self):
+        with paddle.base.dygraph.guard(paddle.CPUPlace()):
+            x = paddle.to_tensor(self.x_1_np)
+            out = F.channel_shuffle(input=x, groups=3)
+            np.testing.assert_array_equal(out.numpy(), self.out_1_np)
+            with self.assertRaisesRegex(ValueError, "Cannot specify both"):
+                F.channel_shuffle(x=x, input=x, groups=3)
 
 
 class TestChannelShuffleError(unittest.TestCase):
