@@ -19,6 +19,7 @@
 #include "paddle/phi/kernels/full_kernel.h"
 #include "paddle/phi/kernels/funcs/common_shape.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
+#include "paddle/phi/kernels/funcs/slice_utils.h"
 #include "paddle/phi/kernels/impl/share_data_kernel_impl.h"
 #include "paddle/phi/kernels/reduce_sum_kernel.h"
 #include "paddle/phi/kernels/set_value_kernel.h"
@@ -51,10 +52,12 @@ void SetValueGradKernel(const Context& dev_ctx,
   std::vector<int64_t> starts_local = starts.GetData();
   std::vector<int64_t> ends_local = ends.GetData();
   std::vector<int64_t> steps_local = steps.GetData();
+  auto axes_local = funcs::NormalizeAndCheckSliceAxes(
+      axes, static_cast<int64_t>(rank));
 
   bool ellipsis_flag = true;
-  for (size_t i = 0; i < axes.size(); i++) {
-    auto idx = axes[i];
+  for (size_t i = 0; i < axes_local.size(); i++) {
+    auto idx = axes_local[i];
     if (!(starts_local[i] == 0 && ends_local[i] == out_grad.dims()[idx] &&
           steps_local[i] == 1)) {
       ellipsis_flag = false;
@@ -92,7 +95,7 @@ void SetValueGradKernel(const Context& dev_ctx,
                                starts,
                                ends,
                                steps,
-                               axes,
+                               axes_local,
                                decrease_axes,
                                none_axes,
                                {1},
@@ -105,7 +108,7 @@ void SetValueGradKernel(const Context& dev_ctx,
     MetaTensor meta_out(&value_grad_orig);
     MetaTensor meta_in(out_grad);
     std::vector<int> infer_flags(axes.size(), 1);
-    std::vector<int> axes_int32(axes.begin(), axes.end());
+    std::vector<int> axes_int32(axes_local.begin(), axes_local.end());
     std::vector<int> decrease_axes_int32(decrease_axes.begin(),
                                          decrease_axes.end());
     StridedSliceRawInferMeta(meta_in,

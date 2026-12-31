@@ -397,5 +397,146 @@ class TestSliceScatterApi_ZeroSize(unittest.TestCase):
             paddle.enable_static()
 
 
+class TestSliceScatterInvalidControlArgs(unittest.TestCase):
+    def test_mismatched_control_arg_lengths_and_oob_axes(self):
+        for place in get_places():
+            with paddle.base.dygraph.guard(place):
+                x = paddle.zeros([2, 3], dtype='float32')
+                value = paddle.ones([2, 3], dtype='float32')
+                invalid_cases = [
+                    ([1, 1], [1, 1], [1, 1], []),
+                    ([0, 1], [0, 0], [2, 3], [1]),
+                    ([1], [0], [3], [1, 1]),
+                    ([0, 1], [0], [2, 3], [1, 1]),
+                    ([0, 1], [0, 0], [2], [1, 1]),
+                    ([0, 1], [0], None, [1, 1]),
+                    ([0, 1], [0, 0], None, [1]),
+                ]
+                for axes, starts, ends, strides in invalid_cases:
+                    with self.assertRaises(ValueError):
+                        paddle.slice_scatter(
+                            x,
+                            value,
+                            axes=axes,
+                            starts=starts,
+                            ends=ends,
+                            strides=strides,
+                        )
+
+                # Direct kernel call with mismatched strides length
+                with self.assertRaises(ValueError):
+                    paddle._C_ops.set_value_with_tensor(
+                        x, value, [1, 1], [1, 1], [], [1, 1], [], []
+                    )
+
+                # Out-of-range axes with value shape matching slice width
+                value_2x2 = paddle.ones([2, 2], dtype='float32')
+                for bad_axes in [[-3], [2]]:
+                    for ends in [[2], None]:
+                        with self.assertRaises(ValueError):
+                            paddle.slice_scatter(
+                                x,
+                                value_2x2,
+                                axes=bad_axes,
+                                starts=[0],
+                                ends=ends,
+                                strides=[1],
+                            )
+
+    def test_valid_negative_axes(self):
+        for place in get_places():
+            with paddle.base.dygraph.guard(place):
+                x_np = np.zeros([2, 3], dtype='float32')
+                val_col = np.ones([2, 2], dtype='float32')
+                x = paddle.to_tensor(x_np, stop_gradient=False)
+                value = paddle.to_tensor(val_col)
+
+                # Explicit ends with negative axis -1 (value width == slice width == 2)
+                out = paddle.slice_scatter(
+                    x, value, axes=[-1], starts=[0], ends=[2], strides=[1]
+                )
+                expected = numpy_ref(
+                    x_np, val_col, axes=[1], starts=[0], ends=[2], strides=[1]
+                )
+                np.testing.assert_allclose(out.numpy(), expected)
+                out.sum().backward()
+                np.testing.assert_allclose(
+                    x.grad.numpy(),
+                    np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype='float32'),
+                )
+
+                # Auto ends=None with negative axis -1
+                out_auto = paddle.slice_scatter(
+                    paddle.to_tensor(x_np),
+                    value,
+                    axes=[-1],
+                    starts=[1],
+                    ends=None,
+                    strides=[1],
+                )
+                expected_auto = numpy_ref(
+                    x_np, val_col, axes=[1], starts=[1], ends=[3], strides=[1]
+                )
+                np.testing.assert_allclose(out_auto.numpy(), expected_auto)
+
+                # Negative axis -2 (first dimension)
+                val_row = np.full([1, 3], 2.0, dtype='float32')
+                out_row = paddle.slice_scatter(
+                    paddle.to_tensor(x_np),
+                    paddle.to_tensor(val_row),
+                    axes=[-2],
+                    starts=[1],
+                    ends=[2],
+                    strides=[1],
+                )
+                expected_row = numpy_ref(
+                    x_np, val_row, axes=[0], starts=[1], ends=[2], strides=[1]
+                )
+                np.testing.assert_allclose(out_row.numpy(), expected_row)
+
+                # PyTorch-style negative dim
+                out_pt = paddle.slice_scatter(
+                    paddle.to_tensor(x_np), value, dim=-1, start=0, end=2, step=1
+                )
+                np.testing.assert_allclose(out_pt.numpy(), expected)
+
+                # Direct kernel call with negative axis exercises C++
+                # SetValueGradKernel on both partial-slice and full-slice
+                # (ellipsis) backward paths.
+                x_partial = paddle.to_tensor(x_np, stop_gradient=False)
+                v_partial = paddle.to_tensor(val_col, stop_gradient=False)
+                out_partial = paddle._C_ops.set_value_with_tensor(
+                    x_partial, v_partial, [0], [2], [1], [-1], [], []
+                )
+                out_partial.sum().backward()
+                np.testing.assert_allclose(
+                    x_partial.grad.numpy(),
+                    np.array(
+                        [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype='float32'
+                    ),
+                )
+                np.testing.assert_allclose(
+                    v_partial.grad.numpy(),
+                    np.ones([2, 2], dtype='float32'),
+                )
+
+                x_full = paddle.to_tensor(x_np, stop_gradient=False)
+                v_full = paddle.to_tensor(
+                    np.ones([2, 3], dtype='float32'), stop_gradient=False
+                )
+                out_full = paddle._C_ops.set_value_with_tensor(
+                    x_full, v_full, [0], [3], [1], [-1], [], []
+                )
+                out_full.sum().backward()
+                np.testing.assert_allclose(
+                    x_full.grad.numpy(),
+                    np.zeros([2, 3], dtype='float32'),
+                )
+                np.testing.assert_allclose(
+                    v_full.grad.numpy(),
+                    np.ones([2, 3], dtype='float32'),
+                )
+
+
 if __name__ == '__main__':
     unittest.main()
