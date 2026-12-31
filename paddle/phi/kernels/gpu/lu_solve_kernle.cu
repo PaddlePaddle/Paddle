@@ -18,13 +18,97 @@
 #include "paddle/phi/backends/dynload/cusolver.h"
 #endif
 
+#include <algorithm>
+
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
+#include "paddle/phi/core/tensor_utils.h"
+#include "paddle/phi/kernels/funcs/lu_solve_utils.h"
+#include "paddle/phi/kernels/funcs/math_function.h"
 #include "paddle/phi/kernels/impl/lu_kernel_impl.h"
 #include "paddle/phi/kernels/lu_solve_kernel.h"
 
 namespace phi {
+
+__global__ void CheckLuSolvePivotsKernel(const int* pivots,
+                                         const int64_t numel,
+                                         const int n,
+                                         int* invalid_flag,
+                                         int64_t* invalid_meta) {
+  const int64_t stride =
+      static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < numel;
+       idx += stride) {
+    const int piv = pivots[idx];
+    if (piv < 1 || piv > n) {
+      if (atomicCAS(invalid_flag, 0, 1) == 0) {
+        invalid_meta[0] = idx;
+        invalid_meta[1] = static_cast<int64_t>(piv);
+      }
+      return;
+    }
+  }
+}
+
+// Validate pivot bounds on GPU and read back only a 4-byte error flag on
+// dev_ctx.stream(). This preserves synchronous InvalidArgument (Python
+// ValueError) before cusolver_getrs without copying the full pivots buffer to
+// host or scanning on CPU.
+template <typename Context>
+void ValidateLuSolvePivotsGpu(const Context& dev_ctx,
+                              const DenseTensor& pivots,
+                              int64_t batchsize,
+                              int n) {
+  if (batchsize <= 0 || n <= 0) {
+    return;
+  }
+  const int64_t n64 = static_cast<int64_t>(n);
+  const int64_t numel = batchsize * n64;
+
+  DenseTensor invalid_flag_dev;
+  invalid_flag_dev.Resize({1});
+  dev_ctx.template Alloc<int>(&invalid_flag_dev);
+  funcs::SetConstant<Context, int>()(dev_ctx, &invalid_flag_dev, 0);
+
+  DenseTensor invalid_meta_dev;
+  invalid_meta_dev.Resize({2});
+  dev_ctx.template Alloc<int64_t>(&invalid_meta_dev);
+
+  constexpr int kThreads = 256;
+  constexpr int64_t kMaxGridDim = 65535;
+  const int64_t blocks_64 = (numel + kThreads - 1) / kThreads;
+  const uint32_t blocks =
+      static_cast<uint32_t>(std::min<int64_t>(blocks_64, kMaxGridDim));
+  CheckLuSolvePivotsKernel<<<blocks, kThreads, 0, dev_ctx.stream()>>>(
+      pivots.data<int>(),
+      numel,
+      n,
+      invalid_flag_dev.data<int>(),
+      invalid_meta_dev.data<int64_t>());
+
+  DenseTensor invalid_flag_cpu;
+  Copy(dev_ctx, invalid_flag_dev, CPUPlace(), false, &invalid_flag_cpu);
+  dev_ctx.Wait();
+  if (invalid_flag_cpu.data<int>()[0] != 0) {
+    DenseTensor invalid_meta_cpu;
+    Copy(dev_ctx, invalid_meta_dev, CPUPlace(), false, &invalid_meta_cpu);
+    dev_ctx.Wait();
+    const int64_t pos = invalid_meta_cpu.data<int64_t>()[0];
+    const int piv = static_cast<int>(invalid_meta_cpu.data<int64_t>()[1]);
+    const int64_t batch_idx = pos / n64;
+    const int64_t elem_idx = pos % n64;
+    PADDLE_THROW(common::errors::InvalidArgument(
+        "The pivot values in lu_solve must be in [1, %d], but got %d "
+        "at batch %d, index %d.",
+        n,
+        piv,
+        batch_idx,
+        elem_idx));
+  }
+}
 
 #ifdef PADDLE_WITH_HIP
 template <typename T>
@@ -210,13 +294,9 @@ void LuSolveKernel(const Context& dev_ctx,
                    const DenseTensor& pivots,
                    const std::string& trans,
                    DenseTensor* out) {
-  dev_ctx.template Alloc<T>(out);
-  // Copy x to out since cusolverDn*getrs overwrites the input
-  *out = Transpose2DTo6D<Context, T>(dev_ctx, b);
-  DenseTensor tem_lu = Transpose2DTo6D<Context, T>(dev_ctx, lu);
-  // Validate input dimensions
-  auto x_dims = b.dims();
-  auto lu_dims = lu.dims();
+  // Validate input dimensions before allocating or reading any buffers
+  const auto dims = funcs::ValidateLuSolveDims(
+      b.dims(), lu.dims(), pivots.dims(), pivots.dtype());
 
 #ifdef PADDLE_WITH_HIP
   rocblas_operation trans_op;
@@ -243,8 +323,19 @@ void LuSolveKernel(const Context& dev_ctx,
         "trans must be one of ['N', 'T', 'C'], but got %s", trans));
   }
 #endif
-  int n = static_cast<int>(lu_dims[lu_dims.size() - 1]);
-  int nrhs = static_cast<int>(x_dims[x_dims.size() - 1]);
+  const int n = dims.n;
+  const int nrhs = dims.nrhs;
+  const int64_t batchsize_64 = dims.batchsize;
+
+  if (batchsize_64 > 0 && n > 0) {
+    ValidateLuSolvePivotsGpu(dev_ctx, pivots, batchsize_64, n);
+  }
+
+  dev_ctx.template Alloc<T>(out);
+  // Copy x to out since cusolverDn*getrs overwrites the input
+  *out = Transpose2DTo6D<Context, T>(dev_ctx, b);
+  DenseTensor tem_lu = Transpose2DTo6D<Context, T>(dev_ctx, lu);
+
   int lda = std::max(1, n);
   int ldb = std::max(1, n);
 
@@ -253,18 +344,19 @@ void LuSolveKernel(const Context& dev_ctx,
   dev_ctx.template Alloc<int>(&info_tensor);
   int* d_info = info_tensor.data<int>();
 
-  auto outdims = out->dims();
-  auto outrank = outdims.size();
-  int batchsize = product(slice_ddim(outdims, 0, outrank - 2));
   auto out_data = out->data<T>();
   auto lu_data = reinterpret_cast<T*>(const_cast<T*>(tem_lu.data<T>()));
   auto pivots_data =
       reinterpret_cast<int*>(const_cast<int*>(pivots.data<int>()));
-  for (int i = 0; i < batchsize; i++) {
+  const int64_t out_stride =
+      static_cast<int64_t>(ldb) * static_cast<int64_t>(nrhs);
+  const int64_t lu_stride = static_cast<int64_t>(lda) * static_cast<int64_t>(n);
+  const int64_t pivots_stride = static_cast<int64_t>(n);
+  for (int64_t i = 0; i < batchsize_64; ++i) {
     auto handle = dev_ctx.cusolver_dn_handle();
-    auto* out_data_item = &out_data[i * lda * nrhs];
-    auto* lu_data_item = &lu_data[i * ldb * n];
-    auto* pivots_data_item = &pivots_data[i * n];
+    auto* out_data_item = out_data + i * out_stride;
+    auto* lu_data_item = lu_data + i * lu_stride;
+    auto* pivots_data_item = pivots_data + i * pivots_stride;
 #ifdef PADDLE_WITH_HIP
     rocsolver_getrs<T>(handle,
                        trans_op,
