@@ -391,6 +391,27 @@ class TestMatrixNMSError(unittest.TestCase):
             test_coverage()
 
 
+class TestMatrixNMSZeroTopK(unittest.TestCase):
+    def test_zero_top_k_returns_empty(self):
+        with paddle.base.dygraph.guard(paddle.base.CPUPlace()):
+            boxes = paddle.to_tensor([[[0.0, 0.0, 1.0, 1.0]]], dtype='float32')
+            scores = paddle.to_tensor([[[0.9]]], dtype='float32')
+            for nms_top_k, keep_top_k in [(0, 0), (0, -1), (-1, 0)]:
+                out, rois_num, _ = paddle.vision.ops.matrix_nms(
+                    boxes,
+                    scores,
+                    score_threshold=0.1,
+                    post_threshold=0.1,
+                    nms_top_k=nms_top_k,
+                    keep_top_k=keep_top_k,
+                    background_label=-1,
+                )
+                self.assertEqual(out.shape, [0, 6])
+                np.testing.assert_array_equal(
+                    rois_num.numpy(), np.array([0], dtype='int32')
+                )
+
+
 if __name__ == '__main__':
     paddle.enable_static()
     unittest.main()
