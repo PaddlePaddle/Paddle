@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <numeric>
 #include <regex>
 #include <string>
@@ -69,17 +70,67 @@ bool CanBeDeleted(Value value) {
   return !(persist_attr && persist_attr.data());
 }
 
-bool IsLastUser(const Value& value,
-                const std::unordered_map<Value, size_t>& use_count_map,
-                const std::unordered_map<Value, Value>& inplace_map) {
-  auto current_value = value;
-  while (use_count_map.at(current_value) == 0) {
-    if (inplace_map.count(current_value) == 0) {
+bool IsControlFlowPersistableAlias(Value input) {
+  if (!input || input.isa<BlockArgument>() || !input.defining_op() ||
+      input.defining_op()->num_regions() == 0) {
+    return false;
+  }
+  auto cf_op = input.defining_op();
+  std::vector<Value> related_values;
+  for (size_t i = 0; i < cf_op->num_operands(); i++) {
+    related_values.push_back(cf_op->operand_source(i));
+  }
+  for (size_t i = 0; i < cf_op->num_regions(); i++) {
+    auto& region = cf_op->region(i);
+    for (auto& block : region) {
+      if (!block.empty() && block.back().isa<YieldOp>()) {
+        auto& yield_op = block.back();
+        for (size_t j = 0; j < yield_op.num_operands(); j++) {
+          related_values.push_back(yield_op.operand_source(j));
+        }
+      }
+    }
+  }
+  for (auto& value : related_values) {
+    auto persist_attr = value.attribute<BoolAttribute>(kAttrIsPersistable);
+    if (persist_attr && persist_attr.data()) {
       return true;
     }
-    current_value = inplace_map.at(current_value);
   }
   return false;
+}
+
+bool IsLastUser(
+    const Value& value,
+    const std::unordered_map<Value, size_t>& use_count_map,
+    const std::unordered_map<Value, Value>& inplace_map,
+    const std::unordered_map<Value, std::vector<Value>>& alias_group_map,
+    const std::unordered_set<Value>& skip_dels,
+    const std::unordered_set<Value>& used_external_values) {
+  auto root = value;
+  while (inplace_map.count(root) > 0) {
+    root = inplace_map.at(root);
+  }
+  auto group_it = alias_group_map.find(root);
+  if (group_it == alias_group_map.end()) {
+    auto use_it = use_count_map.find(value);
+    return use_it != use_count_map.end() && use_it->second == 0;
+  }
+  for (const auto& member : group_it->second) {
+    if (!member || member.isa<BlockArgument>()) {
+      return false;
+    }
+    auto use_it = use_count_map.find(member);
+    if (use_it == use_count_map.end() || use_it->second != 0) {
+      return false;
+    }
+    if (!CanBeDeleted(member) || skip_dels.count(member) > 0 ||
+        used_external_values.count(member) > 0 ||
+        IsControlFlowPersistableAlias(member)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool CanDoInplace(const std::unordered_set<Value>& eager_dels,
@@ -90,31 +141,10 @@ bool CanDoInplace(const std::unordered_set<Value>& eager_dels,
     return false;
   }
 
-  if (input.defining_op()->num_regions() > 0) {
-    auto cf_op = input.defining_op();
-    std::vector<Value> related_values;
-    for (size_t i = 0; i < cf_op->num_operands(); i++) {
-      related_values.push_back(cf_op->operand_source(i));
-    }
-    for (size_t i = 0; i < cf_op->num_regions(); i++) {
-      auto& region = cf_op->region(i);
-      for (auto& block : region)
-        if (!block.empty() && block.back().isa<YieldOp>()) {
-          auto& yield_op = block.back();
-          for (size_t i = 0; i < yield_op.num_operands(); i++) {
-            related_values.push_back(yield_op.operand_source(i));
-          }
-        }
-    }
-
-    for (auto& value : related_values) {
-      auto persist_attr = value.attribute<BoolAttribute>(kAttrIsPersistable);
-      if (persist_attr && persist_attr.data()) {
-        VLOG(9) << "     -- input tensor is shared with a persistable tensor, "
-                   "can't do inplace";
-        return false;
-      }
-    }
+  if (IsControlFlowPersistableAlias(input)) {
+    VLOG(9) << "     -- input tensor is shared with a persistable tensor, "
+               "can't do inplace";
+    return false;
   }
 
   if (input.type().isa<TensorType>() && output.type().isa<TensorType>()) {
@@ -331,9 +361,7 @@ void GetEagerDelValueOfOp(
 
 std::unordered_map<Operation*, std::unordered_set<Value>>
 GetEagerDeletionValues(const Block& block,
-                       const std::set<std::string>& no_need_buffer_values) {
-  std::unordered_set<Value> skip_dels =
-      GetSkipDeletionValues(block, no_need_buffer_values);
+                       const std::unordered_set<Value>& skip_dels) {
   std::unordered_map<Value, Operation*> del_value_2_op;
   GetEagerDelValueOfOp(block, skip_dels, &del_value_2_op);
   std::unordered_map<Operation*, std::unordered_set<Value>> eager_dels;
@@ -345,7 +373,12 @@ GetEagerDeletionValues(const Block& block,
 
 std::unordered_map<Operation*, std::string> GetInplaceOps(
     const Block& block, const std::set<std::string>& no_need_buffer_values) {
-  const auto eager_dels = GetEagerDeletionValues(block, no_need_buffer_values);
+  const std::unordered_set<Value> skip_dels =
+      GetSkipDeletionValues(block, no_need_buffer_values);
+  const auto eager_dels = GetEagerDeletionValues(block, skip_dels);
+  const auto used_external_values_vec = GetUsedExternalValue(block);
+  const std::unordered_set<Value> used_external_values(
+      used_external_values_vec.begin(), used_external_values_vec.end());
 
   auto is_no_need_buffer = [&no_need_buffer_values](Operation* op,
                                                     Value value) {
@@ -373,6 +406,25 @@ std::unordered_map<Operation*, std::string> GetInplaceOps(
     return use_count_map;
   }(block);
   std::unordered_map<Value, Value> inplace_map;
+  std::unordered_map<Value, std::vector<Value>> alias_group_map;
+
+  auto record_alias = [&inplace_map, &alias_group_map](Value dst, Value src) {
+    if (!dst || !src || dst == src) {
+      return;
+    }
+    Value root = src;
+    while (inplace_map.count(root) > 0) {
+      root = inplace_map.at(root);
+    }
+    inplace_map[dst] = src;
+    auto& group = alias_group_map[root];
+    if (group.empty()) {
+      group.push_back(root);
+    }
+    if (std::find(group.begin(), group.end(), dst) == group.end()) {
+      group.push_back(dst);
+    }
+  };
 
   std::unordered_map<Operation*, std::string> inplace_ops;
 
@@ -423,9 +475,22 @@ std::unordered_map<Operation*, std::string> GetInplaceOps(
       paddle::dialect::OpYamlInfoParser op_info_parser(
           op_yaml_interface->get_op_info_(upper_op_name));
       for (auto [out_slot, in_slot] : op_info_parser.GetInplaceIdMap()) {
-        auto out_value = op.result(out_slot);
-        auto in_value = op.operand_source(in_slot);
-        inplace_map[out_value] = in_value;
+        if (out_slot < op.num_results() && in_slot < op.num_operands()) {
+          record_alias(op.result(out_slot), op.operand_source(in_slot));
+        }
+      }
+      for (auto& result : op.results()) {
+        visited_values.insert(result);
+      }
+      continue;
+    }
+
+    // Track buffer aliasing for ops that can ShareDataWith their input without
+    // setting is_inplace (e.g. onednn_to_paddle_layout on plain tensors).
+    if (upper_op_name == "pd_op.onednn_to_paddle_layout" ||
+        upper_op_name == "pd_op.share_data") {
+      if (op.num_results() > 0 && op.num_operands() > 0) {
+        record_alias(op.result(0), op.operand_source(0));
       }
       for (auto& result : op.results()) {
         visited_values.insert(result);
@@ -480,8 +545,6 @@ std::unordered_map<Operation*, std::string> GetInplaceOps(
     std::unordered_map<uint32_t, uint32_t> inplace_out_2_in =
         upper_inplace_op_info_parser.GetInplaceIdMap();
 
-    const auto used_external_values = GetUsedExternalValue(block);
-
     bool can_do_inplace = true;
     for (auto& kv : inplace_out_2_in) {
       uint32_t out_slot = kv.first;
@@ -493,14 +556,14 @@ std::unordered_map<Operation*, std::string> GetInplaceOps(
                          upper_op_name)) ||
           (visited_values.count(op.result(out_slot)) > 0) ||
           (!CanBeDeleted(op.result(out_slot))) ||
-          !IsLastUser(op.operand_source(in_slot), use_count_map, inplace_map) ||
-          (std::find(used_external_values.begin(),
-                     used_external_values.end(),
-                     op.operand_source(in_slot)) !=
-           used_external_values.end()) ||
-          (std::find(used_external_values.begin(),
-                     used_external_values.end(),
-                     op.result(out_slot)) != used_external_values.end())) {
+          !IsLastUser(op.operand_source(in_slot),
+                      use_count_map,
+                      inplace_map,
+                      alias_group_map,
+                      skip_dels,
+                      used_external_values) ||
+          (used_external_values.count(op.operand_source(in_slot)) > 0) ||
+          (used_external_values.count(op.result(out_slot)) > 0)) {
         can_do_inplace = false;
         VLOG(6) << upper_op_name
                 << "'s value has been visited or reused by other inplace op, "
@@ -519,15 +582,19 @@ std::unordered_map<Operation*, std::string> GetInplaceOps(
             << " visited: " << (visited_values.count(op.result(out_slot)) > 0);
         VLOG_IF(8, in_slot < op.num_operands())
             << " -- operand " << in_slot << " is last user: "
-            << IsLastUser(
-                   op.operand_source(in_slot), use_count_map, inplace_map);
+            << IsLastUser(op.operand_source(in_slot),
+                          use_count_map,
+                          inplace_map,
+                          alias_group_map,
+                          skip_dels,
+                          used_external_values);
         break;
       }
     }
     if (can_do_inplace) {
       inplace_ops[&op] = upper_op_name + "_";
       for (auto& kv : inplace_out_2_in) {
-        inplace_map[op.result(kv.first)] = op.operand_source(kv.second);
+        record_alias(op.result(kv.first), op.operand_source(kv.second));
       }
       VLOG(6) << upper_op_name
               << " will change to inplace version op: " << upper_op_name + "_";

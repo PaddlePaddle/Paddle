@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import tempfile
 import unittest
 
 import numpy as np
 
 import paddle
+import paddle.inference as pdi
 
 paddle.enable_static()
 
@@ -74,6 +77,59 @@ class TestInputsHasBeenInplaced(unittest.TestCase):
             np.testing.assert_allclose(
                 out_data, np.ones([2, 2], dtype="float32") * 4
             )
+
+
+class TestOneDNNLayoutSharedBufferInplace(unittest.TestCase):
+    def _run_inference_case(self, include_original_in_output):
+        if not paddle.base.core.is_compiled_with_onednn():
+            return
+
+        class SharedOneDNNTensorLayer(paddle.nn.Layer):
+            def forward(self, x):
+                a = paddle.concat([x, x], 1)
+                if include_original_in_output:
+                    return paddle.concat([paddle.cos(a), paddle.sin(a), a], 1)
+                return paddle.concat([paddle.cos(a), paddle.sin(a)], 1)
+
+        x_np = np.random.RandomState(0).rand(1, 1, 64).astype(np.float32)
+        a_np = np.concatenate([x_np, x_np], 1)
+        expected = (
+            np.concatenate([np.cos(a_np), np.sin(a_np), a_np], 1)
+            if include_original_in_output
+            else np.concatenate([np.cos(a_np), np.sin(a_np)], 1)
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_prefix = os.path.join(tmpdir, "model_onednn_inplace")
+            with paddle.base.dygraph.guard(paddle.CPUPlace()):
+                paddle.jit.save(
+                    SharedOneDNNTensorLayer(),
+                    model_prefix,
+                    input_spec=[
+                        paddle.static.InputSpec([1, 1, 64], "float32")
+                    ],
+                )
+            cfg = pdi.Config(
+                model_prefix + ".json", model_prefix + ".pdiparams"
+            )
+            cfg.disable_glog_info()
+            predictor = pdi.create_predictor(cfg)
+            in_handle = predictor.get_input_handle(
+                predictor.get_input_names()[0]
+            )
+            in_handle.copy_from_cpu(x_np)
+            predictor.run()
+            out_handle = predictor.get_output_handle(
+                predictor.get_output_names()[0]
+            )
+            actual = out_handle.copy_to_cpu()
+            np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
+    def test_onednn_layout_shared_buffer_not_overwritten_with_original(self):
+        self._run_inference_case(include_original_in_output=True)
+
+    def test_onednn_layout_shared_buffer_sibling_consumers(self):
+        self._run_inference_case(include_original_in_output=False)
 
 
 if __name__ == "__main__":
