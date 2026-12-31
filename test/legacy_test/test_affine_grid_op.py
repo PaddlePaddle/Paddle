@@ -271,6 +271,159 @@ class TestAffineGridOpTorchCompatible2(TestAffineGridOp):
         self.align_corners = False
 
 
+class TestAffineGridInvalidSpatialShape(unittest.TestCase):
+    def test_empty_spatial_output_shape_raises(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.base.core.is_compiled_with_cuda()
+            and paddle.base.core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.base.CUDAPlace(0))
+        for place in places:
+            with paddle.base.dygraph.guard(place):
+                theta_4d = paddle.to_tensor(
+                    [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]
+                )
+                for shape in [[1, 1, 1, 0], [1, 1, 0, 1], [1, 1, 0, 0]]:
+                    with self.assertRaises(ValueError):
+                        paddle.nn.functional.affine_grid(theta_4d, shape)
+                theta_5d = paddle.to_tensor(
+                    [
+                        [
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                        ]
+                    ]
+                )
+                for shape in [[1, 1, 0, 2, 2], [1, 1, 2, 0, 2], [1, 1, 2, 2, 0]]:
+                    with self.assertRaises(ValueError):
+                        paddle.nn.functional.affine_grid(theta_5d, shape)
+
+    def test_singleton_spatial_output_shape_finite_and_consistent(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.base.core.is_compiled_with_cuda()
+            and paddle.base.core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.base.CUDAPlace(0))
+        theta_4d_np = np.array(
+            [[[1.0, 0.0, 0.25], [0.0, 1.0, -0.5]]], dtype="float32"
+        )
+        theta_5d_np = np.array(
+            [
+                [
+                    [1.0, 0.0, 0.0, 0.1],
+                    [0.0, 1.0, 0.0, -0.2],
+                    [0.0, 0.0, 1.0, 0.3],
+                ]
+            ],
+            dtype="float32",
+        )
+        for align_corners in (True, False):
+            for shape in ([1, 1, 1, 1], [1, 1, 1, 3], [1, 1, 3, 1]):
+                cpu_out = None
+                cpu_grad = None
+                for place in places:
+                    with paddle.base.dygraph.guard(place):
+                        theta_t = paddle.to_tensor(
+                            theta_4d_np, stop_gradient=False
+                        )
+                        grid = paddle.nn.functional.affine_grid(
+                            theta_t,
+                            shape,
+                            align_corners=align_corners,
+                        )
+                        out = grid.numpy()
+                        grid.sum().backward()
+                        grad = theta_t.grad.numpy()
+                        self.assertTrue(np.isfinite(out).all())
+                        self.assertTrue(np.isfinite(grad).all())
+                        if shape[2] == 1 and shape[3] == 1:
+                            np.testing.assert_allclose(
+                                out,
+                                np.array([[[[0.25, -0.5]]]], dtype="float32"),
+                                rtol=1e-5,
+                                atol=1e-5,
+                            )
+                            np.testing.assert_allclose(
+                                grad,
+                                np.array(
+                                    [[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]],
+                                    dtype="float32",
+                                ),
+                                rtol=1e-5,
+                                atol=1e-5,
+                            )
+                        if cpu_out is None:
+                            cpu_out = out
+                            cpu_grad = grad
+                        else:
+                            np.testing.assert_allclose(
+                                out, cpu_out, rtol=1e-5, atol=1e-5
+                            )
+                            np.testing.assert_allclose(
+                                grad, cpu_grad, rtol=1e-5, atol=1e-5
+                            )
+            for shape in (
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 2, 2],
+                [1, 1, 2, 1, 2],
+                [1, 1, 2, 2, 1],
+            ):
+                cpu_out = None
+                cpu_grad = None
+                for place in places:
+                    with paddle.base.dygraph.guard(place):
+                        theta_t = paddle.to_tensor(
+                            theta_5d_np, stop_gradient=False
+                        )
+                        grid = paddle.nn.functional.affine_grid(
+                            theta_t,
+                            shape,
+                            align_corners=align_corners,
+                        )
+                        out = grid.numpy()
+                        grid.sum().backward()
+                        grad = theta_t.grad.numpy()
+                        self.assertTrue(np.isfinite(out).all())
+                        self.assertTrue(np.isfinite(grad).all())
+                        if shape[2] == 1 and shape[3] == 1 and shape[4] == 1:
+                            np.testing.assert_allclose(
+                                out,
+                                np.array(
+                                    [[[[[0.1, -0.2, 0.3]]]]], dtype="float32"
+                                ),
+                                rtol=1e-5,
+                                atol=1e-5,
+                            )
+                            np.testing.assert_allclose(
+                                grad,
+                                np.array(
+                                    [
+                                        [
+                                            [0.0, 0.0, 0.0, 1.0],
+                                            [0.0, 0.0, 0.0, 1.0],
+                                            [0.0, 0.0, 0.0, 1.0],
+                                        ]
+                                    ],
+                                    dtype="float32",
+                                ),
+                                rtol=1e-5,
+                                atol=1e-5,
+                            )
+                        if cpu_out is None:
+                            cpu_out = out
+                            cpu_grad = grad
+                        else:
+                            np.testing.assert_allclose(
+                                out, cpu_out, rtol=1e-5, atol=1e-5
+                            )
+                            np.testing.assert_allclose(
+                                grad, cpu_grad, rtol=1e-5, atol=1e-5
+                            )
+
+
 if __name__ == '__main__':
     paddle.enable_static()
     unittest.main()

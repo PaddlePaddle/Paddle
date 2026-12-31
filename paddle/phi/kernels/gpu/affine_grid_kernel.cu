@@ -21,6 +21,7 @@
 #include "paddle/phi/backends/gpu/gpu_device_function.h"
 #include "paddle/phi/backends/gpu/gpu_primitives.h"
 #include "paddle/phi/common/int_array.h"
+#include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/bmm_kernel.h"
 #include "paddle/phi/kernels/full_kernel.h"
@@ -38,6 +39,7 @@ void AffineGrid4DCUDAKernel(const Context& dev_ctx,
   auto* theta = &input;
   int64_t n = theta->dims()[0];
   auto& size_attr = outputShape.GetData();
+  ValidateAffineGridSpatialDims(size_attr, false);
   int64_t h = size_attr[2];
   int64_t w = size_attr[3];
 
@@ -83,6 +85,7 @@ void AffineGrid5DCUDAKernel(const Context& dev_ctx,
   auto* theta = &input;
   int64_t n = theta->dims()[0];
   auto& size_attr = outputShape.GetData();
+  ValidateAffineGridSpatialDims(size_attr, true);
   int64_t d = size_attr[2];  // depth
   int64_t h = size_attr[3];  // height
   int64_t w = size_attr[4];  // width

@@ -31,6 +31,13 @@ struct Linspace<CPUContext, T> {
                   const CPUContext& dev_ctx) {
     numbers->Resize({count});
     T* number_data = dev_ctx.template Alloc<T>(numbers);
+    if (count <= 0) {
+      return;
+    }
+    if (count == 1) {
+      number_data[0] = static_cast<T>(0);
+      return;
+    }
     T slice = (end - start) / (T)(count - 1);
     if (!align_corners) {
       slice = (end - start) / (T)count;
@@ -51,6 +58,7 @@ void AffineGrid4DKernel(const Context& dev_ctx,
   auto* theta = &input;
   int n = static_cast<int>(theta->dims()[0]);
   auto& size_attr = outputShape.GetData();
+  ValidateAffineGridSpatialDims(size_attr, false);
   int h = 0;
   int w = 0;
   h = static_cast<int>(size_attr[2]);
@@ -83,6 +91,7 @@ void AffineGrid5DKernel(const Context& dev_ctx,
   auto* theta = &input;
   int n = static_cast<int>(theta->dims()[0]);
   auto& size_attr = outputShape.GetData();
+  ValidateAffineGridSpatialDims(size_attr, true);
   int d = 0;
   int h = 0;
   int w = 0;
