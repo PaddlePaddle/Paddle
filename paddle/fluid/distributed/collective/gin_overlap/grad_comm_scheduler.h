@@ -280,6 +280,9 @@ enum GinProfBlocker : int {
   kGinProfBlockerLocalFinalSum = 14,
   kGinProfBlockerRowGatherArrive = 15,
   kGinProfBlockerColGatherArrive = 16,
+  // Pseudo-blocker: COMM queue stopped because BucketTotalBytes exceeds
+  // max_bucket_bytes. In Blocker, value = bucket total bytes, target =
+  // max_bucket_bytes, and sender / peer are -1 (not applicable).
   kGinProfBlockerBucketSizeLimit = 17,
 };
 
@@ -302,8 +305,10 @@ struct GinWindowProfile {
   std::array<int, 7> released{};
   // First GinProfBlocker code per queue (fixed 6-slot layout):
   //   [0] intra_copy, [1] intra_sum,
-  //   [2] dense put (mesh2d: ROW_PUT; COL_PUT has no separate slot),
-  //   [3] expert put (mesh2d: ROW_PUT; COL_PUT has no separate slot),
+  //   [2] dense put (mesh2d: ROW_PUT while pending, falling back to COL_PUT
+  //       once ROW_PUT finishes; COL_PUT has no separate slot),
+  //   [3] expert put (mesh2d: ROW_PUT while pending, falling back to COL_PUT
+  //       once ROW_PUT finishes; COL_PUT has no separate slot),
   //   [4] dense final_sum (mesh2d: FINAL_SUM; ROW_SUM has no separate slot),
   //   [5] expert final_sum (mesh2d: FINAL_SUM; ROW_SUM has no separate slot).
   // Mesh2D ROW_SUM / COL_PUT per-bucket timings are recorded separately in
@@ -426,7 +431,11 @@ class GinGradCommScheduler {
     int node_index{0};
   };
 
-  // What a blocked op waits for.
+  // What a blocked op waits for. For counter-based blockers (1..6, 9..16),
+  // value / target are u64 counter counts and sender / peer identify the rank
+  // when applicable (-1 otherwise). For kGinProfBlockerBucketSizeLimit (17),
+  // value / target are byte counts (bucket total bytes / max_bucket_bytes)
+  // and sender / peer are -1.
   struct Blocker {
     int counter{0};
     int sender{-1};
@@ -498,7 +507,9 @@ class GinGradCommScheduler {
   int GlobalRank(int kind) const;
   int64_t BucketTotalBytes(int bucket) const;
   bool BucketExceedsLimit(int bucket) const;
+  bool BucketSizeLimitBlocker(int bucket, Blocker* blocker) const;
   cudaEvent_t EnsureWindowMark();
+  void RecordProfWindowMark(int win_id, cudaStream_t compute_stream);
   uint64_t HostCounter(const Group& group, int64_t byte_offset) const;
   uint64_t CreditTarget(int num_buckets, int position, int64_t depth) const;
   const int* UpstreamPosition(OpStage stage, int kind) const;
@@ -567,7 +578,7 @@ class GinGradCommScheduler {
   bool ReleaseFinalSum(bool in_proxy);
   bool ReleaseGather(bool use_window_mark);
   bool BlockedRelayGather(int entry, Blocker* blocker) const;
-  bool ReleaseRelayGathers(bool use_window_mark);
+  bool ReleaseRelayGathers();
   void AfterFinalSum(int bucket, bool in_proxy);
   void MaybeUpgradeTailSumBlocks();
 

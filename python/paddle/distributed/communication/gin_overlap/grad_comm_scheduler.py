@@ -81,6 +81,7 @@ import copy
 import math
 import os
 import statistics
+import weakref
 import zlib
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -126,10 +127,12 @@ scheduler = None
 # Lightweight global callback registry for external backward-comm schedulers.
 # Zero overhead when no callbacks are registered.
 _trigger_callbacks = []
-# Per-scheduler step progress keyed by id(real_sched), because the C++ pybind11
-# GinGradCommScheduler does not expose __dict__ for dynamic attributes (and
-# profiler proxies wrap it with ._real).
-_scheduler_bucket_counts = {}
+# Single source of truth for per-scheduler step progress: maps each live
+# scheduler object (including pybind11 GinGradCommScheduler, which supports
+# weak references without __dict__) to [reported_count, total_buckets].
+# Using WeakKeyDictionary automatically removes entries on GC and avoids id()
+# reuse collisions.
+_scheduler_bucket_counts = weakref.WeakKeyDictionary()
 
 
 def register_trigger_callback(fn):
@@ -154,34 +157,21 @@ def notify_trigger(event):
         fn(event)
 
 
-def _real_scheduler_key(sched):
-    """Unwrap profiler proxies (._real) so bucket_ready and finish_step share one key."""
-    return id(getattr(sched, "_real", sched))
-
-
 def set_scheduler_total_buckets(sched, total_buckets):
     """Record total managed buckets for ``sched`` and reset its step reported count to 0."""
-    total_buckets = int(total_buckets)
-    _scheduler_bucket_counts[_real_scheduler_key(sched)] = [0, total_buckets]
-    if hasattr(sched, "__dict__"):
-        sched.total_buckets = total_buckets
-        sched.reported_count = 0
+    _scheduler_bucket_counts[sched] = [0, int(total_buckets)]
 
 
 def get_scheduler_reported_count(sched):
     """Return the number of managed buckets reported in the current step for ``sched``."""
-    entry = _scheduler_bucket_counts.get(_real_scheduler_key(sched))
-    if entry is not None:
-        return entry[0]
-    return int(getattr(sched, "reported_count", 0))
+    entry = _scheduler_bucket_counts.get(sched)
+    return entry[0] if entry is not None else 0
 
 
 def _reset_scheduler_reported_count(sched):
-    entry = _scheduler_bucket_counts.get(_real_scheduler_key(sched))
+    entry = _scheduler_bucket_counts.get(sched)
     if entry is not None:
         entry[0] = 0
-    if hasattr(sched, "__dict__"):
-        sched.reported_count = 0
 
 
 def _sharding_configs():
@@ -2632,8 +2622,6 @@ def build_grad_comm_scheduler(opt):
         )
     total_buckets = len(dense) + len(expert)
     set_scheduler_total_buckets(new_scheduler, total_buckets)
-    for b in opt._gin_buckets:
-        b._gin_total_buckets = total_buckets
     scheduler = new_scheduler
     from . import profiler
 
@@ -2670,22 +2658,12 @@ def bucket_ready(bucket, reduce_op):
     if recorder is not None:
         recorder.append(bucket._gin_bucket_index)
 
-    key = _real_scheduler_key(sched)
-    entry = _scheduler_bucket_counts.get(key)
+    entry = _scheduler_bucket_counts.get(sched)
     if entry is None:
-        total = int(
-            getattr(
-                sched,
-                "total_buckets",
-                getattr(bucket, "_gin_total_buckets", 0),
-            )
-        )
-        entry = [int(getattr(sched, "reported_count", 0)), total]
-        _scheduler_bucket_counts[key] = entry
+        entry = [0, 0]
+        _scheduler_bucket_counts[sched] = entry
     entry[0] += 1
     reported, total = entry
-    if hasattr(sched, "__dict__"):
-        sched.reported_count = reported
     if reported == 1:
         notify_trigger("first_bucket_ready")
     if total > 0 and reported == total:

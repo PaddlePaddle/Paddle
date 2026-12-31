@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <iterator>
 #include <sstream>
 
@@ -758,6 +759,19 @@ bool GinGradCommScheduler::BucketExceedsLimit(int bucket) const {
   return max_bucket_bytes_ > 0 && BucketTotalBytes(bucket) > max_bucket_bytes_;
 }
 
+bool GinGradCommScheduler::BucketSizeLimitBlocker(int bucket,
+                                                  Blocker* blocker) const {
+  if (!BucketExceedsLimit(bucket)) return false;
+  if (blocker) {
+    *blocker = Blocker{kGinProfBlockerBucketSizeLimit,
+                       -1,
+                       -1,
+                       static_cast<uint64_t>(BucketTotalBytes(bucket)),
+                       static_cast<uint64_t>(max_bucket_bytes_)};
+  }
+  return true;
+}
+
 cudaEvent_t GinGradCommScheduler::EnsureWindowMark() {
   if (current_mark_ != nullptr) return current_mark_;
   const int slot = window_mark_index_;
@@ -767,12 +781,15 @@ cudaEvent_t GinGradCommScheduler::EnsureWindowMark() {
       cudaEventRecord(window_marks_[slot], compute_stream));
   current_mark_ = window_marks_[slot];
   ++window_marks_recorded_;
-  if (step_prof_active_ && prof_current_window_ >= 0 &&
-      prof_current_window_ < kMaxProfWindows) {
-    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventRecord(
-        prof_window_mark_events_[prof_current_window_], compute_stream));
-  }
   return current_mark_;
+}
+
+void GinGradCommScheduler::RecordProfWindowMark(int win_id,
+                                                cudaStream_t compute_stream) {
+  if (step_prof_active_ && win_id >= 0 && win_id < kMaxProfWindows) {
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaEventRecord(prof_window_mark_events_[win_id], compute_stream));
+  }
 }
 
 // Acquire load of a u64 counter of this rank's host window, always from
@@ -913,16 +930,7 @@ bool GinGradCommScheduler::BlockedMeshSlotFree(int kind,
 // free.
 bool GinGradCommScheduler::BlockedIntraCopy(int bucket,
                                             Blocker* blocker) const {
-  if (BucketExceedsLimit(bucket)) {
-    if (blocker) {
-      *blocker = Blocker{kGinProfBlockerBucketSizeLimit,
-                         -1,
-                         -1,
-                         static_cast<uint64_t>(BucketTotalBytes(bucket)),
-                         static_cast<uint64_t>(max_bucket_bytes_)};
-    }
-    return true;
-  }
+  if (BucketSizeLimitBlocker(bucket, blocker)) return true;
   const uint64_t target =
       CreditTarget(static_cast<int>(orders_[kGinDenseBucket].size()),
                    position_[bucket],
@@ -968,16 +976,7 @@ bool GinGradCommScheduler::BlockedIntraSum(int bucket, Blocker* blocker) const {
 bool GinGradCommScheduler::BlockedPut(int kind,
                                       int bucket,
                                       Blocker* blocker) const {
-  if (BucketExceedsLimit(bucket)) {
-    if (blocker) {
-      *blocker = Blocker{kGinProfBlockerBucketSizeLimit,
-                         -1,
-                         -1,
-                         static_cast<uint64_t>(BucketTotalBytes(bucket)),
-                         static_cast<uint64_t>(max_bucket_bytes_)};
-    }
-    return true;
-  }
+  if (BucketSizeLimitBlocker(bucket, blocker)) return true;
   const bool is_dense = kind == kGinDenseBucket;
   const uint64_t target = CreditTarget(static_cast<int>(orders_[kind].size()),
                                        position_[bucket],
@@ -1009,16 +1008,7 @@ bool GinGradCommScheduler::BlockedRowSum(int kind,
 bool GinGradCommScheduler::BlockedColPut(int kind,
                                          int bucket,
                                          Blocker* blocker) const {
-  if (BucketExceedsLimit(bucket)) {
-    if (blocker) {
-      *blocker = Blocker{kGinProfBlockerBucketSizeLimit,
-                         -1,
-                         -1,
-                         static_cast<uint64_t>(BucketTotalBytes(bucket)),
-                         static_cast<uint64_t>(max_bucket_bytes_)};
-    }
-    return true;
-  }
+  if (BucketSizeLimitBlocker(bucket, blocker)) return true;
   const uint64_t target = CreditTarget(static_cast<int>(orders_[kind].size()),
                                        position_[bucket],
                                        buckets_[bucket].col_recv_depth);
@@ -1868,7 +1858,11 @@ bool GinGradCommScheduler::BlockedRelayGather(int entry,
   return false;
 }
 
-bool GinGradCommScheduler::ReleaseRelayGathers(bool use_window_mark) {
+// Relay gathers forward shards that have already been finalized locally
+// (ordered by relay_wait_event_[entry] and ready_event_[bucket]) and arrived
+// from peers (verified by BlockedRelayGather), so they do not depend on a new
+// compute-stream window mark.
+bool GinGradCommScheduler::ReleaseRelayGathers() {
   if (relay_gather_pending_.empty()) return false;
   bool released = false;
   std::vector<int> still_pending;
@@ -1895,11 +1889,6 @@ bool GinGradCommScheduler::ReleaseRelayGathers(bool use_window_mark) {
     }
     const int bucket = gather_[entry].gather_desc.bucket;
     Submit(kGinOpGather, bucket, [&] {
-      if (use_window_mark) {
-        const cudaEvent_t mark = EnsureWindowMark();
-        PADDLE_ENFORCE_GPU_SUCCESS(
-            cudaStreamWaitEvent(stream_gather_put_, mark, 0));
-      }
       SubmitGatherPut(entry, relay_wait_event_[entry]);
     });
     released = true;
@@ -2024,10 +2013,10 @@ void GinGradCommScheduler::Release(int ops,
   PADDLE_ENFORCE_GE(
       max_bucket_bytes,
       0,
-      common::errors::InvalidArgument(
-          "Release() got max_bucket_bytes %d; it must be non-negative "
-          "(0 means unlimited).",
-          max_bucket_bytes));
+      common::errors::InvalidArgument("Release() got max_bucket_bytes %" PRId64
+                                      "; it must be non-negative "
+                                      "(0 means unlimited).",
+                                      max_bucket_bytes));
   std::lock_guard<std::mutex> lock(mutex_);
   if (state_ != kIdle) return;
   current_mark_ = nullptr;
@@ -2075,10 +2064,16 @@ void GinGradCommScheduler::Release(int ops,
   if (ops & kGinOpFinalSum) ReleaseFinalSum(/*in_proxy=*/false);
   if (ops & kGinOpGather) {
     ReleaseGather(/*use_window_mark=*/true);
-    ReleaseRelayGathers(/*use_window_mark=*/true);
+    ReleaseRelayGathers();
   }
 
   if (step_prof_active_ && win_id >= 0) {
+    // Release() only submits to side streams while holding mutex_, so
+    // recording the profiling window mark here observes the exact same point
+    // on compute_stream as EnsureWindowMark().
+    if (current_mark_ != nullptr) {
+      RecordProfWindowMark(win_id, ComputeStream(device_id_));
+    }
     GinWindowProfile wrec;
     wrec.window_id = win_id;
     wrec.has_gpu_ms = (current_mark_ != nullptr && win_id < kMaxProfWindows);
@@ -2124,6 +2119,10 @@ void GinGradCommScheduler::Release(int ops,
       int position = spec.position;
       const int kind = queue.kind;
       const int num_kind = static_cast<int>(orders_[kind].size());
+      // Fixed 6-slot blocker layout has no separate COL_PUT slot: report
+      // ROW_PUT while ROW_PUT has pending buckets, and fall back to COL_PUT
+      // once ROW_PUT completes so COL_PUT blockers (e.g. col credit or
+      // bucket size limit) remain observable.
       if (queue.stage == OpStage::kPut && mesh_enabled_[kind] &&
           position >= num_kind && pos_col_put_[kind] < num_kind) {
         queue.stage = OpStage::kColPut;
@@ -2202,7 +2201,7 @@ int GinGradCommScheduler::RunStep() {
     bool released = false;
     for (;;) {
       bool released_in_pass = ReleaseFinalSum(/*in_proxy=*/true);
-      released_in_pass |= ReleaseRelayGathers(/*use_window_mark=*/false);
+      released_in_pass |= ReleaseRelayGathers();
       released_in_pass |= ReleaseColPut();
       released_in_pass |= ReleaseRowSum(/*in_proxy=*/true);
       released_in_pass |= ReleasePut();
