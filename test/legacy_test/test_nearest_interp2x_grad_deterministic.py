@@ -1,0 +1,108 @@
+# Copyright (c) 2026 PaddlePaddle Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import unittest
+
+import numpy as np
+
+import paddle
+
+
+class NearestInterpTestBase(unittest.TestCase):
+    """Shared setup: skips non-GPU builds and restores flag/device state."""
+
+    def setUp(self):
+        if not paddle.is_compiled_with_cuda():
+            self.skipTest("requires CUDA")
+        self.addCleanup(
+            paddle.set_flags, paddle.get_flags(["FLAGS_cudnn_deterministic"])
+        )
+        self.addCleanup(paddle.set_device, paddle.get_device())
+        paddle.set_flags({"FLAGS_cudnn_deterministic": True})
+        paddle.set_device("gpu:0")
+        np.random.seed(2026)
+
+    def _gpu_grad(self, x_np, g_np, scale=2.0, **kwargs):
+        x = paddle.to_tensor(x_np, stop_gradient=False)
+        y = paddle.nn.functional.interpolate(
+            x, scale_factor=scale, mode="nearest", **kwargs)
+        (y * paddle.to_tensor(g_np)).sum().backward()
+        return x.grad.numpy()
+
+    def _cpu_grad(self, x_np, g_np, scale=2.0, **kwargs):
+        paddle.set_device("cpu")
+        x = paddle.to_tensor(x_np, stop_gradient=False)
+        y = paddle.nn.functional.interpolate(
+            x, scale_factor=scale, mode="nearest", **kwargs)
+        (y * paddle.to_tensor(g_np)).sum().backward()
+        ref = x.grad.numpy()
+        paddle.set_device("gpu:0")
+        return ref
+
+
+class TestNearestInterp2xGradDeterministic(NearestInterpTestBase):
+    """FP32 NCHW nearest 2x backward must match the CPU reference exactly.
+
+    The generic GPU kernel accumulates the four output gradients of one input
+    pixel with atomicAdd, so the accumulation order changes between runs and
+    the result differs from CPU in the last bits.
+    """
+
+    def setUp(self):
+        super().setUp()
+        if paddle.is_compiled_with_rocm():
+            self.skipTest("deterministic kernel is CUDA-only")
+        self.shape = [2, 256, 64, 64]
+        self.x_np = np.random.random(self.shape).astype("float32")
+        self.g_np = np.random.random(
+            [2, 256, 128, 128]).astype("float32")
+
+    def test_grad_matches_cpu_exactly(self):
+        got = self._gpu_grad(self.x_np, self.g_np)
+        ref = self._cpu_grad(self.x_np, self.g_np)
+        np.testing.assert_array_equal(got, ref)
+
+    def test_repeated_grad_is_bitwise_identical(self):
+        grads = [self._gpu_grad(self.x_np, self.g_np) for _ in range(10)]
+        for g in grads[1:]:
+            self.assertTrue(np.array_equal(grads[0], g))
+
+    def test_det1_repeats_are_bitwise_identical(self):
+        ref = self._cpu_grad(self.x_np, self.g_np)
+        for _ in range(20):
+            np.testing.assert_array_equal(
+                self._gpu_grad(self.x_np, self.g_np), ref
+            )
+
+    def test_det0_matches_cpu_within_tolerance(self):
+        paddle.set_flags({"FLAGS_cudnn_deterministic": False})
+        got = self._gpu_grad(self.x_np, self.g_np)
+        ref = self._cpu_grad(self.x_np, self.g_np)
+        np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
+
+class TestNearestInterpOtherPathsUnchanged(NearestInterpTestBase):
+    """Non 2x / NHWC paths keep using the original kernel."""
+
+    def test_scale3_nhwc_close_to_cpu(self):
+        np.random.seed(7)
+        x_np = np.random.random([2, 16, 16, 256]).astype("float32")
+        g_np = np.random.random([2, 48, 48, 256]).astype("float32")
+        got = self._gpu_grad(x_np, g_np, scale=3.0, data_format="NHWC")
+        ref = self._cpu_grad(x_np, g_np, scale=3.0, data_format="NHWC")
+        np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
+
+if __name__ == "__main__":
+    unittest.main()
