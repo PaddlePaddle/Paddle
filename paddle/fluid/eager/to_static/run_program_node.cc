@@ -14,11 +14,99 @@
 
 #include "paddle/fluid/eager/to_static/run_program_node.h"
 
+#include <unordered_set>
+
 #include "paddle/fluid/eager/grad_node_info.h"
 #include "paddle/fluid/eager/tensor_wrapper.h"
 #include "paddle/fluid/eager/to_static/run_program_impl.h"
 #include "paddle/fluid/eager/to_static/run_program_utils.h"
 #include "paddle/phi/core/platform/profiler/event_tracing.h"
+
+void GradNodeRunProgram::CaptureScopeTensorsForBackward() {
+#ifndef PADDLE_NO_PYTHON
+  if (!egr::SavedTensorsHooks::GetInstance().IsEnable()) {
+    return;
+  }
+  const auto &metadata_only = PADDLE_GET_CONST(
+      std::vector<std::string>, prog_attrs_.at("no_need_buffers_names"));
+  std::unordered_set<std::string> no_buffers(metadata_only.begin(),
+                                           metadata_only.end());
+  std::vector<SavedScopeTensor> packed;
+  for (auto *scope : step_scope_) {
+    std::unordered_set<std::string> visited;
+    for (const char *attribute :
+         {"bx_names", "bp_names", "bo_names", "bm_names"}) {
+      const auto &names = PADDLE_GET_CONST(std::vector<std::string>,
+                                         prog_attrs_.at(attribute));
+      for (const auto &name : names) {
+        if (egr::to_static::IsFakeValueName(name) ||
+            no_buffers.count(name) || !visited.insert(name).second) {
+          continue;
+        }
+        auto *variable = scope->FindVar(name);
+        if (!variable || !variable->IsType<phi::DenseTensor>()) {
+          continue;
+        }
+        const auto &source = variable->Get<phi::DenseTensor>();
+        // TensorWrapper restores holders into the original metadata. Keep
+        // strided/offset saves on the original path until that contract is
+        // supported; never attach a copied contiguous buffer to a view offset.
+        if (!source.initialized() || source.numel() == 0 ||
+            source.meta().offset != 0 || !source.meta().is_contiguous() ||
+            source.has_storage_properties()) {
+          continue;
+        }
+        paddle::Tensor tensor(std::make_shared<phi::DenseTensor>(source));
+        tensor.set_name(name);
+        packed.push_back({scope, name, egr::TensorWrapper(tensor)});
+      }
+    }
+  }
+  // Packing may invoke Python and throw. Drop holders only after every pack
+  // succeeded, and only from scope objects, not exported outputs or hook args.
+  // Revalidate every release target after all pack hooks have returned.
+  std::vector<phi::DenseTensor *> release_targets;
+  release_targets.reserve(packed.size());
+  for (const auto &saved : packed) {
+    auto *variable = saved.scope->FindVar(saved.name);
+    PADDLE_ENFORCE_NOT_NULL(
+        variable,
+        common::errors::NotFound(
+            "Saved run_program variable %s is missing before holder release.",
+            saved.name));
+    PADDLE_ENFORCE_EQ(
+        variable->IsType<phi::DenseTensor>(),
+        true,
+        common::errors::InvalidArgument(
+            "Saved run_program variable %s must remain a DenseTensor.",
+            saved.name));
+    release_targets.push_back(variable->GetMutable<phi::DenseTensor>());
+  }
+
+  saved_scope_tensors_ = std::move(packed);
+  for (auto *target : release_targets) {
+    target->MoveMemoryHolder();
+  }
+#endif
+}
+
+void GradNodeRunProgram::RecoverScopeTensorsForBackward() {
+  for (auto &saved : saved_scope_tensors_) {
+    auto tensor = saved.tensor.recover();
+    PADDLE_ENFORCE_EQ(
+        tensor.is_dense_tensor(),
+        true,
+        common::errors::InvalidArgument(
+            "A packed run_program DenseTensor must recover as DenseTensor."));
+    auto *variable = saved.scope->FindVar(saved.name);
+    PADDLE_ENFORCE_NOT_NULL(
+        variable,
+        common::errors::NotFound("Saved run_program variable %s is missing.",
+                                saved.name));
+    *variable->GetMutable<phi::DenseTensor>() =
+        *static_cast<phi::DenseTensor *>(tensor.impl().get());
+  }
+}
 
 GradNodeRunProgram::~GradNodeRunProgram() {
   if (!(*executed_)) {
@@ -127,6 +215,7 @@ GradNodeRunProgram::operator()(
                         "The hooked_grads[0].size() and "
                         "out_grad_values.size() should be equal."));
 
+  RecoverScopeTensorsForBackward();
   egr::to_static::RunProgramGradImpl(hooked_grads[0],
                                      step_scope_,
                                      prog_attrs_,
@@ -137,6 +226,7 @@ GradNodeRunProgram::operator()(
   VLOG(3) << "End Eager Backward Node: GradNodeRunProgram";
 
   *executed_ = true;
+  saved_scope_tensors_.clear();
   egr::EagerUtils::FillZeroForEmptyOptionalGradOutput(&x_grad,
                                                       this->OutputMeta()[0]);
   egr::EagerUtils::FillZeroForEmptyOptionalGradOutput(&params_grad,

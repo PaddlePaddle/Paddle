@@ -36,6 +36,7 @@ class GradNodeRunProgram : public egr::GradNodeBase {
   void ClearTensorWrappers() override {
     x_.clear();
     params_.clear();
+    saved_scope_tensors_.clear();
     SetIsTensorWrappersCleared(true);
   }
 
@@ -55,6 +56,8 @@ class GradNodeRunProgram : public egr::GradNodeBase {
   void SetStepScope(const std::vector<paddle::framework::Scope *> &scopes) {
     step_scope_ = scopes;
   }
+  void CaptureScopeTensorsForBackward();
+  void RecoverScopeTensorsForBackward();
   void SetNameFromAPI(const std::string &name) { name_ = name + "GradNode"; }
   void SetPlaceHashKey(const int64_t &place_hash_key) {
     place_hash_key_ = place_hash_key;
@@ -78,6 +81,12 @@ class GradNodeRunProgram : public egr::GradNodeBase {
   std::vector<paddle::Tensor> x_;
   std::vector<paddle::Tensor> params_;
   std::vector<paddle::framework::Scope *> step_scope_;
+  struct SavedScopeTensor {
+    paddle::framework::Scope *scope;
+    std::string name;
+    egr::TensorWrapper tensor;
+  };
+  std::vector<SavedScopeTensor> saved_scope_tensors_;
 
   // Attribute Map
   paddle::framework::AttributeMap prog_attrs_;
