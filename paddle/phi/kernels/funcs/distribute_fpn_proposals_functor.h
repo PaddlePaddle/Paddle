@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include "paddle/common/enforce.h"
+#include "paddle/phi/common/data_type.h"
 #include "paddle/phi/common/place.h"
 #include "paddle/phi/core/tensor_utils.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
@@ -59,6 +61,11 @@ inline std::vector<size_t> GetLodFromRoisNum(const Context& dev_ctx,
       rois_lod.push_back(rois_lod.back() +
                          static_cast<size_t>(rois_num_data[i]));
     }
+  } else {
+    PADDLE_THROW(common::errors::InvalidArgument(
+        "The dtype of Input(RoisNum) in DistributeFpnProposals must be "
+        "int32 or int64, but received %s.",
+        DataTypeToString(rois_num->dtype())));
   }
   return rois_lod;
 }
