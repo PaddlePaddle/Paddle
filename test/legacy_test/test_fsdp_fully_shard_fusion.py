@@ -1377,6 +1377,7 @@ class _RecordingFusionBuffer:
 
     def __init__(self, gid, params, fsdp_group, dtype, **kwargs):
         self.grad_div = kwargs.get("grad_div", 1)
+        self.fp8 = None
         self.is_sharded = True
         self.total_buffer_size = 0
         self.shard_align_numel = None
@@ -1515,6 +1516,313 @@ class TestCheckpointModel(unittest.TestCase):
         )
 
 
+class TestFullModelFusion(unittest.TestCase):
+    def setUp(self):
+        device = paddle.get_device()
+        paddle.set_device("cpu")
+        self.addCleanup(paddle.set_device, device)
+
+    def _build(self, model, nranks=1, **kwargs):
+        with (
+            mock.patch.object(
+                fsf.fleet,
+                "get_hybrid_communicate_group",
+                return_value=_FakeHcg(nranks, 1),
+            ),
+            mock.patch.object(fsf, "register_fsdp_context"),
+            mock.patch.object(
+                fsf, "get_current_device_type", return_value="gpu"
+            ),
+            mock.patch.object(
+                fsf.FSDPBufferManager, "_comm_stream", return_value=None
+            ),
+            mock.patch.object(paddle.distributed, "get_rank", return_value=0),
+        ):
+            return fsf.FullyShardFusion(
+                model, fsdp_unit_layers=["Linear"], **kwargs
+            )
+
+    def test_reuse_gather_plans_across_steps(self):
+        model = paddle.nn.Sequential(
+            paddle.nn.Linear(2, 2), paddle.nn.Linear(2, 1, bias_attr=False)
+        )
+        model[0].weight.set_value(paddle.eye(2))
+        model[0].bias.set_value(paddle.to_tensor([1.0, 2.0]))
+        expert = model[1].weight
+        expert.set_value(paddle.to_tensor([[2.0], [3.0]]))
+        expert.is_moe_param = True
+        fsdp = self._build(model)
+        cm = fsdp.comm_manager
+        with (
+            mock.patch.object(paddle.device, "synchronize"),
+            mock.patch.object(
+                cm, "all_gather_params", wraps=cm.all_gather_params
+            ) as gather,
+        ):
+            for step in (1, 2):
+                gather.reset_mock()
+                x = paddle.full([1, 2], float(step), dtype="float32")
+                x.stop_gradient = False
+                y = model(x)
+                self.assertEqual(y.item(), 5 * step + 8)
+                self.assertEqual(
+                    expert.main_grad.data_ptr(),
+                    expert._fusion_buffer.data_buffer.data_ptr(),
+                )
+                y.sum().backward()
+                np.testing.assert_array_equal(x.grad.numpy(), [[2, 3]])
+                plans = [call.args[0] for call in gather.call_args_list]
+                self.assertEqual(len(plans), 4)
+                self.assertIs(plans[0], plans[3])
+                self.assertIs(plans[1], plans[2])
+                if step == 1:
+                    first = plans[:2]
+                else:
+                    self.assertIs(plans[0], first[0])
+                    self.assertIs(plans[1], first[1])
+                fsdp.comm_sync_and_reset_status()
+                grads = {p.name: g.numpy() for p, g in fsdp.clip_params_grads()}
+                np.testing.assert_array_equal(
+                    grads[expert.name], [step + 1, step + 2]
+                )
+                np.testing.assert_array_equal(
+                    grads[model[0].weight.name], [2 * step, 3 * step] * 2
+                )
+
+    def test_clip_views_follow_storage_and_trainability(self):
+        model = paddle.nn.Linear(2, 2, bias_attr=False)
+        fsdp = self._build(model)
+        buf = model.weight._fusion_buffer
+        ((param, grad),) = fsdp.clip_params_grads()
+        self.assertIs(param, model.weight)
+        self.assertIs(fsdp.clip_params_grads()[0][1], grad)
+        param.stop_gradient = True
+        self.assertEqual(fsdp.clip_params_grads(), [])
+        param.stop_gradient = False
+        # A new allocation invalidates views even without an explicit release.
+        buf.data_buffer = paddle.ones_like(buf.data_buffer)
+        replacement = fsdp.clip_params_grads()[0][1]
+        self.assertEqual(replacement.data_ptr(), buf.data_buffer.data_ptr())
+        self.assertIsNot(replacement, grad)
+        buf.release_data_buffer()
+        self.assertIsNone(buf._clip_views)
+        self.assertEqual(fsdp.clip_params_grads(), [])
+        buf.ensure_data_buffer()
+        _, new_grad = fsdp.clip_params_grads()[0]
+        self.assertIsNot(new_grad, replacement)
+        new_grad.add_(paddle.ones_like(new_grad))
+        np.testing.assert_array_equal(buf.data_buffer.numpy()[:4], [1] * 4)
+        np.testing.assert_array_equal(grad.numpy(), [0] * 4)
+
+    def test_direct_reduce_scatter_only_on_first_write(self):
+        def reduce(shard, full, **kwargs):
+            self.assertEqual(
+                shard.data_ptr() == buf.data_buffer.data_ptr(), direct
+            )
+            self.assertEqual(shard.dtype, comm_dtype or paddle.float32)
+            self.assertEqual(full.dtype, shard.dtype)
+            paddle.assign(paddle.full_like(shard, value), shard)
+
+        with (
+            mock.patch.object(
+                fsf, "run_on_stream", lambda stream, tensors, fn: fn()
+            ),
+            mock.patch.object(
+                paddle.distributed.stream, "reduce_scatter", reduce
+            ),
+        ):
+            for steps, comm_dtype, first_direct in (
+                (1, None, True),
+                (2, None, False),
+                (1, paddle.float16, False),
+            ):
+                with self.subTest(steps=steps, comm_dtype=comm_dtype):
+                    model = paddle.nn.Linear(2, 2, bias_attr=False)
+                    policy = types.SimpleNamespace(
+                        reduce_dtype=paddle.float32, grad_comm_dtype=comm_dtype
+                    )
+                    fsdp = self._build(model, nranks=2, mp_policy=policy)
+                    buf = model.weight._fusion_buffer
+                    fsdp.set_grad_accum_steps(steps)
+                    fsdp.comm_manager._maybe_zero_grads()
+                    # A shared bucket can reduce twice even in an ACC1 step.
+                    for value, expected, direct in (
+                        (2, 2, first_direct),
+                        (3, 5, False),
+                    ):
+                        buf.do_reduce_scatter()
+                        buf.accumulate_reduced_grad()
+                        np.testing.assert_array_equal(
+                            buf.data_buffer.numpy(), expected
+                        )
+
+
+class TestExpertGradReady(unittest.TestCase):
+    def _manager(self, flags=(True, True), *, separate=False, **kwargs):
+        model = paddle.nn.Layer()
+        for i, flag in enumerate(flags):
+            p = model.create_parameter([4, 4])
+            p.is_moe_param = True
+            if flag:
+                p._fsdp_reduce_on_grad_ready = True
+            if separate and i:
+                p.no_weight_decay = True
+            setattr(model, f"weight_{i}", p)
+        bm = _build_manager(model, _FakeHcg(4, 1))
+        cm = fsf.FSDPCommManager(bm, **kwargs)
+        cm.need_zero_grads = False
+        for group in bm.buffer_groups:
+            buf = group.grads_buffer
+            buf.unique_key = bm.param_to_buffer_id[group.params[0].name]
+            buf.tmp_data_buffer = object()
+            buf.do_reduce_scatter = mock.Mock()
+            buf.accumulate_reduced_grad = mock.Mock(
+                side_effect=lambda b=buf: setattr(b, "tmp_data_buffer", None)
+            )
+            buf.grad_scale_pending = False
+            buf.grad_layout_converted = True
+        return cm, bm.buffer_groups
+
+    def test_last_leaf_queues_once_and_finish_retires(self):
+        cm, (group,) = self._manager()
+        buf = group.grads_buffer
+        for _ in range(2):
+            buf.tmp_data_buffer = object()
+            buf.do_reduce_scatter.reset_mock()
+            buf.accumulate_reduced_grad.reset_mock()
+            cm.reduce_scatter_grads(group.params[1])
+            buf.do_reduce_scatter.assert_not_called()
+            cm.reduce_scatter_grads(group.params[0])
+            self.assertEqual(cm.grad_reduce_queue, [buf])
+            buf.do_reduce_scatter.assert_called_once_with()
+            cm.reduce_grads()
+            buf.do_reduce_scatter.assert_called_once_with()
+            buf.do_reduce_scatter.return_value.wait.assert_called_once_with()
+            buf.accumulate_reduced_grad.assert_called_once_with()
+            self.assertEqual(cm.grad_reduce_queue, [])
+
+    def test_fallback_reduces_only_at_finish(self):
+        for flags, separate, overlap, steps in (
+            ((False, False), False, True, 1),
+            ((True, False), False, True, 1),
+            ((True, True), True, True, 1),
+            ((True, True), False, False, 1),
+            ((True, True), False, True, 2),
+        ):
+            with self.subTest(
+                flags=flags, separate=separate, overlap=overlap, steps=steps
+            ):
+                cm, groups = self._manager(
+                    flags, separate=separate, enable_overlap=overlap
+                )
+                cm.grad_accum_steps = steps
+                for _ in range(steps):
+                    for group in groups:
+                        for param in group.params:
+                            cm.reduce_scatter_grads(param)
+                        group.grads_buffer.do_reduce_scatter.assert_not_called()
+                cm.reduce_grads()
+                for group in groups:
+                    group.grads_buffer.do_reduce_scatter.assert_called_once_with()
+
+
+class TestStepPrefetch(unittest.TestCase):
+    def _build(
+        self, flags=(True, True), *, separate=False, shared=False, **kwargs
+    ):
+        model = paddle.nn.Layer()
+        model.dense = model.create_parameter([4])
+        expert_group = _FakeGroup(2)
+        expert_group.id = 1
+        for i, flag in enumerate(flags):
+            p = model.create_parameter([4])
+            p.is_moe_param = True
+            if not shared:
+                p.color = {"group": expert_group}
+            if flag:
+                p._fsdp_prefetch_on_step_begin = True
+            if separate and i:
+                p.no_weight_decay = True
+            setattr(model, f"table_{i}", p)
+        bm = _build_manager(model, _FakeHcg(4, 1))
+        self.issued, self.waited = [], []
+        for gid, group in enumerate(bm.buffer_groups):
+            group.params_buffer = _GatherParamsBuffer(
+                gid, group.params, True, self.issued, self.waited
+            )
+        fsdp = object.__new__(fsf.FullyShardFusion)
+        fsdp.buffer_manager = bm
+        fsdp.comm_manager = fsf.FSDPCommManager(bm, **kwargs)
+        fsdp._grad_sync_task = None
+        fsdp._next_step_prefetch_gid = None
+        return fsdp
+
+    def test_use_once_after_update(self):
+        for size in (None, 128):
+            fsdp = self._build(keep_non_unit_gathered=True, comm_unit_size=size)
+            cm = fsdp.comm_manager
+            dense, expert = fsdp.buffer_manager.buffer_groups
+            self.assertFalse(expert.reduce_on_grad_ready)
+            fsdp.prefetch_step_params()  # No preceding update.
+            self.assertEqual(self.issued, [])
+            fsdp.broadcast_whole_params()
+            fsdp.prefetch_step_params()
+            fsdp.prefetch_step_params()
+            self.assertEqual((self.issued, self.waited), ([1], []))
+            self.assertFalse(cm._non_unit_ready)
+            cm._ensure_non_unit_gathered()
+            cm._ensure_non_unit_gathered()
+            self.assertEqual((self.issued, self.waited), ([1, 0], [0, 1]))
+            for group, value in ((dense, 0), (expert, 1)):
+                for param in group.params:
+                    np.testing.assert_array_equal(param.numpy(), value)
+            self.assertEqual(cm.gathered_numel, 0)
+            self.assertEqual(cm.buffer_cnt_in_using, 0)
+            cm.reset_params_buffer_status()
+            fsdp.prefetch_step_params()  # Skipped update.
+            self.assertEqual(self.issued, [1, 0])
+            fsdp.broadcast_whole_params()
+            fsdp.prefetch_step_params()
+            cm.reset_params_buffer_status()  # No consumer; still drain it.
+            self.assertEqual(self.waited, [0, 1, 1])
+            self.assertIsNone(expert.params_buffer.comm_task)
+            self.assertEqual(expert.params_buffer.status, fsf.BufferState.FREED)
+
+    def test_already_gathered_or_busy(self):
+        fsdp = self._build(keep_non_unit_gathered=True)
+        cm = fsdp.comm_manager
+        fsdp.broadcast_whole_params()
+        cm._ensure_non_unit_gathered()
+        fsdp.prefetch_step_params()
+        self.assertEqual(self.issued, [0, 1])
+        cm.reset_params_buffer_status()
+        fsdp.broadcast_whole_params()
+        fsdp._grad_sync_task = object()
+        fsdp.prefetch_step_params()
+        fsdp._grad_sync_task = None
+        fsdp.prefetch_step_params()
+        self.assertEqual(self.issued, [0, 1])
+
+    def test_fallback(self):
+        for options in (
+            {"flags": (False, False)},
+            {"flags": (True, False)},
+            {"separate": True},
+            {"shared": True},
+            {"enable_overlap": False},
+            {"keep_non_unit_gathered": False},
+            {"steps": 2},
+        ):
+            with self.subTest(options=options):
+                kw = {"keep_non_unit_gathered": True, **options}
+                steps = kw.pop("steps", 1)
+                fsdp = self._build(**kw)
+                fsdp.comm_manager.grad_accum_steps = steps
+                fsdp.broadcast_whole_params()
+                fsdp.prefetch_step_params()
+                self.assertEqual(self.issued, [])
+
+
 class TestCpGradDiv(unittest.TestCase):
     """The grads buffer divisor must sum cp-partial grads over cp."""
 
@@ -1566,6 +1874,113 @@ class _MergeUnit(paddle.nn.Layer):
         self.scale.no_weight_decay = True
         self.expert = self.create_parameter([64])
         self.expert.is_moe_param = True
+
+
+class TestBalanceKeepWhole(unittest.TestCase):
+    def _model(self, sizes):
+        layers = paddle.nn.LayerList([paddle.nn.Linear(n, 1) for n in sizes])
+        for layer in layers:
+            layer.weight.keep_whole = True
+        return layers
+
+    def test_fully_shard_opt_in(self):
+        import importlib
+
+        fs = importlib.import_module("paddle.distributed.fsdp.fully_shard")
+        with (
+            mock.patch.object(fs, "in_auto_parallel_mode", return_value=False),
+            mock.patch.object(fs, "FullyShardFusion") as fusion,
+        ):
+            model = self._model([2, 2])
+            fs.fully_shard(model, keep_non_unit_gathered=True)
+            self.assertFalse(fusion.call_args.kwargs["balance_keep_whole"])
+            fs.fully_shard(
+                model, keep_non_unit_gathered=True, balance_keep_whole=True
+            )
+            self.assertTrue(fusion.call_args.kwargs["balance_keep_whole"])
+        with (
+            mock.patch.object(fs, "in_auto_parallel_mode", return_value=True),
+            self.assertRaisesRegex(NotImplementedError, "balance_keep_whole"),
+        ):
+            fs.fully_shard(model, balance_keep_whole=True)
+
+    def test_contiguous_balanced_owners(self):
+        layers = self._model([2, 6, 8, 3, 1, 4, 8])
+        hcg = _FakeHcg(4, 1)
+        for options in (
+            {"keep_non_unit_gathered": True},
+            {"balance_keep_whole": True},
+        ):
+            original = _build_manager(
+                layers, hcg, fsdp_unit_layers=["Linear"], **options
+            )
+            groups = [g for g in original.buffer_groups if g.keep_whole]
+            self.assertEqual(len(groups), len(layers))
+            self.assertTrue(all(g.fsdp_unit_id is not None for g in groups))
+            self.assertFalse(original.balanced_whole)
+
+        bm = _build_manager(
+            layers,
+            hcg,
+            _OffsetFusionBuffer,
+            fsdp_unit_layers=["Linear"],
+            keep_non_unit_gathered=True,
+            balance_keep_whole=True,
+        )
+        groups = [g for g in bm.buffer_groups if g.keep_whole]
+        self.assertEqual([g.whole_owner_rank for g in groups], list(range(4)))
+        self.assertEqual(
+            [g.params_buffer.total_buffer_size for g in groups], [8] * 4
+        )
+        self.assertEqual(
+            [p.name for g in groups for p in g.params],
+            [m.weight.name for m in layers],
+        )
+        self.assertTrue(all(g.fsdp_unit_id is None for g in groups))
+        self.assertTrue(
+            all(
+                g.fsdp_unit_id is not None
+                for g in bm.buffer_groups
+                if not g.keep_whole
+            )
+        )
+        cm = fsf.FSDPCommManager(bm, keep_non_unit_gathered=True)
+        self.assertTrue(cm._unit_gids_only)
+
+    def test_preserves_optimizer_groups_and_exclusions(self):
+        layers = self._model([1] * 8)
+        for i, layer in enumerate(layers):
+            layer.weight.fsdp_optimizer_group = i % 2
+        layers[4].weight.is_moe_param = True
+        layers[5].weight.stop_gradient = True
+        layers[6].weight.original_shape = [1, 1, 1]
+        layers[7].weight.color = {"group": _FakeGroup(2)}
+        bm = _build_manager(
+            layers,
+            _FakeHcg(2, 1),
+            _OffsetFusionBuffer,
+            fsdp_unit_layers=["Linear"],
+            keep_non_unit_gathered=True,
+            balance_keep_whole=True,
+        )
+        for i, layer in enumerate(layers):
+            group = bm.buffer_groups[bm.param_to_buffer_id[layer.weight.name]]
+            self.assertEqual(group.fsdp_unit_id is None, i < 4)
+            self.assertEqual(len(group.params), 1)
+            self.assertEqual(layer.weight.fsdp_optimizer_group, i % 2)
+
+    def test_fewer_matrices_than_ranks(self):
+        model = self._model([1, 1, 100])
+        bm = _build_manager(
+            model,
+            _FakeHcg(4, 1),
+            _OffsetFusionBuffer,
+            keep_non_unit_gathered=True,
+            balance_keep_whole=True,
+        )
+        groups = [g for g in bm.buffer_groups if g.keep_whole]
+        self.assertEqual([len(g.params) for g in groups], [1, 1, 1])
+        self.assertEqual(len({g.whole_owner_rank for g in groups}), 3)
 
 
 class TestMergeSmallGroups(unittest.TestCase):
@@ -2706,7 +3121,10 @@ class TestHfsdpFullyShardFusion(unittest.TestCase):
         fsdp = object.__new__(fsf.FullyShardFusion)
         fsdp._grad_sync_task = None
         fsdp.buffer_manager = types.SimpleNamespace(
-            buffer_groups=groups, hcg=None, is_fsdp_unit=lambda layer: True
+            buffer_groups=groups,
+            hcg=None,
+            is_fsdp_unit=lambda layer: True,
+            step_prefetch_gid=None,
         )
         fsdp.comm_manager = mock.Mock()
         return fsdp

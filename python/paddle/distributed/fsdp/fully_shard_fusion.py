@@ -108,6 +108,7 @@ class BufferGroup:
     grads_use_cnt: int = 0
     grads_ready_cnt: int = 0
     cp_replicated: bool = False
+    reduce_on_grad_ready: bool = False
 
     @property
     def outer_owned(self):
@@ -187,6 +188,8 @@ class TensorFusionBuffer:
             grad_comm_dtype if grad_comm_dtype != self.main_grad_dtype else None
         )
         self._rs_comm_buffer = None
+        self._first_rs_after_zero = False
+        self._rs_direct = False
         self.grad_div = grad_div if grad_div is not None else fsdp_group.nranks
         self.grad_accum_steps = 1
         self.grad_scale = 1.0 / self.grad_div
@@ -266,6 +269,8 @@ class TensorFusionBuffer:
             self.data_buffer.optimize_attr = params[0].optimize_attr
         else:
             # Create fused grads_buffer with shard
+            self._clip_specs = None
+            self._clip_views = None
             self.data_buffer = paddle.zeros(
                 shape=[
                     self.total_buffer_size // self.fsdp_degree
@@ -408,7 +413,19 @@ class TensorFusionBuffer:
             self._rs_comm_buffer = paddle.cast(tmp_buffer, self.grad_comm_dtype)
             self.tmp_data_buffer = None
         full = self._rs_comm_buffer
-        shard = full._slice(0, self.data_buffer.shape[0])
+        # Even ACC1 can reduce a bucket more than once (shared parameters).
+        # Only the first write to a freshly zeroed shard may replace add_.
+        self._rs_direct = (
+            self._first_rs_after_zero
+            and self.grad_accum_steps == 1
+            and self.grad_comm_dtype is None
+        )
+        self._first_rs_after_zero = False
+        shard = (
+            self.data_buffer
+            if self._rs_direct
+            else full._slice(0, self.data_buffer.shape[0])
+        )
 
         def reduce():
             paddle.distributed.stream.reduce_scatter(
@@ -420,14 +437,16 @@ class TensorFusionBuffer:
                 use_calc_stream=True,
             )
 
-        return run_on_stream(self.comm_stream, (full,), reduce)
+        tensors = (full, shard) if self._rs_direct else (full,)
+        return run_on_stream(self.comm_stream, tensors, reduce)
 
     def accumulate_reduced_grad(self):
-        shard = self._rs_comm_buffer._slice(0, self.data_buffer.shape[0])
+        if not self._rs_direct:
+            shard = self._rs_comm_buffer._slice(0, self.data_buffer.shape[0])
+            if shard.dtype != self.data_buffer.dtype:
+                shard = shard.astype(self.data_buffer.dtype)
+            self.data_buffer.add_(shard)
         self._rs_comm_buffer = None
-        if shard.dtype != self.data_buffer.dtype:
-            shard = shard.astype(self.data_buffer.dtype)
-        self.data_buffer.add_(shard)
         self.clear_tmp_buffer()
 
     def clear_tmp_buffer(self):
@@ -440,6 +459,8 @@ class TensorFusionBuffer:
     def release_data_buffer(self):
         if self.is_params or self.data_buffer is None:
             return
+        # Cached views alias this allocation and would otherwise keep it live.
+        self._clip_views = None
         self.data_buffer._clear_data()
         self._data_released = True
 
@@ -517,6 +538,8 @@ class FSDPBufferManager:
         hsdp_outer="no_shard",
         fsdp_module_groups=None,
         merge_small_groups_mb=None,
+        keep_non_unit_gathered=False,
+        balance_keep_whole=False,
     ):
         self.model = model
         self.grad_comm_dtype = grad_comm_dtype
@@ -654,6 +677,18 @@ class FSDPBufferManager:
                 keyed_params, merge_small_groups_mb
             )
 
+        group_items = keyed_params.items()
+        self.balanced_whole = False
+        # Cross-unit buckets must stay bound until the step ends.
+        if (
+            balance_keep_whole
+            and keep_non_unit_gathered
+            and self.is_full_model
+            and self.hcg.get_fsdp_outer_group() is None
+            and self._fsdp_group.nranks > 1
+        ):
+            group_items = self._balance_whole_groups(keyed_params)
+
         def sort_key(item):
             (
                 _,
@@ -706,7 +741,7 @@ class FSDPBufferManager:
                 clip_attrs,
                 _,
                 cp_replicated,
-            ), params in sorted(keyed_params.items(), key=sort_key)
+            ), params in sorted(group_items, key=sort_key)
         ]
 
         self.param_to_buffer_id = {}
@@ -808,6 +843,51 @@ class FSDPBufferManager:
             group.grads_use_sum = len(params)
             for param in params:
                 self.param_to_buffer_id[param.name] = gid
+
+        # Some row-sharded tables use the expert process group, but every
+        # gradient is finalized by a leaf hook (even for empty lookups).
+        # Only opt in an entire bucket. Multiple non-unit expert buckets
+        # could otherwise issue collectives in rank-dependent hook order.
+        expert_tail = [
+            g
+            for g in self.buffer_groups
+            if g.is_expert_param
+            and g.fsdp_unit_id is None
+            and g.grads_buffer is not None
+        ]
+        self.step_prefetch_gid = None
+        if len(expert_tail) == 1:
+            group = expert_tail[0]
+            eligible = (
+                group.outer_group is None
+                and not group.keep_whole
+                and not group.is_tie
+            )
+            group.reduce_on_grad_ready = eligible and all(
+                getattr(p, "_fsdp_reduce_on_grad_ready", False)
+                for p in group.params
+            )
+            # Preserve collective order on the bucket's process group, even
+            # if a frozen non-unit bucket also uses this communicator.
+            if (
+                eligible
+                and all(
+                    getattr(p, "_fsdp_prefetch_on_step_begin", False)
+                    for p in group.params
+                )
+                and group.params_buffer.is_sharded
+                and group.params_buffer.fp8 is None
+                and not any(
+                    g is not group
+                    and g.fsdp_unit_id is None
+                    and g.fsdp_group is group.fsdp_group
+                    and g.params_buffer.is_sharded
+                    for g in self.buffer_groups
+                )
+            ):
+                self.step_prefetch_gid = self.param_to_buffer_id[
+                    group.params[0].name
+                ]
 
         self._assign_whole_owners()
         self._assign_outer_owners()
@@ -929,6 +1009,69 @@ class FSDPBufferManager:
                 quantize_fp8_shard(group.params_buffer)
                 group.params_buffer.data_buffer._clear_data()
 
+    def _balance_whole_groups(self, keyed_params):
+        """Partition dense whole matrices in model order before assigning owners."""
+        dense = self.hcg.get_fsdp_inner_group()
+        matrix_keys = {}
+        other = []
+        for key, params in keyed_params.items():
+            _, trainable, _, expert, pg, tie, _, whole, _, hb, _, fp8, _ = key
+            if (
+                whole
+                and trainable
+                and not expert
+                and not tie
+                and pg is dense
+                and hb is None
+                and fp8 is None
+                and all(
+                    len(getattr(p, 'original_shape', None) or p.shape) == 2
+                    for p in params
+                )
+            ):
+                # Only drop the unit id. Optimizer, dtype, clip and CP boundaries
+                # can still require separate buffers within the same bucket.
+                shared_key = (*key[:2], None, *key[3:])
+                for p in params:
+                    matrix_keys[p.name] = shared_key
+            else:
+                other.append((key, params))
+
+        count = min(dense.nranks, len(matrix_keys))
+        if count < 2:
+            return keyed_params.items()
+        # Revisit registration order because grouping by key may interleave layers.
+        matrices = [
+            (p, p._numel())
+            for p in self.model.parameters()
+            if p.name in matrix_keys
+        ]
+        total = sum(size for _, size in matrices)
+        buckets = defaultdict(list)
+        bucket = used = 0
+        for i, (param, size) in enumerate(matrices):
+            # Cut at the nearest matrix boundary to each cumulative target.
+            # Leave at least one matrix for every remaining bucket.
+            if (
+                i
+                and bucket + 1 < count
+                and (
+                    (2 * used + size) * count > 2 * total * (bucket + 1)
+                    or len(matrices) - i == count - bucket - 1
+                )
+            ):
+                bucket += 1
+            buckets[bucket, matrix_keys[param.name]].append(param)
+            used += size
+        self.balanced_whole = True
+        if paddle.distributed.get_rank() == 0:
+            logger.info(
+                f"FSDP balance_keep_whole: {len(matrices)} matrices, "
+                f"{count} buckets, {len(buckets)} buffers."
+            )
+        other.extend((key, params) for (_, key), params in buckets.items())
+        return other
+
     @staticmethod
     def _merge_small_unit_groups(keyed_params, max_mb):
         """Move small per-unit groups out of their unit.
@@ -981,11 +1124,55 @@ class FSDPBufferManager:
             )
         return merged
 
+    @property
+    def is_full_model(self):
+        return self._selected_unit_ids is None
+
     def is_fsdp_unit(self, layer):
-        if self._selected_unit_ids is not None:
+        if not self.is_full_model:
             return id(layer) in self._selected_unit_ids
         unit_names = self.fsdp_unit_layers
         return any(cls.__name__ in unit_names for cls in type(layer).__mro__)
+
+
+def _sharded_grad_params(params):
+    for param in params:
+        buf = getattr(param, "_fusion_buffer", None)
+        if buf is not None and buf.is_sharded:
+            yield param
+
+
+def _expert_grad_params(params, *, sharded):
+    # Cache membership only. Trainability and gradient storage may change.
+    return tuple(
+        p
+        for p in params
+        if getattr(p, "is_moe_param", False)
+        and hasattr(p, "get_main_grad")
+        and getattr(p, "_fusion_buffer", None) is not None
+        and p._fusion_buffer.is_sharded == sharded
+    )
+
+
+class _LayerGatherPlan:
+    """Static fusion layout only. Gathered storage changes on every reshard."""
+
+    def __init__(self, params, manager):
+        self.params = tuple(params)
+        self.gids = []
+        self.bindings = []
+        self.backward_names = defaultdict(set)
+        self.forward_experts = _expert_grad_params(self.params, sharded=False)
+        self.backward_experts = _expert_grad_params(self.params, sharded=True)
+        for param in self.params:
+            gid = manager.param_to_buffer_id[param.name]
+            buf = manager.buffer_groups[gid].params_buffer
+            if not getattr(param, "is_moe_param", False):
+                self.backward_names[gid].add(param.name)
+            if gid not in self.gids:
+                self.gids.append(gid)
+            offset = buf.param_offsets[param.name]
+            self.bindings.append((buf, offset, offset + param._numel()))
 
 
 class FSDPCommManager:
@@ -1019,10 +1206,13 @@ class FSDPCommManager:
                 f"got {reshard_filter!r}"
             )
         self.buffer_manager = buffer_manager
-        # merge_small_groups_mb: a unit's params may span merged non-unit
-        # groups, so unit bookkeeping and prefetch follow its unit groups.
+        self._is_full_model = getattr(buffer_manager, "is_full_model", False)
+        self._cached_sharded_params = None
+        # A unit may span merged or balanced non-unit groups. Bookkeeping
+        # and prefetch must still follow the remaining unit groups.
         self._unit_gids_only = bool(
             getattr(buffer_manager, "merge_small_groups_mb", None)
+            or getattr(buffer_manager, "balanced_whole", False)
         )
         self.enable_overlap = enable_overlap
         self.reshard_policy = reshard_policy
@@ -1361,17 +1551,23 @@ class FSDPCommManager:
         self._count_gathered(params_buffer)
 
     def all_gather_params(self, params, is_backward=False):
+        plan = params if isinstance(params, _LayerGatherPlan) else None
+        if plan is not None:
+            params = plan.params
         if len(params) == 0:
             return
         self.sync_outer_params()
         if not is_backward:
             self._ensure_non_unit_gathered()
 
-        req_gids = []
-        for param in params:
-            gid = self.buffer_manager.param_to_buffer_id[param.name]
-            if gid not in req_gids:
-                req_gids.append(gid)
+        if plan is not None:
+            req_gids = plan.gids
+        else:
+            req_gids = []
+            for param in params:
+                gid = self.buffer_manager.param_to_buffer_id[param.name]
+                if gid not in req_gids:
+                    req_gids.append(gid)
         unit_gids = req_gids
         if self._unit_gids_only:
             # Merged non-unit groups sort last; starting from them would
@@ -1392,12 +1588,16 @@ class FSDPCommManager:
             # MoE kernels instead of autograd, so no grad hook fires for them
             # and a window would never close. Their groups never get an entry
             # and are left to reset_params_buffer_status at step end.
-            per_gid = defaultdict(set)
-            for param in params:
-                if getattr(param, "is_moe_param", False):
-                    continue
-                gid = self.buffer_manager.param_to_buffer_id[param.name]
-                per_gid[gid].add(param.name)
+            if plan is not None:
+                # Only the membership is static. Pending sets are per backward.
+                per_gid = plan.backward_names
+            else:
+                per_gid = defaultdict(set)
+                for param in params:
+                    if getattr(param, "is_moe_param", False):
+                        continue
+                    gid = self.buffer_manager.param_to_buffer_id[param.name]
+                    per_gid[gid].add(param.name)
             for gid, names in per_gid.items():
                 pending = self._bwd_pending.get(gid)
                 if pending:
@@ -1430,7 +1630,10 @@ class FSDPCommManager:
                         ):
                             self._reduce_group_grads(group)
                 self._release_params_after_unit(unit_id)
-            self._bind_sharded_expert_main_grads(params)
+            if plan is not None:
+                self._bind_cached_expert_grads(plan.backward_experts)
+            else:
+                self._bind_sharded_expert_main_grads(params)
         elif self.grad_reduce_queue:
             # Retire leftover grad reduce-scatters, one per forward layer.
             self._wait_for_grad_comm(
@@ -1461,10 +1664,14 @@ class FSDPCommManager:
                         self._release_one_buffer_if_needed(keep)
                         self._issue_async_gather(gid)
 
-        for param in params:
-            gid = self.buffer_manager.param_to_buffer_id[param.name]
-            group = self.buffer_manager.buffer_groups[gid]
-            params_buffer = group.params_buffer
+        for index, param in enumerate(params):
+            if plan is None:
+                gid = self.buffer_manager.param_to_buffer_id[param.name]
+                params_buffer = self.buffer_manager.buffer_groups[
+                    gid
+                ].params_buffer
+            else:
+                params_buffer, offset, end = plan.bindings[index]
             # HFSDP: reused or unsharded buffers skip the gather; wait here.
             params_buffer.wait_outer()
 
@@ -1490,14 +1697,19 @@ class FSDPCommManager:
                 bind_fp8_param(params_buffer, param)
                 continue
             # Bind the unsharded param to the real param
-            offset = params_buffer.param_offsets[param.name]
-            tmp_param = _view_slice(
-                params_buffer.get_tmp_buffer(),
-                offset,
-                offset + param._numel(),
-            )
-            tmp_param.get_tensor()._set_dims(param.shape)
-            param.get_tensor()._share_data_with(tmp_param.get_tensor())
+            if plan is None:
+                offset = params_buffer.param_offsets[param.name]
+                end = offset + param._numel()
+            full = params_buffer.get_tmp_buffer()
+            if self._is_full_model and end > offset:
+                # Only binding needs the DenseTensor. Keep autograd-facing
+                # views (main_grad, optimizer, checkpoint) on the Tensor path.
+                view = full.get_tensor()._slice(offset, end)
+            else:
+                tmp_param = _view_slice(full, offset, end)
+                view = tmp_param.get_tensor()
+            view._set_dims(param.shape)
+            param.get_tensor()._share_data_with(view)
 
         # Prefetch after waiting on this unit's gathers, or compute stalls on it.
         if self.enable_overlap and self.prefetch_by_size:
@@ -1616,6 +1828,8 @@ class FSDPCommManager:
             if group.grads_buffer is not None:
                 group.grads_buffer.ensure_data_buffer()
                 group.grads_buffer.data_buffer.zero_()
+                if self._is_full_model and group.grads_buffer.is_sharded:
+                    group.grads_buffer._first_rs_after_zero = True
                 group.grads_buffer.grad_scaled = False
                 group.grads_buffer.grad_layout_converted = False
                 group.grads_buffer.grad_scale_pending = False
@@ -1642,6 +1856,12 @@ class FSDPCommManager:
             self._wait_for_grad_comm(
                 queue_limit=len(self.grad_reduce_queue) - 1
             )
+
+    def _bind_cached_expert_grads(self, experts):
+        self._maybe_zero_grads()
+        for param in experts:
+            if param.trainable:
+                param._fusion_buffer.rebind_main_grad(param)
 
     def _bind_sharded_expert_main_grads(self, params):
         self._maybe_zero_grads()
@@ -1672,10 +1892,12 @@ class FSDPCommManager:
         # unit-change signal is not enough, as a weight's grad can land after
         # backward has moved on.
         grads_buffer = group.grads_buffer
-        if (
-            grads_buffer is None
-            or not grads_buffer.is_sharded
-            or group.is_expert_param
+        if grads_buffer is None or not grads_buffer.is_sharded:
+            return
+        if group.is_expert_param and not (
+            group.reduce_on_grad_ready
+            and self.enable_overlap
+            and self.grad_accum_steps == 1
         ):
             return
         if group.fsdp_unit_id not in (None, self._first_unit_id):
@@ -1975,10 +2197,12 @@ class FSDPCommManager:
                     factor /= self.buffer_manager.cp_degree
                 grads_buffer.data_buffer.scale_(factor)
 
-        for param in self.buffer_manager.model.parameters():
-            buf = getattr(param, "_fusion_buffer", None)
-            if buf is None or not buf.is_sharded:
-                continue
+        params = self._cached_sharded_params
+        if params is None:
+            params = _sharded_grad_params(
+                self.buffer_manager.model.parameters()
+            )
+        for param in params:
             mg = getattr(param, "main_grad", None)
             if mg is not None:
                 mg._clear_data()
@@ -2027,7 +2251,8 @@ def _find_exposed_param_names(outputs, own_param_names, _depth=0):
 
 class FusionBackwardHook(PyLayer):
     @staticmethod
-    def forward(ctx, *inputs, layer, comm_manager, recursive=False):
+    def forward(ctx, *inputs, layer, comm_manager, recursive=False, plan=None):
+        ctx.plan = plan
         ctx.layer = layer
         ctx.comm_manager = comm_manager
         ctx.recursive = recursive
@@ -2035,11 +2260,14 @@ class FusionBackwardHook(PyLayer):
 
     @staticmethod
     def backward(ctx, *args):
-        trainable_params = []
-
-        for param in ctx.layer.parameters(include_sublayers=ctx.recursive):
-            if param.trainable:
-                trainable_params.append(param)
+        params = (
+            ctx.plan.params
+            if ctx.plan is not None
+            else ctx.layer.parameters(include_sublayers=ctx.recursive)
+        )
+        trainable_params = [p for p in params if p.trainable]
+        if ctx.plan is not None and len(trainable_params) == len(params):
+            trainable_params = ctx.plan
 
         ctx.comm_manager.all_gather_params(trainable_params, is_backward=True)
 
@@ -2048,7 +2276,8 @@ class FusionBackwardHook(PyLayer):
 
 class FusionForwardHook(PyLayer):
     @staticmethod
-    def forward(ctx, *inputs, layer, comm_manager, recursive=False):
+    def forward(ctx, *inputs, layer, comm_manager, recursive=False, plan=None):
+        ctx.plan = plan
         ctx.layer = layer
         ctx.comm_manager = comm_manager
         ctx.recursive = recursive
@@ -2057,7 +2286,9 @@ class FusionForwardHook(PyLayer):
     @staticmethod
     def backward(ctx, *args):
         ctx.comm_manager.shard_params(
-            ctx.layer.parameters(include_sublayers=ctx.recursive),
+            ctx.plan.params
+            if ctx.plan is not None
+            else ctx.layer.parameters(include_sublayers=ctx.recursive),
             is_backward=True,
         )
         return args
@@ -2079,6 +2310,7 @@ class FullyShardFusion:
         hsdp_outer="no_shard",
         fsdp_module_groups=None,
         merge_small_groups_mb=None,
+        balance_keep_whole=False,
     ):
         if merge_small_groups_mb and not keep_non_unit_gathered:
             raise ValueError(
@@ -2098,6 +2330,8 @@ class FullyShardFusion:
             hsdp_outer=hsdp_outer,
             fsdp_module_groups=fsdp_module_groups,
             merge_small_groups_mb=merge_small_groups_mb,
+            keep_non_unit_gathered=keep_non_unit_gathered,
+            balance_keep_whole=balance_keep_whole,
         )
         self.comm_manager = FSDPCommManager(
             self.buffer_manager,
@@ -2111,6 +2345,7 @@ class FullyShardFusion:
         )
         self._grad_sync_stream = None
         self._grad_sync_task = None
+        self._next_step_prefetch_gid = None
         self.register_tensor_fusion_hooks(self.model)
         if fsdp_module_groups is None:
             register_fsdp_context(self)
@@ -2440,6 +2675,7 @@ class FullyShardFusion:
     def init_optimizer_state(self, optimizer):
         from paddle.optimizer.muon import Muon
 
+        self._next_step_prefetch_gid = None
         inner = optimizer
         while hasattr(inner, "_inner_opt"):
             inner = inner._inner_opt
@@ -2787,7 +3023,10 @@ class FullyShardFusion:
         self.comm_manager.need_zero_grads = True
         self.comm_manager.mark_outer_stale()
         # Reset main_grad for all trainable parameters
-        for param in self.model.parameters():
+        params = getattr(self, "_cached_model_params", None)
+        if params is None:
+            params = self.model.parameters()
+        for param in params:
             if param.trainable:
                 param.main_grad = None
         # The task's event already orders the optimizer after the comm stream.
@@ -2864,6 +3103,38 @@ class FullyShardFusion:
             cache[param.name] = stand_in
         return stand_in
 
+    def _append_cached_clip_grads(self, group, out):
+        # The local shard layout is fixed at fusion time. Only the backing
+        # storage can change across steps. Keep the original parameter for
+        # the trainability check even when clipping uses a stand-in.
+        grads = group.grads_buffer
+        if grads.data_buffer is None or getattr(grads, "_data_released", False):
+            return
+        if grads._clip_specs is None:
+            specs = []
+            for param in group.params:
+                shard = grads.param_shard(param)
+                if shard is not None:
+                    lo, hi, _ = shard
+                    specs.append(
+                        (param, self._clip_slice_param(param, group), lo, hi)
+                    )
+            grads._clip_specs = specs
+        if not grads._clip_specs:
+            return
+
+        data = grads.data_buffer
+        key = (id(data), data.data_ptr())
+        if grads._clip_views is None or grads._clip_views[0] != key:
+            views = [
+                (param, (clip_param, _view_slice(data, lo, hi)))
+                for param, clip_param, lo, hi in grads._clip_specs
+            ]
+            grads._clip_views = (key, views)
+        for param, pair in grads._clip_views[1]:
+            if param.trainable:
+                out.append(pair)
+
     @paddle.autograd.no_grad()
     def clip_params_grads(self):
         """Per-param ``(param, grad)`` of every fused (non keep_whole) grads buffer.
@@ -2874,11 +3145,15 @@ class FullyShardFusion:
         stage1 sharding optimizer, whose slice params keep the param names.
         Call after ``comm_sync_and_reset_status``; keep_whole params come from
         ``whole_params_grads``."""
+        cache = getattr(self.buffer_manager, "is_full_model", False)
         out = []
         for group in self.buffer_manager.buffer_groups:
             if group.keep_whole or group.grads_buffer is None:
                 continue
             if group.params_buffer.data_buffer.stop_gradient:
+                continue
+            if cache:
+                self._append_cached_clip_grads(group, out)
                 continue
             grads_buffer = group.grads_buffer
             for param in group.params:
@@ -3013,6 +3288,32 @@ class FullyShardFusion:
                 param.stop_gradient = stop_gradient
                 param.get_tensor()._set_dims(shape)
 
+        # Only prefetch after the optimizer has queued its updates and returns.
+        # Never keep a gathered copy across callbacks or checkpointing.
+        self._next_step_prefetch_gid = self.buffer_manager.step_prefetch_gid
+
+    def prefetch_step_params(self):
+        """Start the opted-in non-unit gather before training input preparation."""
+        gid = self._next_step_prefetch_gid
+        if gid is None:
+            return
+        self._next_step_prefetch_gid = None
+        cm = self.comm_manager
+        buf = self.buffer_manager.buffer_groups[gid].params_buffer
+        if (
+            cm.enable_overlap
+            and cm.keep_non_unit_gathered
+            and cm.grad_accum_steps == 1
+            and not cm._non_unit_ready
+            and self._grad_sync_task is None
+            and not cm.outer_params_stale
+            and buf.status == BufferState.FREED
+        ):
+            # The ordinary non-unit gather waits on this task and binds the
+            # parameter views. Other non-unit buckets are still outstanding.
+            with paddle.no_grad():
+                cm._issue_async_gather(gid)
+
     @paddle.autograd.no_grad()
     def _bind_expert_main_grads(self, params):
         self.comm_manager._maybe_zero_grads()
@@ -3082,28 +3383,52 @@ class FullyShardFusion:
         param._register_grad_hook(comm_hook)
 
     def register_tensor_fusion_hooks(self, model):
-        def _pre_forward_hook(sublayers, recursive=False):
+        cache = getattr(self.buffer_manager, "is_full_model", False)
+        # Cache membership only. Every hook must still process all FP8 groups
+        # in the original order, including layers skipped after a load.
+        if cache:
+            fp8_groups = tuple(
+                g
+                for g in self.buffer_manager.buffer_groups
+                if g.params_buffer.fp8 is not None
+            )
+
+        def _pre_forward_hook(sublayers, recursive, plan):
             comm_manager = self.comm_manager
 
             @paddle.autograd.no_grad()
             def all_gather_comm(*_):
                 # Before FP8 quantizes the shards.
                 comm_manager.sync_outer_params()
-                for group in self.buffer_manager.buffer_groups:
+                groups = (
+                    fp8_groups if cache else self.buffer_manager.buffer_groups
+                )
+                for group in groups:
                     if group.params_buffer.fp8 is not None:
                         group.params_buffer.wait_outer()
                         sync_ckpt_weight_to_main(group.params_buffer)
                         quantize_fp8_shard(group.params_buffer)
-                params = sublayers.parameters(include_sublayers=recursive)
+                params = (
+                    plan.params
+                    if plan is not None
+                    else sublayers.parameters(include_sublayers=recursive)
+                )
                 # Leave the user's auto_cast once per unit, so _view_slice
                 # skips its per-param guard on this hot path.
                 with paddle.amp.auto_cast(enable=False):
-                    comm_manager.all_gather_params(params)
-                    self._bind_expert_main_grads(params)
+                    comm_manager.all_gather_params(
+                        plan if plan is not None else params
+                    )
+                    if plan is not None:
+                        comm_manager._bind_cached_expert_grads(
+                            plan.forward_experts
+                        )
+                    else:
+                        self._bind_expert_main_grads(params)
 
             return all_gather_comm
 
-        def _post_forward_hook(sublayers, recursive=False):
+        def _post_forward_hook(sublayers, recursive, plan):
             comm_manager = self.comm_manager
             own_param_names = {
                 param.name
@@ -3119,7 +3444,11 @@ class FullyShardFusion:
 
             @paddle.autograd.no_grad()
             def shard_comm(layer, inputs, outputs):
-                params = sublayers.parameters(include_sublayers=recursive)
+                params = (
+                    plan.params
+                    if plan is not None
+                    else sublayers.parameters(include_sublayers=recursive)
+                )
                 exposed = _find_exposed_param_names(outputs, own_param_names)
                 if exposed:
                     # The layer handed these parameters to a downstream
@@ -3135,45 +3464,57 @@ class FullyShardFusion:
 
             return shard_comm
 
-        for param in model.parameters():
+        model_params = model.parameters()
+        if cache:
+            # Trainability can change between steps. Check it at reset time.
+            self._cached_model_params = tuple(model_params)
+            self.comm_manager._cached_sharded_params = tuple(
+                _sharded_grad_params(model_params)
+            )
+        for param in model_params:
             if param.trainable:
                 self._register_grad_hook_once(param)
+        experts = (
+            _expert_grad_params(model_params, sharded=False) if cache else None
+        )
 
         @paddle.autograd.no_grad()
         def _bind_experts_pre_forward(layer, inputs):
-            self._bind_expert_main_grads(model.parameters())
+            if cache:
+                self.comm_manager._bind_cached_expert_grads(experts)
+            else:
+                self._bind_expert_main_grads(model.parameters())
 
         model.register_forward_pre_hook(_bind_experts_pre_forward)
 
         def _register_recursive(layer):
             is_unit = self.buffer_manager.is_fsdp_unit(layer)
 
+            if is_unit or layer.parameters(include_sublayers=False):
+                plan = None
+                if cache:
+                    plan = _LayerGatherPlan(
+                        layer.parameters(include_sublayers=is_unit),
+                        self.buffer_manager,
+                    )
+                layer.register_forward_pre_hook(
+                    _pre_forward_hook(layer, is_unit, plan)
+                )
+                layer.register_forward_post_hook(
+                    _post_forward_hook(layer, is_unit, plan)
+                )
+                self._register_fusion_layer_hooks(
+                    layer, recursive=is_unit, plan=plan
+                )
             if is_unit:
-                # For FSDP Unit, register recursive hooks and stop recursion
-                layer.register_forward_pre_hook(
-                    _pre_forward_hook(layer, recursive=True)
-                )
-                layer.register_forward_post_hook(
-                    _post_forward_hook(layer, recursive=True)
-                )
-                self._register_fusion_layer_hooks(layer, recursive=True)
                 return
-
-            if layer.parameters(include_sublayers=False):
-                layer.register_forward_pre_hook(
-                    _pre_forward_hook(layer, recursive=False)
-                )
-                layer.register_forward_post_hook(
-                    _post_forward_hook(layer, recursive=False)
-                )
-                self._register_fusion_layer_hooks(layer, recursive=False)
 
             for child in layer.children():
                 _register_recursive(child)
 
         _register_recursive(model)
 
-    def _register_fusion_layer_hooks(self, layer, recursive=False):
+    def _register_fusion_layer_hooks(self, layer, recursive=False, plan=None):
         own_param_names = {
             param.name
             for param in layer.parameters(include_sublayers=recursive)
@@ -3203,6 +3544,7 @@ class FullyShardFusion:
                     layer=layer,
                     comm_manager=self.comm_manager,
                     recursive=recursive,
+                    plan=plan,
                 )
                 if not isinstance(hooked, (tuple, list)):
                     hooked = (hooked,)
@@ -3229,6 +3571,7 @@ class FullyShardFusion:
                     layer=layer,
                     comm_manager=self.comm_manager,
                     recursive=recursive,
+                    plan=plan,
                 )
                 if not isinstance(hooked, tuple):
                     hooked = (hooked,)
@@ -3244,6 +3587,7 @@ class FullyShardFusion:
                     layer=layer,
                     comm_manager=self.comm_manager,
                     recursive=recursive,
+                    plan=plan,
                 )
 
         def _forward_pre_hook(layer, inputs):
@@ -3252,6 +3596,7 @@ class FullyShardFusion:
                 layer=layer,
                 comm_manager=self.comm_manager,
                 recursive=recursive,
+                plan=plan,
             )
 
         layer.register_forward_post_hook(_forward_post_hook)
