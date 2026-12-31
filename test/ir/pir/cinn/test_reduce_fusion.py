@@ -13,6 +13,11 @@
 # limitations under the License.
 
 import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
 
 import numpy
@@ -189,6 +194,107 @@ class TestReduceFusion(unittest.TestCase):
             return (x,)
 
         self.check_accuracy_and_kernel_num(init, func)
+
+    def test_reduce_select_branch_slice_concat_no_oob(self):
+        # Regression test for #80074: downstream concat of sliced halves
+        # generates select(c < 32, R[c + 32], R[c - 32]) + R[c]; hoisted
+        # loop-aligned reductions must keep branch predicates so channel
+        # reads stay within [0, 63].
+        def func(x):
+            r = paddle.sum(x, axis=-1)
+            half = r.shape[-1] // 2
+            rotated = paddle.concat([-r[..., half:], r[..., :half]], axis=-1)
+            return r + rotated
+
+        def init():
+            x = paddle.rand((2, 4, 64, 16), dtype='float32')
+            return (x,)
+
+        self.check_accuracy_and_kernel_num(init, func, kernel_num=1)
+
+        if paddle.is_compiled_with_cuda():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                src_path = os.path.join(tmpdir, "cinn_reduce_guard.cu")
+                env = os.environ.copy()
+                env["FLAGS_prim_all"] = "true"
+                env["FLAGS_prim_enable_dynamic"] = "true"
+                env["FLAGS_use_cinn"] = "1"
+                env["FLAGS_enable_cinn_compile_cache"] = "0"
+                env["FLAGS_enable_cinn_kernel_cache"] = "false"
+                env["FLAGS_cinn_source_code_save_path"] = src_path
+                probe = textwrap.dedent(
+                    """
+                    import paddle
+
+                    def func(x):
+                        r = paddle.sum(x, axis=-1)
+                        half = r.shape[-1] // 2
+                        rotated = paddle.concat(
+                            [-r[..., half:], r[..., :half]], axis=-1
+                        )
+                        return r + rotated
+
+                    x = paddle.rand((2, 4, 64, 16), dtype='float32')
+                    static_fn = paddle.jit.to_static(
+                        full_graph=True, backend="CINN"
+                    )(func)
+                    _ = static_fn(x)
+                    """
+                )
+                try:
+                    subprocess.run(
+                        [sys.executable, "-c", probe],
+                        env=env,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                except subprocess.CalledProcessError as exc:
+                    self.fail(
+                        "CINN CUDA source dump subprocess failed "
+                        f"(returncode={exc.returncode}).\n"
+                        f"STDOUT:\n{exc.stdout}\nSTDERR:\n{exc.stderr}"
+                    )
+                self.assertTrue(
+                    os.path.exists(src_path),
+                    "Expected CINN to dump generated CUDA source code.",
+                )
+                with open(src_path, encoding="utf-8") as f:
+                    cuda_src = f.read()
+                input_names = sorted(
+                    set(
+                        re.findall(
+                            r"const\s+float\*\s+__restrict__\s+(\w+)", cuda_src
+                        )
+                    )
+                )
+                if not input_names:
+                    preview = "\n".join(cuda_src.splitlines()[:200])
+                    self.fail(
+                        "Expected at least one const float* input parameter "
+                        f"in generated CINN CUDA source:\n{preview}"
+                    )
+                # func(x) reduces x over axis=-1 (channel dim=64) and concats
+                # [-r[..., 32:], r[..., :32]] + r. That splits the channel loop
+                # at half=32 into 2 disjoint conditional branches (c < 32 and
+                # c >= 32), creating 2 hoisted conditional sum reductions of x
+                # (plus 1 unconditional reduction for r). GuardReduceBodyWithPredicate
+                # must wrap both conditional loads from the upstream input
+                # tensor in a ternary Select falling back to the sum identity 0.
+                input_alt = "|".join(re.escape(name) for name in input_names)
+                guarded_loads = re.findall(
+                    rf"\([^?\n]*\b(?:31|32)\b[^?\n]*\)\s*\?\s*"
+                    rf"\(?(?:{input_alt})\[[^\]\n]+\]\)?\s*:\s*\(?0(?:\.0+)?f?\)?",
+                    cuda_src,
+                )
+                if len(guarded_loads) < 2:
+                    preview = "\n".join(cuda_src.splitlines()[:200])
+                    self.fail(
+                        "Expected >= 2 Select-guarded reduction loads on "
+                        f"upstream input tensor(s) {input_names} with "
+                        "channel-split predicate (half=32) in generated CINN "
+                        f"CUDA source, got {len(guarded_loads)}:\n{preview}"
+                    )
 
 
 if __name__ == "__main__":

@@ -63,6 +63,8 @@ std::unordered_map<T, U> MakeMap(const std::vector<T>& keys,
 std::vector<ir::Var> ExprVec2VarVec(const std::vector<ir::Expr>& in);
 std::vector<ir::Expr> VarVec2ExprVec(const std::vector<ir::Var>& in);
 
+bool IsTensorLoad(const ir::Load* load, const ir::Tensor& tensor);
+
 std::vector<ir::Expr> GetEachTensorLoadExpr(const ir::Expr& body,
                                             const ir::Tensor& tensor);
 

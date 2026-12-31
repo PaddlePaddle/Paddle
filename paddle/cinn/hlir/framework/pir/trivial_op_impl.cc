@@ -13,6 +13,10 @@
 // limitations under the License.
 
 #include "paddle/cinn/hlir/framework/pir/trivial_op_impl.h"
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include "paddle/cinn/operator_fusion/cluster_interface.h"
 #include "paddle/cinn/operator_fusion/fusion_tracker/expr_utils.h"
@@ -329,6 +333,228 @@ int GetTensorCounter() {
   return counter++;
 }
 
+namespace {
+
+struct GuardedTensorLoad {
+  ir::Expr load_expr;
+  ir::Expr predicate;
+};
+
+bool IsPredicateUsable(
+    const ir::Expr& cond,
+    const std::unordered_set<std::string>& forbidden_var_names) {
+  if (!cond.defined() || !cond.type().is_bool()) {
+    return false;
+  }
+  std::function<bool(const ir::Expr&)> check = [&](const ir::Expr& e) -> bool {
+    if (!e.defined()) {
+      return true;
+    }
+    if (e.As<ir::Load>() || e.As<ir::Store>() || e.As<ir::Call>() ||
+        e.As<ir::Let>()) {
+      return false;
+    }
+    if (const auto* var = e.As<ir::_Var_>()) {
+      if (forbidden_var_names.count(var->name) > 0) {
+        return false;
+      }
+    }
+    for (const ir::Expr* field : e->expr_fields()) {
+      if (field && field->defined() && !check(*field)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  return check(cond);
+}
+
+ir::Expr ConjoinPredicates(const std::vector<ir::Expr>& preds) {
+  if (preds.empty()) {
+    return ir::Expr();
+  }
+  ir::Expr result = ir::ir_utils::IRCopy(preds[0]);
+  for (size_t i = 1; i < preds.size(); ++i) {
+    result = ir::And::Make(result, ir::ir_utils::IRCopy(preds[i]));
+  }
+  return result;
+}
+
+std::vector<GuardedTensorLoad> CollectTensorLoadsWithPredicates(
+    const ir::Expr& body,
+    const ir::Tensor& target_tensor,
+    std::unordered_set<std::string> forbidden_var_names) {
+  std::vector<ir::Expr> active_preds;
+  std::vector<ir::Expr> ordered_loads;
+  std::vector<bool> is_unconditional;
+  std::vector<ir::Expr> combined_pred;
+  std::unordered_map<const ir::IrNode*, size_t> load_index;
+
+  std::function<void(const ir::Expr&)> walk = [&](const ir::Expr& expr) {
+    if (!expr.defined()) {
+      return;
+    }
+    if (const auto* let = expr.As<ir::Let>()) {
+      if (let->symbol.defined()) {
+        if (const auto* sym_var = let->symbol.As<ir::_Var_>()) {
+          forbidden_var_names.insert(sym_var->name);
+        }
+      }
+      if (let->body.defined()) {
+        walk(let->body);
+      }
+      return;
+    }
+    if (const auto* sel = expr.As<ir::Select>()) {
+      walk(sel->condition);
+      const bool usable =
+          IsPredicateUsable(sel->condition, forbidden_var_names);
+      if (usable) {
+        active_preds.push_back(sel->condition);
+      }
+      walk(sel->true_value);
+      if (usable) {
+        active_preds.pop_back();
+        active_preds.push_back(
+            ir::Not::Make(ir::ir_utils::IRCopy(sel->condition)));
+      }
+      walk(sel->false_value);
+      if (usable) {
+        active_preds.pop_back();
+      }
+      return;
+    }
+    if (const auto* load = expr.As<ir::Load>()) {
+      if (ComposeUtils::IsTensorLoad(load, target_tensor)) {
+        ir::Expr path_pred = ConjoinPredicates(active_preds);
+        auto it = load_index.find(expr.ptr());
+        if (it == load_index.end()) {
+          size_t idx = ordered_loads.size();
+          load_index[expr.ptr()] = idx;
+          ordered_loads.push_back(expr);
+          is_unconditional.push_back(!path_pred.defined());
+          combined_pred.push_back(path_pred);
+        } else {
+          size_t idx = it->second;
+          if (!path_pred.defined()) {
+            is_unconditional[idx] = true;
+            combined_pred[idx] = ir::Expr();
+          } else if (!is_unconditional[idx]) {
+            combined_pred[idx] = ir::Or::Make(
+                ir::ir_utils::IRCopy(combined_pred[idx]), path_pred);
+          }
+        }
+      }
+      for (const auto& idx_expr : load->indices) {
+        walk(idx_expr);
+      }
+      return;
+    }
+    for (const ir::Expr* field : expr->expr_fields()) {
+      if (field && field->defined()) {
+        walk(*field);
+      }
+    }
+  };
+
+  walk(body);
+
+  std::vector<GuardedTensorLoad> results;
+  results.reserve(ordered_loads.size());
+  for (size_t i = 0; i < ordered_loads.size(); ++i) {
+    results.push_back(
+        {ordered_loads[i],
+         is_unconditional[i] ? ir::Expr() : combined_pred[i]});
+  }
+  return results;
+}
+
+bool ContainsTensorLoad(const ir::Expr& expr, const ir::Tensor& tensor) {
+  return expr.defined() &&
+         !ComposeUtils::GetEachTensorLoadExpr(expr, tensor).empty();
+}
+
+template <typename BinOpT, typename FindFn, typename GuardFn>
+ir::Expr GuardBinaryReduceOp(const BinOpT* bin_op,
+                             const FindFn& find_elem_operand_idx,
+                             const GuardFn& make_guarded) {
+  const int elem_idx = find_elem_operand_idx(bin_op->a(), bin_op->b());
+  if (elem_idx < 0) {
+    return ir::Expr();
+  }
+  ir::Expr new_lhs = (elem_idx == 0) ? make_guarded(bin_op->a())
+                                     : ir::ir_utils::IRCopy(bin_op->a());
+  ir::Expr new_rhs = (elem_idx == 1) ? make_guarded(bin_op->b())
+                                     : ir::ir_utils::IRCopy(bin_op->b());
+  return BinOpT::Make(new_lhs, new_rhs);
+}
+
+ir::Expr GuardReduceBodyWithPredicate(const ir::Expr& reduce_body,
+                                      const ir::Expr& init_body,
+                                      const ir::Tensor& origin_write_tensor,
+                                      const ir::Expr& predicate) {
+  if (!predicate.defined() || !init_body.defined() || !reduce_body.defined()) {
+    return reduce_body;
+  }
+
+  auto make_guarded = [&](const ir::Expr& operand) {
+    return ir::Select::Make(ir::ir_utils::IRCopy(predicate),
+                            ir::ir_utils::IRCopy(operand),
+                            ir::ir_utils::IRCopy(init_body));
+  };
+
+  // Returns 0 if lhs is the non-accumulator element operand, 1 if rhs is, or
+  // -1 if the operands cannot be unambiguously and type-safely guarded.
+  auto find_elem_operand_idx = [&](const ir::Expr& lhs,
+                                   const ir::Expr& rhs) -> int {
+    const bool lhs_has_acc = ContainsTensorLoad(lhs, origin_write_tensor);
+    const bool rhs_has_acc = ContainsTensorLoad(rhs, origin_write_tensor);
+    if (lhs_has_acc == rhs_has_acc) {
+      return -1;
+    }
+    const int elem_idx = lhs_has_acc ? 1 : 0;
+    const ir::Expr& elem = (elem_idx == 0) ? lhs : rhs;
+    return (elem.type() == init_body.type()) ? elem_idx : -1;
+  };
+
+  ir::Expr guarded;
+  if (const auto* add = reduce_body.As<ir::Add>()) {
+    guarded = GuardBinaryReduceOp(add, find_elem_operand_idx, make_guarded);
+  } else if (const auto* mul = reduce_body.As<ir::Mul>()) {
+    guarded = GuardBinaryReduceOp(mul, find_elem_operand_idx, make_guarded);
+  } else if (const auto* max_op = reduce_body.As<ir::Max>()) {
+    guarded = GuardBinaryReduceOp(max_op, find_elem_operand_idx, make_guarded);
+  } else if (const auto* min_op = reduce_body.As<ir::Min>()) {
+    guarded = GuardBinaryReduceOp(min_op, find_elem_operand_idx, make_guarded);
+  } else if (const auto* and_op = reduce_body.As<ir::And>()) {
+    guarded = GuardBinaryReduceOp(and_op, find_elem_operand_idx, make_guarded);
+  } else if (const auto* or_op = reduce_body.As<ir::Or>()) {
+    guarded = GuardBinaryReduceOp(or_op, find_elem_operand_idx, make_guarded);
+  } else if (const auto* call = reduce_body.As<ir::Call>()) {
+    if (call->read_args.size() == 2 && call->write_args.empty()) {
+      const int elem_idx =
+          find_elem_operand_idx(call->read_args[0], call->read_args[1]);
+      if (elem_idx >= 0) {
+        std::vector<ir::Expr> new_read_args = {
+            ir::ir_utils::IRCopy(call->read_args[0]),
+            ir::ir_utils::IRCopy(call->read_args[1])};
+        new_read_args[elem_idx] = make_guarded(call->read_args[elem_idx]);
+        guarded = ir::Call::Make(call->type(),
+                                 call->name,
+                                 new_read_args,
+                                 call->write_args,
+                                 call->call_type,
+                                 call->func,
+                                 call->value_index,
+                                 call->attrs);
+      }
+    }
+  }
+  return guarded.defined() ? guarded : reduce_body;
+}
+
+}  // namespace
+
 std::vector<FusibleOp> TransformReduceLoopRange(
     const ReduceOp& upstream,
     FusibleOp* downstream,
@@ -338,12 +564,36 @@ std::vector<FusibleOp> TransformReduceLoopRange(
   VLOG(4) << "RRTransform Upstream is \n" << _GetRootExpr(upstream);
   VLOG(4) << "RRTransform Downstream is \n" << _GetRootExpr(*downstream);
   ir::Expr modified_downstream_compute_body = GetComputeBody(*downstream);
-  const auto& load_upstream_expr = ComposeUtils::GetEachTensorLoadExpr(
-      modified_downstream_compute_body, GetOutputTensor(upstream));
   std::vector<FusibleOp> results;
   ir::Tensor downstream_output_tensor = GetOutputTensor(*downstream);
 
   bool is_trivial_downstream = std::holds_alternative<TrivialOp>(*downstream);
+  const auto downstream_output_iters = GetOutputIters(*downstream);
+  const auto new_output_iters =
+      is_trivial_downstream
+          ? FilterWithFakeReduceIter(downstream_output_iters,
+                                     fake_reduce_iter_idx)
+          : downstream_output_iters;
+  std::unordered_set<std::string> forbidden_var_names;
+  if (is_trivial_downstream) {
+    for (size_t idx : fake_reduce_iter_idx) {
+      if (idx < downstream_output_iters.size()) {
+        forbidden_var_names.insert(downstream_output_iters[idx]->name);
+      }
+    }
+  } else {
+    for (const auto& reduce_iter :
+         GetReduceIters(std::get<ReduceOp>(*downstream))) {
+      forbidden_var_names.insert(reduce_iter->name);
+    }
+  }
+  for (const auto& upstream_reduce_iter : GetReduceIters(upstream)) {
+    forbidden_var_names.insert(upstream_reduce_iter->name);
+  }
+  const auto guarded_upstream_loads = CollectTensorLoadsWithPredicates(
+      modified_downstream_compute_body,
+      GetOutputTensor(upstream),
+      forbidden_var_names);
 
   const auto create_new_tensor = [&](const ir::Tensor& downstream_load_tensor) {
     VLOG(4) << "Create New Tensor Start";
@@ -368,32 +618,34 @@ std::vector<FusibleOp> TransformReduceLoopRange(
     return result;
   };
 
-  for (const auto& load_tensor : load_upstream_expr) {
+  for (const auto& guarded_load : guarded_upstream_loads) {
+    const ir::Expr& load_tensor = guarded_load.load_expr;
     const auto& new_tensor =
         create_new_tensor(load_tensor.As<ir::Load>()->tensor.as_tensor_ref());
-    ir::Expr new_reduce = CreateReduceExpr(
-        is_trivial_downstream
-            ? FilterWithFakeReduceIter(GetOutputIters(*downstream),
-                                       fake_reduce_iter_idx)
-            : GetOutputIters(*downstream),
-        GetReduceIters(upstream),
-        GetInitExpr(upstream),
-        ComposeUtils::CopiedReplaceExpr(GetComputeBody(upstream),
-                                        GetOutputIters(upstream),
-                                        load_tensor.As<ir::Load>()->indices),
-        new_tensor,
-        GetOutputTensor(upstream));
+    const ir::Expr init_body = GetInitExpr(upstream);
+    ir::Expr reduce_body = ComposeUtils::CopiedReplaceExpr(
+        GetComputeBody(upstream),
+        GetOutputIters(upstream),
+        load_tensor.As<ir::Load>()->indices);
+    if (guarded_load.predicate.defined()) {
+      reduce_body = GuardReduceBodyWithPredicate(reduce_body,
+                                                 init_body,
+                                                 GetOutputTensor(upstream),
+                                                 guarded_load.predicate);
+    }
+    ir::Expr new_reduce = CreateReduceExpr(new_output_iters,
+                                           GetReduceIters(upstream),
+                                           init_body,
+                                           reduce_body,
+                                           new_tensor,
+                                           GetOutputTensor(upstream));
     results.emplace_back(ReduceOp(new_reduce));
     VLOG(4) << "After Tmp Transform, upstream is : \n"
             << _GetRootExpr(results.back());
     ExprTransformerUtils::ReplaceTarget(
         &modified_downstream_compute_body,
         load_tensor,
-        new_tensor(ComposeUtils::VarVec2ExprVec(
-            is_trivial_downstream
-                ? FilterWithFakeReduceIter(GetOutputIters(*downstream),
-                                           fake_reduce_iter_idx)
-                : GetOutputIters(*downstream))));
+        new_tensor(ComposeUtils::VarVec2ExprVec(new_output_iters)));
   }
   _SetFuncBody(*downstream,
                CreateExprWithNewComputeBody(*downstream,
