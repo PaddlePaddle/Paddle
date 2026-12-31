@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import atexit
 import builtins
+import copy
 import dataclasses
 import functools
 import importlib.util
@@ -539,6 +540,29 @@ def wrap_as_closure(tree: gast.AST, closure_vars: list[str]) -> gast.AST:
     fn_node = tree.body[0]
     fn_name = fn_node.name
     wrapper_fn_name = f"create_{fn_name}"
+    used_names = set(closure_vars)
+    for node in gast.walk(fn_node):
+        if isinstance(node, gast.Name):
+            used_names.add(node.id)
+        elif (
+            isinstance(
+                node, (gast.FunctionDef, gast.AsyncFunctionDef, gast.ClassDef)
+            )
+            and node is not fn_node
+        ):
+            used_names.add(node.name)
+    inner_fn_name = fn_name
+    inner_fn_node = fn_node
+    # Avoid creating an enclosing local binding for fn_name when fn_name is not
+    # a true nonlocal closure variable; otherwise Python turns LOAD_GLOBAL
+    # references to a same-named global/builtin inside fn_node into LOAD_DEREF
+    # pointing at the wrapped function itself.
+    if fn_name not in closure_vars and fn_name in used_names:
+        inner_fn_name = f"__dy2static_fn_{fn_name}__"
+        while inner_fn_name in used_names:
+            inner_fn_name = f"_{inner_fn_name}"
+        inner_fn_node = copy.copy(fn_node)
+        inner_fn_node.name = inner_fn_name
     wrapper_fn_def_node = create_wrppper_fn_def_node(
         wrapper_fn_name,
         [
@@ -546,10 +570,13 @@ def wrap_as_closure(tree: gast.AST, closure_vars: list[str]) -> gast.AST:
                 create_assign_node(var, gast.Constant(value=None, kind=None))
                 for var in closure_vars
             ],
-            fn_node,
+            inner_fn_node,
             gast.Return(
                 value=gast.Name(
-                    id=fn_name, ctx=gast.Load(), annotation=[], type_comment=[]
+                    id=inner_fn_name,
+                    ctx=gast.Load(),
+                    annotation=[],
+                    type_comment=[],
                 )
             ),
         ],
@@ -620,12 +647,27 @@ def ast_to_func(ast_root, dyfunc, delete_on_exit=True):
         original_fn_globals = getattr(original_fn, globals_attr_name, {})
         generated_fn_globals = getattr(generated_fn, globals_attr_name, {})
 
+        # Drop temporary module bindings created by wrap_as_closure so they
+        # cannot shadow builtins (e.g. a method named `abs` calling builtin `abs`).
+        wrapper_names = {
+            f"create_{func_name}",
+            "create___i_m_p_l__",
+        }
+        generated_fn_globals_filtered = {
+            k: v
+            for k, v in generated_fn_globals.items()
+            if k not in wrapper_names
+            and not (k in (func_name, '__i_m_p_l__') and v is generated_fn)
+        }
         original_fn_globals_exclude_builtin = {
             k: v
             for k, v in original_fn_globals.items()
             if not (k.startswith('__') and k.endswith('__'))
         }
-        return {**generated_fn_globals, **original_fn_globals_exclude_builtin}
+        return {
+            **generated_fn_globals_filtered,
+            **original_fn_globals_exclude_builtin,
+        }
 
     dyfunc_closures = inspect.getclosurevars(dyfunc).nonlocals
     ast_root = wrap_as_closure(ast_root, list(dyfunc_closures.keys()))
@@ -671,8 +713,14 @@ def ast_to_func(ast_root, dyfunc, delete_on_exit=True):
     # After transform dygraph function into callable_func saved in tmp file,
     # it lost the global and closure variables from imported statements or defined
     # in source file. Recovers the necessary variables by `__globals__` and `__closure__`
+    code = callable_func.__code__
+    if code.co_name != func_name:
+        replace_kwargs = {'co_name': func_name}
+        if hasattr(code, 'co_qualname'):
+            replace_kwargs['co_qualname'] = func_name
+        code = code.replace(**replace_kwargs)
     new_fn = types.FunctionType(
-        code=callable_func.__code__,
+        code=code,
         globals=get_new_globals(dyfunc, callable_func),
         name=func_name,
         argdefs=callable_func.__defaults__,
