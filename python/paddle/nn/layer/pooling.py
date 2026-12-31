@@ -533,7 +533,7 @@ class LPPool2D(Layer):
 
     Shape:
         - x(Tensor): The input tensor of lp pool2d operator, which is a 4-D tensor.
-          The data type can be float32, float64.
+          The data type can be float16, float32, or float64 (bfloat16 is also supported on GPU).
         - output(Tensor): The output tensor of lp pool2d  operator, which is a 4-D tensor.
           The data type is same as input x.
 

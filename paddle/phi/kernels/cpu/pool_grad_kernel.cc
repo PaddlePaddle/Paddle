@@ -24,8 +24,13 @@ PD_REGISTER_KERNEL(pool2d_grad,
                    float,
                    double,
                    phi::float16) {}
-PD_REGISTER_KERNEL(
-    lp_pool2d_grad, CPU, ALL_LAYOUT, phi::LPPool2dGradKernel, float, double) {}
+PD_REGISTER_KERNEL(lp_pool2d_grad,
+                   CPU,
+                   ALL_LAYOUT,
+                   phi::LPPool2dGradKernel,
+                   float,
+                   double,
+                   phi::float16) {}
 PD_REGISTER_KERNEL(pool2d_double_grad,
                    CPU,
                    ALL_LAYOUT,

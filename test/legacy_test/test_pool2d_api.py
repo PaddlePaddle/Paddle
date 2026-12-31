@@ -1186,5 +1186,62 @@ class TestPool2D_API_ZeroSize(unittest.TestCase):
             self.check_lp_dygraph_results(place)
 
 
+class TestLPPool2DFloat16(unittest.TestCase):
+    def setUp(self):
+        self.places = [paddle.CPUPlace()]
+        if base.core.is_compiled_with_cuda():
+            self.places.append(paddle.CUDAPlace(0))
+
+    def test_lp_pool2d_float16_forward_and_backward(self):
+        for place in self.places:
+            with base.dygraph.guard(place):
+                x1 = paddle.ones([1, 1, 1, 1], dtype='float16')
+                x1.stop_gradient = False
+                out1 = lp_pool2d(x1, norm_type=3, kernel_size=1)
+                self.assertEqual(out1.dtype, paddle.float16)
+                np.testing.assert_allclose(
+                    out1.numpy(),
+                    np.ones([1, 1, 1, 1], dtype=np.float16),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
+                out1.sum().backward()
+                self.assertEqual(x1.grad.dtype, paddle.float16)
+                np.testing.assert_allclose(
+                    x1.grad.numpy(),
+                    np.ones([1, 1, 1, 1], dtype=np.float16),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
+
+                x2_np = np.array(
+                    [[[[1.0, 2.0], [2.0, 4.0]]]], dtype=np.float16
+                )
+                x2 = paddle.to_tensor(x2_np)
+                x2.stop_gradient = False
+                out2 = lp_pool2d(x2, norm_type=2, kernel_size=2, stride=2)
+                expected2 = pool2D_forward_naive(
+                    x2_np.astype(np.float32),
+                    ksize=[2, 2],
+                    strides=[2, 2],
+                    paddings=[0, 0],
+                    norm_type=2,
+                    pool_type='lp',
+                ).astype(np.float16)
+                np.testing.assert_allclose(
+                    out2.numpy(), expected2, rtol=1e-3, atol=1e-3
+                )
+                out2.sum().backward()
+                self.assertEqual(x2.grad.dtype, paddle.float16)
+                np.testing.assert_allclose(
+                    x2.grad.numpy(),
+                    (x2_np.astype(np.float32) / expected2.astype(np.float32)).astype(
+                        np.float16
+                    ),
+                    rtol=1e-2,
+                    atol=1e-2,
+                )
+
+
 if __name__ == '__main__':
     unittest.main()
