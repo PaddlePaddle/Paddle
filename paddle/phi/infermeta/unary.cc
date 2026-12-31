@@ -1232,6 +1232,11 @@ void EigvalshInferMeta(const MetaTensor& x,
           "But received X's shape[-2] = %d and shape[-1] = %d.",
           input_dim[rank - 2],
           input_dim[rank - 1]));
+  PADDLE_ENFORCE_EQ(
+      uplo == "L" || uplo == "U",
+      true,
+      errors::InvalidArgument("UPLO must be L or U. But received UPLO is: %s",
+                              uplo));
 
   std::vector<int64_t> values_dim;
 
