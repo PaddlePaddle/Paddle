@@ -290,6 +290,11 @@ class TestAudioFunctions(unittest.TestCase):
         paddle_dct = paddle.audio.functional.create_dct(n_mfcc, n_mels)
         np.testing.assert_array_almost_equal(librosa_dct, paddle_dct, decimal=5)
 
+    @parameterize([0, -1], [None, 'ortho'])
+    def test_create_dct_invalid_n_mels(self, n_mels, norm):
+        with self.assertRaisesRegex(ValueError, 'n_mels must be positive'):
+            paddle.audio.functional.create_dct(5, n_mels, norm=norm)
+
     @parameterize(
         [128, 256, 512],
         [
