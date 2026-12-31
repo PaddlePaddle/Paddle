@@ -360,6 +360,24 @@ RemapTransaction::SourceMovePlan RemapTransaction::CollectRemapSourcePlan(
     if (plan.source_pages.size() == remapped_count_before) {
       continue;
     }
+    {
+      VLOG(3) << "VMM V2 DEBUG source block: begin="
+              << reinterpret_cast<void*>(current->begin_va())
+              << " end=" << reinterpret_cast<void*>(block_end)
+              << " selected_pages="
+              << (plan.source_pages.size() - remapped_count_before)
+              << " first_selected_va="
+              << reinterpret_cast<void*>(
+                     plan.source_pages[remapped_count_before].va)
+              << " segments=" << replacement_segments.size();
+      for (const auto& seg : replacement_segments) {
+        VLOG(3) << "VMM V2 DEBUG   seg out=active:" << seg.IsActive()
+                << " mapped_free:" << seg.IsMappedFree()
+                << " unmapped_free:" << seg.IsUnmappedFree() << " ["
+                << static_cast<void*>(seg.ptr()) << ", "
+                << static_cast<void*>(seg.end_ptr()) << ")";
+      }
+    }
     plan.source_blocks.push_back({current, std::move(replacement_segments)});
 
     if (requested_size > 0 &&
@@ -530,6 +548,11 @@ RemapTransaction::DestinationPlan RemapTransaction::SelectDestinationPlan(
   auto select_tail = [&]() {
     if (!TailIsUsable(tail_va, total_remapped, va_limit) ||
         !CanPrepareDestinationRange(tail_va, total_remapped)) {
+      VLOG(3) << "VMM V2 DEBUG SelectDestinationPlan tail rejected: tail_va="
+              << tail_va << " total=" << total_remapped
+              << " usable=" << TailIsUsable(tail_va, total_remapped, va_limit)
+              << " preparable="
+              << CanPrepareDestinationRange(tail_va, total_remapped);
       return false;
     }
     plan.kind = DestinationPlanKind::kTail;
@@ -560,9 +583,13 @@ RemapTransaction::DestinationPlan RemapTransaction::SelectDestinationPlan(
 
   if (policy == DestinationPolicy::kDirectGapThenTail) {
     if (select_single_gap() || select_tail()) {
+      VLOG(3) << "VMM V2 DEBUG SelectDestinationPlan policy=gap kind="
+              << static_cast<int>(plan.kind);
       return plan;
     }
   } else if (select_tail() || policy == DestinationPolicy::kTailOnly) {
+    VLOG(3) << "VMM V2 DEBUG SelectDestinationPlan policy=tail kind="
+            << static_cast<int>(plan.kind);
     return plan;
   }
 
@@ -715,6 +742,11 @@ bool RemapTransaction::MovePlannedPagesToTargets(
   }
 
   for (size_t i = 0; i < handle_count; ++i) {
+    VLOG(3) << "VMM V2 DEBUG move page: source="
+            << reinterpret_cast<void*>(plan->source_pages[i].va)
+            << " target=" << reinterpret_cast<void*>(target_pages[i].va)
+            << " handle="
+            << reinterpret_cast<void*>(plan->source_pages[i].handle);
     CUDAVirtualMemAllocatorV2::MoveBackingPageStats page_stats;
     if (!vmm_allocator_->MoveBackingPageForRemap(plan->source_pages[i],
                                                  target_pages[i],
@@ -946,6 +978,29 @@ RemapTransaction::CompactResult RemapTransaction::CompactFreeBlocks(
   }
   if (move_plan.source_pages.empty()) {
     return result;
+  }
+  {
+    const char* last_kind = "none";
+    VMMDevicePtr last_begin = 0;
+    size_t last_size = 0;
+    if (!blocks->empty()) {
+      const auto& last = blocks->back();
+      last_kind = last.IsUnmappedFree() ? "unmapped"
+                  : last.IsFree()       ? "free"
+                                        : "active";
+      last_begin = last.begin_va();
+      last_size = last.size();
+    }
+    VLOG(3) << "VMM V2 DEBUG CompactFreeBlocks: base="
+            << vmm_allocator_->virtual_mem_base()
+            << " tail_offset=" << vmm_allocator_->tail_offset()
+            << " tail_va=" << tail_va << " va_limit=" << va_limit
+            << " last_kind=" << last_kind << " last_begin=" << last_begin
+            << " last_size=" << last_size << " requested=" << requested_size
+            << " source_pages=" << move_plan.source_pages.size()
+            << " remapped_bytes=" << result.remapped_bytes
+            << " policy=" << static_cast<int>(policy)
+            << " blocks=" << blocks->size();
   }
   auto move_placement = ExecuteDestinationPlan(
       blocks, tail_va, va_limit, &move_plan, requested_size, pool_type, policy);
@@ -1326,6 +1381,16 @@ void RemapTransaction::Commit() {
       for (const auto& page : record.destination_pages) {
         page.meta->RestoreOriginalOwnership();
       }
+      VLOG(3) << "VMM V2 DEBUG commit destination: va="
+              << reinterpret_cast<void*>(record.va) << " size=" << record.size
+              << " pages=" << record.destination_pages.size()
+              << " first_page_meta_owned="
+              << (record.destination_pages.empty() ||
+                          record.destination_pages[0].meta == nullptr
+                      ? -1
+                      : static_cast<int>(
+                            record.destination_pages[0]
+                                .meta->IsOwnedByRemapDestination()));
     }
   }
   destination_rollback_ranges_.clear();

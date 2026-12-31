@@ -215,6 +215,13 @@ class CUDAVirtualMemAllocatorV2 : public Allocator {
   size_t CountIPCExportedBytes(
       const std::vector<std::pair<VMMDevicePtr, size_t>>& ranges) const;
   bool IsRangeUnmapped(VMMDevicePtr ptr, size_t size) const;
+  int DebugVaPageCoverage(VMMDevicePtr ptr, size_t size) const {
+    return backing_map_.DebugVaPageCoverage(ptr, size);
+  }
+  // Debug-only: probe every handle_size_ chunk in [ptr, ptr + size) with
+  // cuMemRetainAllocationHandle to count chunks that are actually backed by a
+  // live CUDA VMM allocation.
+  size_t DebugCountMappedCudaChunks(VMMDevicePtr ptr, size_t size) const;
   bool IsRangeReleasable(VMMDevicePtr ptr, size_t size) const;
   bool HasDeferredHandleReleases() const {
     return !deferred_handle_releases_.empty();
@@ -328,6 +335,14 @@ class CUDAVirtualMemAllocatorV2 : public Allocator {
   size_t virtual_mem_size_{0};
   size_t virtual_mem_alloced_offset_{0};
   size_t granularity_{0};
+  // Driver memory that this allocator must leave free for driver-side
+  // allocations made by third-party libraries (cuBLAS/cuDNN kernel module
+  // loading, NCCL driver buffers, ...). Paddle's pool only covers its own
+  // buffers; when growth consumes the last few MB of driver memory those
+  // library allocations fail (e.g. CUBLAS_STATUS_EXECUTION_FAILED on the
+  // first GEMM of a new shape). Growth stops at this margin instead, and
+  // upper layers see a regular driver-OOM error they already handle.
+  size_t driver_reserved_bytes_{0};
   CUmemAllocationProp prop_{};
   std::vector<CUmemAccessDesc> access_desc_;
 

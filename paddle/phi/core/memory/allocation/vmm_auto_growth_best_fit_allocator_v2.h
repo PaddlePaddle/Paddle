@@ -259,6 +259,8 @@ class VMMAutoGrowthBestFitAllocatorV2 : public Allocator {
   BlockListIt ReplaceRangeWithUnmappedFree(uint8_t* base,
                                            size_t size,
                                            BlockListIt search_begin);
+  void DebugValidateBlocksLocked(const char* where) const;
+  void DebugProbeCudaMappingsLocked(const char* where) const;
 
   // Best-fit V2 only grows from the fixed-handle CUDA VMM provider. The
   // bottom allocator returns mapped-free BlockV2 views, while best-fit owns

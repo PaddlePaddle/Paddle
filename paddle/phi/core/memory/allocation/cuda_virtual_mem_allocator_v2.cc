@@ -17,18 +17,23 @@
 #if defined(PADDLE_WITH_CUDA)
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <utility>
 
 #if defined(__linux__)
+#include <dlfcn.h>
 #include <unistd.h>
 #endif
 
 #include "glog/logging.h"
+#include "paddle/common/flags.h"
 #include "paddle/phi/core/platform/cuda_device_guard.h"
 #include "paddle/phi/core/platform/device/gpu/gpu_info.h"
 #include "paddle/phi/core/scope_guard.h"
+
+COMMON_DECLARE_int64(vmm_v2_driver_reserved_mb);
 
 namespace paddle {
 namespace memory {
@@ -291,6 +296,22 @@ void CUDAVirtualMemAllocatorV2::InitOnce() {
     // handle in one HandleLayout as a stable fixed-size building block.
     handle_size_ =
         AlignedSize(std::max(handle_size_, granularity_), granularity_);
+    // Keep a configurable amount of driver memory free. The pool only tracks
+    // Paddle's own buffers, but cuBLAS/cuDNN load kernel modules and NCCL
+    // creates driver buffers lazily at runtime; when the pool grows down to
+    // the last few MB those library-side driver allocations fail (observed as
+    // CUBLAS_STATUS_EXECUTION_FAILED on the first GEMM of a new shape) and
+    // the library handle becomes unusable. Growth now stops at this margin so
+    // the failure turns into a normal driver-OOM that upper layers retry or
+    // report. Set FLAGS_vmm_v2_driver_reserved_mb=0 to disable the reservation.
+    const int64_t driver_reserved_mb = FLAGS_vmm_v2_driver_reserved_mb;
+    driver_reserved_bytes_ =
+        driver_reserved_mb > 0
+            ? AlignedSize(static_cast<size_t>(driver_reserved_mb) << 20,
+                          granularity_)
+            : 0;
+    VLOG(3) << "VMM V2 driver memory reserve: "
+            << driver_reserved_bytes_ / (1 << 20) << " MB";
     size_t actual_avail = 0;
     size_t actual_total = 0;
     PADDLE_ENFORCE_GPU_SUCCESS(cudaMemGetInfo(&actual_avail, &actual_total));
@@ -304,8 +325,17 @@ void CUDAVirtualMemAllocatorV2::InitOnce() {
     // Reserve VA by pool to leave room for later split/remap growth. The
     // backing map anchors its handle-sized page grid at the returned base.
     virtual_mem_size_ = AlignedSize(actual_total * va_multiplier, handle_size_);
+    // The backing map anchors its fixed-size handle grid at virtual_mem_base_
+    // and remap/release paths derive page addresses as base + k * handle_size_.
+    // Reserve the VA range with handle_size_ alignment so absolute pointer
+    // alignment matches the base-relative grid for every pool. The driver only
+    // accepts a power-of-two alignment, so fall back to the default alignment
+    // for unusual non-power-of-two handle sizes.
+    const bool handle_size_is_power_of_two =
+        handle_size_ > 0 && (handle_size_ & (handle_size_ - 1)) == 0;
+    const size_t va_alignment = handle_size_is_power_of_two ? handle_size_ : 0;
     PADDLE_ENFORCE_GPU_SUCCESS(phi::dynload::cuMemAddressReserve(
-        &virtual_mem_base_, virtual_mem_size_, 0, 0, 0));
+        &virtual_mem_base_, virtual_mem_size_, va_alignment, 0, 0));
     backing_map_.Configure(
         virtual_mem_base_, virtual_mem_size_, handle_size_, place_.device);
     CUmemAccessDesc self = {};
@@ -336,6 +366,17 @@ CUDAVirtualMemAllocatorV2::AppendWithLayout(size_t size) {
                                         "is exhausted for place %s.",
                                         place_));
   VMMDevicePtr ptr = virtual_mem_base_ + virtual_mem_alloced_offset_;
+  if (virtual_mem_alloced_offset_ % handle_size_ != 0) {
+    LOG(WARNING) << "VMM V2 DEBUG AppendWithLayout unaligned offset="
+                 << virtual_mem_alloced_offset_
+                 << " base=" << reinterpret_cast<void*>(virtual_mem_base_)
+                 << " handle_size=" << handle_size_ << " size=" << size;
+  }
+  VLOG(3) << "VMM V2 DEBUG AppendWithLayout: base="
+          << reinterpret_cast<void*>(virtual_mem_base_)
+          << " offset=" << virtual_mem_alloced_offset_
+          << " ptr=" << reinterpret_cast<void*>(ptr) << " size=" << size
+          << " aligned=" << aligned;
 
   auto layout =
       CreateMappedHandleLayout(ptr, aligned, "AppendWithLayout", true);
@@ -395,6 +436,45 @@ HandleLayout CUDAVirtualMemAllocatorV2::CreateMappedHandleLayout(
     VMMDevicePtr ptr, size_t aligned_size, const char* context, bool is_grow) {
   platform::CUDADeviceGuard guard(place_.device);
   const size_t num_handles = aligned_size / handle_size_;
+  if (driver_reserved_bytes_ > 0 && num_handles > 0) {
+    // Refuse to grow into the driver memory reserve. free driver memory only
+    // decreases while this call creates handles, so one check up front bounds
+    // the whole layout. The error shape mirrors a real cuMemCreate OOM so the
+    // retry/remap/OOM paths above behave exactly as they do at true OOM.
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    auto info = cudaMemGetInfo(&free_bytes, &total_bytes);
+    const size_t need_bytes = aligned_size;
+    if (info == cudaSuccess &&
+        free_bytes < need_bytes + driver_reserved_bytes_) {
+      static std::atomic<int> reserve_stops{0};
+      if (reserve_stops.fetch_add(1) < 16) {
+        LOG(WARNING) << "VMM V2 " << context
+                     << " stops at driver memory reserve:"
+                     << " need=" << need_bytes << " free=" << free_bytes
+                     << " reserve=" << driver_reserved_bytes_;
+      }
+      VLOG(3) << "VMM V2 driver reserve stop: " << context
+              << " need=" << need_bytes << " free=" << free_bytes
+              << " reserve=" << driver_reserved_bytes_;
+      auto error = common::errors::ResourceExhausted(
+          "%s driver memory reserve reached: need %zu bytes, free %zu bytes, "
+          "keep %zu bytes free for driver-side allocations by libraries.",
+          context,
+          need_bytes,
+          free_bytes,
+          driver_reserved_bytes_);
+      if (is_grow) {
+        throw VMMGrowOOM(
+            error.to_string(),
+            __FILE__,
+            __LINE__,
+            VMMGrowOOMInfo{
+                num_handles, 0, handle_size_, place_.device, pool_type_});
+      }
+      PADDLE_THROW_BAD_ALLOC(error);
+    }
+  }
   HandleLayout layout;
   layout.reserve(num_handles);
   for (size_t i = 0; i < num_handles; ++i) {
@@ -978,9 +1058,9 @@ bool CUDAVirtualMemAllocatorV2::SetAccessForMappedRange(
   auto op_start = Clock::now();
   auto access_result = SetAccessWholeRange(ptr, size, access_desc_);
   if (access_result.status != CUDA_SUCCESS) {
-    VLOG(4) << "SetAccessForMappedRange: whole-range cuMemSetAccess failed at "
-            << reinterpret_cast<void*>(ptr) << " size=" << size
-            << " status=" << access_result.status
+    VLOG(3) << "VMM V2 DEBUG SetAccessForMappedRange: whole-range "
+            << "cuMemSetAccess failed at " << reinterpret_cast<void*>(ptr)
+            << " size=" << size << " status=" << access_result.status
             << ", falling back to chunked access";
     access_result = SetAccessInChunks(ptr, size, handle_size_, access_desc_);
   }
@@ -1649,6 +1729,69 @@ bool CUDAVirtualMemAllocatorV2::ValidateUnmappedPages(
     const std::vector<VMMBackingMap::UnmappedPage>& pages,
     const char* context) const {
   return backing_map_.ValidateUnmappedPages(pages, context);
+}
+
+size_t CUDAVirtualMemAllocatorV2::DebugCountMappedCudaChunks(
+    VMMDevicePtr ptr, size_t size) const {
+#if defined(__linux__)
+  using RetainFn = CUresult (*)(CUmemGenericAllocationHandle*, CUdeviceptr);
+  static RetainFn retain_fn = [] {
+    void* handle = phi::dynload::GetCUDADsoHandle();
+    void* sym = handle != nullptr ? dlsym(handle, "cuMemRetainAllocationHandle")
+                                  : nullptr;
+    if (sym == nullptr) {
+      sym = dlsym(RTLD_DEFAULT, "cuMemRetainAllocationHandle");
+    }
+    Dl_info info{};
+    if (sym != nullptr && dladdr(sym, &info) != 0) {
+      LOG(ERROR) << "VMM V2 MAP PROBE: retain symbol from "
+                 << (info.dli_fname != nullptr ? info.dli_fname : "unknown")
+                 << " sym=" << sym;
+    } else {
+      LOG(ERROR) << "VMM V2 MAP PROBE: retain symbol lookup failed handle="
+                 << handle << " sym=" << sym;
+    }
+    return reinterpret_cast<RetainFn>(sym);
+  }();
+  if (retain_fn == nullptr) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      LOG(ERROR) << "VMM V2 MAP PROBE: cuMemRetainAllocationHandle not found";
+    }
+    return 0;
+  }
+  if (size == 0 || handle_size_ == 0) {
+    return 0;
+  }
+  platform::CUDADeviceGuard guard(place_.device);
+  const VMMDevicePtr first = ptr - (ptr % handle_size_);
+  const VMMDevicePtr end = ptr + size;
+  size_t mapped = 0;
+  CUresult first_error = CUDA_SUCCESS;
+  for (VMMDevicePtr chunk = first; chunk < end; chunk += handle_size_) {
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult status = retain_fn(&handle, static_cast<CUdeviceptr>(chunk));
+    if (status == CUDA_SUCCESS) {
+      ++mapped;
+      phi::dynload::cuMemRelease(handle);
+    } else if (first_error == CUDA_SUCCESS) {
+      first_error = status;
+    }
+  }
+  if (mapped == 0 && first_error != CUDA_SUCCESS) {
+    static std::atomic<int> logged_probe_failures{0};
+    if (logged_probe_failures.fetch_add(1) < 3) {
+      LOG(ERROR) << "VMM V2 MAP PROBE status: retain failed with status="
+                 << static_cast<int>(first_error)
+                 << " ptr=" << reinterpret_cast<void*>(ptr) << " size=" << size
+                 << " handle_size=" << handle_size_;
+    }
+  }
+  return mapped;
+#else
+  return 0;
+#endif
 }
 
 }  // namespace allocation

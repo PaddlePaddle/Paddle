@@ -31,6 +31,10 @@
 #include "paddle/phi/core/platform/device/gpu/gpu_info.h"
 #include "paddle/phi/core/scope_guard.h"
 
+COMMON_DECLARE_bool(vmm_v2_skip_tail_reuse);
+COMMON_DECLARE_bool(vmm_v2_skip_whole_release);
+COMMON_DECLARE_bool(vmm_v2_skip_partial_release);
+COMMON_DECLARE_bool(vmm_v2_debug_probe_map);
 COMMON_DECLARE_bool(vmm_v2_sync_before_remap);
 
 namespace paddle {
@@ -379,7 +383,8 @@ phi::Allocation* VMMAutoGrowthBestFitAllocatorV2::AllocateImpl(size_t size) {
   bool has_tail_reuse = false;
   size_t tail_reuse_size = 0;
   BlockV2 combined_free_block;
-  if (!all_blocks_.empty()) {
+  const bool skip_tail_reuse = FLAGS_vmm_v2_skip_tail_reuse;
+  if (!all_blocks_.empty() && !skip_tail_reuse) {
     auto tail_it = std::prev(all_blocks_.end());
     if (CanIndexFreeBlock(*tail_it)) {
       has_tail_reuse = true;
@@ -418,6 +423,15 @@ phi::Allocation* VMMAutoGrowthBestFitAllocatorV2::AllocateImpl(size_t size) {
 
   if (grow_alloc.HasAllocation()) {
     BlockV2 grow_block = AdoptBackingBlock(&grow_alloc);
+    VLOG(3) << "VMM V2 DEBUG AllocateImpl grow: requested=" << requested_size
+            << " tail_reuse=" << tail_reuse_size << " grow_size=" << grow_size
+            << " grow_block ptr=" << grow_block.ptr_
+            << " size=" << grow_block.size_
+            << " end=" << static_cast<void*>(grow_block.end_ptr())
+            << " combined_ptr=" << combined_free_block.ptr_
+            << " combined_size=" << combined_free_block.size_
+            << " combined_end="
+            << static_cast<void*>(combined_free_block.end_ptr());
     total_new_size += grow_block.size_;
     if (has_tail_reuse) {
       combined_free_block.MergeAdjacentBlock(grow_block);
@@ -427,6 +441,9 @@ phi::Allocation* VMMAutoGrowthBestFitAllocatorV2::AllocateImpl(size_t size) {
   }
 
   const size_t remaining_size = total_new_size - requested_size;
+  VLOG(3) << "VMM V2 DEBUG AllocateImpl tail path: ptr="
+          << combined_free_block.ptr_ << " total_new_size=" << total_new_size
+          << " requested=" << requested_size << " remaining=" << remaining_size;
 
   BlockV2 block =
       combined_free_block.MakeMappedActiveSubBlock(0, requested_size);
@@ -440,6 +457,11 @@ phi::Allocation* VMMAutoGrowthBestFitAllocatorV2::AllocateImpl(size_t size) {
     InsertFreeBlock(remain_it);
   }
 
+  if (pool_type_ == PoolType::kLarge) {
+    VLOG(3) << "VMM V2 DEBUG allocate large: ptr=" << it->ptr_
+            << " size=" << it->size_;
+  }
+  DebugValidateBlocksLocked("AllocateImpl");
   return new VMMAutoGrowthBestFitBlockAllocationV2(  // NOLINT
       it,
       place_,
@@ -767,6 +789,7 @@ size_t VMMAutoGrowthBestFitAllocatorV2::RemapForAllocation(
   RebuildFreeBlockIndex();
   const uint64_t rebuild_index_us =
       ElapsedMicros(rebuild_index_start, Clock::now());
+  DebugProbeCudaMappingsLocked("after_remap");
   VLOG(3) << "VMM V2 compact finish: seq=" << compact_seq
           << " pool=" << static_cast<int>(pool_type_)
           << " requested=" << requested_size << " remapped_bytes=" << remapped
@@ -788,6 +811,14 @@ void VMMAutoGrowthBestFitAllocatorV2::FreeImpl(phi::Allocation* allocation) {
                                "VMMAutoGrowthBestFitAllocatorV2.",
                                allocation->ptr()));
   auto remap_event = wrapped_allocation->TakeRemapEvent();
+  if (pool_type_ == PoolType::kLarge) {
+    VLOG(3) << "VMM V2 DEBUG FreeImpl large: ptr=" << allocation->ptr()
+            << " size=" << allocation->size()
+            << " block_begin=" << static_cast<void*>(it->begin_ptr())
+            << " block_end=" << static_cast<void*>(it->end_ptr())
+            << " event=" << (remap_event != nullptr)
+            << " stream=" << wrapped_allocation->remap_stream();
+  }
   if (remap_event != nullptr) {
     PADDLE_ENFORCE_EQ(
         underlying_allocator_->SetBlockRemapEvent(
@@ -801,6 +832,7 @@ void VMMAutoGrowthBestFitAllocatorV2::FreeImpl(phi::Allocation* allocation) {
   }
   it->MarkFree();
   TryMerge(it);
+  DebugValidateBlocksLocked("FreeImpl");
   delete allocation;
 }
 
@@ -938,6 +970,9 @@ phi::Allocation* VMMAutoGrowthBestFitAllocatorV2::AllocFromFreeBlocks(
   }
 
   auto block_it = it->second;
+  VLOG(3) << "VMM V2 DEBUG AllocFromFreeBlocks: requested=" << size
+          << " picked block=(" << static_cast<void*>(block_it->ptr_) << ", "
+          << block_it->size_ << ")";
   EraseFreeBlock(block_it);
 
   if (block_it->size_ > size) {
@@ -954,6 +989,11 @@ phi::Allocation* VMMAutoGrowthBestFitAllocatorV2::AllocFromFreeBlocks(
   }
 
   block_it->MarkActive();
+  if (pool_type_ == PoolType::kLarge) {
+    VLOG(3) << "VMM V2 DEBUG AllocFromFreeBlocks large: requested=" << size
+            << " block_begin=" << static_cast<void*>(block_it->begin_ptr())
+            << " block_size=" << block_it->size_;
+  }
   return new VMMAutoGrowthBestFitBlockAllocationV2(  // NOLINT
       block_it,
       place_,
@@ -1274,6 +1314,12 @@ void VMMAutoGrowthBestFitAllocatorV2::TryMerge(BlockListIt it) {
   if (CanIndexFreeBlock(*it)) {
     InsertFreeBlock(it);
   }
+  if (pool_type_ == PoolType::kLarge) {
+    VLOG(3) << "VMM V2 DEBUG TryMerge large: merged block ["
+            << static_cast<void*>(it->begin_ptr()) << ", "
+            << static_cast<void*>(it->end_ptr()) << ") size=" << it->size()
+            << " unknown_safety=" << it->HasUnknownRemapSafety();
+  }
 }
 
 BlockListIt VMMAutoGrowthBestFitAllocatorV2::TryMergeUnmappedFree(
@@ -1369,6 +1415,7 @@ uint64_t VMMAutoGrowthBestFitAllocatorV2::ReleaseAfterDeviceSynchronize(
   // or allocator destruction, avoiding an immediate duplicate driver call.
   uint64_t released = underlying_allocator_->RetryDeferredHandleReleases();
   released += FreeIdleChunks(plans);
+  DebugValidateBlocksLocked("ReleaseAfterDeviceSynchronize");
   timing.release_us = ElapsedMicros(op_start, Clock::now());
   if (log_release_stats) {
     op_start = Clock::now();
@@ -1403,7 +1450,9 @@ uint64_t VMMAutoGrowthBestFitAllocatorV2::FreeIdleChunks(
     const ReleasePlans& plans) {
   uint64_t released = 0;
   auto block_search_begin = all_blocks_.begin();
+  const bool skip_whole = FLAGS_vmm_v2_skip_whole_release;
   for (const auto& range : plans.whole_backings) {
+    if (skip_whole) break;
     auto alloc_it = underlying_allocations_.FindByAddress(range.first);
     if (alloc_it == underlying_allocations_.end() ||
         (*alloc_it)->size() != range.second) {
@@ -1514,6 +1563,9 @@ VMMAutoGrowthBestFitAllocatorV2::CollectReleasePlans(
 uint64_t VMMAutoGrowthBestFitAllocatorV2::ReleasePartialBacking(
     const PartialReleasePlans& plans, BlockListIt* block_search_begin) {
   uint64_t released = 0;
+  if (FLAGS_vmm_v2_skip_partial_release) {
+    return 0;
+  }
   for (const auto& plan : plans) {
     // Committing an earlier plan can rebuild owners, so the planned base may
     // now belong to a different backing whose bounds do not cover the plan.
@@ -1523,6 +1575,22 @@ uint64_t VMMAutoGrowthBestFitAllocatorV2::ReleasePartialBacking(
       continue;
     }
 
+    for (const auto& range : plan.ranges) {
+      for (const auto& block : all_blocks_) {
+        if (!block.IsActive()) continue;
+        const auto rbegin = range.first;
+        const auto rend = range.first + range.second;
+        if (block.end_va() > rbegin && block.begin_va() < rend) {
+          LOG(ERROR)
+              << "VMM V2 BUG partial release plan overlaps ACTIVE: range=["
+              << reinterpret_cast<void*>(rbegin) << ","
+              << reinterpret_cast<void*>(rend) << ") active=["
+              << reinterpret_cast<void*>(block.begin_va()) << ","
+              << reinterpret_cast<void*>(block.end_va())
+              << ") pool=" << static_cast<int>(pool_type_);
+        }
+      }
+    }
     auto allocation = underlying_allocations_.Take(alloc_it);
     CUDAVirtualMemAllocatorV2::PartialReleaseResult result;
     try {
@@ -1762,6 +1830,94 @@ size_t VMMAutoGrowthBestFitAllocatorV2::ComputeTailOffset() const {
   return 0;
 }
 
+void VMMAutoGrowthBestFitAllocatorV2::DebugValidateBlocksLocked(
+    const char* where) const {
+  const uint8_t* prev_end = nullptr;
+  size_t block_count = 0;
+  for (auto it = all_blocks_.begin(); it != all_blocks_.end(); ++it) {
+    ++block_count;
+    if (it->size_ == 0) {
+      LOG(ERROR) << "VMM V2 CONSISTENCY BUG " << where
+                 << " pool=" << static_cast<int>(pool_type_)
+                 << " empty block ptr=" << it->ptr_;
+      continue;
+    }
+    if (prev_end != nullptr && it->begin_ptr() != prev_end) {
+      LOG(ERROR) << "VMM V2 CONSISTENCY BUG " << where
+                 << " pool=" << static_cast<int>(pool_type_)
+                 << " block list not contiguous: prev_end="
+                 << static_cast<void*>(const_cast<uint8_t*>(prev_end))
+                 << " begin=" << static_cast<void*>(it->begin_ptr())
+                 << " end=" << static_cast<void*>(it->end_ptr());
+    }
+    prev_end = it->end_ptr();
+    const int cov =
+        underlying_allocator_->DebugVaPageCoverage(it->begin_va(), it->size_);
+    if (it->IsUnmappedFree()) {
+      if (cov != -1) {
+        LOG(ERROR) << "VMM V2 CONSISTENCY BUG " << where
+                   << " pool=" << static_cast<int>(pool_type_)
+                   << " UNMAPPED_FREE block covers mapped pages: begin="
+                   << static_cast<void*>(it->begin_ptr())
+                   << " end=" << static_cast<void*>(it->end_ptr())
+                   << " size=" << it->size_ << " coverage=" << cov;
+      }
+    } else {
+      if (cov != 1) {
+        LOG(ERROR) << "VMM V2 CONSISTENCY BUG " << where
+                   << " pool=" << static_cast<int>(pool_type_)
+                   << " mapped block type=" << static_cast<int>(it->type_)
+                   << " covers unmapped/mixed pages: begin="
+                   << static_cast<void*>(it->begin_ptr())
+                   << " end=" << static_cast<void*>(it->end_ptr())
+                   << " size=" << it->size_ << " coverage=" << cov;
+      }
+    }
+  }
+  VLOG(3) << "VMM V2 DEBUG validate " << where
+          << " pool=" << static_cast<int>(pool_type_)
+          << " blocks=" << block_count;
+}
+
+void VMMAutoGrowthBestFitAllocatorV2::DebugProbeCudaMappingsLocked(
+    const char* where) const {
+  if (!FLAGS_vmm_v2_debug_probe_map) {
+    return;
+  }
+  size_t probed_blocks = 0;
+  size_t bad_blocks = 0;
+  const size_t handle_size = underlying_allocator_->handle_size();
+  for (auto it = all_blocks_.begin(); it != all_blocks_.end(); ++it) {
+    if (it->size_ == 0) {
+      continue;
+    }
+    ++probed_blocks;
+    const size_t mapped_chunks =
+        underlying_allocator_->DebugCountMappedCudaChunks(it->begin_va(),
+                                                          it->size_);
+    const size_t first_chunk = it->begin_va() - (it->begin_va() % handle_size);
+    const size_t expected_chunks =
+        it->IsUnmappedFree()
+            ? 0
+            : (it->begin_va() + it->size_ - first_chunk + handle_size - 1) /
+                  handle_size;
+    if (mapped_chunks != expected_chunks) {
+      ++bad_blocks;
+      LOG(ERROR) << "VMM V2 MAP PROBE BUG " << where
+                 << " pool=" << static_cast<int>(pool_type_)
+                 << " block type=" << static_cast<int>(it->type_)
+                 << " begin=" << static_cast<void*>(it->begin_ptr())
+                 << " end=" << static_cast<void*>(it->end_ptr())
+                 << " size=" << it->size_ << " mapped_chunks=" << mapped_chunks
+                 << " expected_chunks=" << expected_chunks
+                 << " handle_size=" << handle_size;
+    }
+  }
+  VLOG(3) << "VMM V2 MAP PROBE " << where
+          << " pool=" << static_cast<int>(pool_type_)
+          << " blocks=" << probed_blocks << " bad=" << bad_blocks;
+}
+
 BlockListIt VMMAutoGrowthBestFitAllocatorV2::ReplaceRangeWithUnmappedFree(
     uint8_t* base, size_t size, BlockListIt search_begin) {
   auto* end = base + size;
@@ -1786,6 +1942,18 @@ BlockListIt VMMAutoGrowthBestFitAllocatorV2::ReplaceRangeWithUnmappedFree(
   auto it = search_begin;
   while (it != all_blocks_.begin() && std::prev(it)->end_ptr() > base) {
     --it;
+  }
+  for (auto check_it = it;
+       check_it != all_blocks_.end() && check_it->begin_ptr() < end;
+       ++check_it) {
+    if (check_it->end_ptr() > base && check_it->IsActive()) {
+      LOG(ERROR) << "VMM V2 BUG release range overlaps ACTIVE block: range=["
+                 << reinterpret_cast<void*>(base) << ","
+                 << reinterpret_cast<void*>(end) << ") active=["
+                 << check_it->ptr_ << ","
+                 << static_cast<void*>(check_it->end_ptr())
+                 << ") active_size=" << check_it->size_;
+    }
   }
   auto insert_pos = all_blocks_.end();
   while (it != all_blocks_.end()) {

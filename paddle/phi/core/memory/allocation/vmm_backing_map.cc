@@ -1123,6 +1123,33 @@ size_t VMMBackingMap::total_mapped_bytes() const {
   return mapped_page_count_ * page_size_;
 }
 
+int VMMBackingMap::DebugVaPageCoverage(VMMDevicePtr va, size_t size) const {
+  std::lock_guard<SpinLock> guard(spinlock_);
+  if (!configured_ || size == 0 || page_size_ == 0 || va < base_ ||
+      va + size < va || va + size > base_ + size_) {
+    return 0;
+  }
+  const size_t start = (va - base_) / page_size_;
+  const size_t last = (va + size - 1 - base_) / page_size_;
+  size_t mapped = 0;
+  size_t total = 0;
+  for (size_t i = start; i <= last && i < pages_.size(); ++i, ++total) {
+    if (pages_[i].mapped) {
+      ++mapped;
+    }
+  }
+  if (total == 0) {
+    return 0;
+  }
+  if (mapped == total) {
+    return 1;
+  }
+  if (mapped == 0) {
+    return -1;
+  }
+  return 0;
+}
+
 }  // namespace allocation
 }  // namespace memory
 }  // namespace paddle
