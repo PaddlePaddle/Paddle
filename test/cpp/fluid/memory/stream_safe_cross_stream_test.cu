@@ -26,10 +26,13 @@
 #endif
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/backends/gpu/gpu_info.h"
+#include "paddle/phi/common/memory_utils.h"
 #include "paddle/phi/core/cuda_stream.h"
+#include "paddle/phi/core/memory/allocation/allocator_facade.h"
 #include "paddle/phi/core/memory/allocation/auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/cuda_allocator.h"
 #include "paddle/phi/core/memory/allocation/stream_safe_cuda_allocator.h"
+#include "paddle/phi/core/memory/malloc.h"
 
 #if defined(PADDLE_WITH_CUDA) || defined(PADDLE_WITH_HIP)
 namespace paddle::memory::allocation {
@@ -237,6 +240,35 @@ class CountingUnderlyingAllocator : public Allocator {
 };
 
 }  // namespace
+
+TEST(StreamSafeCrossStreamTest, MemoryUtilsAllocUsesCurrentStream) {
+  auto& facade = AllocatorFacade::Instance();
+  if (!facade.IsStreamSafeCUDAAllocatorUsed() &&
+      !facade.IsCUDAMallocAsyncAllocatorUsed()) {
+    return;
+  }
+
+  phi::GPUPlace place(0);
+  auto* ctx = static_cast<phi::GPUContext*>(
+      phi::DeviceContextPool::Instance().Get(place));
+  auto* original = ctx->cuda_stream();
+  auto side = MakeNBStream(place);
+  ASSERT_NE(side.raw_stream(), original->raw_stream());
+  {
+    ScopedContextStreamGuard guard(ctx, &side, original);
+    EXPECT_EQ(GetStream(phi::memory_utils::Alloc(place, 256)),
+              side.raw_stream());
+    EXPECT_EQ(GetStream(phi::memory_utils::AllocShared(place, 256)),
+              side.raw_stream());
+    EXPECT_EQ(GetStream(phi::memory_utils::Alloc(
+                  place, 256, phi::Stream(original->id()))),
+              original->raw_stream());
+  }
+  EXPECT_EQ(GetStream(phi::memory_utils::Alloc(place, 256)),
+            original->raw_stream());
+  EXPECT_EQ(GetStream(phi::memory_utils::AllocShared(place, 256)),
+            original->raw_stream());
+}
 
 TEST(StreamSafeCrossStreamTest, AutoRecordCrossStreamFreeAndReclaim) {
   phi::GPUPlace place(0);

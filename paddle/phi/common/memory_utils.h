@@ -421,12 +421,14 @@ PADDLE_API Allocator::AllocationPtr Alloc(const Place& place,
                                           size_t size,
                                           const Stream& stream);
 
+// Uses the target GPU's current stream when its context is ready.
 PADDLE_API Allocator::AllocationPtr Alloc(const Place& place, size_t size);
 
 std::shared_ptr<Allocation> AllocShared(const Place& place,
                                         size_t size,
                                         const Stream& stream);
 
+// Uses the target GPU's current stream when its context is ready.
 PADDLE_API std::shared_ptr<Allocation> AllocShared(const Place& place,
                                                    size_t size);
 
