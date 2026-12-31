@@ -41,6 +41,12 @@ __global__ void CalculateGrad(T* logits_grad,
         MT m1 = static_cast<MT>(margin1);
         MT m2 = static_cast<MT>(margin2);
 
+        // At either endpoint the angular derivative has a zero denominator.
+        // Evaluate it at the nearest interior value in the computation type.
+        if (x >= one || x <= -one) {
+          const MT bound = nextafter(one, static_cast<MT>(0));
+          x = x > 0 ? bound : -bound;
+        }
         MT d = m1 * sin(m1 * acos(x) + m2) / sqrt(one - x * x);
         logits_grad[i] = static_cast<T>(dout * d);
       }
