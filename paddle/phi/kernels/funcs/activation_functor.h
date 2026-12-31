@@ -1605,18 +1605,21 @@ struct Expm1Functor<ComplexType<T>>
 
 template <typename T>
 struct Expm1GradFunctor : public BaseActivationFunctor<T> {
+  using MT = typename MPTypeTrait<T>::Type;
+
   template <typename Device,
             typename X,
             typename Out,
             typename dOut,
             typename dX>
-  void operator()(Device d, X x UNUSED, Out out, dOut dout, dX dx) const {
-    dx.device(d) = dout * out + dout;
+  void operator()(Device d, X x, Out out UNUSED, dOut dout, dX dx) const {
+    // The forward output can round to -1 even when exp(x) is nonzero.
+    dx.device(d) =
+        (dout.template cast<MT>() * x.template cast<MT>().exp())
+            .template cast<T>();
   }
 
-  static constexpr ActBwdOpFwdDeps FwdDeps() {
-    return ActBwdOpFwdDeps::kDepOut;
-  }
+  static constexpr ActBwdOpFwdDeps FwdDeps() { return kDepX; }
 };
 
 template <typename T>
@@ -1627,11 +1630,13 @@ struct Expm1GradFunctor<ComplexType<T>>
             typename Out,
             typename dOut,
             typename dX>
-  void operator()(Device d, X x UNUSED, Out out, dOut dout, dX dx) const {
-    dx.device(d) = dout * out.unaryExpr(Conj<T>()) + dout;
+  void operator()(Device d, X x, Out out UNUSED, dOut dout, dX dx) const {
+    dx.device(d) = dout * x.unaryExpr([] HOSTDEVICE(ComplexType<T> value) {
+                     return conj(exp(value));
+                   });
   }
 
-  static constexpr ActBwdOpFwdDeps FwdDeps() { return kDepOut; }
+  static constexpr ActBwdOpFwdDeps FwdDeps() { return kDepX; }
 };
 
 // relu(x) = max(x, 0)
@@ -3932,30 +3937,24 @@ struct CudaExpm1Functor<ComplexType<T>>
 
 template <typename T>
 struct CudaExpm1GradFunctor : public BaseActivationFunctor<T> {
-  T one = static_cast<T>(1.0f);
-  // dx = dout * out
-  __device__ __forceinline__ T operator()(const T dout, const T out) const {
-    return dout * (out + one);
+  using MT = typename MPTypeTrait<T>::Type;
+
+  __device__ __forceinline__ T operator()(const T dout, const T x) const {
+    return static_cast<T>(static_cast<MT>(dout) * exp(static_cast<MT>(x)));
   }
 
-  static constexpr ActBwdOpFwdDeps FwdDeps() {
-    return ActBwdOpFwdDeps::kDepOut;
-  }
+  static constexpr ActBwdOpFwdDeps FwdDeps() { return kDepX; }
 };
 
 template <typename T>
 struct CudaExpm1GradFunctor<ComplexType<T>>
     : public BaseActivationFunctor<ComplexType<T>> {
-  ComplexType<T> one = static_cast<ComplexType<T>>(1.0f);
-  // dx = dout * exp(x)
   __device__ __forceinline__ ComplexType<T> operator()(
-      const ComplexType<T> dout, const ComplexType<T> out) const {
-    return static_cast<ComplexType<T>>(dout * (conj(out) + one));
+      const ComplexType<T> dout, const ComplexType<T> x) const {
+    return dout * conj(exp(x));
   }
 
-  static constexpr ActBwdOpFwdDeps FwdDeps() {
-    return ActBwdOpFwdDeps::kDepOut;
-  }
+  static constexpr ActBwdOpFwdDeps FwdDeps() { return kDepX; }
 };
 
 template <typename T>

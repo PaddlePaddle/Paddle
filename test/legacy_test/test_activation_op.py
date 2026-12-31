@@ -362,6 +362,48 @@ class TestExpm1API(unittest.TestCase):
             for place in self.place:
                 run(place)
 
+    def test_small_gradient_dygraph(self):
+        inputs = np.array([-40.0, -2.0, 0.0, 1.0], dtype='float64')
+        upstream = np.array([2.0, -0.5, 3.0, 1.5], dtype='float64')
+        expected = upstream * np.exp(inputs)
+
+        for place in self.place:
+            with paddle.base.dygraph.guard(place):
+                for op in (paddle.expm1, paddle.expm1_):
+                    with self.subTest(place=place, op=op.__name__):
+                        x = paddle.to_tensor(inputs, stop_gradient=False)
+                        # Give the in-place operation a non-leaf input.
+                        out = op(x.clone())
+                        (dx,) = paddle.grad(out, x, paddle.to_tensor(upstream))
+                        np.testing.assert_allclose(
+                            dx.numpy(), expected, rtol=1e-12, atol=0.0
+                        )
+
+    def test_small_gradient_static(self):
+        inputs = np.array([-40.0, -2.0, 0.0, 1.0], dtype='float64')
+        expected = np.exp(inputs)
+        original_prim = core._is_bwd_prim_enabled()
+        try:
+            for use_prim in (False, True):
+                with (
+                    self.subTest(use_prim=use_prim),
+                    paddle.pir_utils.IrGuard(),
+                    paddle.static.program_guard(paddle.static.Program()),
+                ):
+                    core._set_prim_backward_enabled(use_prim)
+                    x = paddle.static.data('x', inputs.shape, dtype='float64')
+                    x.stop_gradient = False
+                    (dx,) = paddle.static.gradients(paddle.expm1(x), x)
+                    for place in self.place:
+                        (actual,) = paddle.static.Executor(place).run(
+                            feed={'x': inputs}, fetch_list=[dx]
+                        )
+                        np.testing.assert_allclose(
+                            actual, expected, rtol=1e-12, atol=0.0
+                        )
+        finally:
+            core._set_prim_backward_enabled(original_prim)
+
 
 class Test_Expm1_Op_Int(unittest.TestCase):
     def test_api_int(self):

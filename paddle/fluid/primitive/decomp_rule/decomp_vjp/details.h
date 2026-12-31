@@ -2714,10 +2714,15 @@ void where_grad(const Tensor& condition,
 }
 
 template <typename T>
-void expm1_grad(const Tensor& out, const Tensor& out_grad, Tensor* x_grad) {
+void expm1_grad(const Tensor& x, const Tensor& out_grad, Tensor* x_grad) {
   if (x_grad) {
-    Tensor x_grad_tmp = out_grad * out + out_grad;
-    set_output<T>(x_grad_tmp, x_grad);
+    auto derivative = exp<T>(ConvertToMT<T>(x));
+    if (x.dtype() == DataType::COMPLEX64 || x.dtype() == DataType::COMPLEX128) {
+      derivative = conj<T>(derivative);
+    }
+    set_output<T>(
+        ConvertToOrig<T>(ConvertToMT<T>(out_grad) * derivative, x.dtype()),
+        x_grad);
   }
 }
 
