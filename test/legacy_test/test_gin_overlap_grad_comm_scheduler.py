@@ -5853,5 +5853,284 @@ class TestMesh2DAutoRecvPool(SingleProcessTestCase):
         )
 
 
+class TestGinOverlapBindingsApi(unittest.TestCase):
+    def test_release_signature_and_bucket_size_limit_blocker_constant(self):
+        core_gin = getattr(paddle.base.core, "gin_overlap", None)
+        if core_gin is None:
+            self.skipTest("built without WITH_GIN_OVERLAP")
+        self.assertEqual(core_gin.PROF_BLOCKER_DONE, -1)
+        self.assertEqual(core_gin.PROF_BLOCKER_NOT_READY, 0)
+        self.assertEqual(core_gin.PROF_BLOCKER_PREV_OP_PENDING, 7)
+        self.assertEqual(core_gin.PROF_BLOCKER_OP_NOT_SELECTED, 8)
+        self.assertEqual(core_gin.PROF_BLOCKER_BUCKET_SIZE_LIMIT, 17)
+        doc = core_gin.GinGradCommScheduler.release.__doc__ or ""
+        self.assertIn("max_bucket_bytes", doc)
+        self.assertIn("intra_sum_blocks", doc)
+        self.assertIn("final_sum_blocks", doc)
+
+
+class _SlotsScheduler:
+    """Mimics pybind11 C++ GinGradCommScheduler without __dict__."""
+
+    __slots__ = ("finish_timeouts", "ready")
+
+    def __init__(self):
+        self.ready = []
+        self.finish_timeouts = []
+
+    def bucket_ready(self, bucket_index, scale):
+        self.ready.append((bucket_index, scale))
+
+    def finish_step(self, timeout):
+        self.finish_timeouts.append(timeout)
+
+
+class _ProxyScheduler:
+    """Mimics a profiler wrapper exposing the real scheduler on ._real."""
+
+    __slots__ = ("_real",)
+
+    def __init__(self, real):
+        self._real = real
+
+    def bucket_ready(self, bucket_index, scale):
+        self._real.bucket_ready(bucket_index, scale)
+
+    def finish_step(self, timeout):
+        self._real.finish_step(timeout)
+
+
+class TestTriggerCallbacksAndBucketCounts(unittest.TestCase):
+    def setUp(self):
+        self._orig_callbacks = list(gcs._trigger_callbacks)
+        self._orig_counts = {
+            k: list(v) for k, v in gcs._scheduler_bucket_counts.items()
+        }
+        gcs._trigger_callbacks.clear()
+        gcs._scheduler_bucket_counts.clear()
+        self.addCleanup(self._restore_globals)
+
+    def _restore_globals(self):
+        gcs._trigger_callbacks[:] = self._orig_callbacks
+        gcs._scheduler_bucket_counts.clear()
+        gcs._scheduler_bucket_counts.update(self._orig_counts)
+
+    def test_reexports_from_package_init(self):
+        import paddle.distributed.communication.gin_overlap as gin_pkg
+
+        for name in (
+            "register_trigger_callback",
+            "unregister_trigger_callback",
+            "notify_trigger",
+            "set_scheduler_total_buckets",
+            "get_scheduler_reported_count",
+        ):
+            self.assertIs(getattr(gin_pkg, name), getattr(gcs, name))
+
+    def test_register_unregister_and_notify_trigger(self):
+        events = []
+
+        def cb_a(ev):
+            events.append(("a", ev))
+
+        def cb_b(ev):
+            events.append(("b", ev))
+            gcs.unregister_trigger_callback(cb_b)
+
+        # No-op when no callback is registered.
+        gcs.notify_trigger("ignored")
+        self.assertEqual(events, [])
+
+        gcs.register_trigger_callback(cb_a)
+        gcs.register_trigger_callback(cb_a)  # deduplicated
+        gcs.register_trigger_callback(cb_b)
+        gcs.notify_trigger("ev1")
+        self.assertEqual(events, [("a", "ev1"), ("b", "ev1")])
+
+        # cb_b unregistered itself during ev1; cb_a still fires.
+        gcs.notify_trigger("ev2")
+        self.assertEqual(events, [("a", "ev1"), ("b", "ev1"), ("a", "ev2")])
+
+        gcs.unregister_trigger_callback(cb_a)
+        gcs.unregister_trigger_callback(cb_a)  # no-op when absent
+        gcs.notify_trigger("ev3")
+        self.assertEqual(events, [("a", "ev1"), ("b", "ev1"), ("a", "ev2")])
+
+    def test_bucket_ready_and_finish_step_events_multi_step(self):
+        events = []
+        gcs.register_trigger_callback(events.append)
+
+        sched = RecordingScheduler()
+        gcs.set_scheduler_total_buckets(sched, 3)
+        self.assertEqual(sched.total_buckets, 3)
+        self.assertEqual(sched.reported_count, 0)
+        self.assertEqual(gcs.get_scheduler_reported_count(sched), 0)
+
+        buckets = [
+            owned_bucket(_gin_scheduler=sched, _gin_bucket_index=i)
+            for i in range(3)
+        ]
+
+        with mock.patch.object(
+            gcs,
+            "_sharding_configs",
+            lambda: sharding_config(gin_overlap_timeout=15),
+        ):
+            for _step in range(2):
+                for b in buckets:
+                    b._gin_reported = False
+                events.clear()
+
+                gcs.bucket_ready(buckets[0], gcs.dist.ReduceOp.SUM)
+                gcs.bucket_ready(buckets[0], gcs.dist.ReduceOp.SUM)  # duplicate
+                self.assertEqual(events, ["first_bucket_ready"])
+                self.assertEqual(gcs.get_scheduler_reported_count(sched), 1)
+                self.assertEqual(sched.reported_count, 1)
+
+                gcs.bucket_ready(buckets[1], gcs.dist.ReduceOp.SUM)
+                self.assertEqual(events, ["first_bucket_ready"])
+                self.assertEqual(gcs.get_scheduler_reported_count(sched), 2)
+
+                gcs.bucket_ready(buckets[2], gcs.dist.ReduceOp.SUM)
+                self.assertEqual(
+                    events, ["first_bucket_ready", "all_buckets_ready"]
+                )
+                self.assertEqual(gcs.get_scheduler_reported_count(sched), 3)
+
+                opt = SimpleNamespace(_gin_scheduler=sched)
+                gcs.finish_step(opt)
+                self.assertEqual(
+                    events,
+                    ["first_bucket_ready", "all_buckets_ready", "finish_step"],
+                )
+                self.assertEqual(gcs.get_scheduler_reported_count(sched), 0)
+                self.assertEqual(sched.reported_count, 0)
+
+    def test_single_bucket_and_bucket_fallback_total(self):
+        events = []
+        gcs.register_trigger_callback(events.append)
+
+        sched = _SlotsScheduler()
+        # Do not pre-call set_scheduler_total_buckets; rely on bucket fallback.
+        b = owned_bucket(
+            _gin_scheduler=sched,
+            _gin_bucket_index=0,
+            _gin_total_buckets=1,
+        )
+        gcs.bucket_ready(b, gcs.dist.ReduceOp.SUM)
+        self.assertEqual(events, ["first_bucket_ready", "all_buckets_ready"])
+        self.assertEqual(gcs.get_scheduler_reported_count(sched), 1)
+
+    def test_slots_scheduler_and_proxy_unwrapping(self):
+        events = []
+        gcs.register_trigger_callback(events.append)
+
+        real = _SlotsScheduler()
+        proxy = _ProxyScheduler(real)
+        self.assertFalse(hasattr(real, "__dict__"))
+        self.assertFalse(hasattr(proxy, "__dict__"))
+
+        gcs.set_scheduler_total_buckets(real, 2)
+        b0 = owned_bucket(_gin_scheduler=proxy, _gin_bucket_index=0)
+        b1 = owned_bucket(_gin_scheduler=proxy, _gin_bucket_index=1)
+
+        gcs.bucket_ready(b0, gcs.dist.ReduceOp.SUM)
+        self.assertEqual(gcs.get_scheduler_reported_count(real), 1)
+        self.assertEqual(gcs.get_scheduler_reported_count(proxy), 1)
+        self.assertEqual(events, ["first_bucket_ready"])
+
+        gcs.bucket_ready(b1, gcs.dist.ReduceOp.SUM)
+        self.assertEqual(gcs.get_scheduler_reported_count(real), 2)
+        self.assertEqual(gcs.get_scheduler_reported_count(proxy), 2)
+        self.assertEqual(events, ["first_bucket_ready", "all_buckets_ready"])
+
+        opt = SimpleNamespace(_gin_scheduler=proxy)
+        with mock.patch.object(
+            gcs,
+            "_sharding_configs",
+            lambda: sharding_config(gin_overlap_timeout=5),
+        ):
+            gcs.finish_step(opt)
+        self.assertEqual(gcs.get_scheduler_reported_count(real), 0)
+        self.assertEqual(gcs.get_scheduler_reported_count(proxy), 0)
+        self.assertEqual(
+            events,
+            ["first_bucket_ready", "all_buckets_ready", "finish_step"],
+        )
+
+    def test_finish_step_resets_count_on_exception(self):
+        events = []
+        gcs.register_trigger_callback(events.append)
+
+        sched = RecordingScheduler()
+
+        def _boom(timeout):
+            raise RuntimeError("timeout")
+
+        sched.finish_step = _boom
+        gcs.set_scheduler_total_buckets(sched, 2)
+        b0 = owned_bucket(_gin_scheduler=sched, _gin_bucket_index=0)
+        gcs.bucket_ready(b0, gcs.dist.ReduceOp.SUM)
+        self.assertEqual(gcs.get_scheduler_reported_count(sched), 1)
+
+        opt = SimpleNamespace(_gin_scheduler=sched)
+        with (
+            mock.patch.object(
+                gcs,
+                "_sharding_configs",
+                lambda: sharding_config(gin_overlap_timeout=5),
+            ),
+            self.assertRaisesRegex(RuntimeError, "timeout"),
+        ):
+            gcs.finish_step(opt)
+        self.assertEqual(gcs.get_scheduler_reported_count(sched), 0)
+        self.assertEqual(sched.reported_count, 0)
+        self.assertEqual(events, ["first_bucket_ready"])
+
+
+class TestBuildInitializesBucketCounts(BuildTestCase):
+    def setUp(self):
+        super().setUp()
+        self._orig_callbacks = list(gcs._trigger_callbacks)
+        self._orig_counts = {
+            k: list(v) for k, v in gcs._scheduler_bucket_counts.items()
+        }
+        gcs._trigger_callbacks.clear()
+        gcs._scheduler_bucket_counts.clear()
+        self.addCleanup(self._restore_globals)
+
+    def _restore_globals(self):
+        gcs._trigger_callbacks[:] = self._orig_callbacks
+        gcs._scheduler_bucket_counts.clear()
+        gcs._scheduler_bucket_counts.update(self._orig_counts)
+
+    def test_build_sets_total_buckets_and_fires_step_events(self):
+        events = []
+        gcs.register_trigger_callback(events.append)
+
+        opt = self.v2_opt()
+        sched = gcs.build_grad_comm_scheduler(opt)
+        expected_total = len(DENSE_NUMELS) + len(EXPERT_NUMELS)
+        self.assertEqual(len(opt._gin_buckets), expected_total)
+        self.assertEqual(sched.total_buckets, expected_total)
+        self.assertEqual(gcs.get_scheduler_reported_count(sched), 0)
+        for b in opt._gin_buckets:
+            self.assertEqual(b._gin_total_buckets, expected_total)
+
+        for b in opt._gin_buckets:
+            gcs.bucket_ready(b, gcs.dist.ReduceOp.AVG)
+        self.assertEqual(
+            gcs.get_scheduler_reported_count(sched), expected_total
+        )
+        self.assertEqual(events, ["first_bucket_ready", "all_buckets_ready"])
+
+        gcs.finish_step(opt)
+        self.assertEqual(gcs.get_scheduler_reported_count(sched), 0)
+        self.assertEqual(
+            events,
+            ["first_bucket_ready", "all_buckets_ready", "finish_step"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

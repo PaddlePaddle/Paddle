@@ -70,6 +70,7 @@ py::object StepProfileToPy(const GinStepProfile& prof) {
   d["dense_ranks_per_node"] = prof.dense_ranks_per_node;
   d["dense_num_nodes"] = prof.dense_num_nodes;
   d["expert_size"] = prof.expert_size;
+  d["window_marks_recorded"] = prof.window_marks_recorded;
   d["bwd_end_ms"] = prof.has_bwd_end ? py::cast(prof.bwd_end_ms) : py::none();
   d["finish_end_ms"] = prof.finish_end_ms;
 
@@ -119,6 +120,7 @@ py::object StepProfileToPy(const GinStepProfile& prof) {
     wd["ops_mask"] = wp.ops_mask;
     wd["intra_blocks"] = wp.intra_blocks;
     wd["final_blocks"] = wp.final_blocks;
+    wd["max_bucket_bytes"] = wp.max_bucket_bytes;
     // Fixed 7-slot released and 6-slot blockers layouts; see GinWindowProfile.
     py::list rel;
     for (int v : wp.released) rel.append(v);
@@ -302,6 +304,8 @@ void BindGinOverlapApi(py::module* m) {
       static_cast<int>(distributed::kGinProfBlockerPrevOpPending);
   gin.attr("PROF_BLOCKER_OP_NOT_SELECTED") =
       static_cast<int>(distributed::kGinProfBlockerOpNotSelected);
+  gin.attr("PROF_BLOCKER_BUCKET_SIZE_LIMIT") =
+      static_cast<int>(distributed::kGinProfBlockerBucketSizeLimit);
 
   py::class_<GinGradCommScheduler>(gin, "GinGradCommScheduler", R"DOC(
       Releases the stages of the gradient buckets of a sharding-stage1
@@ -346,8 +350,9 @@ void BindGinOverlapApi(py::module* m) {
       .def("release",
            &GinGradCommScheduler::Release,
            py::arg("ops"),
-           py::arg("intra_sum_blocks"),
-           py::arg("final_sum_blocks"),
+           py::arg("intra_sum_blocks") = 0,
+           py::arg("final_sum_blocks") = 0,
+           py::arg("max_bucket_bytes") = static_cast<int64_t>(0),
            py::call_guard<py::gil_scoped_release>())
       .def("release_async",
            &GinGradCommScheduler::ReleaseAsync,

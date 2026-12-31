@@ -690,10 +690,13 @@ def _assert_step_profile(
     assert prof["finish_end_ms"] >= prof["bwd_end_ms"], prof
     assert prof["finish_cpu_ms"]["total_ms"] >= 0.0, prof["finish_cpu_ms"]
     assert len(prof["windows"]) >= 2, prof["windows"]
+    assert prof["window_marks_recorded"] == 1, prof
     w0, w1 = prof["windows"][0], prof["windows"][1]
-    assert w0["gpu_ms"] is not None and w0["gpu_ms"] >= 0.0, w0
+    # w0 released 0 buckets, so the window mark was lazily skipped.
+    assert w0["gpu_ms"] is None, w0
     assert w0["ops_mask"] == partial_mask, w0
     assert w0["intra_blocks"] == 16 and w0["final_blocks"] == 0, w0
+    assert w0["max_bucket_bytes"] == 0, w0
     assert w0["released"] == [0] * 7, w0
     assert w0["blockers"] == [
         gin_core.PROF_BLOCKER_NOT_READY,
@@ -703,7 +706,7 @@ def _assert_step_profile(
         gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
         gin_core.PROF_BLOCKER_OP_NOT_SELECTED,
     ], w0
-    assert w1["gpu_ms"] is not None and w1["gpu_ms"] >= w0["gpu_ms"], (w0, w1)
+    assert w1["gpu_ms"] is not None and w1["gpu_ms"] >= 0.0, (w0, w1)
     assert w1["ops_mask"] == all_ops_mask, w1
     assert w1["intra_blocks"] == 16 and w1["final_blocks"] == 64, w1
     assert len(w1["released"]) == 7 and len(w1["blockers"]) == 6, w1

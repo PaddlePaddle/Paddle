@@ -22,8 +22,9 @@ windows (for example the DeepEP callbacks of a MoE layer) drives it through
 ``grad_comm_scheduler.scheduler`` (None when gin_overlap is off; read it on the grad_comm_scheduler module
 each time, it is not re-exported here because an imported copy would stay None):
 
-  - ``release(ops, intra_sum_blocks, final_sum_blocks)``: in a window, release what the ops in ``ops`` can release
-    now; the two counts are the grid sizes of the INTRA_SUM / FINAL_SUM kernels.
+  - ``release(ops, intra_sum_blocks=0, final_sum_blocks=0, max_bucket_bytes=0)``: in a window, release what the ops in
+    ``ops`` can release now; the two block counts are the grid sizes of the INTRA_SUM / FINAL_SUM kernels, and a
+    positive ``max_bucket_bytes`` skips COMM releases for buckets larger than the byte threshold (0 = unlimited).
   - ``release_async(intra_sum_blocks, final_sum_blocks)``: after the last window of the step, hand the rest over to
     the proxy thread.
   - ``completed_steps()``: number of finished steps (read-only).
@@ -40,6 +41,11 @@ from .grad_comm_scheduler import (  # noqa: F401
     PUT,
     GinGradCommScheduler,
     build_grad_comm_scheduler,
+    get_scheduler_reported_count,
+    notify_trigger,
+    register_trigger_callback,
+    set_scheduler_total_buckets,
+    unregister_trigger_callback,
 )
 
 __all__ = []

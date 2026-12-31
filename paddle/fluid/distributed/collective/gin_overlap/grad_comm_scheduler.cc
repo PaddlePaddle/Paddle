@@ -131,6 +131,8 @@ const char* CounterName(int counter) {
       return "mesh2d row gather arrival";
     case kCounterColGatherArrive:
       return "mesh2d col gather arrival";
+    case kGinProfBlockerBucketSizeLimit:
+      return "bucket size limit";
     default:
       return "?";
   }
@@ -746,6 +748,33 @@ int GinGradCommScheduler::GlobalRank(int kind) const {
       col_groups_[kind].rank, row_group.node_index, row_group.rank_in_node);
 }
 
+int64_t GinGradCommScheduler::BucketTotalBytes(int bucket) const {
+  const GinBucketDesc& desc = buckets_[bucket];
+  return desc.shard_numel * kFloatBytes *
+         static_cast<int64_t>(TotalSize(desc.kind));
+}
+
+bool GinGradCommScheduler::BucketExceedsLimit(int bucket) const {
+  return max_bucket_bytes_ > 0 && BucketTotalBytes(bucket) > max_bucket_bytes_;
+}
+
+cudaEvent_t GinGradCommScheduler::EnsureWindowMark() {
+  if (current_mark_ != nullptr) return current_mark_;
+  const int slot = window_mark_index_;
+  window_mark_index_ = (slot + 1) % static_cast<int>(window_marks_.size());
+  const cudaStream_t compute_stream = ComputeStream(device_id_);
+  PADDLE_ENFORCE_GPU_SUCCESS(
+      cudaEventRecord(window_marks_[slot], compute_stream));
+  current_mark_ = window_marks_[slot];
+  ++window_marks_recorded_;
+  if (step_prof_active_ && prof_current_window_ >= 0 &&
+      prof_current_window_ < kMaxProfWindows) {
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaEventRecord(
+        prof_window_mark_events_[prof_current_window_], compute_stream));
+  }
+  return current_mark_;
+}
+
 // Acquire load of a u64 counter of this rank's host window, always from
 // memory.
 uint64_t GinGradCommScheduler::HostCounter(const Group& group,
@@ -884,6 +913,16 @@ bool GinGradCommScheduler::BlockedMeshSlotFree(int kind,
 // free.
 bool GinGradCommScheduler::BlockedIntraCopy(int bucket,
                                             Blocker* blocker) const {
+  if (BucketExceedsLimit(bucket)) {
+    if (blocker) {
+      *blocker = Blocker{kGinProfBlockerBucketSizeLimit,
+                         -1,
+                         -1,
+                         static_cast<uint64_t>(BucketTotalBytes(bucket)),
+                         static_cast<uint64_t>(max_bucket_bytes_)};
+    }
+    return true;
+  }
   const uint64_t target =
       CreditTarget(static_cast<int>(orders_[kGinDenseBucket].size()),
                    position_[bucket],
@@ -929,6 +968,16 @@ bool GinGradCommScheduler::BlockedIntraSum(int bucket, Blocker* blocker) const {
 bool GinGradCommScheduler::BlockedPut(int kind,
                                       int bucket,
                                       Blocker* blocker) const {
+  if (BucketExceedsLimit(bucket)) {
+    if (blocker) {
+      *blocker = Blocker{kGinProfBlockerBucketSizeLimit,
+                         -1,
+                         -1,
+                         static_cast<uint64_t>(BucketTotalBytes(bucket)),
+                         static_cast<uint64_t>(max_bucket_bytes_)};
+    }
+    return true;
+  }
   const bool is_dense = kind == kGinDenseBucket;
   const uint64_t target = CreditTarget(static_cast<int>(orders_[kind].size()),
                                        position_[bucket],
@@ -960,6 +1009,16 @@ bool GinGradCommScheduler::BlockedRowSum(int kind,
 bool GinGradCommScheduler::BlockedColPut(int kind,
                                          int bucket,
                                          Blocker* blocker) const {
+  if (BucketExceedsLimit(bucket)) {
+    if (blocker) {
+      *blocker = Blocker{kGinProfBlockerBucketSizeLimit,
+                         -1,
+                         -1,
+                         static_cast<uint64_t>(BucketTotalBytes(bucket)),
+                         static_cast<uint64_t>(max_bucket_bytes_)};
+    }
+    return true;
+  }
   const uint64_t target = CreditTarget(static_cast<int>(orders_[kind].size()),
                                        position_[bucket],
                                        buckets_[bucket].col_recv_depth);
@@ -1036,12 +1095,13 @@ int GinGradCommScheduler::SubmitRingPuts(int bucket,
                                          cudaEvent_t prev_event,
                                          cudaEvent_t done_event,
                                          int prof_op) {
+  const cudaEvent_t mark = EnsureWindowMark();
   if (prev_event != nullptr) {
     PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(stream, prev_event, 0));
   }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream, ready_event_[bucket], 0));
-  PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(stream, current_mark_, 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(stream, mark, 0));
   if (step_prof_active_) {
     RecordOpProfileStart(prof_op, bucket, stream);
   }
@@ -1094,10 +1154,10 @@ void GinGradCommScheduler::SubmitIntraCopy(int bucket) {
   const int rank_in_node = group.rank_in_node;
   if (ranks_per_node < 2) return;
   const int64_t block_bytes = bucket_desc.shard_numel * kFloatBytes;
+  const cudaEvent_t mark = EnsureWindowMark();
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_intra_copy_, ready_event_[bucket], 0));
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaStreamWaitEvent(stream_intra_copy_, current_mark_, 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(stream_intra_copy_, mark, 0));
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfIntraCopy, bucket, stream_intra_copy_);
   }
@@ -1168,10 +1228,10 @@ void GinGradCommScheduler::SubmitIntraSum(int bucket) {
   const GinBucketDesc& bucket_desc = buckets_[bucket];
   const int ranks_per_node = group.ranks_per_node;
   const int rank_in_node = group.rank_in_node;
+  const cudaEvent_t mark = EnsureWindowMark();
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_intra_sum_, ready_event_[bucket], 0));
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaStreamWaitEvent(stream_intra_sum_, current_mark_, 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(stream_intra_sum_, mark, 0));
   if (mesh_enabled_[kGinDenseBucket]) {
     WaitPrevRingSlot(orders_[kGinDenseBucket],
                      bucket,
@@ -1289,14 +1349,14 @@ void GinGradCommScheduler::SubmitMeshRowSum(int kind, int bucket) {
       static_cast<int64_t>(mesh_rows) * bucket_desc.shard_numel;
   const int64_t row_block_bytes = row_block_numel * kFloatBytes;
   const int64_t row_recv_offset = bucket_desc.recv_offset[RecvSlot(kind)];
+  const cudaEvent_t mark = EnsureWindowMark();
   if (has_row_send) {
     PADDLE_ENFORCE_GPU_SUCCESS(
         cudaStreamWaitEvent(stream_final_sum_, event_intra_sum_[bucket], 0));
   }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_final_sum_, ready_event_[bucket], 0));
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaStreamWaitEvent(stream_final_sum_, current_mark_, 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(stream_final_sum_, mark, 0));
   WaitPrevRingSlot(orders_[kind],
                    bucket,
                    bucket_desc.col_work_depth,
@@ -1364,14 +1424,14 @@ void GinGradCommScheduler::SubmitFinalSum(int kind, int bucket) {
   cudaEvent_t prev_event =
       is_mesh ? event_row_sum_[bucket]
               : (is_dense ? event_intra_sum_[bucket] : nullptr);
+  const cudaEvent_t mark = EnsureWindowMark();
   if (prev_event != nullptr) {
     PADDLE_ENFORCE_GPU_SUCCESS(
         cudaStreamWaitEvent(stream_final_sum_, prev_event, 0));
   }
   PADDLE_ENFORCE_GPU_SUCCESS(
       cudaStreamWaitEvent(stream_final_sum_, ready_event_[bucket], 0));
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaStreamWaitEvent(stream_final_sum_, current_mark_, 0));
+  PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(stream_final_sum_, mark, 0));
   if (step_prof_active_) {
     RecordOpProfileStart(kGinProfFinalSum, bucket, stream_final_sum_);
   }
@@ -1725,15 +1785,18 @@ void GinGradCommScheduler::AfterFinalSum(int bucket, bool in_proxy) {
 }
 
 // GATHER: sends the gathers of the 2D buckets queued in gather_pending_, in
-// release order. The gate stream waits on `mark` (none when null), then per
-// bucket on its final events, and records the bucket's source event, which the
-// gather put waits on. For hierarchical relay entries, defers the inter-node
-// Put to relay_gather_pending_ until all same-node shards arrive.
-bool GinGradCommScheduler::ReleaseGather(cudaEvent_t mark) {
+// release order. When `use_window_mark` is true, the gate stream waits on
+// EnsureWindowMark() (lazily recorded in Release(), or handover_mark_ in
+// RunStep()), then per bucket on its final events, and records the bucket's
+// source event, which the gather put waits on. For hierarchical relay entries,
+// defers the inter-node Put to relay_gather_pending_ until all same-node shards
+// arrive.
+bool GinGradCommScheduler::ReleaseGather(bool use_window_mark) {
   if (gather_pending_.empty()) return false;
-  if (mark != nullptr) {
+  if (use_window_mark) {
     Submit(
         kGinOpGather, gather_[gather_pending_.front()].gather_desc.bucket, [&] {
+          const cudaEvent_t mark = EnsureWindowMark();
           PADDLE_ENFORCE_GPU_SUCCESS(
               cudaStreamWaitEvent(stream_gather_gate_, mark, 0));
         });
@@ -1805,7 +1868,7 @@ bool GinGradCommScheduler::BlockedRelayGather(int entry,
   return false;
 }
 
-bool GinGradCommScheduler::ReleaseRelayGathers() {
+bool GinGradCommScheduler::ReleaseRelayGathers(bool use_window_mark) {
   if (relay_gather_pending_.empty()) return false;
   bool released = false;
   std::vector<int> still_pending;
@@ -1832,6 +1895,11 @@ bool GinGradCommScheduler::ReleaseRelayGathers() {
     }
     const int bucket = gather_[entry].gather_desc.bucket;
     Submit(kGinOpGather, bucket, [&] {
+      if (use_window_mark) {
+        const cudaEvent_t mark = EnsureWindowMark();
+        PADDLE_ENFORCE_GPU_SUCCESS(
+            cudaStreamWaitEvent(stream_gather_put_, mark, 0));
+      }
       SubmitGatherPut(entry, relay_wait_event_[entry]);
     });
     released = true;
@@ -1862,6 +1930,7 @@ void GinGradCommScheduler::StartProxy(int intra_sum_blocks,
   current_mark_ = handover_mark_;
   intra_sum_blocks_ = intra_sum_blocks;
   final_sum_blocks_ = final_sum_blocks;
+  max_bucket_bytes_ = 0;
   prof_in_proxy_ = true;
   prof_current_window_ = -1;
   abort_ = false;
@@ -1933,7 +2002,8 @@ void GinGradCommScheduler::BucketReady(int bucket, float scale) {
 
 void GinGradCommScheduler::Release(int ops,
                                    int intra_sum_blocks,
-                                   int final_sum_blocks) {
+                                   int final_sum_blocks,
+                                   int64_t max_bucket_bytes) {
   PADDLE_ENFORCE_EQ(ops != 0 && (ops & ~kAllOps) == 0,
                     true,
                     common::errors::InvalidArgument(
@@ -1951,16 +2021,27 @@ void GinGradCommScheduler::Release(int ops,
           "and not negative otherwise.",
           intra_sum_blocks,
           final_sum_blocks));
+  PADDLE_ENFORCE_GE(
+      max_bucket_bytes,
+      0,
+      common::errors::InvalidArgument(
+          "Release() got max_bucket_bytes %d; it must be non-negative "
+          "(0 means unlimited).",
+          max_bucket_bytes));
   std::lock_guard<std::mutex> lock(mutex_);
   if (state_ != kIdle) return;
-  const int slot = window_mark_index_;
-  window_mark_index_ = (slot + 1) % static_cast<int>(window_marks_.size());
-  const cudaStream_t compute_stream = ComputeStream(device_id_);
-  PADDLE_ENFORCE_GPU_SUCCESS(
-      cudaEventRecord(window_marks_[slot], compute_stream));
-  current_mark_ = window_marks_[slot];
+  current_mark_ = nullptr;
   intra_sum_blocks_ = intra_sum_blocks;
   final_sum_blocks_ = final_sum_blocks;
+  max_bucket_bytes_ = max_bucket_bytes;
+  struct ReleaseScopeGuard {
+    GinGradCommScheduler* self;
+    ~ReleaseScopeGuard() {
+      self->current_mark_ = nullptr;
+      self->max_bucket_bytes_ = 0;
+      self->prof_current_window_ = -1;
+    }
+  } scope_guard{this};
   int win_id = -1;
   // Fixed 7-slot released layout (mesh2d folds COL_PUT into put slots and
   // ROW_SUM into sum slots); see GinWindowProfile::released.
@@ -1976,12 +2057,10 @@ void GinGradCommScheduler::Release(int ops,
   };
   ReleasedCounts before{};
   if (step_prof_active_ || profile_enabled_) {
-    if (!step_prof_active_) ActivateStepProfileLocked(compute_stream);
-    win_id = static_cast<int>(prof_windows_.size());
-    if (win_id < kMaxProfWindows) {
-      PADDLE_ENFORCE_GPU_SUCCESS(
-          cudaEventRecord(prof_window_mark_events_[win_id], compute_stream));
+    if (!step_prof_active_) {
+      ActivateStepProfileLocked(ComputeStream(device_id_));
     }
+    win_id = static_cast<int>(prof_windows_.size());
     prof_in_proxy_ = false;
     prof_current_window_ = win_id;
     before = snapshot_released();
@@ -1995,17 +2074,18 @@ void GinGradCommScheduler::Release(int ops,
   if (ops & kGinOpPut) ReleaseColPut();
   if (ops & kGinOpFinalSum) ReleaseFinalSum(/*in_proxy=*/false);
   if (ops & kGinOpGather) {
-    ReleaseGather(current_mark_);
-    ReleaseRelayGathers();
+    ReleaseGather(/*use_window_mark=*/true);
+    ReleaseRelayGathers(/*use_window_mark=*/true);
   }
 
   if (step_prof_active_ && win_id >= 0) {
     GinWindowProfile wrec;
     wrec.window_id = win_id;
-    wrec.has_gpu_ms = (win_id < kMaxProfWindows);
+    wrec.has_gpu_ms = (current_mark_ != nullptr && win_id < kMaxProfWindows);
     wrec.ops_mask = ops;
     wrec.intra_blocks = intra_sum_blocks;
     wrec.final_blocks = final_sum_blocks;
+    wrec.max_bucket_bytes = max_bucket_bytes;
     const ReleasedCounts after = snapshot_released();
     for (size_t i = 0; i < wrec.released.size(); ++i) {
       wrec.released[i] = after[i] - before[i];
@@ -2040,28 +2120,34 @@ void GinGradCommScheduler::Release(int ops,
         "BlockerSpec count must match GinWindowProfile::blockers");
     for (size_t i = 0; i < std::size(specs); ++i) {
       const BlockerSpec& spec = specs[i];
-      const int kind = spec.queue.kind;
-      const int* upstream_pos = UpstreamPosition(spec.queue.stage, kind);
+      OpQueue queue = spec.queue;
+      int position = spec.position;
+      const int kind = queue.kind;
+      const int num_kind = static_cast<int>(orders_[kind].size());
+      if (queue.stage == OpStage::kPut && mesh_enabled_[kind] &&
+          position >= num_kind && pos_col_put_[kind] < num_kind) {
+        queue.stage = OpStage::kColPut;
+        position = pos_col_put_[kind];
+      }
+      const int* upstream_pos = UpstreamPosition(queue.stage, kind);
       if ((ops & spec.op_bit) == 0) {
         wrec.blockers[i] = kGinProfBlockerOpNotSelected;
-      } else if (spec.position >= static_cast<int>(orders_[kind].size())) {
+      } else if (position >= num_kind) {
         wrec.blockers[i] = kGinProfBlockerDone;
-      } else if (upstream_pos == nullptr ? !ready_[orders_[kind][spec.position]]
-                                         : spec.position >= *upstream_pos) {
+      } else if (upstream_pos == nullptr ? !ready_[orders_[kind][position]]
+                                         : position >= *upstream_pos) {
         wrec.blockers[i] = upstream_pos == nullptr
                                ? kGinProfBlockerNotReady
                                : kGinProfBlockerPrevOpPending;
       } else {
         Blocker blocker;
         wrec.blockers[i] =
-            CheckOpQueueBlocker(
-                spec.queue, orders_[kind][spec.position], &blocker)
+            CheckOpQueueBlocker(queue, orders_[kind][position], &blocker)
                 ? blocker.counter
                 : kGinProfBlockerDone;
       }
     }
     prof_windows_.push_back(wrec);
-    prof_current_window_ = -1;
   }
 }
 
@@ -2105,7 +2191,7 @@ bool GinGradCommScheduler::ConsumePublished() {
 int GinGradCommScheduler::RunStep() {
   // Drain any 2D gathers queued during Release() before hand-over so
   // hierarchical relay peers do not wait until FinishStep().
-  ReleaseGather(current_mark_);
+  ReleaseGather(/*use_window_mark=*/true);
   for (;;) {
     bool took_published = false;
     {
@@ -2116,7 +2202,7 @@ int GinGradCommScheduler::RunStep() {
     bool released = false;
     for (;;) {
       bool released_in_pass = ReleaseFinalSum(/*in_proxy=*/true);
-      released_in_pass |= ReleaseRelayGathers();
+      released_in_pass |= ReleaseRelayGathers(/*use_window_mark=*/false);
       released_in_pass |= ReleaseColPut();
       released_in_pass |= ReleaseRowSum(/*in_proxy=*/true);
       released_in_pass |= ReleasePut();
@@ -2258,7 +2344,7 @@ void GinGradCommScheduler::FinishStep(double timeout_s) {
   // The release state is the caller's again. Gathers of 2D buckets whose
   // FINAL_SUM the caller released but no later GATHER sent go out now,
   // without a mark.
-  ReleaseGather(nullptr);
+  ReleaseGather(/*use_window_mark=*/false);
   const cudaStream_t compute_stream = ComputeStream(device_id_);
   for (int bucket = 0; bucket < num_buckets; ++bucket) {
     JoinBucket(bucket, compute_stream);
@@ -2445,6 +2531,8 @@ void GinGradCommScheduler::ResetStep() {
   bwd_end_recorded_.store(false, std::memory_order_relaxed);
   bwd_end_reached_ = false;
   current_mark_ = nullptr;
+  max_bucket_bytes_ = 0;
+  window_marks_recorded_ = 0;
   err_op_ = 0;
   err_bucket_ = -1;
   err_what_.clear();
@@ -2649,6 +2737,7 @@ void GinGradCommScheduler::SnapshotProfileLocked(
     double finish_total_cpu_ms) {
   last_prof_.valid = prof_anchor_recorded_;
   last_prof_.step = step_ + 1;
+  last_prof_.window_marks_recorded = window_marks_recorded_;
   last_prof_.bwd_end_recorded = prof_bwd_end_recorded_;
   last_prof_.proxy_wait_cpu_ms = proxy_wait_cpu_ms;
   last_prof_.wait_owned_gathers_cpu_ms = wait_owned_gathers_cpu_ms;
@@ -2721,6 +2810,7 @@ GinStepProfile GinGradCommScheduler::GetStepProfile() {
   out.dense_ranks_per_node = groups_[kGinDenseBucket].ranks_per_node;
   out.dense_num_nodes = TotalNumNodes(kGinDenseBucket);
   out.expert_size = out.num_expert > 0 ? TotalSize(kGinExpertBucket) : 0;
+  out.window_marks_recorded = last_prof_.window_marks_recorded;
   out.has_bwd_end = last_prof_.bwd_end_recorded;
   if (out.has_bwd_end) {
     out.bwd_end_ms = elapsed_from_anchor(prof_bwd_end_event_);
@@ -2738,7 +2828,7 @@ GinStepProfile GinGradCommScheduler::GetStepProfile() {
     bp.bucket = b;
     bp.kind = desc.kind;
     bp.shard_bytes = desc.shard_numel * kFloatBytes;
-    bp.total_bytes = bp.shard_bytes * TotalSize(desc.kind);
+    bp.total_bytes = BucketTotalBytes(b);
     const int gidx = gather_index_[b];
     bp.is_2d = (gidx >= 0);
     bp.is_owner = (gidx >= 0 && gather_[gidx].route.is_owner);

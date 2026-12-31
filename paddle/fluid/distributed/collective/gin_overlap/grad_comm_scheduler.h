@@ -280,6 +280,7 @@ enum GinProfBlocker : int {
   kGinProfBlockerLocalFinalSum = 14,
   kGinProfBlockerRowGatherArrive = 15,
   kGinProfBlockerColGatherArrive = 16,
+  kGinProfBlockerBucketSizeLimit = 17,
 };
 
 struct GinWindowProfile {
@@ -289,6 +290,7 @@ struct GinWindowProfile {
   int ops_mask{0};
   int intra_blocks{0};
   int final_blocks{0};
+  int64_t max_bucket_bytes{0};
   // Per-window released op counts (fixed 7-slot layout):
   //   [0] intra_copy
   //   [1] intra_sum
@@ -318,6 +320,7 @@ struct GinStepProfile {
   int dense_ranks_per_node{1};
   int dense_num_nodes{1};
   int expert_size{0};
+  int window_marks_recorded{0};
   bool has_bwd_end{false};
   float bwd_end_ms{0.f};
   float finish_end_ms{0.f};
@@ -342,15 +345,22 @@ class GinGradCommScheduler {
   // publishes the bucket and wakes the proxy thread.
   void BucketReady(int bucket, float scale);
 
-  // Records a mark on the compute stream and tries the selected ops once each
-  // in pipeline order (INTRA_COPY, INTRA_SUM, PUT, FINAL_SUM, GATHER; in
-  // mesh2d, PUT covers ROW_PUT / COL_PUT and FINAL_SUM covers ROW_SUM /
-  // FINAL_SUM), without waiting on remote counters. intra_sum_blocks /
-  // final_sum_blocks are the grid sizes of the INTRA_SUM / FINAL_SUM (and
-  // mesh2d ROW_SUM) kernels released by this call; a count must be positive
-  // when its op is selected. Does nothing unless idle. Raises with the op and
-  // bucket when a submission fails.
-  void Release(int ops, int intra_sum_blocks, int final_sum_blocks);
+  // Tries the selected ops once each in pipeline order (INTRA_COPY, INTRA_SUM,
+  // PUT, FINAL_SUM, GATHER; in mesh2d, PUT covers ROW_PUT / COL_PUT and
+  // FINAL_SUM covers ROW_SUM / FINAL_SUM) without waiting on remote counters,
+  // lazily recording a mark on the compute stream only when at least one op
+  // actually submits GPU work. intra_sum_blocks / final_sum_blocks are the
+  // grid sizes of the INTRA_SUM / FINAL_SUM (and mesh2d ROW_SUM) kernels
+  // released by this call; a count must be positive when its op is selected.
+  // When max_bucket_bytes > 0, COMM queues (INTRA_COPY, PUT, and mesh2d
+  // COL_PUT) stop before releasing a bucket whose total size exceeds
+  // max_bucket_bytes (0 means unlimited; SM sum ops and GATHER are unaffected).
+  // Does nothing unless idle. Raises with the op and bucket when a submission
+  // fails.
+  void Release(int ops,
+               int intra_sum_blocks,
+               int final_sum_blocks,
+               int64_t max_bucket_bytes = 0);
 
   // Hands release over to the proxy thread under a fixed handover mark
   // recorded on the compute stream; the proxy thread loops over the ops until
@@ -486,6 +496,9 @@ class GinGradCommScheduler {
   int TotalSize(int kind) const;
   int TotalNumNodes(int kind) const;
   int GlobalRank(int kind) const;
+  int64_t BucketTotalBytes(int bucket) const;
+  bool BucketExceedsLimit(int bucket) const;
+  cudaEvent_t EnsureWindowMark();
   uint64_t HostCounter(const Group& group, int64_t byte_offset) const;
   uint64_t CreditTarget(int num_buckets, int position, int64_t depth) const;
   const int* UpstreamPosition(OpStage stage, int kind) const;
@@ -552,9 +565,9 @@ class GinGradCommScheduler {
   bool ReleaseRowSum(bool in_proxy);
   bool ReleaseColPut();
   bool ReleaseFinalSum(bool in_proxy);
-  bool ReleaseGather(cudaEvent_t mark);
+  bool ReleaseGather(bool use_window_mark);
   bool BlockedRelayGather(int entry, Blocker* blocker) const;
-  bool ReleaseRelayGathers();
+  bool ReleaseRelayGathers(bool use_window_mark);
   void AfterFinalSum(int bucket, bool in_proxy);
   void MaybeUpgradeTailSumBlocks();
 
@@ -662,6 +675,8 @@ class GinGradCommScheduler {
   cudaEvent_t current_mark_{nullptr};
   int intra_sum_blocks_{0};
   int final_sum_blocks_{0};
+  int64_t max_bucket_bytes_{0};
+  int window_marks_recorded_{0};
   bool bwd_end_reached_{false};
   std::vector<int> gather_pending_;
   std::vector<int> gather_put_entries_;
@@ -729,6 +744,7 @@ class GinGradCommScheduler {
   struct ProfSnapshot {
     bool valid{false};
     int64_t step{0};
+    int window_marks_recorded{0};
     bool bwd_end_recorded{false};
     double proxy_wait_cpu_ms{0.0};
     double wait_owned_gathers_cpu_ms{0.0};
