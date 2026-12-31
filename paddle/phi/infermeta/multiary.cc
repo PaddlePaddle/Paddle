@@ -3914,6 +3914,45 @@ void IndexPutInferMeta(const MetaTensor& x,
       common::errors::InvalidArgument(
           "The rank of input should be less than 7, but received %d.",
           in_dims.size()));
+  PADDLE_ENFORCE_EQ(
+      indices.empty(),
+      false,
+      common::errors::InvalidArgument("Indices cannot be empty."));
+  if (in_dims.size() >= 0) {
+    size_t effective_indices = 0;
+    bool has_unknown_index_rank = false;
+    for (const auto* idx : indices) {
+      PADDLE_ENFORCE_NOT_NULL(
+          idx,
+          common::errors::InvalidArgument(
+              "Index tensor in indices cannot be nullptr."));
+      if (idx->dtype() == DataType::BOOL) {
+        const int idx_rank = idx->dims().size();
+        if (idx_rank < 0) {
+          has_unknown_index_rank = true;
+        } else {
+          PADDLE_ENFORCE_GE(
+              idx_rank,
+              1,
+              common::errors::InvalidArgument(
+                  "the only bool tensor in indices should "
+                  "have number of dimension at least 1"));
+          effective_indices += static_cast<size_t>(idx_rank);
+        }
+      } else {
+        effective_indices += 1;
+      }
+    }
+    if (!has_unknown_index_rank) {
+      PADDLE_ENFORCE_LE(
+          effective_indices,
+          static_cast<size_t>(in_dims.size()),
+          common::errors::InvalidArgument(
+              "Too many indices for tensor of dimension %d (got %zu).",
+              in_dims.size(),
+              effective_indices));
+    }
+  }
   out->share_meta(x);
 }
 

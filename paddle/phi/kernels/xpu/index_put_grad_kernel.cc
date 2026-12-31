@@ -32,6 +32,13 @@ void IndexPutGradKernel(const Context& dev_ctx,
                         bool accumulate,
                         DenseTensor* x_grad,
                         DenseTensor* value_grad) {
+  PADDLE_ENFORCE_EQ(
+      x.dtype(),
+      value.dtype(),
+      common::errors::InvalidArgument(
+          "The data type of tensor value must be same to the data type "
+          "of tensor x."));
+  funcs::ValidateIndexPutIndicesCount(x.dims(), indices_v);
   if (out_grad.numel() == 0) {
     dev_ctx.template Alloc<T>(x_grad);
     // Fill value_grad with 0.
@@ -40,12 +47,6 @@ void IndexPutGradKernel(const Context& dev_ctx,
     }
     return;
   }
-  PADDLE_ENFORCE_EQ(
-      x.dtype(),
-      value.dtype(),
-      common::errors::InvalidArgument(
-          "The data type of tensor value must be same to the data type "
-          "of tensor x."));
   // All bool indices are converted to integers currently
   std::vector<DenseTensor> tmp_args;
   std::vector<const DenseTensor*> int_indices_v =

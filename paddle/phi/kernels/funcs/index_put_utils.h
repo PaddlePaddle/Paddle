@@ -44,6 +44,79 @@ namespace phi {
 
 namespace funcs {
 
+static inline void ValidateIndexPutIndicesCount(
+    const DDim& x_dims, const std::vector<const DenseTensor*>& indices) {
+  PADDLE_ENFORCE_EQ(
+      indices.empty(),
+      false,
+      common::errors::InvalidArgument("Indices cannot be empty."));
+  const int x_rank = x_dims.size();
+  PADDLE_ENFORCE_GE(
+      x_rank,
+      0,
+      common::errors::InvalidArgument(
+          "Dims of input tensor should be non-negative, but received %d.",
+          x_rank));
+  PADDLE_ENFORCE_LE(
+      x_rank,
+      6,
+      common::errors::InvalidArgument(
+          "Dims of input tensor should be less than 7, but received %d.",
+          x_rank));
+  size_t effective_indices = 0;
+  for (const auto* idx : indices) {
+    PADDLE_ENFORCE_NOT_NULL(
+        idx,
+        common::errors::InvalidArgument(
+            "Index tensor in indices cannot be nullptr."));
+    if (idx->dtype() == DataType::BOOL) {
+      const int idx_rank = idx->dims().size();
+      PADDLE_ENFORCE_GE(idx_rank,
+                        1,
+                        common::errors::InvalidArgument(
+                            "the only bool tensor in indices should "
+                            "have number of dimension at least 1"));
+      effective_indices += static_cast<size_t>(idx_rank);
+    } else {
+      effective_indices += 1;
+    }
+  }
+  PADDLE_ENFORCE_LE(
+      effective_indices,
+      static_cast<size_t>(x_rank),
+      common::errors::InvalidArgument(
+          "Too many indices for tensor of dimension %d (got %zu).",
+          x_rank,
+          effective_indices));
+}
+
+static inline void ValidateIndexPutValueBroadcast(
+    const DDim& value_dims, const std::vector<int64_t>& target_dims) {
+  const auto val_vec = vectorize<int64_t>(value_dims);
+  PADDLE_ENFORCE_LE(
+      val_vec.size(),
+      target_dims.size(),
+      common::errors::InvalidArgument(
+          "The rank of value (%zu) must be less than or equal to "
+          "the rank of the indexed target shape (%zu).",
+          val_vec.size(),
+          target_dims.size()));
+  const size_t offset = target_dims.size() - val_vec.size();
+  for (size_t i = 0; i < val_vec.size(); ++i) {
+    const int64_t v_dim = val_vec[i];
+    const int64_t t_dim = target_dims[i + offset];
+    PADDLE_ENFORCE_EQ(
+        v_dim == 1 || v_dim == t_dim,
+        true,
+        common::errors::InvalidArgument(
+            "Shape mismatch: value dimension %lld at axis %zu cannot be "
+            "broadcast to indexed target dimension %lld.",
+            static_cast<long long>(v_dim),
+            i,
+            static_cast<long long>(t_dim)));
+  }
+}
+
 template <typename T, typename Context>
 DenseTensor GetReshapeAndExpandTensor(const Context& dev_ctx,
                                       const DenseTensor& tensor,

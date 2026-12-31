@@ -78,6 +78,9 @@ void LaunchIndexPutKernel(const Context& dev_ctx,
 
   const auto& x_dims = x.dims();
   const int64_t numel = indices[0]->numel();
+  if (numel == 0) {
+    return;
+  }
   auto x_stride = common::stride(x_dims);
 
   int64_t is_single_val_tensor = (value.numel() == 1) ? 0 : INT64_MAX;
@@ -105,26 +108,17 @@ void IndexPutKernel(const Context& dev_ctx,
                     const DenseTensor& value,
                     bool accumulate,
                     DenseTensor* out) {
-  if (out && out->numel() == 0) {
-    dev_ctx.template Alloc<T>(out);
-    return;
-  }
   PADDLE_ENFORCE_EQ(
       x.dtype(),
       value.dtype(),
       common::errors::InvalidArgument(
           "The data type of tensor value must be same to the data type "
           "of tensor x."));
-  PADDLE_ENFORCE_EQ(
-      indices.empty(),
-      false,
-      common::errors::InvalidArgument("Indices cannot be empty."));
-
-  const size_t total_dims = x.dims().size();
-  PADDLE_ENFORCE_LE(total_dims,
-                    6,
-                    common::errors::InvalidArgument(
-                        "Dims of input tensor should be less than 7."));
+  funcs::ValidateIndexPutIndicesCount(x.dims(), indices);
+  if (out && out->numel() == 0) {
+    dev_ctx.template Alloc<T>(out);
+    return;
+  }
 
   std::vector<DenseTensor> tmp_args;
   std::vector<const DenseTensor*> int_indices_v =
@@ -160,6 +154,7 @@ void IndexPutKernel(const Context& dev_ctx,
                                      bd_dim,
                                      &res_dim_v);
   if (value.numel() != 1) {
+    funcs::ValidateIndexPutValueBroadcast(value.dims(), res_dim_v);
     tmp_value_v.emplace_back(DenseTensor(value.dtype()).Resize(res_dim_v));
     ExpandKernel<T, Context>(
         dev_ctx, value, IntArray(res_dim_v), &tmp_value_v[0]);
