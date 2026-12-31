@@ -39,6 +39,9 @@ void CholeskySolveGradKernel(const Context& dev_ctx,
                              bool upper,
                              DenseTensor* dx,
                              DenseTensor* dy) {
+  if (!dx && !dy) {
+    return;
+  }
   if (dout.numel() == 0) {
     if (dx) {
       dev_ctx.template Alloc<T>(dx);
@@ -62,24 +65,33 @@ void CholeskySolveGradKernel(const Context& dev_ctx,
   IntArray x_bst_dims(x_bst_dims_vec);
   IntArray y_bst_dims(y_bst_dims_vec);
 
-  // Tensor broadcast to temp 'y_bst'
+  // dy needs the per-batch solve even when dx is not requested.
+  DenseTensor dx_bst = Empty<T, Context>(dev_ctx, x_bst_dims);
+  CholeskySolveKernel<T, Context>(dev_ctx, dout, y, upper, &dx_bst);
+
+  auto reduce_grad = [&dev_ctx](const DenseTensor& grad_bst,
+                                DenseTensor* grad) {
+    const auto dims = grad->dims();
+    // Adding leading singleton dimensions does not require a reduction.
+    if (grad_bst.numel() == grad->numel()) {
+      Copy<Context>(dev_ctx, grad_bst, dev_ctx.GetPlace(), false, grad);
+    } else {
+      dev_ctx.template Alloc<T>(grad);
+      funcs::MatrixReduceSumFunctor<T, Context> functor;
+      functor(dev_ctx, grad_bst, grad);
+    }
+    grad->Resize(dims);
+  };
+
+  if (dx) {
+    reduce_grad(dx_bst, dx);
+  }
+  if (!dy) {
+    return;
+  }
+
   DenseTensor y_bst = Empty<T, Context>(dev_ctx, y_bst_dims);
   ExpandKernel<T, Context>(dev_ctx, y, y_bst_dims, &y_bst);
-
-  // reuse forward to calculate dx_bst, which is broad_cast of dx
-  DenseTensor dx_bst = Empty<T, Context>(dev_ctx, x_bst_dims);
-  CholeskySolveKernel<T, Context>(dev_ctx, dout, y_bst, upper, &dx_bst);
-
-  // get 'dx' according to 'dx_bst'
-  dx->Resize(x.dims());
-  dev_ctx.template Alloc<T>(dx);
-  if (dx_bst.dims() == x.dims()) {
-    Copy<Context>(dev_ctx, dx_bst, dev_ctx.GetPlace(), false, dx);
-  } else {
-    funcs::MatrixReduceSumFunctor<T, Context> functor;
-    functor(dev_ctx, dx_bst, dx);
-    dx->Resize(x.dims());
-  }
 
   // calculate out's conjugate for complex
   DenseTensor out_conj = Conj<T, Context>(dev_ctx, out);
@@ -131,16 +143,7 @@ void CholeskySolveGradKernel(const Context& dev_ctx,
       dy_bst.data<T>(), 0, !upper, H, W, dy_bst_upper.data<T>());
   y_for_range(tril_triu_functor);
 
-  // get 'dy' according to 'dy_bst'
-  dy->Resize(y.dims());
-  dev_ctx.template Alloc<T>(dy);
-  if (dy_bst_upper.dims() == y.dims()) {
-    Copy<Context>(dev_ctx, dy_bst_upper, dev_ctx.GetPlace(), false, dy);
-  } else {
-    funcs::MatrixReduceSumFunctor<T, Context> functor;
-    functor(dev_ctx, dy_bst_upper, dy);
-    dy->Resize(y.dims());
-  }
+  reduce_grad(dy_bst_upper, dy);
 }
 
 }  // namespace phi
