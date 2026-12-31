@@ -18,6 +18,7 @@
 
 #include "paddle/common/enforce.h"
 #include "paddle/phi/backends/dynload/warprnnt.h"
+#include "paddle/phi/common/place.h"
 #include "paddle/phi/core/dense_tensor.h"
 #include "paddle/phi/core/tensor_utils.h"
 #include "paddle/phi/kernels/empty_kernel.h"
@@ -313,6 +314,102 @@ void WarprnntKernel(const Context& dev_ctx,
                         "greater than zero "
                         "but received %d. ",
                         D));
+
+  const int64_t B_i64 = input.dims()[0];
+  const int64_t Tmax_i64 = input.dims()[1];
+  const int64_t Umax_i64 = input.dims()[2];
+  const int64_t Lmax_i64 = label.dims()[1];
+
+  PADDLE_ENFORCE_EQ(
+      label.dims()[0],
+      B_i64,
+      common::errors::InvalidArgument(
+          "The first dimension of Input(Label) should be equal to batch size "
+          "%d, but received %d.",
+          B_i64,
+          label.dims()[0]));
+  PADDLE_ENFORCE_EQ(
+      input_lengths.dims()[0],
+      B_i64,
+      common::errors::InvalidArgument(
+          "The first dimension of Input(LogitsLength) should be equal to "
+          "batch size %d, but received %d.",
+          B_i64,
+          input_lengths.dims()[0]));
+  PADDLE_ENFORCE_EQ(
+      label_lengths.dims()[0],
+      B_i64,
+      common::errors::InvalidArgument(
+          "The first dimension of Input(LabelLength) should be equal to "
+          "batch size %d, but received %d.",
+          B_i64,
+          label_lengths.dims()[0]));
+
+  auto host_lengths = [&](const DenseTensor& t, DenseTensor* buf) -> const int* {
+    if (t.place().GetType() != AllocationType::CPU) {
+      Copy(dev_ctx, t, CPUPlace(), true, buf);
+      return buf->data<int>();
+    }
+    return t.data<int>();
+  };
+
+  DenseTensor input_lengths_cpu;
+  const int* input_lengths_cpu_data =
+      host_lengths(input_lengths, &input_lengths_cpu);
+
+  DenseTensor label_lengths_cpu;
+  const int* label_lengths_cpu_data =
+      host_lengths(label_lengths, &label_lengths_cpu);
+
+  for (int64_t i = 0; i < B_i64; ++i) {
+    const int64_t input_len = static_cast<int64_t>(input_lengths_cpu_data[i]);
+    PADDLE_ENFORCE_GT(
+        input_len,
+        0,
+        common::errors::InvalidArgument(
+            "Each element of Input(LogitsLength) must be greater than 0, "
+            "but received %d at index %d.",
+            input_len,
+            i));
+    PADDLE_ENFORCE_LE(
+        input_len,
+        Tmax_i64,
+        common::errors::InvalidArgument(
+            "Each element of Input(LogitsLength) must be less than or equal "
+            "to Tmax (%d), but received %d at index %d.",
+            Tmax_i64,
+            input_len,
+            i));
+
+    const int64_t label_len = static_cast<int64_t>(label_lengths_cpu_data[i]);
+    PADDLE_ENFORCE_GE(
+        label_len,
+        0,
+        common::errors::InvalidArgument(
+            "Each element of Input(LabelLength) must be greater than or equal "
+            "to 0, but received %d at index %d.",
+            label_len,
+            i));
+    PADDLE_ENFORCE_LE(
+        label_len,
+        Lmax_i64,
+        common::errors::InvalidArgument(
+            "Each element of Input(LabelLength) must be less than or equal to "
+            "the second dimension of Input(Label) (%d), but received %d at "
+            "index %d.",
+            Lmax_i64,
+            label_len,
+            i));
+    PADDLE_ENFORCE_LT(
+        label_len,
+        Umax_i64,
+        common::errors::InvalidArgument(
+            "Each element of Input(LabelLength) must be less than Umax (%d), "
+            "but received %d at index %d.",
+            Umax_i64,
+            label_len,
+            i));
+  }
 
   warprnntgrad->Resize(input.dims());
   T* warprnntgrad_data = dev_ctx.template Alloc<T>(warprnntgrad);
