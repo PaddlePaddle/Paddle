@@ -1134,6 +1134,197 @@ class TestMatMulOp_BatchBroadcastSymbolic(unittest.TestCase):
         )
 
 
+class TestMatMulGradBroadcastCPUAndGPU(unittest.TestCase):
+    """Regression tests for #75020: unequal-rank and multi-axis batch broadcast
+    backward on CPU/GPU (including stop_gradient=True on one operand and
+    ndim > 6 HandleLargeDim paths)."""
+
+    def _places(self):
+        places = [paddle.CPUPlace()]
+        if paddle.is_compiled_with_cuda():
+            places.append(paddle.CUDAPlace(0))
+        return places
+
+    def _check_broadcast_grad(
+        self,
+        x_shape,
+        y_shape,
+        transpose_x=False,
+        transpose_y=False,
+        x_stop_grad=False,
+        y_stop_grad=False,
+    ):
+        rng = np.random.RandomState(42)
+        x_np = rng.randn(*x_shape).astype("float32")
+        y_np = rng.randn(*y_shape).astype("float32")
+
+        for place in self._places():
+            with paddle.base.dygraph.guard(place):
+                x = paddle.to_tensor(x_np, stop_gradient=x_stop_grad)
+                y = paddle.to_tensor(y_np, stop_gradient=y_stop_grad)
+                out = paddle.matmul(
+                    x, y, transpose_x=transpose_x, transpose_y=transpose_y
+                )
+                loss = out.mean()
+                loss.backward()
+
+                # Reference via explicit tile to full broadcast batch shape
+                out_batch = list(out.shape[:-2])
+                x_tile = [
+                    out_batch[i]
+                    if i < len(out_batch) - (len(x_shape) - 2)
+                    or x_shape[i - (len(out_batch) - (len(x_shape) - 2))] == 1
+                    else 1
+                    for i in range(len(out_batch))
+                ] + [1, 1]
+                y_tile = [
+                    out_batch[i]
+                    if i < len(out_batch) - (len(y_shape) - 2)
+                    or y_shape[i - (len(out_batch) - (len(y_shape) - 2))] == 1
+                    else 1
+                    for i in range(len(out_batch))
+                ] + [1, 1]
+
+                x_ref = paddle.to_tensor(x_np, stop_gradient=x_stop_grad)
+                y_ref = paddle.to_tensor(y_np, stop_gradient=y_stop_grad)
+                x_exp = paddle.tile(
+                    x_ref.reshape([1] * (len(out.shape) - len(x_shape)) + list(x_shape)),
+                    x_tile,
+                )
+                y_exp = paddle.tile(
+                    y_ref.reshape([1] * (len(out.shape) - len(y_shape)) + list(y_shape)),
+                    y_tile,
+                )
+                out_ref = paddle.matmul(
+                    x_exp,
+                    y_exp,
+                    transpose_x=transpose_x,
+                    transpose_y=transpose_y,
+                )
+                out_ref.mean().backward()
+
+                np.testing.assert_allclose(
+                    out.numpy(), out_ref.numpy(), rtol=1e-5, atol=1e-5
+                )
+                if not x_stop_grad:
+                    self.assertEqual(list(x.grad.shape), list(x_shape))
+                    np.testing.assert_allclose(
+                        x.grad.numpy(),
+                        x_ref.grad.numpy(),
+                        rtol=1e-4,
+                        atol=1e-4,
+                    )
+                if not y_stop_grad:
+                    self.assertEqual(list(y.grad.shape), list(y_shape))
+                    np.testing.assert_allclose(
+                        y.grad.numpy(),
+                        y_ref.grad.numpy(),
+                        rtol=1e-4,
+                        atol=1e-4,
+                    )
+
+    def test_issue_75020_repro(self):
+        # Exact issue #75020 repro: x=[12, 9, 3, 7] (frozen), y=[9, 4, 7], transpose_y=True
+        self._check_broadcast_grad(
+            [12, 9, 3, 7],
+            [9, 4, 7],
+            transpose_y=True,
+            x_stop_grad=True,
+            y_stop_grad=False,
+        )
+        # Same shapes with both gradients active
+        self._check_broadcast_grad(
+            [12, 9, 3, 7],
+            [9, 4, 7],
+            transpose_y=True,
+            x_stop_grad=False,
+            y_stop_grad=False,
+        )
+
+    def test_unequal_rank_and_size_one_broadcast(self):
+        # Equal rank with size-1 batch dim
+        self._check_broadcast_grad([12, 9, 3, 7], [1, 9, 4, 7], transpose_y=True)
+        # X lower rank broadcast against Y
+        self._check_broadcast_grad([9, 3, 7], [12, 9, 7, 4])
+        # Multi-axis unequal-rank broadcast (reduce_dim >= y.ndim)
+        self._check_broadcast_grad([2, 3, 4, 5, 6], [1, 6, 7])
+        self._check_broadcast_grad([2, 3, 4, 5, 6], [4, 6, 7])
+
+    def test_large_dim_7d_broadcast(self):
+        # Exercises HandleLargeDim (ndim > 6) on CPU
+        self._check_broadcast_grad([2, 2, 2, 2, 2, 3, 4], [2, 4, 5])
+
+    def test_double_and_triple_grad_unequal_rank_broadcast(self):
+        rng = np.random.RandomState(7)
+        x_np = rng.randn(4, 3, 2, 5).astype("float32")
+        y_np = rng.randn(3, 6, 5).astype("float32")
+        dout_np = rng.randn(4, 3, 2, 6).astype("float32")
+        ddx_in_np = rng.randn(4, 3, 2, 5).astype("float32")
+        ddy_in_np = rng.randn(3, 6, 5).astype("float32")
+        tx_in_np = rng.randn(4, 3, 2, 5).astype("float32")
+        ty_in_np = rng.randn(3, 6, 5).astype("float32")
+        tdout_in_np = rng.randn(4, 3, 2, 6).astype("float32")
+
+        # Analytical NumPy references for out = x @ y^T (broadcast axis 0)
+        dx_ref = np.matmul(dout_np, y_np[None])
+        dy_ref = np.matmul(np.swapaxes(dout_np, -1, -2), x_np).sum(axis=0)
+        d2x_ref = np.matmul(dout_np, ddy_in_np[None])
+        d2y_ref = np.matmul(np.swapaxes(dout_np, -1, -2), ddx_in_np).sum(axis=0)
+        d2dout_ref = np.matmul(
+            ddx_in_np, np.swapaxes(y_np[None], -1, -2)
+        ) + np.matmul(x_np, np.swapaxes(ddy_in_np[None], -1, -2))
+        d3x_ref = np.matmul(tdout_in_np, ddy_in_np[None])
+        d3y_ref = np.matmul(np.swapaxes(tdout_in_np, -1, -2), ddx_in_np).sum(
+            axis=0
+        )
+        d3dout_ref = np.matmul(
+            tx_in_np, np.swapaxes(ddy_in_np[None], -1, -2)
+        ) + np.matmul(ddx_in_np, np.swapaxes(ty_in_np[None], -1, -2))
+
+        for place in self._places():
+            with paddle.base.dygraph.guard(place):
+                x = paddle.to_tensor(x_np, stop_gradient=False)
+                y = paddle.to_tensor(y_np, stop_gradient=False)
+                dout = paddle.to_tensor(dout_np, stop_gradient=False)
+                ddx_in = paddle.to_tensor(ddx_in_np, stop_gradient=False)
+                ddy_in = paddle.to_tensor(ddy_in_np, stop_gradient=False)
+                tx_in = paddle.to_tensor(tx_in_np)
+                ty_in = paddle.to_tensor(ty_in_np)
+                tdout_in = paddle.to_tensor(tdout_in_np)
+
+                out = paddle.matmul(x, y, transpose_y=True)
+                dx, dy = paddle.grad(
+                    [out], [x, y], grad_outputs=[dout], create_graph=True
+                )
+                d2x, d2y, d2dout = paddle.grad(
+                    [dx, dy],
+                    [x, y, dout],
+                    grad_outputs=[ddx_in, ddy_in],
+                    create_graph=True,
+                )
+                d3x, d3y, d3dout = paddle.grad(
+                    [d2x, d2y, d2dout],
+                    [x, y, dout],
+                    grad_outputs=[tx_in, ty_in, tdout_in],
+                )
+
+                for name, got, ref in [
+                    ("dx", dx, dx_ref),
+                    ("dy", dy, dy_ref),
+                    ("d2x", d2x, d2x_ref),
+                    ("d2y", d2y, d2y_ref),
+                    ("d2dout", d2dout, d2dout_ref),
+                    ("d3x", d3x, d3x_ref),
+                    ("d3y", d3y, d3y_ref),
+                    ("d3dout", d3dout, d3dout_ref),
+                ]:
+                    self.assertIsNotNone(got, f"{name} unexpectedly returned None")
+                    self.assertEqual(list(got.shape), list(ref.shape))
+                    np.testing.assert_allclose(
+                        got.numpy(), ref, rtol=1e-4, atol=1e-4
+                    )
+
+
 if __name__ == "__main__":
     paddle.enable_static()
     unittest.main()
