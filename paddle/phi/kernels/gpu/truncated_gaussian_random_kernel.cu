@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/backends/gpu/gpu_info.h"
@@ -40,33 +41,153 @@ namespace phi {
 // keeps the number of template instantiations small.
 constexpr int kTruncatedNormalMaxVecSize = 4;
 
-// Legacy generator, only used when the op carries a non-zero `seed` attribute.
-// It keeps the historical inverse-CDF behavior so that graphs pinning an op
-// seed keep reproducing the same values.
+// Op-seeded generator, used when the op carries a non-zero `seed` attribute.
+// For MT == float (float32 / float16 / bfloat16), it preserves the legacy
+// single-precision inverse-CDF behavior bit-for-bit so graphs pinning an op
+// seed keep reproducing the same values. For MT == double (float64), it
+// intentionally uses full double-precision complementary erfc/erfcinv and
+// Rayleigh tail sampling so extreme tails do not collapse; seeded float64
+// draws remain deterministic within a release but differ from the legacy
+// truncated-float32 formula.
 template <typename T, typename MT>
 struct GPUTruncatedNormal {
+  static constexpr double kSqrt2 = 1.4142135623730950488016887242097;
+
+  enum class TailMode : int {
+    kCentral = 0,
+    kRightTail = 1,
+    kLeftTail = 2,
+    kRightTailFallback = 3,
+    kLeftTailFallback = 4,
+  };
+
+  __host__ __device__ static MT SampleRayleighTailFallback(MT a_pos,
+                                                           MT b_pos,
+                                                           MT u) {
+    MT delta = static_cast<MT>(-0.5) * (b_pos - a_pos) * (b_pos + a_pos);
+    return std::sqrt(a_pos * a_pos -
+                     static_cast<MT>(2.0) *
+                         std::log1p(u * std::expm1(delta)));
+  }
+
   MT mean, std, a, b;
   MT a_normal_cdf;
   MT b_normal_cdf;
+  MT a_norm;
+  MT b_norm;
+  MT erf_a;
+  MT erf_b;
+  MT tail_a;
+  MT tail_b;
+  TailMode tail_mode;
   unsigned int seed;
   MT numeric_min;
 
   __host__ __device__
   GPUTruncatedNormal(MT mean, MT std, MT numeric_min, int seed, MT a, MT b)
-      : mean(mean), std(std), seed(seed), numeric_min(numeric_min), a(a), b(b) {
-    a_normal_cdf = (1.0 + erff((a - mean) / std / sqrtf(2.0))) / 2.0;
-    b_normal_cdf = (1.0 + erff((b - mean) / std / sqrtf(2.0))) / 2.0;
+      : mean(mean),
+        std(std),
+        a(a),
+        b(b),
+        a_normal_cdf(static_cast<MT>(0.0)),
+        b_normal_cdf(static_cast<MT>(0.0)),
+        a_norm(static_cast<MT>(0.0)),
+        b_norm(static_cast<MT>(0.0)),
+        erf_a(static_cast<MT>(0.0)),
+        erf_b(static_cast<MT>(0.0)),
+        tail_a(static_cast<MT>(0.0)),
+        tail_b(static_cast<MT>(0.0)),
+        tail_mode(TailMode::kCentral),
+        seed(static_cast<unsigned int>(seed)),
+        numeric_min(numeric_min) {
+    if constexpr (std::is_same_v<MT, float>) {
+      a_normal_cdf =
+          static_cast<MT>((1.0 + erff((a - mean) / std / sqrtf(2.0f))) / 2.0);
+      b_normal_cdf =
+          static_cast<MT>((1.0 + erff((b - mean) / std / sqrtf(2.0f))) / 2.0);
+    } else {
+      a_norm = (a - mean) / std;
+      b_norm = (b - mean) / std;
+      if (a_norm >= static_cast<MT>(0.5)) {
+        tail_a = std::erfc(a_norm / static_cast<MT>(kSqrt2));
+        tail_b = std::erfc(b_norm / static_cast<MT>(kSqrt2));
+        if (tail_a > tail_b && tail_a > numeric_min) {
+          tail_mode = TailMode::kRightTail;
+        } else {
+          tail_mode = TailMode::kRightTailFallback;
+        }
+      } else if (b_norm <= static_cast<MT>(-0.5)) {
+        tail_a = std::erfc(-a_norm / static_cast<MT>(kSqrt2));
+        tail_b = std::erfc(-b_norm / static_cast<MT>(kSqrt2));
+        if (tail_b > tail_a && tail_b > numeric_min) {
+          tail_mode = TailMode::kLeftTail;
+        } else {
+          tail_mode = TailMode::kLeftTailFallback;
+        }
+      } else {
+        tail_mode = TailMode::kCentral;
+        erf_a = std::erf(a_norm / static_cast<MT>(kSqrt2));
+        erf_b = std::erf(b_norm / static_cast<MT>(kSqrt2));
+        tail_a = std::erfc(-a_norm / static_cast<MT>(kSqrt2));
+        tail_b = std::erfc(b_norm / static_cast<MT>(kSqrt2));
+      }
+    }
   }
 
-  __host__ __device__ T operator()(const unsigned int n) const {
+  __host__ __device__ T operator()(const int64_t n) const {
     thrust::minstd_rand rng;
     rng.seed(seed);
     thrust::uniform_real_distribution<MT> dist(numeric_min, 1);
-    rng.discard(n);
+    rng.discard(static_cast<unsigned long long>(n));
     MT value = dist(rng);
-    auto p = a_normal_cdf + (b_normal_cdf - a_normal_cdf) * value;
-    MT ret = std::sqrt(2.0) * erfinvf(2 * p - 1) * std + mean;
-    return static_cast<T>(std::clamp(ret, a, b));
+    if constexpr (std::is_same_v<MT, float>) {
+      auto p = a_normal_cdf + (b_normal_cdf - a_normal_cdf) * value;
+      MT ret = static_cast<MT>(std::sqrt(2.0) * erfinvf(2 * p - 1) * std + mean);
+      return static_cast<T>(std::clamp(ret, a, b));
+    } else {
+      if (a >= b) {
+        return static_cast<T>(a);
+      }
+      MT z = static_cast<MT>(0.0);
+      switch (tail_mode) {
+        case TailMode::kRightTail: {
+          MT q_comp = (static_cast<MT>(1.0) - value) * tail_a + value * tail_b;
+          z = static_cast<MT>(kSqrt2) * erfcinv(q_comp);
+          break;
+        }
+        case TailMode::kLeftTail: {
+          MT q = (static_cast<MT>(1.0) - value) * tail_a + value * tail_b;
+          z = -static_cast<MT>(kSqrt2) * erfcinv(q);
+          break;
+        }
+        case TailMode::kRightTailFallback: {
+          z = SampleRayleighTailFallback(a_norm, b_norm, value);
+          break;
+        }
+        case TailMode::kLeftTailFallback: {
+          z = -SampleRayleighTailFallback(
+              -b_norm, -a_norm, static_cast<MT>(1.0) - value);
+          break;
+        }
+        case TailMode::kCentral:
+        default: {
+          MT mass2 = erf_b - erf_a;
+          MT y = (static_cast<MT>(1.0) - value) * erf_a + value * erf_b;
+          if (y > static_cast<MT>(0.5)) {
+            MT q_comp = tail_b + (static_cast<MT>(1.0) - value) * mass2;
+            z = static_cast<MT>(kSqrt2) * erfcinv(q_comp);
+          } else if (y < static_cast<MT>(-0.5)) {
+            MT q = tail_a + value * mass2;
+            z = -static_cast<MT>(kSqrt2) * erfcinv(q);
+          } else {
+            z = static_cast<MT>(kSqrt2) * erfinv(y);
+          }
+          break;
+        }
+      }
+      MT ret = z * std + mean;
+      return static_cast<T>(std::clamp(ret, a, b));
+    }
   }
 };
 
@@ -512,7 +633,8 @@ void TruncatedGaussianRandomKernel(const Context& dev_ctx,
   }
 
   if (seed != 0) {
-    // use OP seed, keeping the legacy inverse-CDF sampling
+    // use OP seed (legacy inverse-CDF for float/fp16/bf16; high-precision
+    // tail-stable inverse-CDF for float64)
     thrust::counting_iterator<int64_t> index_sequence_begin(0);
     thrust::transform(index_sequence_begin,
                       index_sequence_begin + size,
