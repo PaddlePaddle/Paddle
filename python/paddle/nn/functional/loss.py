@@ -1024,11 +1024,13 @@ def hsigmoid_loss(
             and D is the feature size. Its data type supports float32 or float64.
         label (Tensor): A tensor contains the labels of training data. Its shape is [N, 1]
             and data type is int64.
-        num_classes (int): The number of classes or the size of word dict, must be greater than 2.
-            If the default tree is used (path_code and path_table is None are None), `num_classes`
-            should not be None. If the custom tree is used (path_code and path_table is None are not None),
-            `num_classes` should be the number of non-leaf nodes, which indicates the num of
-            classes using by the binary classifier.
+        num_classes (int): The number of classes or the size of word dict. With the default tree
+            it must be at least 2, so binary classification (``num_classes=2``) is supported;
+            smaller values raise a ``ValueError``. If the default tree is used (path_code and
+            path_table is None are None), `num_classes` should not be None. If the custom tree
+            is used (path_code and path_table is None are not None), `num_classes` should be the
+            number of non-leaf nodes, which indicates the num of classes using by the binary
+            classifier.
         weight (Tensor): A tensor with shape (num_classes - 1, D), with the same data type as `input`.
         bias (Tensor, optional): A tensor with shape (num_classes - 1, 1), with the same data type as `input`.
             If `bias` is None, no bias will be add. Default is None.

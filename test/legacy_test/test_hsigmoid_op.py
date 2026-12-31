@@ -653,6 +653,34 @@ class TestHSigmoidLossAPI(unittest.TestCase):
         self.assertRaises(ValueError, F.hsigmoid_loss, x, label, 0, weight)
         paddle.enable_static()
 
+    def test_num_classes_lower_bound(self):
+        # num_classes=2 is the documented minimum for the default tree, so
+        # binary classification must be accepted and num_classes=1 rejected.
+        paddle.disable_static(self.place)
+        x = paddle.zeros([1, 1], dtype='float32')
+        label = paddle.to_tensor([[0]], dtype='int64')
+        weight = paddle.zeros([1, 1], dtype='float32')
+
+        out = F.hsigmoid_loss(x, label, 2, weight)
+        np.testing.assert_allclose(
+            out.numpy().reshape(-1), [np.log(2)], rtol=1e-05
+        )
+
+        module = paddle.nn.HSigmoidLoss(feature_size=1, num_classes=2)
+        module_out = module(x, label)
+        np.testing.assert_allclose(
+            module_out.numpy().reshape(-1), [np.log(2)], rtol=1e-05
+        )
+
+        self.assertRaises(ValueError, F.hsigmoid_loss, x, label, 1, weight)
+        self.assertRaises(
+            ValueError,
+            paddle.nn.HSigmoidLoss,
+            feature_size=1,
+            num_classes=1,
+        )
+        paddle.enable_static()
+
 
 class TestHSigmoidLossAPICustom(TestHSigmoidLossAPI):
     def set_attrs(self):
