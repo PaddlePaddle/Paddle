@@ -957,29 +957,32 @@ struct ArgsortOpTranscriber : public OpTranscriber {
   }
 };
 
+static bool IsSingleTensorArrayInput(const OpDesc& op_desc) {
+  PADDLE_ENFORCE_EQ(op_desc.HasInput("X"),
+                    true,
+                    common::errors::InvalidArgument(
+                        "op %s should have input `X`", op_desc.Type()));
+  const auto& input_vars = op_desc.Input("X");
+  PADDLE_ENFORCE_EQ(input_vars.size() == 1,
+                    true,
+                    common::errors::InvalidArgument(
+                        "op %s should have one input `X`, but got %d.",
+                        op_desc.Type(),
+                        input_vars.size()));
+  const auto* input_var = op_desc.Block()->FindVarRecursive(input_vars[0]);
+  return input_var != nullptr &&
+         input_var->GetType() ==
+             framework::proto::VarType::DENSE_TENSOR_ARRAY;
+}
+
 struct Assign2AssignOpTranscriber : public OpTranscriber {
   pir::OpInfo LookUpOpInfo(pir::IrContext* ctx,
                            const OpDesc& op_desc) override {
-    std::string target_op_name;
-
-    PADDLE_ENFORCE_EQ(op_desc.HasInput("X"),
-                      true,
-                      common::errors::InvalidArgument(
-                          "op %s should have input `X`", op_desc.Type()));
-    const auto& input_vars = op_desc.Input("X");
-    PADDLE_ENFORCE_EQ(input_vars.size() == 1,
-                      true,
-                      common::errors::InvalidArgument(
-                          "op %s should have one input `X`, but got %d.",
-                          op_desc.Type(),
-                          input_vars.size()));
-    const auto* input_var = op_desc.Block()->FindVarRecursive(input_vars[0]);
-    if (input_var->GetType() == framework::proto::VarType::DENSE_TENSOR_ARRAY) {
-      target_op_name = dialect::AssignArray_Op::name();
-    } else {
+    if (!IsSingleTensorArrayInput(op_desc)) {
       return OpTranscriber::LookUpOpInfo(ctx, op_desc);
     }
 
+    const std::string target_op_name = dialect::AssignArray_Op::name();
     const auto& op_info = ctx->GetRegisteredOpInfo(target_op_name);
     if (!op_info) {
       PADDLE_THROW(common::errors::InvalidArgument(
@@ -1029,7 +1032,8 @@ struct AssignOpTranscriber : public OpTranscriber {
                              TranslationContext* param_map,
                              const OpDesc& op_desc,
                              pir::Block* block) override {
-    if (param_map->count(op_desc.Output("Out")[0])) {
+    if (!IsSingleTensorArrayInput(op_desc) &&
+        param_map->count(op_desc.Output("Out")[0])) {
       return Assign2AssignOutOpTranscriber()(ctx, param_map, op_desc, block);
     } else {
       return Assign2AssignOpTranscriber()(ctx, param_map, op_desc, block);
