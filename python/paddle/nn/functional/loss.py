@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Literal, TypeAlias, get_args, overload
 
 import paddle
 from paddle import _C_ops, base, in_dynamic_mode
@@ -39,11 +39,13 @@ from ...tensor.manipulation import reshape
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from typing import TypeAlias
 
     from paddle import Tensor
 
     _ReduceMode: TypeAlias = Literal['mean', 'sum', 'none']
+
+_KLDivReduceMode: TypeAlias = Literal['none', 'mean', 'sum', 'batchmean']
+
 __all__ = []
 
 kIgnoreIndex = -100
@@ -1831,7 +1833,7 @@ def poisson_nll_loss(
 def kl_div(
     input: Tensor,
     label: Tensor,
-    reduction: _ReduceMode = 'mean',
+    reduction: _KLDivReduceMode = 'mean',
     log_target: bool = False,
     name: str | None = None,
 ) -> Tensor:
@@ -1923,6 +1925,14 @@ def kl_div(
             True)
 
     """
+    if not isinstance(reduction, str) or reduction not in get_args(
+        _KLDivReduceMode
+    ):
+        raise ValueError(
+            "The value of 'reduction' in kl_div should be 'none', 'mean', "
+            f"'sum' or 'batchmean', but received {reduction!r}."
+        )
+
     # ugly type promotion
     if (
         base.data_feeder.convert_dtype(input.dtype) == 'float32'
@@ -1955,7 +1965,6 @@ def kl_div(
         check_variable_and_dtype(
             label, 'label', ['float32', 'float64'], 'kl_div'
         )
-        base.data_feeder.check_type(reduction, 'reduction', str, 'kl_div')
 
         loss = helper.create_variable_for_type_inference(dtype=input.dtype)
         helper.append_op(
