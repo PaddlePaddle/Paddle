@@ -588,8 +588,18 @@ jobs:
           always() &&
           steps.merge_coverage.outputs.collect_exit_code == '8'
         run: |
-          echo "Unit tests failed persistently in the coverage pipeline."
-          echo "The coverage report has been generated and uploaded before this check."
+          {
+            echo "### Coverage test failed: unit tests failed persistently"
+            echo ""
+            echo "The coverage report has been generated and uploaded before this check."
+            echo "The following test jobs failed after retries — please open each job and check its 'Test' step for the failed test names and logs:"
+            echo ""
+            if [ -f build/ut-failed-shards.txt ]; then
+              sed 's/^/- /' build/ut-failed-shards.txt
+            else
+              echo "- (job list not available; check the shard jobs in this run)"
+            fi
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
           exit 8
 
       - name: Terminate and delete the container

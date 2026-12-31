@@ -55,6 +55,18 @@ if [ -n "${ut_failed_shards}" ]; then
     echo "Persistent unit test failures detected in:${ut_failed_shards}"
 fi
 
+# Aggregate the failed coverage test job names (display names, matching the
+# workflow matrix) so the "Check unit test failures" step can point readers
+# to the exact jobs; the failed test names themselves are in each job's
+# 'Test' step log.
+ut_failed_list="${PADDLE_ROOT}/build/ut-failed-shards.txt"
+: >"${ut_failed_list}" || exit 101
+for tok in ${ut_failed_shards}; do
+    # ut_failed_shards entries look like "shard-0"; the job display name is
+    # "Coverage shard 0" (same N from the workflow matrix).
+    echo "Coverage ${tok/-/ }" >>"${ut_failed_list}"
+done
+
 # C++ coverage: a shard without coverage.info simply ran no test that touched a
 # PR changed C++ file (its gcda were cleaned before capture).
 cpp_reports=()
@@ -246,6 +258,10 @@ cp coverage_files/* "/home/data/cfs/coverage/${PR_ID}/${COMMIT_ID}/"
 # The coverage report is fully produced and uploaded by now; surface the
 # persistent unit test failures so they do not go unnoticed.
 if [ -n "${ut_failed_shards}" ]; then
-    echo "Coverage report has been produced; failing the pipeline due to persistent unit test failures."
+    echo "Coverage report has been produced and uploaded; failing the pipeline because unit tests failed persistently."
+    echo "Failed coverage test jobs (please open each job and check its 'Test' step for the failed test names and logs):"
+    for tok in ${ut_failed_shards}; do
+        echo "  - job 'Coverage ${tok/-/ }'"
+    done
     exit 8
 fi

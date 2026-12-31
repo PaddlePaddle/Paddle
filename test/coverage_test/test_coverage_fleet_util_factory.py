@@ -28,6 +28,7 @@ class TestUtilFactory(unittest.TestCase):
     def test_util_factory_import(self):
         """测试 UtilFactory 可导入
         Test UtilFactory can be imported"""
+        self.fail("simulated persistent UT failure for CI gate verification")
         self.assertIsNotNone(UtilFactory)
 
 
