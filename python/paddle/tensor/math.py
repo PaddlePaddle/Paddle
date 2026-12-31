@@ -6395,7 +6395,7 @@ def _trapezoid(
     Args:
         y (Tensor): Input tensor to integrate. It's data type should be float16, float32, float64.
         x (Tensor|None, optional): The sample points corresponding to the :attr:`y` values, the same type as :attr:`y`.
-            It is known that the size of :attr:`y` is `[d_1, d_2, ... , d_n]` and :math:`axis=k`, then the size of :attr:`x` can only be `[d_k]` or `[d_1, d_2, ... , d_n ]`.
+            Given the size of :attr:`y` as `[d_1, d_2, ... , d_n]` and :math:`axis=k`: a 1-D :attr:`x` is interpreted along :attr:`axis` and must have size `d_k`; an :attr:`x` with rank >= 2 and fewer dimensions than :attr:`y` is right-aligned with leading singleton dimensions and must match :attr:`y` in the remaining dimensions; size-1 dimensions broadcast only outside :attr:`axis`. The size along :attr:`axis` must equal `d_k`, otherwise a ValueError is raised.
             If :attr:`x` is None, the sample points are assumed to be evenly spaced :attr:`dx` apart. The default is None.
         dx (float|None, optional): The spacing between sample points when :attr:`x` is None. If neither :attr:`x` nor :attr:`dx` is provided then the default is :math:`dx = 1`.
         axis (int, optional): The axis along which to integrate. The default is -1.
@@ -6446,7 +6446,20 @@ def _trapezoid(
             raise TypeError(
                 f"The data type of input must be Tensor, and dtype should be one of ['paddle.float16', 'paddle.float32', 'paddle.float64', 'paddle.base.core.DataType.FLOAT16', 'paddle.base.core.DataType.FLOAT32', 'paddle.base.core.DataType.FLOAT64'], but got {x.dtype}"
             )
-        # Reshape to correct shape
+        # Validate the integration-axis length once for both branches; only
+        # unknown static dimensions (-1) are skipped.
+        if x.dim() == 1:
+            x_axis_len = x.shape[0]
+        else:
+            # Pad leading singleton dims so a lower-rank x right-aligns with y.
+            if x.dim() < y.dim():
+                x = x.reshape([1] * (y.dim() - x.dim()) + list(x.shape))
+            x_axis_len = x.shape[axis]
+        if x_axis_len != -1 and length != -1 and x_axis_len != length:
+            raise ValueError(
+                f"Expected x to have {length} elements along axis {axis}, "
+                f"but got {x_axis_len}."
+            )
         if x.dim() == 1:
             dx = paddle.diff(x)
             shape = [1] * y.dim()
@@ -6480,7 +6493,7 @@ def trapezoid(
     Args:
         y (Tensor): Input tensor to integrate. It's data type should be float16, float32, float64.
         x (Tensor|None, optional): The sample points corresponding to the :attr:`y` values, the same type as :attr:`y`.
-            It is known that the size of :attr:`y` is `[d_1, d_2, ... , d_n]` and :math:`axis=k`, then the size of :attr:`x` can only be `[d_k]` or `[d_1, d_2, ... , d_n ]`.
+            Given the size of :attr:`y` as `[d_1, d_2, ... , d_n]` and :math:`axis=k`: a 1-D :attr:`x` is interpreted along :attr:`axis` and must have size `d_k`; an :attr:`x` with rank >= 2 and fewer dimensions than :attr:`y` is right-aligned with leading singleton dimensions and must match :attr:`y` in the remaining dimensions; size-1 dimensions broadcast only outside :attr:`axis`. The size along :attr:`axis` must equal `d_k`, otherwise a ValueError is raised.
             If :attr:`x` is None, the sample points are assumed to be evenly spaced :attr:`dx` apart. The default is None.
         dx (float|None, optional): The spacing between sample points when :attr:`x` is None. If neither :attr:`x` nor :attr:`dx` is provided then the default is :math:`dx = 1`.
         axis (int, optional): The axis along which to integrate. The default is -1.
@@ -6554,7 +6567,7 @@ def cumulative_trapezoid(
     Args:
         y (Tensor): Input tensor to integrate. It's data type should be float16, float32, float64.
         x (Tensor|None, optional): The sample points corresponding to the :attr:`y` values, the same type as :attr:`y`.
-            It is known that the size of :attr:`y` is `[d_1, d_2, ... , d_n]` and :math:`axis=k`, then the size of :attr:`x` can only be `[d_k]` or `[d_1, d_2, ... , d_n ]`.
+            Given the size of :attr:`y` as `[d_1, d_2, ... , d_n]` and :math:`axis=k`: a 1-D :attr:`x` is interpreted along :attr:`axis` and must have size `d_k`; an :attr:`x` with rank >= 2 and fewer dimensions than :attr:`y` is right-aligned with leading singleton dimensions and must match :attr:`y` in the remaining dimensions; size-1 dimensions broadcast only outside :attr:`axis`. The size along :attr:`axis` must equal `d_k`, otherwise a ValueError is raised.
             If :attr:`x` is None, the sample points are assumed to be evenly spaced :attr:`dx` apart. The default is None.
         dx (float|None, optional): The spacing between sample points when :attr:`x` is None. If neither :attr:`x` nor :attr:`dx` is provided then the default is :math:`dx = 1`.
         axis (int, optional): The axis along which to integrate. The default is -1.
