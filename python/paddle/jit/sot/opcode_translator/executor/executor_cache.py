@@ -124,6 +124,19 @@ class OpcodeExecutorCache(metaclass=Singleton):
     def __call__(self, frame: types.FrameType, **kwargs) -> CustomCode:
         code: types.CodeType = frame.f_code
         if code not in self.cache:
+            # The documented "fallback new function to dygraph" budget must
+            # also cover a code object seen for the first time. Without this
+            # check, models with many functions keep paying unlimited first
+            # compiles after the total budget is exhausted, so one training
+            # step can cost tens of minutes.
+            if ENV_SOT_ENABLE_COMPILE_TIME_LIMIT.get():
+                compile_time_total = sum(self.compile_time_stats.values())
+                if compile_time_total >= self.MAX_COMPILE_TIME_TOTAL:
+                    log_once(
+                        f"[SOT] Current total compile time is {compile_time_total}, exceed max compile time total {self.MAX_COMPILE_TIME_TOTAL}, fallback new function to dygraph"
+                    )
+                    log(2, "[Cache] Exceed max compile time total, skip it\n")
+                    return CustomCode(None, False)
             log(2, f"[Cache] Firstly call {code}\n")
             new_custom_code, guard_fn, guard_chain = self.translate(
                 frame, **kwargs
