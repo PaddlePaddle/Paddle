@@ -21,6 +21,7 @@
 #include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/core/tensor_utils.h"
+#include "paddle/phi/kernels/funcs/index_fill_util.h"
 #include "paddle/phi/kernels/index_fill_kernel.h"
 
 namespace phi {
@@ -157,6 +158,9 @@ void LaunchIndexFillCudaKernel(const Context& dev_ctx,
   for (int i = dim + 1; i < rank; ++i) {
     inner_size *= x_dims[i];
   }
+
+  funcs::ValidateIndexFillBoundsGpu<IndT, Context>(
+      dev_ctx, index, dim_size, dim);
 
   // Select int32 index arithmetic when the total work fits in 32 bits —
   // GPU mod/div on 32-bit integers is significantly faster than on 64-bit.
