@@ -3317,15 +3317,15 @@
 
 - backward_op : selu_grad
   forward : selu (Tensor x, float scale=1.0507009873554804934193349852946, float alpha=1.6732632423543772848170429916717) -> Tensor(out)
-  args : (Tensor out, Tensor out_grad, float scale, float alpha)
+  args : (Tensor x, Tensor out_grad, float scale, float alpha)
   output : Tensor(x_grad)
   infer_meta :
     func : UnchangedInferMeta
-    param : [out]
+    param : [x]
     spmd_rule : SeluGradInfoSpmd
   kernel :
     func : selu_grad
-    data_type : out
+    data_type : x
 
 - backward_op : send_u_recv_grad
   forward : send_u_recv (Tensor x, Tensor src_index, Tensor dst_index, str reduce_op = "SUM", IntArray out_size = {0}) -> Tensor(out), Tensor(dst_count)

@@ -21,7 +21,7 @@ namespace phi {
 
 template <typename T, typename Context>
 void SeluGradKernel(const Context& dev_ctx,
-                    const DenseTensor& out,
+                    const DenseTensor& x,
                     const DenseTensor& d_out,
                     float scale,
                     float alpha,

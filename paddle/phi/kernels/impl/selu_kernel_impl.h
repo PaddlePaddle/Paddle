@@ -44,36 +44,36 @@ struct SeluFunctor {
 
 template <typename T>
 struct SeluGradFunctor {
-  SeluGradFunctor(const T* y_data_ptr,
+  SeluGradFunctor(const T* x_data_ptr,
                   const T* dy_data_ptr,
                   float alpha,
                   float scale,
                   T* dx_data_ptr)
-      : y_data_ptr_(y_data_ptr),
+      : x_data_ptr_(x_data_ptr),
         dy_data_ptr_(dy_data_ptr),
         alpha_(alpha),
         scale_(scale),
-        la_(alpha * scale),
         dx_data_ptr_(dx_data_ptr) {}
 
   HOSTDEVICE void operator()(size_t idx) const {
     using MT =
         typename std::conditional<(sizeof(T) > sizeof(float)), T, float>::type;
 
-    auto y_ele = static_cast<MT>(y_data_ptr_[idx]);
+    auto x_ele = static_cast<MT>(x_data_ptr_[idx]);
     auto dy_ele = static_cast<MT>(dy_data_ptr_[idx]);
+    auto scale = static_cast<MT>(scale_);
+    auto alpha = static_cast<MT>(alpha_);
 
-    auto tmp = static_cast<MT>(scale_);
-    if (y_ele <= 0) {
-      tmp = y_ele + static_cast<MT>(la_);
+    auto tmp = scale;
+    if (!(x_ele > static_cast<MT>(0))) {
+      tmp = scale * alpha * funcs::real_exp(x_ele);
     }
     dx_data_ptr_[idx] = static_cast<T>(dy_ele * tmp);
   }
-  const T* y_data_ptr_;
+  const T* x_data_ptr_;
   const T* dy_data_ptr_;
   const float alpha_;
   const float scale_;
-  const float la_;
   T* dx_data_ptr_;
 };
 
