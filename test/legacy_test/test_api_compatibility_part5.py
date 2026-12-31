@@ -4407,5 +4407,81 @@ class TestQrAPICompatibility(unittest.TestCase):
         paddle.disable_static()
 
 
+# Test svd_lowrank compatibility
+class TestSvdLowrankCompatibility(unittest.TestCase):
+    def setUp(self):
+        restore_mode = (
+            paddle.disable_static
+            if paddle.in_dynamic_mode()
+            else paddle.enable_static
+        )
+        self.addCleanup(restore_mode)
+        paddle.disable_static()
+
+    def transpose(self, x):
+        shape = x.shape
+        perm = list(range(0, len(shape)))
+        perm = [*perm[:-2], perm[-1], perm[-2]]
+        return paddle.transpose(x, perm)
+
+    def test_top_level_alias(self):
+        self.assertIs(paddle.svd_lowrank, paddle.linalg.svd_lowrank)
+        self.assertIn('svd_lowrank', paddle.__all__)
+
+    def test_aliases(self):
+        for shape in [(8, 7), (7, 8), (2, 3, 5, 2)]:
+            data = np.arange(np.prod(shape), dtype=np.float64).reshape(shape)
+            x = paddle.to_tensor(data)
+            mean = x.mean(axis=-2, keepdim=True)
+            for q in [None, 2]:
+                with self.subTest(shape=shape, q=q):
+                    paddle.seed(2024)
+                    expected = paddle.linalg.svd_lowrank(
+                        x, q, 2, mean, 'legacy_name'
+                    )
+                    for api in (
+                        lambda: paddle.linalg.svd_lowrank(
+                            x=x, q=q, niter=2, M=mean
+                        ),
+                        lambda: paddle.linalg.svd_lowrank(
+                            A=x, q=q, niter=2, M=mean
+                        ),
+                        lambda: paddle.svd_lowrank(x, q, 2, mean),
+                        lambda: paddle.svd_lowrank(A=x, q=q, niter=2, M=mean),
+                    ):
+                        paddle.seed(2024)
+                        u, s, v = api()
+                        np.testing.assert_allclose(
+                            s.numpy(), expected[1].numpy(), atol=1e-10
+                        )
+                        reconstructed = (
+                            u @ paddle.diag_embed(s) @ self.transpose(v)
+                        )
+                        np.testing.assert_allclose(
+                            reconstructed.numpy(),
+                            (x - mean).numpy(),
+                            atol=1e-10,
+                        )
+
+    def test_alias_conflict(self):
+        x = paddle.ones([2, 2])
+        api = paddle.linalg.svd_lowrank
+        with self.assertRaisesRegex(ValueError, "Cannot specify both"):
+            api(x=x, A=x)
+        with self.assertRaises(TypeError):
+            api(x, A=x)
+
+    def test_alias_static(self):
+        from test_svd_lowrank import TestStaticSvdLowrankAPI
+
+        for api in (
+            lambda x, **kwargs: paddle.linalg.svd_lowrank(x=x, **kwargs),
+            lambda x, **kwargs: paddle.linalg.svd_lowrank(A=x, **kwargs),
+            lambda x, **kwargs: paddle.svd_lowrank(A=x, **kwargs),
+        ):
+            with paddle.pir_utils.IrGuard():
+                TestStaticSvdLowrankAPI().run_subtest(2, 2, (7, 4), (2,), api)
+
+
 if __name__ == "__main__":
     unittest.main()
