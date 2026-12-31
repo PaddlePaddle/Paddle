@@ -30,6 +30,7 @@
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/backends/gpu/gpu_thrust_policy.h"
 #include "paddle/phi/common/memory_utils.h"
+#include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/funcs/block_radix_topk.cuh"
 #include "paddle/phi/kernels/funcs/random.cuh"
@@ -56,6 +57,33 @@ __device__ __forceinline__ float GenKeyFromWeight(
   return logk;
 }
 #endif
+
+template <typename T>
+__global__ void ValidateWeightedSampleInputsKernel(const T* col_ptr,
+                                                   const T* input_nodes,
+                                                   int64_t n,
+                                                   int64_t len_col_ptr,
+                                                   int64_t row_size,
+                                                   int64_t weight_size,
+                                                   int64_t eids_size,
+                                                   bool return_eids,
+                                                   int* err_code) {
+  int64_t i =
+      static_cast<int64_t>(threadIdx.x) +
+      static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x);
+  if (i >= n) return;
+  int64_t node = static_cast<int64_t>(input_nodes[i]);
+  int code = CheckWeightedSampleNodeAndCsc<T>(col_ptr,
+                                              node,
+                                              len_col_ptr,
+                                              row_size,
+                                              weight_size,
+                                              eids_size,
+                                              return_eids);
+  if (code != kWeightedSampleOk) {
+    atomicMax(err_code, code);
+  }
+}
 
 template <typename T, bool NeedNeighbor = false>
 __global__ void GetSampleCountAndNeighborCountKernel(const T* col_ptr,
@@ -102,8 +130,8 @@ __launch_bounds__(BLOCK_SIZE) __global__
   if (i >= input_node_count) return;
   int gidx = threadIdx.x + blockIdx.x * BLOCK_SIZE;
   T nid = input_nodes[i];
-  T start = col_ptr[nid + 1];
-  T end = col_ptr[nid];
+  T start = col_ptr[nid];
+  T end = col_ptr[nid + 1];
   int neighbor_count = static_cast<int>(end - start);
 
   float* weight_keys_local_buff = weight_keys_buf + target_neighbor_offset[i];
@@ -208,8 +236,8 @@ __global__ void SampleAllKernel(T* sample_output,
   int i = blockIdx.x;
   if (i >= input_node_count) return;
   T nid = input_nodes[i];
-  T start = col_ptr[nid + 1];
-  T end = col_ptr[nid];
+  T start = col_ptr[nid];
+  T end = col_ptr[nid + 1];
   int neighbor_count = static_cast<int>(end - start);
   if (neighbor_count <= 0) return;
   int offset = sample_offset[i];
@@ -332,8 +360,85 @@ void WeightedSampleNeighborsKernel(const Context& dev_ctx,
   auto* x_data = x.data<T>();
   auto* eids_data =
       (eids.get_ptr() == nullptr ? nullptr : eids.get_ptr()->data<T>());
+  if (return_eids) {
+    PADDLE_ENFORCE_NOT_NULL(
+        eids.get_ptr(),
+        common::errors::InvalidArgument(
+            "Input(eids) should not be nullptr when return_eids is true."));
+  }
   int64_t bs = x.dims()[0];
   // TODO(large-tensor): downstream functors may still use int
+
+  if (bs == 0) {
+    out_count->Resize({0});
+    dev_ctx.template Alloc<int>(out_count);
+    out->Resize({0});
+    dev_ctx.template Alloc<T>(out);
+    if (return_eids) {
+      out_eids->Resize({0});
+      dev_ctx.template Alloc<T>(out_eids);
+    }
+    return;
+  }
+
+  {
+    const int64_t row_size = row.numel();
+    const int64_t len_col_ptr = col_ptr.numel();
+    const int64_t weight_size = edge_weight.numel();
+    const int64_t eids_size = return_eids ? eids.get_ptr()->numel() : 0;
+    auto err_buf = memory_utils::Alloc(
+        dev_ctx.GetPlace(),
+        sizeof(int),
+        Stream(reinterpret_cast<StreamId>(dev_ctx.stream())));
+    int* err_dev_ptr = reinterpret_cast<int*>(err_buf->ptr());
+    int err_code = 0;
+    int validate_grid = static_cast<int>((bs + 127) / 128);
+#ifdef PADDLE_WITH_CUDA
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaMemsetAsync(err_dev_ptr, 0, sizeof(int), dev_ctx.stream()));
+    ValidateWeightedSampleInputsKernel<T>
+        <<<validate_grid, 128, 0, dev_ctx.stream()>>>(col_ptr_data,
+                                                      x_data,
+                                                      bs,
+                                                      len_col_ptr,
+                                                      row_size,
+                                                      weight_size,
+                                                      eids_size,
+                                                      return_eids,
+                                                      err_dev_ptr);
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaGetLastError());
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaMemcpyAsync(&err_code,
+                                               err_dev_ptr,
+                                               sizeof(int),
+                                               cudaMemcpyDeviceToHost,
+                                               dev_ctx.stream()));
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamSynchronize(dev_ctx.stream()));
+#else
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        hipMemsetAsync(err_dev_ptr, 0, sizeof(int), dev_ctx.stream()));
+    ValidateWeightedSampleInputsKernel<T>
+        <<<validate_grid, 128, 0, dev_ctx.stream()>>>(col_ptr_data,
+                                                      x_data,
+                                                      bs,
+                                                      len_col_ptr,
+                                                      row_size,
+                                                      weight_size,
+                                                      eids_size,
+                                                      return_eids,
+                                                      err_dev_ptr);
+    PADDLE_ENFORCE_GPU_SUCCESS(hipGetLastError());
+    PADDLE_ENFORCE_GPU_SUCCESS(hipMemcpyAsync(&err_code,
+                                              err_dev_ptr,
+                                              sizeof(int),
+                                              hipMemcpyDeviceToHost,
+                                              dev_ctx.stream()));
+    PADDLE_ENFORCE_GPU_SUCCESS(hipStreamSynchronize(dev_ctx.stream()));
+#endif
+    if (err_code != kWeightedSampleOk) {
+      ThrowWeightedSampleInputError(
+          err_code, len_col_ptr, row_size, weight_size, eids_size);
+    }
+  }
 
   thread_local std::random_device rd;
   thread_local std::mt19937 gen(rd());
@@ -425,26 +530,32 @@ void WeightedSampleNeighborsKernel(const Context& dev_ctx,
 
   // large sample size
 #ifdef PADDLE_WITH_CUDA
-  if (sample_size > SAMPLE_SIZE_THRESHOLD) {
+  if (sample_size == 0 || total_sample_size == 0) {
+    // No neighbors to sample; output buffers are already resized to {0}.
+  } else if (sample_size > SAMPLE_SIZE_THRESHOLD) {
     thrust::exclusive_scan(exec_policy,
                            neighbor_count_ptr,
                            neighbor_count_ptr + bs + 1,
                            neighbor_count_ptr);
     int* neighbor_offset = neighbor_count_ptr;
-    int target_neighbor_counts;
-    cudaMemcpyAsync(&target_neighbor_counts,
-                    neighbor_offset + bs,
-                    sizeof(int),
-                    cudaMemcpyDeviceToHost,
-                    dev_ctx.stream());
-    cudaStreamSynchronize(dev_ctx.stream());
+    int target_neighbor_counts = 0;
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaMemcpyAsync(&target_neighbor_counts,
+                                               neighbor_offset + bs,
+                                               sizeof(int),
+                                               cudaMemcpyDeviceToHost,
+                                               dev_ctx.stream()));
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamSynchronize(dev_ctx.stream()));
 
-    auto tmh_weights = memory_utils::Alloc(
-        dev_ctx.GetPlace(),
-        target_neighbor_counts * sizeof(float),
-        Stream(reinterpret_cast<StreamId>(dev_ctx.stream())));
-    float* target_weights_keys_buf_ptr =
-        reinterpret_cast<float*>(tmh_weights->ptr());
+    std::shared_ptr<Allocation> tmh_weights;
+    float* target_weights_keys_buf_ptr = nullptr;
+    if (target_neighbor_counts > 0) {
+      tmh_weights = memory_utils::AllocShared(
+          dev_ctx.GetPlace(),
+          static_cast<size_t>(target_neighbor_counts) * sizeof(float),
+          Stream(reinterpret_cast<StreamId>(dev_ctx.stream())));
+      target_weights_keys_buf_ptr =
+          reinterpret_cast<float*>(tmh_weights->ptr());
+    }
     constexpr int BLOCK_SIZE = 256;
     WeightedSampleLargeKernel<T, BLOCK_SIZE>
         <<<bs, BLOCK_SIZE, 0, dev_ctx.stream()>>>(out_data,
@@ -461,8 +572,9 @@ void WeightedSampleNeighborsKernel(const Context& dev_ctx,
                                                   random_seed,
                                                   out_eids_data,
                                                   return_eids);
-    cudaStreamSynchronize(dev_ctx.stream());
-  } else if (sample_size <= 0) {
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaGetLastError());
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamSynchronize(dev_ctx.stream()));
+  } else if (sample_size < 0) {
     SampleAllKernel<T><<<bs, 64, 0, dev_ctx.stream()>>>(out_data,
                                                         sample_offset_ptr,
                                                         x_data,
@@ -472,8 +584,9 @@ void WeightedSampleNeighborsKernel(const Context& dev_ctx,
                                                         eids_data,
                                                         out_eids_data,
                                                         return_eids);
-    cudaStreamSynchronize(dev_ctx.stream());
-  } else {  // sample_size < sample_count_threshold
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaGetLastError());
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamSynchronize(dev_ctx.stream()));
+  } else {  // 0 < sample_size <= SAMPLE_SIZE_THRESHOLD
     using WeightedSampleFuncType = void (*)(T*,
                                             const int*,
                                             const T*,
@@ -501,7 +614,7 @@ void WeightedSampleNeighborsKernel(const Context& dev_ctx,
         return 0;
       }
       if (sample_size <= 384) {
-        return (sample_size - 129) / 64 + 4;
+        return (sample_size - 129) / 64 + 1;
       }
       if (sample_size <= 512) {
         return 5;
@@ -524,7 +637,8 @@ void WeightedSampleNeighborsKernel(const Context& dev_ctx,
         random_seed,
         out_eids_data,
         return_eids);
-    cudaStreamSynchronize(dev_ctx.stream());
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaGetLastError());
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamSynchronize(dev_ctx.stream()));
   }
 #endif
 }

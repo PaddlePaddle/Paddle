@@ -18,6 +18,7 @@
 #include <queue>
 #include <vector>
 
+#include "paddle/common/enforce.h"
 #include "paddle/phi/backends/cpu/cpu_context.h"
 #include "paddle/phi/core/kernel_registry.h"
 
@@ -64,7 +65,7 @@ template <typename T>
 void SampleWeightedNeighbors(
     std::vector<T>& out_src,  // NOLINT
     const std::vector<float>& out_weight,
-    std::vector<T>& out_eids,  // NOLINT
+    std::vector<T>* out_eids,
     int sample_size,
     std::mt19937& rng,                                         // NOLINT
     std::uniform_real_distribution<float>& dice_distribution,  // NOLINT
@@ -80,7 +81,7 @@ void SampleWeightedNeighbors(
         min_heap.push(GraphWeightedNode<T>(out_src[i], weight_key));
       } else {
         min_heap.push(
-            GraphWeightedNode<T>(out_src[i], weight_key, out_eids[i]));
+            GraphWeightedNode<T>(out_src[i], weight_key, (*out_eids)[i]));
       }
     } else {
       const GraphWeightedNode<T>& small = min_heap.top();
@@ -88,7 +89,7 @@ void SampleWeightedNeighbors(
       if (!return_eids) {
         cmp = GraphWeightedNode<T>(out_src[i], weight_key);
       } else {
-        cmp = GraphWeightedNode<T>(out_src[i], weight_key, out_eids[i]);
+        cmp = GraphWeightedNode<T>(out_src[i], weight_key, (*out_eids)[i]);
       }
       bool flag = cmp > small;
       if (flag) {
@@ -103,7 +104,7 @@ void SampleWeightedNeighbors(
     const GraphWeightedNode<T>& tmp = min_heap.top();
     out_src[cnt] = tmp.node_id;
     if (return_eids) {
-      out_eids[cnt] = tmp.eid;
+      (*out_eids)[cnt] = tmp.eid;
     }
     cnt++;
     min_heap.pop();
@@ -134,7 +135,7 @@ void SampleNeighbors(const T* row,
   for (int i = 0; i < bs; i++) {
     T node = input[i];
     int cap = col_ptr[node + 1] - col_ptr[node];
-    int k = cap > sample_size ? sample_size : cap;
+    int k = (sample_size >= 0 && cap > sample_size) ? sample_size : cap;
     total_neighbors += k;
     sample_cumsum_sizes[i + 1] = total_neighbors;
     std::vector<T> out_src;
@@ -168,7 +169,9 @@ void SampleNeighbors(const T* row,
     T node = input[i];
     T begin = col_ptr[node], end = col_ptr[node + 1];
     int cap = end - begin;
-    if (sample_size < cap) {  // sample_size < neighbor_len
+    if (sample_size == 0) {
+      *(output_count->data() + i) = 0;
+    } else if (sample_size > 0 && sample_size < cap) {  // sample_size < neighbor_len
       std::copy(row + begin, row + end, out_src_vec[i].begin());
       std::copy(
           edge_weight + begin, edge_weight + end, out_weight_vec[i].begin());
@@ -177,16 +180,18 @@ void SampleNeighbors(const T* row,
       }
       SampleWeightedNeighbors(out_src_vec[i],
                               out_weight_vec[i],
-                              out_eids_vec[i],
+                              return_eids ? &out_eids_vec[i] : nullptr,
                               sample_size,
                               rng,
                               dice_distribution,
                               return_eids);
       *(output_count->data() + i) = sample_size;
-    } else {  // sample_size >= neighbor_len, directly copy
-      std::copy(row + begin, row + end, out_src_vec[i].begin());
-      if (return_eids) {
-        std::copy(eids + begin, eids + end, out_eids_vec[i].begin());
+    } else {  // sample_size >= neighbor_len or sample_size < 0, directly copy
+      if (cap > 0) {
+        std::copy(row + begin, row + end, out_src_vec[i].begin());
+        if (return_eids) {
+          std::copy(eids + begin, eids + end, out_eids_vec[i].begin());
+        }
       }
       *(output_count->data() + i) = cap;
     }
@@ -198,13 +203,15 @@ void SampleNeighbors(const T* row,
   // Copy the results parallelism
   for (int i = 0; i < bs; i++) {
     int k = sample_cumsum_sizes[i + 1] - sample_cumsum_sizes[i];
-    std::copy(out_src_vec[i].begin(),
-              out_src_vec[i].begin() + k,
-              output->data() + sample_cumsum_sizes[i]);
-    if (return_eids) {
-      std::copy(out_eids_vec[i].begin(),
-                out_eids_vec[i].begin() + k,
-                output_eids->data() + sample_cumsum_sizes[i]);
+    if (k > 0) {
+      std::copy(out_src_vec[i].begin(),
+                out_src_vec[i].begin() + k,
+                output->data() + sample_cumsum_sizes[i]);
+      if (return_eids) {
+        std::copy(out_eids_vec[i].begin(),
+                  out_eids_vec[i].begin() + k,
+                  output_eids->data() + sample_cumsum_sizes[i]);
+      }
     }
   }
 }
@@ -227,7 +234,43 @@ void WeightedSampleNeighborsKernel(const Context& dev_ctx,
   const T* x_data = x.data<T>();
   const T* eids_data =
       (eids.get_ptr() == nullptr ? nullptr : eids.get_ptr()->data<T>());
-  int bs = static_cast<int>(x.dims()[0]);
+  if (return_eids) {
+    PADDLE_ENFORCE_NOT_NULL(
+        eids.get_ptr(),
+        common::errors::InvalidArgument(
+            "Input(eids) should not be nullptr when return_eids is true."));
+  }
+  const int64_t row_size = row.numel();
+  const int64_t len_col_ptr = col_ptr.numel();
+  const int64_t weight_size = edge_weight.numel();
+  const int64_t eids_size = return_eids ? eids.get_ptr()->numel() : 0;
+  const int64_t bs_i64 = x.numel();
+  for (int64_t i = 0; i < bs_i64; ++i) {
+    const int64_t node = static_cast<int64_t>(x_data[i]);
+    int64_t begin = -1;
+    int64_t end = -1;
+    const int err_code = CheckWeightedSampleNodeAndCsc<T>(col_ptr_data,
+                                                          node,
+                                                          len_col_ptr,
+                                                          row_size,
+                                                          weight_size,
+                                                          eids_size,
+                                                          return_eids,
+                                                          &begin,
+                                                          &end);
+    if (err_code != kWeightedSampleOk) {
+      ThrowWeightedSampleInputError(err_code,
+                                    len_col_ptr,
+                                    row_size,
+                                    weight_size,
+                                    eids_size,
+                                    i,
+                                    node,
+                                    begin,
+                                    end);
+    }
+  }
+  int bs = static_cast<int>(bs_i64);
 
   std::vector<T> output;
   std::vector<int> output_count;

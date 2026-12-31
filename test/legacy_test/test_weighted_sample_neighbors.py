@@ -15,6 +15,7 @@
 import unittest
 
 import numpy as np
+from op_test import get_places
 
 import paddle
 
@@ -211,6 +212,138 @@ class TestWeightedSampleNeighbors(unittest.TestCase):
                 },
                 fetch_list=[out_neighbors, out_count, out_eids],
             )
+
+
+class TestWeightedSampleNeighborsInvalidInputs(unittest.TestCase):
+    def test_invalid_nodes_and_csc_metadata(self):
+        for place in get_places():
+            with paddle.base.dygraph.guard(place):
+                for dtype in ['int32', 'int64']:
+                    row = paddle.to_tensor([0], dtype=dtype)
+                    colptr = paddle.to_tensor([0, 1], dtype=dtype)
+                    weight = paddle.to_tensor([1.0], dtype='float32')
+
+                    for bad_nodes in [[3], [1], [-1]]:
+                        nodes = paddle.to_tensor(bad_nodes, dtype=dtype)
+                        with self.assertRaises(ValueError):
+                            paddle.geometric.weighted_sample_neighbors(
+                                row, colptr, weight, nodes, sample_size=1
+                            )
+
+                    valid_node = paddle.to_tensor([0], dtype=dtype)
+                    for bad_colptr in [[0], [2, 1], [-1, 1], [0, 3]]:
+                        colptr_bad = paddle.to_tensor(bad_colptr, dtype=dtype)
+                        with self.assertRaises(ValueError):
+                            paddle.geometric.weighted_sample_neighbors(
+                                row,
+                                colptr_bad,
+                                weight,
+                                valid_node,
+                                sample_size=1,
+                            )
+
+                    row_two = paddle.to_tensor([0, 1], dtype=dtype)
+                    colptr_two = paddle.to_tensor([0, 2], dtype=dtype)
+                    with self.assertRaises(ValueError):
+                        paddle.geometric.weighted_sample_neighbors(
+                            row_two,
+                            colptr_two,
+                            weight,
+                            valid_node,
+                            sample_size=1,
+                        )
+
+                    short_eids = paddle.to_tensor([], dtype=dtype)
+                    with self.assertRaises(ValueError):
+                        paddle.geometric.weighted_sample_neighbors(
+                            row,
+                            colptr,
+                            weight,
+                            valid_node,
+                            eids=short_eids,
+                            sample_size=1,
+                            return_eids=True,
+                        )
+
+    def test_valid_edge_cases_and_medium_sample_size(self):
+        for place in get_places():
+            with paddle.base.dygraph.guard(place):
+                for dtype in ['int32', 'int64']:
+                    row = paddle.to_tensor([10, 20, 30, 40, 50], dtype=dtype)
+                    colptr = paddle.to_tensor([0, 5], dtype=dtype)
+                    weight = paddle.to_tensor(
+                        [1.0, 2.0, 3.0, 4.0, 5.0], dtype='float32'
+                    )
+                    node = paddle.to_tensor([0], dtype=dtype)
+
+                    # 0 < k < degree without eids (guards optional eids vector)
+                    out_sub, cnt_sub = (
+                        paddle.geometric.weighted_sample_neighbors(
+                            row,
+                            colptr,
+                            weight,
+                            node,
+                            sample_size=3,
+                            return_eids=False,
+                        )
+                    )
+                    self.assertEqual(cnt_sub.numpy().tolist(), [3])
+                    sub_vals = out_sub.numpy().tolist()
+                    self.assertEqual(len(sub_vals), 3)
+                    self.assertEqual(len(set(sub_vals)), 3)
+                    self.assertTrue(
+                        set(sub_vals).issubset({10, 20, 30, 40, 50})
+                    )
+
+                    # sample_size == -1 samples all neighbors (guards inverted start/end)
+                    out_all, cnt_all = (
+                        paddle.geometric.weighted_sample_neighbors(
+                            row, colptr, weight, node, sample_size=-1
+                        )
+                    )
+                    self.assertEqual(cnt_all.numpy().tolist(), [5])
+                    self.assertEqual(
+                        sorted(out_all.numpy().tolist()), [10, 20, 30, 40, 50]
+                    )
+
+                    # sample_size == 0 returns empty output (separated from k == -1)
+                    out_zero, cnt_zero = (
+                        paddle.geometric.weighted_sample_neighbors(
+                            row, colptr, weight, node, sample_size=0
+                        )
+                    )
+                    self.assertEqual(cnt_zero.numpy().tolist(), [0])
+                    self.assertEqual(out_zero.numpy().tolist(), [])
+
+                    # Empty batch (bs == 0) avoids zero-grid kernel launches
+                    empty_nodes = paddle.to_tensor([], dtype=dtype)
+                    out_empty, cnt_empty = (
+                        paddle.geometric.weighted_sample_neighbors(
+                            row, colptr, weight, empty_nodes, sample_size=2
+                        )
+                    )
+                    self.assertEqual(cnt_empty.numpy().tolist(), [])
+                    self.assertEqual(out_empty.numpy().tolist(), [])
+
+                    # sample_size in 321..384 exercises func_array index 4 (never OOB 7)
+                    deg = 400
+                    row_big = paddle.to_tensor(np.arange(deg), dtype=dtype)
+                    colptr_big = paddle.to_tensor([0, deg], dtype=dtype)
+                    weight_big = paddle.ones([deg], dtype='float32')
+                    out_med, cnt_med = (
+                        paddle.geometric.weighted_sample_neighbors(
+                            row_big,
+                            colptr_big,
+                            weight_big,
+                            node,
+                            sample_size=350,
+                        )
+                    )
+                    self.assertEqual(cnt_med.numpy().tolist(), [350])
+                    med_vals = out_med.numpy().tolist()
+                    self.assertEqual(len(med_vals), 350)
+                    self.assertEqual(len(set(med_vals)), 350)
+                    self.assertTrue(all(0 <= v < deg for v in med_vals))
 
 
 if __name__ == "__main__":
