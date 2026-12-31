@@ -31,6 +31,13 @@ struct Linspace<CPUContext, T> {
                   const CPUContext& dev_ctx) {
     numbers->Resize({count});
     T* number_data = dev_ctx.template Alloc<T>(numbers);
+    if (count <= 0) {
+      return;
+    }
+    if (count == 1) {
+      number_data[0] = static_cast<T>(0);
+      return;
+    }
     T slice = (end - start) / (T)(count - 1);
     if (!align_corners) {
       slice = (end - start) / (T)count;
