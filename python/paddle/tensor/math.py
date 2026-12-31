@@ -4912,6 +4912,11 @@ def gammaincc_(x: Tensor, y: Tensor, name: str | None = None) -> Tensor:
     Inplace version of ``gammaincc`` API, the output Tensor will be inplaced with input ``x``.
     Please refer to :ref:`api_paddle_gammaincc`.
     """
+    out_shape = broadcast_shape(x.shape, y.shape)
+    if out_shape != x.shape:
+        raise ValueError(
+            f"The shape of broadcast output {out_shape} is different from that of inplace tensor {x.shape} in the Inplace operation."
+        )
     if in_dynamic_mode():
         return _C_ops.gammaincc_(x, y)
 

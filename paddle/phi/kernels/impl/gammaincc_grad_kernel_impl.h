@@ -14,9 +14,15 @@
 
 #pragma once
 
+#include <vector>
+
 #include "paddle/phi/common/amp_type_traits.h"
 #include "paddle/phi/core/dense_tensor.h"
+#include "paddle/phi/kernels/broadcast_tensors_kernel.h"
+#include "paddle/phi/kernels/full_kernel.h"
+#include "paddle/phi/kernels/funcs/common_shape.h"
 #include "paddle/phi/kernels/funcs/for_range.h"
+#include "paddle/phi/kernels/reduce_sum_kernel.h"
 
 namespace phi {
 template <typename T>
@@ -49,18 +55,58 @@ void GammainccGradKernel(const Context& dev_ctx,
                          const DenseTensor& y,
                          const DenseTensor& d_out,
                          DenseTensor* d_y) {
-  if (d_y && d_y->numel() == 0) {
+  if (!d_y) {
+    return;
+  }
+  if (d_out.numel() == 0) {
+    dev_ctx.template Alloc<T>(d_y);
+    if (d_y->numel() != 0) {
+      Full<T, Context>(dev_ctx, d_y->dims(), static_cast<T>(0), d_y);
+    }
+    return;
+  }
+  if (d_y->numel() == 0) {
     dev_ctx.template Alloc<T>(d_y);
     return;
   }
   auto numel = d_out.numel();
-  auto* dout_data = d_out.data<T>();
-  auto* x_data = x.data<T>();
-  auto* y_data = y.data<T>();
-  auto* dy_data =
-      dev_ctx.template Alloc<T>(d_y, static_cast<size_t>(numel * sizeof(T)));
-  funcs::ForRange<Context> for_range(dev_ctx, numel);
-  IgammaGradFunctor<T> functor(dout_data, y_data, x_data, dy_data, numel);
-  for_range(functor);
+  if (x.dims() == y.dims() && x.dims() == d_out.dims()) {
+    auto* dout_data = d_out.data<T>();
+    auto* x_data = x.data<T>();
+    auto* y_data = y.data<T>();
+    auto* dy_data = dev_ctx.template Alloc<T>(d_y);
+    funcs::ForRange<Context> for_range(dev_ctx, numel);
+    IgammaGradFunctor<T> functor(dout_data, y_data, x_data, dy_data, numel);
+    for_range(functor);
+  } else {
+    DenseTensor b_x, b_y;
+    b_x.Resize(d_out.dims());
+    b_y.Resize(d_out.dims());
+    std::vector<const DenseTensor*> inputs = {&x, &y};
+    std::vector<DenseTensor*> outputs = {&b_x, &b_y};
+    BroadcastTensorsKernel<T, Context>(dev_ctx, inputs, outputs);
+
+    auto y_axes = funcs::GetReduceDims(b_y, y);
+
+    DenseTensor dy_b;
+    T* dy_b_data = nullptr;
+    if (y_axes.empty()) {
+      dy_b_data = dev_ctx.template Alloc<T>(d_y);
+    } else {
+      dy_b.Resize(d_out.dims());
+      dy_b_data = dev_ctx.template Alloc<T>(&dy_b);
+    }
+
+    funcs::ForRange<Context> for_range(dev_ctx, numel);
+    IgammaGradFunctor<T> functor(
+        d_out.data<T>(), b_y.data<T>(), b_x.data<T>(), dy_b_data, numel);
+    for_range(functor);
+
+    if (!y_axes.empty()) {
+      SumKernel<T, Context>(
+          dev_ctx, dy_b, IntArray(y_axes), y.dtype(), false, d_y);
+      d_y->Resize(y.dims());
+    }
+  }
 }
 }  // namespace phi
