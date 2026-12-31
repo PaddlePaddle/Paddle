@@ -36,6 +36,7 @@
 #include "paddle/utils/string/printf.h"
 
 COMMON_DECLARE_bool(vmm_v2_remap_on_oom);
+COMMON_DECLARE_bool(vmm_v2_sync_before_oom_release);
 
 #if defined(PADDLE_WITH_CUDA)
 #include "paddle/phi/backends/gpu/cuda/cuda_graph.h"
@@ -639,6 +640,16 @@ phi::Allocation* StreamSafeCUDAAllocator::AllocateImpl(size_t size) {
           }
         }
         if (!underlying_allocation) {
+          // ReleaseImpl normally drains pending frees *before* its conditional
+          // backing sync. Wait earlier so this pass can reclaim completed work.
+          if (FLAGS_vmm_v2_sync_before_oom_release &&
+              remap_result.status != VMMRemapAttemptStatus::kNotAttempted &&
+              !in_cuda_graph_capturing_) {
+            platform::CUDADeviceGuard device_guard(place_.device);
+            VLOG(3) << "VMM V2 sync before OOM release: device="
+                    << static_cast<int>(place_.device);
+            PADDLE_ENFORCE_GPU_SUCCESS(cudaDeviceSynchronize());
+          }
           ReleaseImpl(place_);
           try {
             underlying_allocation = underlying_allocator_->Allocate(size);

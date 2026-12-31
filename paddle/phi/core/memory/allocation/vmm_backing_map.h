@@ -114,6 +114,9 @@ class VMMBackingMap {
   bool ValidateUnmappedPages(const std::vector<UnmappedPage>& pages,
                              const char* context) const;
   size_t total_mapped_bytes() const;
+  // Debug helper: 1 = all pages overlapping [va, va + size) mapped, -1 = all
+  // unmapped, 0 = mixed or outside configured range.
+  int DebugVaPageCoverage(VMMDevicePtr va, size_t size) const;
 
  private:
   struct PendingEvent {

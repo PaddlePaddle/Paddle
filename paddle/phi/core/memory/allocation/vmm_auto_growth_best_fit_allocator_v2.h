@@ -136,6 +136,7 @@ class VMMAutoGrowthBestFitAllocatorV2 : public Allocator {
   struct CompactContext;
   struct PartialReleasePlan {
     VMMDevicePtr allocation_base{0};
+    size_t allocation_size{0};
     UnderlyingRanges ranges;
   };
   using PartialReleasePlans = std::vector<PartialReleasePlan>;
@@ -218,9 +219,13 @@ class VMMAutoGrowthBestFitAllocatorV2 : public Allocator {
   void TrackUnderlyingAllocation(DecoratedAllocationPtr* allocation);
   void TrackUnderlyingAllocationsOrRestore(
       std::vector<DecoratedAllocationPtr>* allocations);
+  // Commit sink for backings rebuilt by a partial release.
+  void TrackRemainingAllocationsOrRestore(
+      std::vector<DecoratedAllocationPtr>* allocations);
+  void PruneStaleBaseOwner(void* base);
   bool IsRemapDestinationAllocation(
       const DecoratedAllocationPtr& allocation) const;
-  bool IsDestinationBaseTaken(void* ptr) const;
+  bool IsDestinationBaseTaken(void* ptr, size_t size) const;
   bool CanPrepareDestinationRange(void* ptr, size_t size) const;
   bool PrepareDestinationRange(void* ptr, size_t size);
   bool TryReleaseUnderlyingAllocation(
@@ -255,6 +260,8 @@ class VMMAutoGrowthBestFitAllocatorV2 : public Allocator {
   BlockListIt ReplaceRangeWithUnmappedFree(uint8_t* base,
                                            size_t size,
                                            BlockListIt search_begin);
+  void DebugValidateBlocksLocked(const char* where) const;
+  void DebugProbeCudaMappingsLocked(const char* where) const;
 
   // Best-fit V2 only grows from the fixed-handle CUDA VMM provider. The
   // bottom allocator returns mapped-free BlockV2 views, while best-fit owns

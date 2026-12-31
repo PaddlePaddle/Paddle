@@ -1040,15 +1040,39 @@ struct GPUContext::Impl {
 #endif
   }
 
+  // Runs one cuBLAS call and, on failure, reports the driver memory state.
+  // cuBLAS loads kernel modules and allocates driver memory lazily at call
+  // time, so a failure here is often caused by the driver being out of free
+  // memory rather than by an invalid argument. Keeping the free driver memory
+  // in the log makes that distinction visible.
+  inline void InvokeBlas(const char* tag,
+                         blasHandle_t handle,
+                         const std::function<void(blasHandle_t)>& callback) {
+    try {
+      callback(handle);
+    } catch (...) {
+      size_t free_bytes = 0;
+      size_t total_bytes = 0;
+      cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+      LOG(ERROR) << "cuBLAS call failed in " << tag
+                 << ": device=" << place_.device << " handle=" << handle
+                 << " driver_free=" << free_bytes
+                 << " driver_total=" << total_bytes
+                 << " mem_info_err=" << static_cast<int>(info);
+      throw;
+    }
+  }
+
   inline void CublasCall(const std::function<void(blasHandle_t)>& callback) {
     auto res = LoadActive();
     EnsureBlasHandles(res.get());
     if (res->blas_tf32_tensor_core_handle_ && FLAGS_cublas_allow_tf32) {
       std::lock_guard<std::mutex> guard(res->blas_tf32_mtx_);
-      callback(res->blas_tf32_tensor_core_handle_);
+      InvokeBlas(
+          "CublasCall(tf32)", res->blas_tf32_tensor_core_handle_, callback);
     } else {
       std::lock_guard<std::mutex> guard(res->blas_mtx_);
-      callback(res->blas_handle_);
+      InvokeBlas("CublasCall", res->blas_handle_, callback);
     }
   }
 
@@ -1058,10 +1082,13 @@ struct GPUContext::Impl {
     EnsureBlasHandles(res.get());
     if (res->blas_tensor_core_handle_ != nullptr) {
       std::lock_guard<std::mutex> guard(res->blas_tensor_core_mtx_);
-      callback(res->blas_tensor_core_handle_);
+      InvokeBlas("TensorCoreCublasCallIfAvailable",
+                 res->blas_tensor_core_handle_,
+                 callback);
     } else {
       std::lock_guard<std::mutex> guard(res->blas_mtx_);
-      callback(res->blas_handle_);
+      InvokeBlas(
+          "TensorCoreCublasCallIfAvailable(blas)", res->blas_handle_, callback);
     }
   }
 

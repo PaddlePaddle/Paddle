@@ -106,11 +106,44 @@ PHI_DEFINE_EXPORTED_bool(
     "Whether VMM V2 remap recovery is enabled on OOM. When true, "
     "StreamSafeCUDAAllocator may run request-bounded remap before its final "
     "allocation retry.");
+PHI_DEFINE_EXPORTED_bool(
+    vmm_v2_sync_before_remap,
+    false,
+    "Synchronize the CUDA device before each VMM V2 remap scan, including "
+    "explicit compaction and OOM recovery.");
+PHI_DEFINE_EXPORTED_bool(
+    vmm_v2_sync_before_oom_release,
+    false,
+    "Synchronize the CUDA device before reclaiming pending frees in the "
+    "release fallback when VMM V2 remap recovery does not resolve an OOM.");
 // VMM driver calls are paid per handle, so a larger handle makes grow and
 // release faster, at the cost of coarser empty_cache/remap granularity.
 PHI_DEFINE_EXPORTED_uint64(vmm_v2_large_pool_handle_size_in_mb,
                            64,
                            "VMM V2 large-pool physical handle size in MiB.");
+PHI_DEFINE_EXPORTED_int64(
+    vmm_v2_driver_reserved_mb,
+    128,
+    "Driver memory (in MiB) that VMM V2 keeps free for driver-side "
+    "allocations made by libraries such as cuBLAS/cuDNN/NCCL. VMM V2 growth "
+    "stops before consuming this margin. Set to 0 to disable the reservation.");
+PHI_DEFINE_EXPORTED_bool(
+    vmm_v2_skip_tail_reuse,
+    false,
+    "Disable reusing the trailing free block when growing the VMM V2 pool.");
+PHI_DEFINE_EXPORTED_bool(
+    vmm_v2_skip_whole_release,
+    false,
+    "Skip releasing whole idle backings when reclaiming VMM V2 pools.");
+PHI_DEFINE_EXPORTED_bool(
+    vmm_v2_skip_partial_release,
+    false,
+    "Skip releasing idle ranges inside partially free backings when "
+    "reclaiming VMM V2 pools.");
+PHI_DEFINE_EXPORTED_bool(
+    vmm_v2_debug_probe_map,
+    false,
+    "Probe CUDA VMM mappings for VMM V2 blocks during debug validation.");
 
 // NOTE(Ruibiao): This FLAGS is just to be compatible with
 // the old single-stream CUDA allocator. It will be removed
