@@ -214,6 +214,36 @@ class TestCholeskySolveAPI(unittest.TestCase):
         for idx, place in enumerate(self.place):
             run(place)
 
+    def test_optional_gradients(self):
+        rhs = np.array([[4.0], [9.0]], dtype=self.dtype)
+        lower = np.array([[2.0, 0.0], [1.0, 2.0]], dtype=self.dtype)
+        a = lower @ lower.T
+        out = np.linalg.solve(a, rhs)
+        dx = np.linalg.solve(a, np.ones_like(rhs))
+        product = dx @ out.T
+        dy = -np.tril((product + product.T) @ lower)
+
+        for place in self.place:
+            # A batch of one adds a dimension without repeating any values.
+            for batch_size in (1, 2):
+                with (
+                    self.subTest(place=place, batch_size=batch_size),
+                    base.dygraph.guard(place),
+                ):
+                    x = paddle.to_tensor(rhs, stop_gradient=False)
+                    y = paddle.to_tensor(np.stack([lower.T] * batch_size))
+                    paddle.linalg.cholesky_solve(
+                        x, y, upper=True
+                    ).sum().backward()
+                    self.assertIsNone(y.grad)
+                    np.testing.assert_allclose(x.grad.numpy(), batch_size * dx)
+
+                    x = paddle.to_tensor(np.stack([rhs] * batch_size))
+                    y = paddle.to_tensor(lower, stop_gradient=False)
+                    paddle.linalg.cholesky_solve(x, y).sum().backward()
+                    self.assertIsNone(x.grad)
+                    np.testing.assert_allclose(y.grad.numpy(), batch_size * dy)
+
     # test input with broadcast
     def test_broadcast(self):
         def run(place):
