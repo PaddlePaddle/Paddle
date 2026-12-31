@@ -2499,6 +2499,7 @@ def _get_approximate_basis(x, q, niter=2, M=None):
     return Q
 
 
+@param_one_alias(["x", "A"])
 def svd_lowrank(
     x: Tensor,
     q: int | None = None,
@@ -2522,7 +2523,7 @@ def svd_lowrank(
     Args:
         x (Tensor): The input tensor. Its shape should be `[..., N, M]`, where `...` is
             zero or more batch dimensions. N and M can be arbitrary positive number.
-            The data type of ``x`` should be float32 or float64.
+            The data type of ``x`` should be float32 or float64. Alias: ``A``.
         q (int, optional): A slightly overestimated rank of :math:`X`.
             Default value is None, which means the overestimated rank is 6.
         niter (int, optional): The number of iterations to perform. Default: 2.
