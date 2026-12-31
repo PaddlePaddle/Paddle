@@ -134,6 +134,27 @@ class TestHistogramddAPI(unittest.TestCase):
         pass
 
 
+class TestHistogramddConstantDimension(TestHistogramddAPI):
+    def init_input(self):
+        self.sample = np.array([[1.0, 10.0], [1.0, 20.0], [1.0, 30.0]])
+        self.bins = 2
+        self.density = True
+
+
+class TestHistogramddAllConstantCounts(TestHistogramddAPI):
+    def init_input(self):
+        self.sample = np.array([[0.0, -4.0]] * 3, dtype=np.float32)
+        self.bins = [2, 4]
+
+
+class TestHistogramddConstantDimensionExplicitRange(
+    TestHistogramddConstantDimension
+):
+    def init_input(self):
+        super().init_input()
+        self.ranges = [0.0, 4.0, 0.0, 30.0]
+
+
 class TestHistogramddAPICase1ForDensity(TestHistogramddAPI):
     def init_input(self):
         # self.sample = np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]])
