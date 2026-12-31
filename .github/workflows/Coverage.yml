@@ -599,8 +599,6 @@ jobs:
             else
               echo "- (job list not available; check the shard jobs in this run)"
             fi
-            echo ""
-            echo "Run details: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } | tee -a "${GITHUB_STEP_SUMMARY}"
           exit 8
 
