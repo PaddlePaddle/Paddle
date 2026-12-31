@@ -39,6 +39,7 @@ class TestLayer(nn.Layer):
             weight_attr=paddle.ParamAttr(
                 initializer=paddle.nn.initializer.Assign(w_1_np)
             ),
+            bias_attr=nn.initializer.Constant(0.0),
         )
         w_2_np = np.random.random([400, 10]).astype("float32")
         self.linear2 = nn.Linear(
@@ -47,6 +48,7 @@ class TestLayer(nn.Layer):
             weight_attr=paddle.ParamAttr(
                 initializer=paddle.nn.initializer.Assign(w_2_np)
             ),
+            bias_attr=nn.initializer.Constant(0.0),
         )
 
     def forward(self, x):

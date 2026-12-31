@@ -68,7 +68,7 @@ class SimpleImgConvPool(paddle.nn.Layer):
             dilation=conv_dilation,
             groups=conv_groups,
             weight_attr=None,
-            bias_attr=None,
+            bias_attr=bias_attr,
         )
 
         self._pool2d = paddle.nn.MaxPool2D(
@@ -87,12 +87,13 @@ class MNIST(paddle.nn.Layer):
     def __init__(self):
         super().__init__()
 
+        zero_bias = paddle.nn.initializer.Constant(0.0)
         self._simple_img_conv_pool_1 = SimpleImgConvPool(
-            1, 20, 5, 2, 2, act="relu"
+            1, 20, 5, 2, 2, act="relu", bias_attr=zero_bias
         )
 
         self._simple_img_conv_pool_2 = SimpleImgConvPool(
-            20, 50, 5, 2, 2, act="relu"
+            20, 50, 5, 2, 2, act="relu", bias_attr=zero_bias
         )
 
         self.pool_2_shape = 50 * 4 * 4
@@ -104,6 +105,7 @@ class MNIST(paddle.nn.Layer):
             weight_attr=paddle.ParamAttr(
                 initializer=paddle.nn.initializer.Normal(mean=0.0, std=scale)
             ),
+            bias_attr=zero_bias,
         )
 
     def forward(self, inputs, label=None):

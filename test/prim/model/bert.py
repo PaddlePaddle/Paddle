@@ -90,7 +90,11 @@ class BertLMPredictionHead(nn.Layer):
     def __init__(self, config: BertConfig, embedding_weights=None):
         super().__init__()
 
-        self.transform = nn.Linear(config.hidden_size, config.hidden_size)
+        self.transform = nn.Linear(
+            config.hidden_size,
+            config.hidden_size,
+            bias_attr=nn.initializer.Constant(0.0),
+        )
         self.activation = getattr(nn.functional, config.hidden_act)
         self.layer_norm = nn.LayerNorm(config.hidden_size)
         self.decoder_weight = (
@@ -134,7 +138,9 @@ class BertPretrainingHeads(nn.Layer):
     def __init__(self, config: BertConfig, embedding_weights=None):
         super().__init__()
         self.predictions = BertLMPredictionHead(config, embedding_weights)
-        self.seq_relationship = nn.Linear(config.hidden_size, 2)
+        self.seq_relationship = nn.Linear(
+            config.hidden_size, 2, bias_attr=nn.initializer.Constant(0.0)
+        )
 
     def forward(self, sequence_output, pooled_output, masked_positions=None):
         prediction_scores = self.predictions(sequence_output, masked_positions)
@@ -192,7 +198,11 @@ class BertPooler(nn.Layer):
     def __init__(self, config: BertConfig):
         super().__init__()
 
-        self.dense = nn.Linear(config.hidden_size, config.hidden_size)
+        self.dense = nn.Linear(
+            config.hidden_size,
+            config.hidden_size,
+            bias_attr=nn.initializer.Constant(0.0),
+        )
         self.activation = nn.Tanh()
         self.pool_act = config.pool_act
 
@@ -243,6 +253,7 @@ class BertModel(nn.Layer):
                 activation=config.hidden_act,
                 attn_dropout=config.attention_probs_dropout_prob,
                 act_dropout=0,
+                bias_attr=nn.initializer.Constant(0.0),
             )
             self.encoder = nn.TransformerEncoder(
                 encoder_layer, config.num_hidden_layers

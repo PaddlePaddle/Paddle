@@ -115,6 +115,7 @@ class Conv2DTestCase(unittest.TestCase):
             stride=self.stride,
             dilation=self.dilation,
             groups=self.groups,
+            bias_attr=False if self.no_bias else None,
             data_format=self.data_format,
         )
         conv.weight.set_value(self.weight)
@@ -146,6 +147,7 @@ class Conv2DTestCase(unittest.TestCase):
                 stride=self.stride,
                 dilation=self.dilation,
                 groups=self.groups,
+                bias_attr=False if self.no_bias else None,
                 data_format=self.data_format,
             )
             y_var = conv(x_var)
@@ -168,6 +170,7 @@ class Conv2DTestCase(unittest.TestCase):
             stride=self.stride,
             dilation=self.dilation,
             groups=self.groups,
+            bias_attr=False if self.no_bias else None,
             data_format=self.data_format,
         )
         y_var = conv(x_var)

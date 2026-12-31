@@ -199,7 +199,10 @@ class SwitchExecutorInterfaceWithFeed(unittest.TestCase):
             a = feed['a']
             a = paddle.to_tensor(a, dtype='float32')
             b = paddle.ones([2, 2]) * 2
-            t = paddle.nn.Linear(2, 2)(a)
+            # Match the zero bias of paddle.static.nn.fc in build_program.
+            t = paddle.nn.Linear(
+                2, 2, bias_attr=paddle.nn.initializer.Constant(0.0)
+            )(a)
             c = t + b
             if is_double:
                 c = c + c
@@ -231,7 +234,7 @@ class SwitchExecutorInterfaceWithFeed(unittest.TestCase):
 
         with static_guard():
             res = self.run_new_executor(feed)
-        with paddle.base.dygraph.guard():
+        with paddle.base.dygraph.guard(self.place):
             gt = self.run_dygraph(feed)
         for x, y in zip(gt, res):
             np.testing.assert_array_equal(x, y)

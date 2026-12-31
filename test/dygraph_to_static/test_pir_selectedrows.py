@@ -38,7 +38,9 @@ class IRSelectedRowsTestNet(paddle.nn.Layer):
             in_features=3,
             out_features=3,
             weight_attr=paddle.ParamAttr(need_clip=True),
-            bias_attr=paddle.ParamAttr(need_clip=False),
+            bias_attr=paddle.ParamAttr(
+                need_clip=False, initializer=paddle.nn.initializer.Constant(0.0)
+            ),
         )
 
     def forward(self, x):

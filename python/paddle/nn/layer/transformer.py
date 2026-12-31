@@ -22,6 +22,7 @@ import numpy as np
 
 import paddle
 from paddle.base.data_feeder import convert_dtype
+from paddle.base.initializer import _global_bias_initializer
 
 from ... import tensor
 from ...framework import ParamAttr
@@ -153,7 +154,7 @@ class MultiHeadAttention(Layer):
             Default: None, which means the default weight parameter property is used.
             See usage for details in :code:`ParamAttr` .
         bias_attr (ParamAttr|bool|None, optional): To specify the bias parameter property.
-            Default: None, which means the default bias parameter property is used.
+            By default, projection biases are initialized to zero.
             If it is set to False, this layer will not have trainable bias parameter.
             See usage for details in :code:`ParamAttr` .
 
@@ -215,6 +216,11 @@ class MultiHeadAttention(Layer):
         assert self.head_dim * num_heads == self.embed_dim, (
             "embed_dim must be divisible by num_heads"
         )
+
+        # Attention projections use zero bias rather than Linear's uniform default.
+        if bias_attr is not False and _global_bias_initializer() is None:
+            bias_attr = copy.copy(ParamAttr._to_attr(bias_attr))
+            bias_attr._set_default_bias_initializer()
 
         self.q_proj = Linear(
             embed_dim, embed_dim, weight_attr, bias_attr=bias_attr

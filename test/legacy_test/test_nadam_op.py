@@ -616,7 +616,10 @@ class TestNdamaxMultiPrecision2_0(unittest.TestCase):
             startup_program = paddle.static.Program()
             with paddle.static.program_guard(train_program, startup_program):
                 exe = paddle.static.Executor(get_device_place())
-                linear = paddle.nn.Linear(2, 10)
+                # Match the zero bias of static_nadam_mp's static.nn.fc.
+                linear = paddle.nn.Linear(
+                    2, 10, bias_attr=paddle.nn.initializer.Constant(0.0)
+                )
                 optimizer = paddle.optimizer.NAdam(
                     0.1, parameters=linear.parameters()
                 )

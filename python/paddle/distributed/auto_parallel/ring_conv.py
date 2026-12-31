@@ -566,6 +566,11 @@ class RingConv2d(paddle.autograd.PyLayer):
             ctx.output_halo_trim_width = output_halo_trim_width
             ctx.output_width_dim_idx = output_width_dim_idx
 
+        if bias is not None:
+            bias_shape = [1] * final_local_results.ndim
+            bias_shape[channel_dim] = -1
+            final_local_results = final_local_results + bias.reshape(bias_shape)
+
         final_local_results = dist.auto_parallel.api.dtensor_from_local(
             final_local_results, x_mesh, x_placements
         )

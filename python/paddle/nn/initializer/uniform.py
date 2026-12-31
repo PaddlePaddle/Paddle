@@ -84,11 +84,6 @@ class UniformInitializer(Initializer):
         Returns:
             The initialization op
         """
-        assert not (
-            isinstance(var, framework.EagerParamBase) and var.is_dist()
-        ), (
-            "Currently, uniform initializer not support lazy init for dist param."
-        )
         block = self._check_block(block)
 
         assert isinstance(block, (framework.Block, pir.Block))
@@ -120,8 +115,11 @@ class UniformInitializer(Initializer):
             out_var = var
 
         if in_dygraph_mode():
+            is_dist = (
+                isinstance(var, framework.EagerParamBase) and var.is_dist()
+            )
             out_var = _C_ops.uniform(
-                var.shape,
+                var._local_shape if is_dist else var.shape,
                 out_dtype,
                 self._low,
                 self._high,
@@ -129,10 +127,17 @@ class UniformInitializer(Initializer):
                 var.place if var.place._type() else _current_expected_place(),
             )
             if var.dtype == core.VarDesc.VarType.FP16:
-                var_tmp = _C_ops.cast(out_var, var.dtype)
-                var_tmp._share_underline_tensor_to(var)
-            else:
-                out_var._share_underline_tensor_to(var)
+                out_var = _C_ops.cast(out_var, var.dtype)
+            if is_dist:
+                # Uneven shards cannot infer the global shape from the local shape.
+                out_var = paddle.Tensor(
+                    out_var,
+                    dims=var.shape,
+                    process_mesh=var.process_mesh,
+                    placements=var.placements,
+                    place=out_var.place,
+                )
+            out_var._share_underline_tensor_to(var)
             return None
         elif in_pir_mode():
             if var.dtype == core.DataType.FLOAT16:
