@@ -136,6 +136,7 @@ from ..base.data_feeder import (
     check_type,
     check_variable_and_dtype,
     convert_dtype,
+    promote_types,
 )
 from ..common_ops_import import Variable
 from ..framework import (
@@ -7074,6 +7075,121 @@ def copysign_(x: Tensor, y: Tensor, name: str | None = None) -> Tensor:
     return _C_ops.copysign_(x, y)
 
 
+_HYPOT_FLOATING_DTYPES = (
+    paddle.float16,
+    paddle.bfloat16,
+    paddle.float32,
+    paddle.float64,
+    core.DataType.FLOAT16,
+    core.DataType.BFLOAT16,
+    core.DataType.FLOAT32,
+    core.DataType.FLOAT64,
+    core.VarDesc.VarType.FP16,
+    core.VarDesc.VarType.BF16,
+    core.VarDesc.VarType.FP32,
+    core.VarDesc.VarType.FP64,
+)
+
+_HYPOT_VARTYPE_TO_DATATYPE = {
+    core.VarDesc.VarType.BOOL: core.DataType.BOOL,
+    core.VarDesc.VarType.UINT8: core.DataType.UINT8,
+    core.VarDesc.VarType.INT8: core.DataType.INT8,
+    core.VarDesc.VarType.INT16: core.DataType.INT16,
+    core.VarDesc.VarType.INT32: core.DataType.INT32,
+    core.VarDesc.VarType.INT64: core.DataType.INT64,
+    core.VarDesc.VarType.FP16: core.DataType.FLOAT16,
+    core.VarDesc.VarType.BF16: core.DataType.BFLOAT16,
+    core.VarDesc.VarType.FP32: core.DataType.FLOAT32,
+    core.VarDesc.VarType.FP64: core.DataType.FLOAT64,
+}
+
+
+def _resolve_hypot_common_dtype(x_dtype, y_dtype):
+    dx = _HYPOT_VARTYPE_TO_DATATYPE.get(x_dtype, x_dtype)
+    dy = _HYPOT_VARTYPE_TO_DATATYPE.get(y_dtype, y_dtype)
+    common_dtype = promote_types(dx, dy)
+    if common_dtype not in _HYPOT_FLOATING_DTYPES:
+        default_dtype = paddle.get_default_dtype()
+        return (
+            default_dtype
+            if default_dtype in ('float32', 'float64')
+            else 'float32'
+        )
+    return convert_dtype(common_dtype)
+
+
+def _is_cpu_or_gpu_place(place) -> bool:
+    if isinstance(place, (core.CPUPlace, core.CUDAPlace)):
+        return True
+    return hasattr(place, 'is_cpu_place') and (
+        place.is_cpu_place() or place.is_gpu_place()
+    )
+
+
+def _can_use_complex_hypot(x: Tensor, y: Tensor) -> bool:
+    if in_dynamic_mode():
+        return _is_cpu_or_gpu_place(x.place) and _is_cpu_or_gpu_place(y.place)
+    place = paddle.base.framework._current_expected_place_()
+    return _is_cpu_or_gpu_place(place)
+
+
+def _hypot_real_scaled(x: Tensor, y: Tensor) -> Tensor:
+    # Real-only overflow/underflow-safe fallback for backends (such as XPU or
+    # custom devices) whose abs/abs_grad/complex kernels do not register
+    # complex64/complex128.
+    abs_x = paddle.abs(x)
+    abs_y = paddle.abs(y)
+    max_val = paddle.maximum(abs_x, abs_y)
+    min_val = paddle.minimum(abs_x, abs_y)
+
+    is_inf = paddle.logical_or(paddle.isinf(abs_x), paddle.isinf(abs_y))
+    del abs_x, abs_y
+
+    zeros = paddle.zeros_like(max_val)
+    ones = paddle.ones_like(max_val)
+    is_zero = paddle.equal(max_val, zeros)
+    is_zero_or_inf = paddle.logical_or(is_zero, is_inf)
+
+    safe_max = paddle.where(is_zero_or_inf, ones, max_val)
+    safe_min = paddle.where(is_inf, zeros, min_val)
+    del is_zero_or_inf, min_val
+
+    ratio = safe_min / safe_max
+    del safe_min, safe_max
+
+    ret = max_val * paddle.sqrt(ones + paddle.square(ratio))
+    del max_val, ones, ratio
+
+    ret = paddle.where(is_zero, zeros, ret)
+    del is_zero, zeros
+
+    return paddle.where(is_inf, paddle.full_like(ret, float('inf')), ret)
+
+
+def _hypot_impl(x: Tensor, y: Tensor) -> Tensor:
+    common_dtype = _resolve_hypot_common_dtype(x.dtype, y.dtype)
+    compute_dtype = (
+        'float32' if common_dtype in ('float16', 'bfloat16') else common_dtype
+    )
+    if convert_dtype(x.dtype) != compute_dtype:
+        x = x.astype(compute_dtype)
+    if convert_dtype(y.dtype) != compute_dtype:
+        y = y.astype(compute_dtype)
+
+    # On CPU and GPU (CUDA/HIP), complex, abs, and their backward kernels are
+    # registered for complex64/complex128, so complex + abs runs in 2 kernels
+    # on float32/float64. Other backends (e.g., XPU, where abs/abs_grad lack
+    # complex kernels and complex is gated by PADDLE_WITH_XPU_FFT) use the
+    # real-only overflow-safe fallback.
+    if _can_use_complex_hypot(x, y):
+        ret = paddle.abs(paddle.complex(x, y))
+    else:
+        ret = _hypot_real_scaled(x, y)
+    if common_dtype != compute_dtype:
+        ret = ret.astype(common_dtype)
+    return ret
+
+
 @param_two_alias(["x", "input"], ["y", "other"])
 def hypot(
     x: Tensor,
@@ -7089,9 +7205,9 @@ def hypot(
         out = {\\sqrt{x^2 + y^2}}
 
     Args:
-        x (Tensor): The input Tensor, the data type is float32, float64, int32 or int64.
+        x (Tensor): The input Tensor, the data type is bool, uint8, int8, int16, int32, int64, float16, bfloat16, float32 or float64.
             Alias: ``input``.
-        y (Tensor): The input Tensor, the data type is float32, float64, int32 or int64.
+        y (Tensor): The input Tensor, the data type is bool, uint8, int8, int16, int32, int64, float16, bfloat16, float32 or float64.
             Alias: ``other``.
         name (str|None, optional): Name for the operation.
 
@@ -7099,7 +7215,7 @@ def hypot(
         out (Tensor|None, optional): The output tensor. Default: None.
 
     Returns:
-        out (Tensor): An N-D Tensor. If x, y have different shapes and are "broadcastable", the resulting tensor shape is the shape of x and y after broadcasting. If x, y have the same shape, its shape is the same as x and y. And the data type is float32 or float64.
+        out (Tensor): An N-D Tensor. If x, y have different shapes and are "broadcastable", the resulting tensor shape is the shape of x and y after broadcasting. If x, y have the same shape, its shape is the same as x and y. Integral inputs are promoted to ``float32`` or ``float64``.
 
     Examples:
 
@@ -7120,7 +7236,7 @@ def hypot(
     if not isinstance(y, (paddle.Tensor, Variable, paddle.pir.Value)):
         raise TypeError(f"y must be tensor type, but got {type(y)}")
 
-    ret = (paddle.pow(x, 2) + paddle.pow(y, 2)).sqrt()
+    ret = _hypot_impl(x, y)
     if out is not None:
         paddle.assign(ret, out)
         return out
@@ -7132,6 +7248,9 @@ def hypot(
 def hypot_(x: Tensor, y: Tensor, name: str | None = None) -> Tensor:
     r"""
     Inplace version of ``hypot`` API, the output Tensor will be inplaced with input ``x``.
+    Unlike ``hypot``, in dynamic graph mode the input ``x`` must have a floating-point
+    data type (float16, bfloat16, float32, or float64); in static graph mode this API
+    falls back to non-inplace ``hypot``.
     Alias Support:
     The parameter name ``input`` can be used as an alias for ``x``,
     and ``other`` can be used as an alias for ``y``.
@@ -7142,8 +7261,25 @@ def hypot_(x: Tensor, y: Tensor, name: str | None = None) -> Tensor:
     if not isinstance(y, (paddle.Tensor, Variable)):
         raise TypeError(f"y must be tensor type, but got {type(y)}")
 
-    out = x.pow_(2).add_(y.pow(2)).sqrt_()
-    return out
+    if x.dtype not in _HYPOT_FLOATING_DTYPES:
+        raise TypeError(
+            "Inplace hypot_ only supports floating-point dtype for x "
+            "(float16, bfloat16, float32, float64), "
+            f"but received {x.dtype}."
+        )
+
+    out_shape = broadcast_shape(x.shape, y.shape)
+    if out_shape != list(x.shape):
+        raise ValueError(
+            f"The shape of broadcast output {out_shape} is different from "
+            f"that of inplace tensor {x.shape} in the Inplace operation."
+        )
+
+    ret = _hypot_impl(x, y)
+    if ret.dtype != x.dtype:
+        ret = ret.astype(x.dtype)
+    paddle.assign(ret, x)
+    return x
 
 
 @param_one_alias(['x', 'input'])
