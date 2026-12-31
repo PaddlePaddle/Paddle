@@ -256,15 +256,9 @@ void EluGradKernel(const Context& dev_ctx,
       EigenVector<T>::Flatten(GET_DATA_SAFELY(dx, "Output", "dX", "elu_grad"));
   auto* place = dev_ctx.eigen_device();
 
-  if (alpha > 0) {
-    funcs::ELUGradFunctor<T> functor;
-    functor.alpha = alpha;
-    functor(*place, x_flatten, out_flatten, dout_flatten, dx_flatten);
-  } else {
-    funcs::ELUGradNegativeAlphaFunctor<T> functor;
-    functor.alpha = alpha;
-    functor(*place, x_flatten, out_flatten, dout_flatten, dx_flatten);
-  }
+  funcs::ELUGradFunctor<T> functor;
+  functor.alpha = alpha;
+  functor(*place, x_flatten, out_flatten, dout_flatten, dx_flatten);
 }
 
 template <typename T, typename Context>

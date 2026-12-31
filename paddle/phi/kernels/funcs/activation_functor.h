@@ -2190,32 +2190,9 @@ struct ELUGradFunctor : public BaseActivationFunctor<T> {
             typename Out,
             typename dOut,
             typename dX>
-  void operator()(Device d, X x UNUSED, Out out, dOut dout, dX dx) const {
-    // case 1: alpha >= 0
-    // dx = dout, if out > 0
-    // dx = dout * (out + alpha), if out <= 0
-    dx.device(d) = (out > static_cast<T>(0))
-                       .select(dout, dout * (out + static_cast<T>(alpha)));
-  }
-
-  static constexpr ActBwdOpFwdDeps FwdDeps() { return ActBwdOpFwdDeps::kDepX; }
-};
-
-template <typename T>
-struct ELUGradNegativeAlphaFunctor : public BaseActivationFunctor<T> {
-  float alpha;
-  typename BaseActivationFunctor<T>::AttrPair GetAttrs() {
-    return {{"alpha", &alpha}};
-  }
-  template <typename Device,
-            typename X,
-            typename Out,
-            typename dOut,
-            typename dX>
   void operator()(Device d, X x, Out out UNUSED, dOut dout, dX dx) const {
-    // case 2: alpha < 0
     // dx = dout, if x > 0
-    // dx = dout * (out + alpha), if x <=0
+    // dx = dout * alpha * exp(x), if x <= 0
     dx.device(d) = (x > static_cast<T>(0))
                        .select(dout, dout * static_cast<T>(alpha) * x.exp());
   }
@@ -5112,46 +5089,14 @@ struct CudaELUGradFunctor : public BaseActivationFunctor<T> {
     return {{"alpha", &alpha}};
   }
 
-  // case 1: alpha >= 0
-  // dx = dout, if out > 0
-  // dx = dout * (out + alpha), if out <= 0
-  __device__ __forceinline__ T operator()(T arg_dout, T arg_out) const {
-    MT dout = static_cast<MT>(arg_dout);
-    MT out = static_cast<MT>(arg_out);
-    MT a = static_cast<MT>(alpha);
-    MT out_pos = static_cast<MT>(out > zero);
-    MT out_neg = static_cast<MT>(out <= zero);
-    return static_cast<T>(dout * (out_pos + out_neg * (out + a)));
-  }
-
-  static constexpr ActBwdOpFwdDeps FwdDeps() {
-    return ActBwdOpFwdDeps::kDepOut;
-  }
-};
-
-template <typename T>
-struct CudaELUGradNegativeAlphaFunctor : public BaseActivationFunctor<T> {
-  using MT = typename MPTypeTrait<T>::Type;
-  MT zero = static_cast<MT>(0.0f);
-  float alpha;
-
-  typename BaseActivationFunctor<T>::AttrPair GetAttrs() {
-    return {{"alpha", &alpha}};
-  }
-
-  // case 2: alpha < 0
   // dx = dout, if x > 0
-  // dx = dout * (out + alpha), if x <=0
+  // dx = dout * alpha * exp(x), if x <= 0
   __device__ __forceinline__ T operator()(const T arg_dout,
-                                          const T arg_out,
                                           const T arg_x) const {
     MT dout = static_cast<MT>(arg_dout);
-    MT out = static_cast<MT>(arg_out);
     MT x = static_cast<MT>(arg_x);
     MT a = static_cast<MT>(alpha);
-    MT x_pos = static_cast<MT>(x > zero);
-    MT x_neg = static_cast<MT>(x <= zero);
-    return static_cast<T>(dout * (x_pos + x_neg * (out + a)));
+    return static_cast<T>(x > zero ? dout : dout * a * exp(x));
   }
 
   static constexpr ActBwdOpFwdDeps FwdDeps() { return ActBwdOpFwdDeps::kDepX; }

@@ -339,7 +339,7 @@ void SiluGradKernel(const Context& dev_ctx,
 template <typename T, typename Context>
 void EluGradKernel(const Context& dev_ctx,
                    const DenseTensor& x,
-                   const DenseTensor& out,
+                   const DenseTensor& out UNUSED,
                    const DenseTensor& dout,
                    float alpha,
                    DenseTensor* dx) {
@@ -347,18 +347,11 @@ void EluGradKernel(const Context& dev_ctx,
   if (dx->numel() == 0) {
     return;
   }
-  std::vector<const DenseTensor*> ins = {&dout, &out};
+  std::vector<const DenseTensor*> ins = {&dout, &x};
   std::vector<DenseTensor*> outs = {dx};
-  if (alpha > 0) {
-    funcs::CudaELUGradFunctor<T> functor;
-    functor.alpha = alpha;
-    funcs::ElementwiseKernel<T>(dev_ctx, ins, &outs, functor);
-  } else {
-    funcs::CudaELUGradNegativeAlphaFunctor<T> functor;
-    functor.alpha = alpha;
-    ins.push_back(&x);
-    funcs::ElementwiseKernel<T>(dev_ctx, ins, &outs, functor);
-  }
+  funcs::CudaELUGradFunctor<T> functor;
+  functor.alpha = alpha;
+  funcs::ElementwiseKernel<T>(dev_ctx, ins, &outs, functor);
 }
 
 template <typename T, typename Context>

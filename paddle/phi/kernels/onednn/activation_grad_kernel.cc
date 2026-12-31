@@ -156,9 +156,8 @@ using AbsOneDNNGradFunctor =
     OneDNNActivationGradFunc<T, dnnl::algorithm::eltwise_abs>;
 
 template <typename T>
-using EluOneDNNGradUseOutFunctor = OneDNNActivationGradUseOutFunc<
-    T,
-    dnnl::algorithm::eltwise_elu_use_dst_for_bwd>;
+using EluOneDNNGradFunctor =
+    OneDNNActivationGradFunc<T, dnnl::algorithm::eltwise_elu>;
 
 template <typename T>
 using ExpOneDNNGradUseOutFunctor = OneDNNActivationGradUseOutFunc<
@@ -236,13 +235,13 @@ void SwishGradKernel(const Context& dev_ctx,
 
 template <typename T, typename Context>
 void EluGradKernel(const Context& dev_ctx,
-                   const DenseTensor& x UNUSED,
-                   const DenseTensor& out,
+                   const DenseTensor& x,
+                   const DenseTensor& out UNUSED,
                    const DenseTensor& dout,
                    float alpha,
                    DenseTensor* dx) {
-  EluOneDNNGradUseOutFunctor<T> functor;
-  functor(dev_ctx, out, dout, alpha, 0, dx);
+  EluOneDNNGradFunctor<T> functor;
+  functor(dev_ctx, x, dout, alpha, 0, dx);
 }
 
 template <typename T, typename Context>
