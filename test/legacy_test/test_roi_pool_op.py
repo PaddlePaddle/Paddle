@@ -293,5 +293,72 @@ class TestROIPoolInLodOp_ZeroSize(TestROIPoolOp):
             self.check_grad_with_place(get_device_place(), ['X'], 'Out')
 
 
+class TestROIPoolInvalidBoxesNum(unittest.TestCase):
+    def _get_places(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.base.core.is_compiled_with_cuda()
+            and paddle.base.core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.base.CUDAPlace(0))
+        return places
+
+    def test_negative_and_mismatch_boxes_num(self):
+        for place in self._get_places():
+            with paddle.base.dygraph.guard(place):
+                x = paddle.ones([1, 1, 2, 2], dtype='float32')
+                boxes = paddle.to_tensor(
+                    [[0.0, 0.0, 1.0, 1.0]], dtype='float32'
+                )
+                for invalid_counts in [[-1], [304138], [2], [0], [1, 0]]:
+                    boxes_num = paddle.to_tensor(invalid_counts, dtype='int32')
+                    with self.assertRaises(ValueError):
+                        paddle.vision.ops.roi_pool(
+                            x=x,
+                            boxes=boxes,
+                            boxes_num=boxes_num,
+                            output_size=1,
+                        )
+
+                x_batch2 = paddle.ones([2, 1, 2, 2], dtype='float32')
+                boxes_num_short = paddle.to_tensor([1], dtype='int32')
+                with self.assertRaises(ValueError):
+                    paddle.vision.ops.roi_pool(
+                        x=x_batch2,
+                        boxes=boxes,
+                        boxes_num=boxes_num_short,
+                        output_size=1,
+                    )
+
+    def test_valid_multi_batch_forward_and_backward(self):
+        for place in self._get_places():
+            with paddle.base.dygraph.guard(place):
+                x = paddle.ones([2, 1, 2, 2], dtype='float32')
+                x.stop_gradient = False
+                boxes = paddle.to_tensor(
+                    [[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]],
+                    dtype='float32',
+                )
+                boxes_num = paddle.to_tensor([1, 1], dtype='int32')
+                out = paddle.vision.ops.roi_pool(
+                    x=x,
+                    boxes=boxes,
+                    boxes_num=boxes_num,
+                    output_size=1,
+                )
+                out.sum().backward()
+                self.assertEqual(list(out.shape), [2, 1, 1, 1])
+                np.testing.assert_allclose(
+                    out.numpy(), np.ones((2, 1, 1, 1), dtype=np.float32)
+                )
+                self.assertIsNotNone(x.grad)
+                self.assertEqual(list(x.grad.shape), [2, 1, 2, 2])
+                grad_np = x.grad.numpy()
+                self.assertTrue(np.all(np.isfinite(grad_np)))
+                np.testing.assert_allclose(
+                    grad_np.sum(), 2.0, rtol=1e-5, atol=1e-5
+                )
+
+
 if __name__ == '__main__':
     unittest.main()

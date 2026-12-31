@@ -21,6 +21,7 @@
 #include "paddle/phi/common/place.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/full_kernel.h"
+#include "paddle/phi/kernels/funcs/roi_pool_utils.h"
 
 namespace phi {
 
@@ -161,13 +162,12 @@ void RoiPoolKernel(const Context& dev_ctx,
                        boxes_num->data<int>(),
                        sizeof(int) * boxes_batch_size,
                        0);
-    int64_t start = 0;
-    for (int n = 0; n < boxes_batch_size; ++n) {
-      for (int64_t i = start; i < start + boxes_num_list[n]; ++i) {
-        box_batch_id_data[i] = n;
-      }
-      start += boxes_num_list[n];
-    }
+    funcs::FillRoIPoolBatchIdFromBoxesNum(
+        boxes_num_list.data(),
+        boxes_batch_size,
+        batch_size,
+        rois_num,
+        box_batch_id_data);
   } else {
     auto boxes_lod = boxes.lod().back();
     int boxes_batch_size = boxes_lod.size() - 1;

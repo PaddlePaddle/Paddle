@@ -23,6 +23,7 @@
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/full_kernel.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
+#include "paddle/phi/kernels/funcs/roi_pool_utils.h"
 
 namespace phi {
 
@@ -109,6 +110,15 @@ void RoiPoolGradKernel(const Context& dev_ctx,
       // TODO(large-tensor): downstream functors may still use int; guard until
       // upgraded.
 
+      PADDLE_ENFORCE_EQ(
+          boxes_batch_size,
+          x_dims[0],
+          common::errors::InvalidArgument(
+              "The batch size of input(ROIs) and input(X) must be the same "
+              "but received batch size of input(ROIs) and input(X) is %d and "
+              "%d respectively.",
+              boxes_batch_size,
+              x_dims[0]));
       std::vector<int> boxes_num_list(boxes_batch_size);
       memory_utils::Copy(CPUPlace(),
                          boxes_num_list.data(),
@@ -116,13 +126,12 @@ void RoiPoolGradKernel(const Context& dev_ctx,
                          boxes_num->data<int>(),
                          sizeof(int) * boxes_batch_size,
                          0);
-      int64_t start = 0;
-      for (int n = 0; n < boxes_batch_size; ++n) {
-        for (int64_t i = start; i < start + boxes_num_list[n]; ++i) {
-          box_batch_id_data[i] = n;
-        }
-        start += boxes_num_list[n];
-      }
+      funcs::FillRoIPoolBatchIdFromBoxesNum(
+          boxes_num_list.data(),
+          boxes_batch_size,
+          x_dims[0],
+          rois_num,
+          box_batch_id_data);
     } else {
       auto boxes_lod = boxes.lod().back();
       int boxes_batch_size = boxes_lod.size() - 1;

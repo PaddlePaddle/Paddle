@@ -19,6 +19,7 @@
 #include "paddle/phi/kernels/empty_kernel.h"
 #include "paddle/phi/kernels/full_kernel.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
+#include "paddle/phi/kernels/funcs/roi_pool_utils.h"
 
 namespace phi {
 
@@ -46,14 +47,12 @@ void RoiPoolGradKernel(const Context& dev_ctx,
     int boxes_batch_size = 0;
     if (boxes_num) {
       boxes_batch_size = static_cast<int>(boxes_num->numel());
-      auto* boxes_num_data = boxes_num->data<int>();
-      int start = 0;
-      for (int n = 0; n < boxes_batch_size; ++n) {
-        for (int i = start; i < start + boxes_num_data[n]; ++i) {
-          box_batch_id_data[i] = n;
-        }
-        start += boxes_num_data[n];
-      }
+      funcs::FillRoIPoolBatchIdFromBoxesNum(
+          boxes_num->data<int>(),
+          boxes_num->numel(),
+          x.dims()[0],
+          static_cast<int64_t>(rois_num),
+          box_batch_id_data);
     } else {
       auto boxes_lod = boxes.lod().back();
       boxes_batch_size = static_cast<int>(boxes_lod.size() - 1);
