@@ -2983,9 +2983,10 @@ DataType CastPyArg2DataType(PyObject* obj,
     std::string type_str = CastPyArg2AttrString(obj, arg_pos);
     return StrDtype2TensorDtype(type_str);
   } else {
+    pybind11::object dtype_obj;
     if (!pybind11::detail::npy_api::get().PyArrayDescr_Check_(obj)) {
-      pybind11::object dtype_obj = pybind11::module::import("numpy").attr(
-          "dtype")(pybind11::reinterpret_borrow<pybind11::object>(obj));
+      dtype_obj = pybind11::module::import("numpy").attr("dtype")(
+          pybind11::reinterpret_borrow<pybind11::object>(obj));
       obj = dtype_obj.ptr();
     }
     int type_num =

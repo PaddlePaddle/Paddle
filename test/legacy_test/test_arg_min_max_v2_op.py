@@ -482,5 +482,50 @@ class TestArgmaxAPI_Compatibility(unittest.TestCase):
             self._test_static_Compatibility(api)
 
 
+class TestArgMinMaxInvalidDtype(unittest.TestCase):
+    def test_invalid_dtype_raises_python_error(self):
+        for place in get_places():
+            with paddle.base.dygraph.guard(place):
+                x = paddle.to_tensor([2.0, 1.0], dtype="float32")
+                self.assertEqual(
+                    int(paddle.argmin(x, dtype="int64").numpy()), 1
+                )
+                self.assertEqual(
+                    int(paddle.argmax(x, dtype="int32").numpy()), 0
+                )
+                self.assertEqual(
+                    int(paddle.argmin(x, dtype=np.int64).numpy()), 1
+                )
+                self.assertEqual(
+                    int(paddle.argmax(x, dtype=paddle.int32).numpy()), 0
+                )
+                for fn in (paddle.argmin, paddle.argmax):
+                    for bad_dtype in (
+                        12345,
+                        object(),
+                        [],
+                        "__invalid_dtype__",
+                        np.dtype("O"),
+                    ):
+                        with self.assertRaises((TypeError, ValueError)):
+                            fn(x, dtype=bad_dtype)
+
+    def test_invalid_dtype_static(self):
+        was_dynamic = paddle.in_dynamic_mode()
+        paddle.enable_static()
+        try:
+            main = Program()
+            startup = Program()
+            with program_guard(main, startup):
+                x = paddle.static.data(name="x", shape=[2], dtype="float32")
+                for fn in (paddle.argmin, paddle.argmax):
+                    for bad_dtype in (12345, "__invalid_dtype__"):
+                        with self.assertRaises((TypeError, ValueError)):
+                            fn(x, dtype=bad_dtype)
+        finally:
+            if was_dynamic:
+                paddle.disable_static()
+
+
 if __name__ == '__main__':
     unittest.main()
