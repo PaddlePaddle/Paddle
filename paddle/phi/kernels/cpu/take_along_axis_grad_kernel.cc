@@ -15,6 +15,7 @@
 #include "paddle/phi/kernels/take_along_axis_grad_kernel.h"
 
 #include "paddle/phi/backends/cpu/cpu_context.h"
+#include "paddle/phi/common/data_type.h"
 #include "paddle/phi/common/place.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/funcs/gather_scatter_functor.h"
@@ -54,6 +55,11 @@ void TakeAlongAxisGradKernel(const Context& dev_ctx,
   } else if (index_type == DataType::INT64) {
     funcs::cpu_scatter_add_kernel<T, int64_t>(
         *x_grad, axis, index, out_grad, true, dev_ctx);
+  } else {
+    PADDLE_THROW(common::errors::InvalidArgument(
+        "The data type of input index is expected "
+        "to be int32 or int64, but received %s.",
+        DataTypeToString(index_type)));
   }
 }
 
