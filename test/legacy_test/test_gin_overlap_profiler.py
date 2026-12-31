@@ -1371,6 +1371,133 @@ class TestGinOverlapProfiler(unittest.TestCase):
         self.assertIn("row_sum", ops)
         self.assertIn("col_put", ops)
 
+    def test_lazy_empty_windows_and_bucket_size_limit_blocker(self):
+        # 0-bucket Release() windows skip CUDA event recording (gpu_ms=None)
+        # and may record blocker code 17 (BucketSizeLimit) when a bucket
+        # exceeds max_bucket_bytes.
+        sched = _FakeScheduler(num_buckets=2)
+        sched.set_profiling(True)
+        cpp = sched.get_step_profile()
+        cpp["window_marks_recorded"] = 1
+        cpp["windows"] = [
+            {
+                "w": 0,
+                "gpu_ms": None,
+                "ops_mask": 1 | 4 | 16,
+                "intra_blocks": 0,
+                "final_blocks": 0,
+                "max_bucket_bytes": 1024 * 1024,
+                "released": [0, 0, 0, 0, 0, 0, 0],
+                "blockers": [17, 8, 7, 8, 8, 8],
+            },
+            {
+                "w": 1,
+                "gpu_ms": None,
+                "ops_mask": 2 | 8,
+                "intra_blocks": 16,
+                "final_blocks": 64,
+                "max_bucket_bytes": 0,
+                "released": [0, 0, 0, 0, 0, 0, 0],
+                "blockers": [8, 7, 8, 8, 7, 8],
+            },
+            {
+                "w": 2,
+                "gpu_ms": 6.25,
+                "ops_mask": 1 | 4 | 16,
+                "intra_blocks": 0,
+                "final_blocks": 0,
+                "max_bucket_bytes": 0,
+                "released": [1, 0, 0, 0, 0, 0, 0],
+                "blockers": [0, 8, 7, 8, 8, 8],
+            },
+        ]
+        ev = gin_profiler._HostEvent()
+        ev.record()
+        step_state = {
+            "step": 1,
+            "gin_mode": True,
+            "anchor_ev": ev,
+            "anchor_wall": 0.0,
+            "anchor_is_prev_sync": False,
+            "ev": {"rg_enter": ev, "rg_exit": ev},
+            "wall": {"rg_enter": 0.0, "rg_exit": 0.01},
+            "fwd_spans": [],
+            "bwd_spans": [(ev, ev)],
+            "deepep_bwd": [],
+            "opt_update_spans": [],
+            "sync_2d_spans": [],
+            "sync_1d_spans": [],
+            "sync_2d_bytes_override": None,
+            "fallback_2d_cnt": 0,
+            "fallback_2d_bytes": 0,
+            "fallback_1d_cnt": 0,
+            "fallback_1d_bytes": 0,
+            "gin_cpp_profile": cpp,
+        }
+        rec = gin_profiler._finalize_record(step_state)
+        encoded = json.loads(json.dumps(rec))
+        s = encoded["gin_summary"]
+        self.assertEqual(s["n_comm_releases"], 2)
+        self.assertEqual(s["n_empty_comm_releases"], 1)
+        self.assertEqual(s["n_sm_releases"], 1)
+        self.assertEqual(s["n_empty_sm_releases"], 1)
+        wins = encoded["gin_cpp_profile"]["windows"]
+        self.assertIsNone(wins[0]["gpu_ms"])
+        self.assertEqual(wins[0]["max_bucket_bytes"], 1024 * 1024)
+        self.assertEqual(wins[0]["blockers"][0], 17)
+        self.assertIsNone(wins[1]["gpu_ms"])
+        self.assertAlmostEqual(wins[2]["gpu_ms"], 6.25, places=6)
+        self.assertEqual(encoded["gin_cpp_profile"]["window_marks_recorded"], 1)
+
+    def test_mesh2d_put_slot_falls_back_to_col_put_blocker(self):
+        # Fixed 6-slot blockers layout reports COL_PUT blocker (e.g. code 17
+        # BucketSizeLimit or 10 ColCredit) in the dense/expert put slots
+        # [2]/[3] once ROW_PUT finishes.
+        sched = _FakeScheduler(num_buckets=2)
+        sched.set_profiling(True)
+        cpp = sched.get_step_profile()
+        cpp["window_marks_recorded"] = 1
+        cpp["windows"] = [
+            {
+                "w": 0,
+                "gpu_ms": 2.5,
+                "ops_mask": 1 | 4 | 16,
+                "intra_blocks": 0,
+                "final_blocks": 0,
+                "max_bucket_bytes": 512 * 1024,
+                "released": [0, 0, 1, 0, 0, 0, 0],
+                "blockers": [-1, 8, 17, 10, 8, 8],
+            },
+        ]
+        ev = gin_profiler._HostEvent()
+        ev.record()
+        step_state = {
+            "step": 1,
+            "gin_mode": True,
+            "anchor_ev": ev,
+            "anchor_wall": 0.0,
+            "anchor_is_prev_sync": False,
+            "ev": {"rg_enter": ev, "rg_exit": ev},
+            "wall": {"rg_enter": 0.0, "rg_exit": 0.01},
+            "fwd_spans": [],
+            "bwd_spans": [(ev, ev)],
+            "deepep_bwd": [],
+            "opt_update_spans": [],
+            "sync_2d_spans": [],
+            "sync_1d_spans": [],
+            "sync_2d_bytes_override": None,
+            "fallback_2d_cnt": 0,
+            "fallback_2d_bytes": 0,
+            "fallback_1d_cnt": 0,
+            "fallback_1d_bytes": 0,
+            "gin_cpp_profile": cpp,
+        }
+        rec = gin_profiler._finalize_record(step_state)
+        wins = json.loads(json.dumps(rec))["gin_cpp_profile"]["windows"]
+        self.assertEqual(wins[0]["blockers"][2], 17)
+        self.assertEqual(wins[0]["blockers"][3], 10)
+        self.assertEqual(wins[0]["max_bucket_bytes"], 512 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

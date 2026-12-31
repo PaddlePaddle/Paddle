@@ -81,6 +81,7 @@ import copy
 import math
 import os
 import statistics
+import weakref
 import zlib
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -122,6 +123,55 @@ _MAX_RANKS_PER_NODE = 16
 # sharding optimizer per process). Read it on this module each time (grad_comm_scheduler.scheduler): a
 # ``from ... import scheduler`` copies the value at import time, which is None.
 scheduler = None
+
+# Lightweight global callback registry for external backward-comm schedulers.
+# Zero overhead when no callbacks are registered.
+_trigger_callbacks = []
+# Single source of truth for per-scheduler step progress: maps each live
+# scheduler object (including pybind11 GinGradCommScheduler, which supports
+# weak references without __dict__) to [reported_count, total_buckets].
+# Using WeakKeyDictionary automatically removes entries on GC and avoids id()
+# reuse collisions.
+_scheduler_bucket_counts = weakref.WeakKeyDictionary()
+
+
+def register_trigger_callback(fn):
+    """Register a callback ``fn(event: str)`` for gin_overlap bucket/step events."""
+    if fn not in _trigger_callbacks:
+        _trigger_callbacks.append(fn)
+
+
+def unregister_trigger_callback(fn):
+    """Unregister a previously registered trigger callback (no-op if absent)."""
+    try:
+        _trigger_callbacks.remove(fn)
+    except ValueError:
+        pass
+
+
+def notify_trigger(event):
+    """Notify all registered trigger callbacks of ``event`` (no-op when none registered)."""
+    if not _trigger_callbacks:
+        return
+    for fn in list(_trigger_callbacks):
+        fn(event)
+
+
+def set_scheduler_total_buckets(sched, total_buckets):
+    """Record total managed buckets for ``sched`` and reset its step reported count to 0."""
+    _scheduler_bucket_counts[sched] = [0, int(total_buckets)]
+
+
+def get_scheduler_reported_count(sched):
+    """Return the number of managed buckets reported in the current step for ``sched``."""
+    entry = _scheduler_bucket_counts.get(sched)
+    return entry[0] if entry is not None else 0
+
+
+def _reset_scheduler_reported_count(sched):
+    entry = _scheduler_bucket_counts.get(sched)
+    if entry is not None:
+        entry[0] = 0
 
 
 def _sharding_configs():
@@ -2570,6 +2620,8 @@ def build_grad_comm_scheduler(opt):
             f"[gin_overlap] init: {len(gather)} 2D buckets gathered to their owners (dense {len(dense_2d)} / "
             f"expert {len(expert_2d)})"
         )
+    total_buckets = len(dense) + len(expert)
+    set_scheduler_total_buckets(new_scheduler, total_buckets)
     scheduler = new_scheduler
     from . import profiler
 
@@ -2599,11 +2651,23 @@ def bucket_ready(bucket, reduce_op):
         if reduce_op == dist.ReduceOp.AVG
         else extra_scale
     )
-    bucket._gin_scheduler.bucket_ready(bucket._gin_bucket_index, scale)
+    sched = bucket._gin_scheduler
+    sched.bucket_ready(bucket._gin_bucket_index, scale)
     bucket._gin_reported = True
     recorder = getattr(bucket, "_gin_order_recorder", None)
     if recorder is not None:
         recorder.append(bucket._gin_bucket_index)
+
+    entry = _scheduler_bucket_counts.get(sched)
+    if entry is None:
+        entry = [0, 0]
+        _scheduler_bucket_counts[sched] = entry
+    entry[0] += 1
+    reported, total = entry
+    if reported == 1:
+        notify_trigger("first_bucket_ready")
+    if total > 0 and reported == total:
+        notify_trigger("all_buckets_ready")
 
 
 def _order_diff_stats(old_order, new_order):
@@ -2765,10 +2829,13 @@ def finish_step(opt):
         get_sharding_event_hook,
     )
 
-    with get_sharding_event_hook().finish_step():
-        opt._gin_scheduler.finish_step(
-            float(_sharding_configs().gin_overlap_timeout)
-        )
+    sched = opt._gin_scheduler
+    try:
+        with get_sharding_event_hook().finish_step():
+            sched.finish_step(float(_sharding_configs().gin_overlap_timeout))
+    finally:
+        _reset_scheduler_reported_count(sched)
+    notify_trigger("finish_step")
     state = getattr(opt, "_gin_dynamic_order_state", None)
     if state is not None:
         _reconfigure_release_order(opt, state)
