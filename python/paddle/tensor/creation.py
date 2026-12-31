@@ -933,15 +933,60 @@ def _to_tensor_non_static(
         )
 
 
+_LEGACY_STATIC_ASSIGN_DTYPES = [
+    'float16',
+    'uint16',
+    'float32',
+    'float64',
+    'int16',
+    'int32',
+    'int64',
+    'uint8',
+    'int8',
+    'bool',
+    'complex64',
+    'complex128',
+]
+
+
+def _can_use_legacy_static_assign(dtype: DTypeLike) -> bool:
+    try:
+        return convert_dtype(dtype) in _LEGACY_STATIC_ASSIGN_DTYPES
+    except TypeError:
+        return False
+
+
 def _to_tensor_static(
     data: TensorLike,
     dtype: DTypeLike | None = None,
     stop_gradient: bool = True,
 ) -> paddle.Tensor:
+    should_set_stop_gradient = True
     if isinstance(data, (Variable, paddle.pir.Value)):
-        output = data
-        if dtype is not None and dtype != data.dtype:
-            output = paddle.cast(output, dtype)
+        if dtype is not None and (
+            convert_nptype_to_datatype_or_vartype(dtype)
+            != convert_nptype_to_datatype_or_vartype(data.dtype)
+        ):
+            output = paddle.cast(data, dtype)
+        elif in_dynamic_or_pir_mode() or _can_use_legacy_static_assign(
+            data.dtype
+        ):
+            output = assign(data)
+        else:
+            # Legacy non-PIR assign does not support this dtype; return data
+            # without mutating the caller's stop_gradient attribute.
+            output = data
+            should_set_stop_gradient = False
+            if output.stop_gradient != stop_gradient:
+                warnings.warn(
+                    f"In legacy non-PIR static graph mode, paddle.to_tensor "
+                    f"cannot copy Variable of dtype {data.dtype}, so "
+                    f"stop_gradient={stop_gradient} is not applied to avoid "
+                    f"mutating the input Variable in place. Please set "
+                    f"Tensor.stop_gradient directly if needed.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
     else:
         if isinstance(data, np.number):  # Special case for numpy scalars
@@ -1001,7 +1046,8 @@ def _to_tensor_static(
         if convert_dtype(output.dtype) != target_dtype:
             output = paddle.cast(output, target_dtype)
 
-    output.stop_gradient = stop_gradient
+    if should_set_stop_gradient:
+        output.stop_gradient = stop_gradient
 
     return output
 
@@ -1018,6 +1064,11 @@ def tensor(
     which can be scalar, tuple, list, numpy\.ndarray, paddle\.Tensor.
 
     If the ``data`` is already a Tensor, copy will be performed and return a new tensor.
+    In legacy non-PIR static graph mode, ``Variable`` inputs whose dtype is not
+    supported by legacy ``assign`` (such as ``float8_e4m3fn``, ``float8_e5m2``,
+    ``uint32``, or ``uint64``) are returned directly without copying, so
+    ``stop_gradient``/``requires_grad`` does not take effect on that fallback
+    path (a ``UserWarning`` is emitted if it differs from ``data.stop_gradient``).
     If you only want to change stop_gradient property, please call ``Tensor.stop_gradient = stop_gradient`` directly.
 
     .. code-block:: text
@@ -1132,6 +1183,11 @@ def to_tensor(
     which can be scalar, tuple, list, numpy\.ndarray, paddle\.Tensor.
 
     If the ``data`` is already a Tensor, copy will be performed and return a new tensor.
+    In legacy non-PIR static graph mode, ``Variable`` inputs whose dtype is not
+    supported by legacy ``assign`` (such as ``float8_e4m3fn``, ``float8_e5m2``,
+    ``uint32``, or ``uint64``) are returned directly without copying, so
+    ``stop_gradient``/``requires_grad`` does not take effect on that fallback
+    path (a ``UserWarning`` is emitted if it differs from ``data.stop_gradient``).
     If you only want to change stop_gradient property, please call ``Tensor.stop_gradient = stop_gradient`` directly.
 
     .. note::
@@ -3477,20 +3533,7 @@ def assign(x: TensorLike, output: paddle.Tensor | None = None) -> paddle.Tensor:
             check_dtype(
                 input.dtype,
                 'input',
-                [
-                    'float16',
-                    'uint16',
-                    'float32',
-                    'float64',
-                    'int16',
-                    'int32',
-                    'int64',
-                    'uint8',
-                    'int8',
-                    'bool',
-                    'complex64',
-                    'complex128',
-                ],
+                _LEGACY_STATIC_ASSIGN_DTYPES,
                 'assign',
                 '(When the type of input in assign is Variable.)',
             )

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+import warnings
 
 import numpy
 import numpy as np
@@ -230,6 +231,130 @@ class TestNestedListWithTensor(Dy2StTestBase):
         y = paddle.to_tensor([[x]])
         self.assertEqual(y.shape, [1, 1])
         self.assertEqual(y.dtype, paddle.int64)
+
+
+class TestToTensorNoStorageAlias(Dy2StTestBase):
+    """Regression tests for #80112: paddle.to_tensor(tensor) under to_static
+    must copy instead of aliasing the input tensor's storage or mutating its
+    stop_gradient attribute."""
+
+    def test_to_tensor_from_flatten_no_alias(self):
+        def fn_default(x):
+            a = paddle.flatten(x)
+            b = paddle.to_tensor(a)
+            return a, b
+
+        def fn_same_dtype(x):
+            a = paddle.flatten(x)
+            b = paddle.to_tensor(a, dtype="float32")
+            return a, b
+
+        def fn_diff_dtype(x):
+            a = paddle.flatten(x)
+            b = paddle.to_tensor(a, dtype="float64")
+            return a, b
+
+        with paddle.base.dygraph.guard(paddle.CPUPlace()):
+            x = paddle.to_tensor([[1.0, 2.0], [3.0, 4.0]], dtype="float32")
+            for fn in (fn_default, fn_same_dtype, fn_diff_dtype):
+                static_fn = paddle.jit.to_static(
+                    fn, full_graph=True, backend=None
+                )
+                a, b = static_fn(x)
+                self.assertNotEqual(a.data_ptr(), b.data_ptr())
+                np.testing.assert_allclose(
+                    a.numpy(), np.array([1.0, 2.0, 3.0, 4.0])
+                )
+                np.testing.assert_allclose(
+                    b.numpy(), np.array([1.0, 2.0, 3.0, 4.0])
+                )
+                b.fill_(99.0)
+                np.testing.assert_allclose(
+                    a.numpy(), np.array([1.0, 2.0, 3.0, 4.0])
+                )
+
+    def test_to_tensor_does_not_clobber_input_stop_gradient(self):
+        def fn_preserve_grad(x):
+            y = x * 2.0
+            z = paddle.to_tensor(y)
+            return y.sum() + z.sum()
+
+        with paddle.base.dygraph.guard(paddle.CPUPlace()):
+            x_eager = paddle.to_tensor([1.0, 2.0, 3.0], stop_gradient=False)
+            out_eager = fn_preserve_grad(x_eager)
+            out_eager.backward()
+
+            x_static = paddle.to_tensor([1.0, 2.0, 3.0], stop_gradient=False)
+            static_fn = paddle.jit.to_static(
+                fn_preserve_grad, full_graph=True, backend=None
+            )
+            out_static = static_fn(x_static)
+            out_static.backward()
+
+            np.testing.assert_allclose(out_static.numpy(), out_eager.numpy())
+            self.assertIsNotNone(x_static.grad)
+            np.testing.assert_allclose(
+                x_static.grad.numpy(), x_eager.grad.numpy()
+            )
+
+    def test_legacy_static_non_pir_assign_dtype_fallback(self):
+        with paddle.pir_utils.OldIrGuard():
+            main_prog = paddle.static.Program()
+            startup_prog = paddle.static.Program()
+            with paddle.static.program_guard(main_prog, startup_prog):
+                block = main_prog.global_block()
+                x_fp32 = block.create_var(
+                    name="x_fp32",
+                    shape=[2],
+                    dtype=core.VarDesc.VarType.FP32,
+                )
+                x_fp32.stop_gradient = False
+                out_fp32 = paddle.to_tensor(x_fp32, stop_gradient=True)
+                self.assertNotEqual(out_fp32.name, x_fp32.name)
+                self.assertEqual(out_fp32.dtype, x_fp32.dtype)
+                self.assertFalse(x_fp32.stop_gradient)
+                self.assertTrue(out_fp32.stop_gradient)
+
+                for idx, vartype in enumerate(
+                    (
+                        core.VarDesc.VarType.FP8_E4M3FN,
+                        core.VarDesc.VarType.FP8_E5M2,
+                        core.VarDesc.VarType.UINT32,
+                        core.VarDesc.VarType.UINT64,
+                    )
+                ):
+                    var = block.create_var(
+                        name=f"x_legacy_unsupported_{idx}",
+                        shape=[2],
+                        dtype=vartype,
+                    )
+                    var.stop_gradient = False
+                    with self.assertWarns(UserWarning):
+                        out_default = paddle.to_tensor(var)
+                    self.assertIs(out_default, var)
+                    self.assertEqual(out_default.dtype, vartype)
+                    self.assertFalse(var.stop_gradient)
+
+                    with self.assertWarns(UserWarning):
+                        out_same = paddle.to_tensor(
+                            var, dtype=vartype, stop_gradient=True
+                        )
+                    self.assertIs(out_same, var)
+                    self.assertEqual(out_same.dtype, vartype)
+                    self.assertFalse(var.stop_gradient)
+
+                    var.stop_gradient = True
+                    with self.assertWarns(UserWarning):
+                        out_grad = paddle.to_tensor(var, stop_gradient=False)
+                    self.assertIs(out_grad, var)
+                    self.assertTrue(var.stop_gradient)
+
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        out_match = paddle.to_tensor(var, stop_gradient=True)
+                    self.assertIs(out_match, var)
+                    self.assertTrue(var.stop_gradient)
+                    self.assertEqual(len(caught), 0)
 
 
 if __name__ == '__main__':
