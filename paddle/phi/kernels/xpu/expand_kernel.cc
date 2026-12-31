@@ -29,6 +29,14 @@ void ExpandKernel(const Context& dev_ctx,
   auto numel = x.numel();
   auto expand_shape = shape.GetData();
   auto vec_in_dims = vectorize<int64_t>(in_dims);
+  PADDLE_ENFORCE_GE(
+      expand_shape.size(),
+      vec_in_dims.size(),
+      common::errors::InvalidArgument(
+          "The rank of the target shape (%d) must be greater than or equal to "
+          "the rank of the input tensor (%d).",
+          expand_shape.size(),
+          vec_in_dims.size()));
   auto diff = expand_shape.size() - vec_in_dims.size();
   vec_in_dims.insert(vec_in_dims.begin(), diff, 1);
   auto final_expand_shape = vec_in_dims;
@@ -72,24 +80,7 @@ void ExpandKernel(const Context& dev_ctx,
     }
   }
 
-  auto rank = x.dims().size();
-  PADDLE_ENFORCE_GE(
-      rank,
-      0,
-      common::errors::InvalidArgument(
-          "The rank of the input 'X' for expand_v2_npu op must be positive, "
-          "but the value received is %d.",
-          rank));
   auto shape_size = final_expand_shape.size();
-  PADDLE_ENFORCE_GE(
-      shape_size,
-      rank,
-      common::errors::InvalidArgument(
-          "The number (%d) of elements of 'shape' for expand_v2_npu op must "
-          "be "
-          "greater than or equal to the rank (%d) of the input 'X'.",
-          shape_size,
-          rank));
 
   DDim out_dims = make_ddim(final_expand_shape);
   out->Resize(out_dims);

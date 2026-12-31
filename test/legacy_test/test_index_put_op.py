@@ -1357,5 +1357,45 @@ class TestIndexPutAPI_Compatibility(unittest.TestCase):
                 np.testing.assert_allclose(out, ref_out)
 
 
+class TestIndexPutExcessiveValueRank(unittest.TestCase):
+    def test_value_rank_exceeds_indexed_shape(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.base.core.is_compiled_with_cuda()
+            and paddle.base.core.get_cuda_device_count() > 0
+        ):
+            places.append(paddle.base.CUDAPlace(0))
+        if (
+            paddle.base.core.is_compiled_with_xpu()
+            and paddle.base.core.get_xpu_device_count() > 0
+        ):
+            places.append(paddle.base.XPUPlace(0))
+        for place in places:
+            with paddle.base.dygraph.guard(place):
+                x = paddle.zeros([3, 1], dtype='float32')
+                indices = [paddle.to_tensor([0]), paddle.to_tensor([0])]
+
+                valid = paddle.index_put(
+                    x, indices, paddle.ones([1], dtype='float32')
+                )
+                np.testing.assert_allclose(
+                    valid.numpy(),
+                    np.array([[1.0], [0.0], [0.0]], dtype='float32'),
+                )
+
+                for bad_shape in [[3, 2, 8, 1], [2, 1], [2, 3, 4]]:
+                    with self.assertRaises(ValueError):
+                        paddle.index_put(
+                            x, indices, paddle.ones(bad_shape, dtype='float32')
+                        )
+
+                with self.assertRaises(ValueError):
+                    paddle.index_put_(
+                        x.clone(),
+                        indices,
+                        paddle.ones([3, 2, 8, 1], dtype='float32'),
+                    )
+
+
 if __name__ == '__main__':
     unittest.main()
