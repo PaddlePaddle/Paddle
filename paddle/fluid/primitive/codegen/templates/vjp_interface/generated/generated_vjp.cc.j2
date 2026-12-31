@@ -7,6 +7,7 @@
 #include "paddle/fluid/prim/utils/static/static_global_utils.h"
 #include "paddle/fluid/primitive/backend/backend.h"
 #include "paddle/fluid/primitive/decomp_rule/decomp_vjp/details.h"
+#include "paddle/fluid/primitive/base/frozen_batch_norm.h"
 #include "paddle/fluid/primitive/base/lazy_tensor.h"
 #include "paddle/fluid/primitive/decomp_utils/decomp_utils.h"
 #include "paddle/pir/include/core/operation.h"
@@ -54,9 +55,11 @@ auto need_skip = paddle::prim::StaticCompositeContext::Instance().CheckSkipCompO
 {% if api.name == "batch_norm_grad" %}
   // Match the global-stats BatchNorm path preserved in forward PIR.
   need_skip = need_skip ||
-              (preserve_global_stats_bn && use_global_stats &&
-               data_format == "NCHW" && x.shape().size() == 4 &&
-               x.dtype() == phi::DataType::FLOAT32);
+              paddle::prim::ShouldPreserveGlobalStatsBatchNorm(
+                  preserve_global_stats_bn && use_global_stats,
+                  data_format,
+                  static_cast<int64_t>(x.shape().size()),
+                  x.dtype());
 {% endif %}
 if (paddle::prim::StaticCompositeContext::Instance().IsBwdPrimEnabled() && !need_skip) {
 {% filter indent(2, True) %}{{body_prim(api)}}{% endfilter %}

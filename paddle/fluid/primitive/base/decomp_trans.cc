@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "paddle/fluid/primitive/base/decomp_trans.h"
+#include "paddle/fluid/primitive/base/frozen_batch_norm.h"
 #include <regex>
 #include "paddle/fluid/eager/api/utils/global_utils.h"
 #include "paddle/fluid/imperative/amp_auto_cast.h"
@@ -506,11 +507,14 @@ void DecompProgram::decomp_block(
       auto use_global_stats =
           op->attribute<pir::BoolAttribute>("use_global_stats");
       auto data_format = op->attribute<pir::StrAttribute>("data_format");
-      // Preserve the original batch norm kernel for this global-stats path.
-      if (use_global_stats && use_global_stats.data() && data_format &&
-          data_format.AsString() == "NCHW" &&
-          GetValueDims(x).size() == 4 &&
-          GetValueDtype(x) == phi::DataType::FLOAT32) {
+      // Attribute presence is checked here, the predicate itself is shared
+      // with the backward VJP.
+      if (use_global_stats && data_format &&
+          prim::ShouldPreserveGlobalStatsBatchNorm(
+              use_global_stats.data(),
+              data_format.AsString(),
+              static_cast<int64_t>(GetValueDims(x).size()),
+              GetValueDtype(x))) {
         enable_prim = false;
       }
     }
