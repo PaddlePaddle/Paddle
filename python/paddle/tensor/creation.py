@@ -3598,6 +3598,11 @@ def assign(x: TensorLike, output: paddle.Tensor | None = None) -> paddle.Tensor:
                     value_name: values,
                 },
             )
+    else:
+        raise TypeError(
+            "paddle.assign expects x to be a Tensor, numpy.ndarray, list, "
+            f"tuple or numeric scalar, but received {type(input).__name__}."
+        )
 
     return output
 
