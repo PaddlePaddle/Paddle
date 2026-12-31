@@ -123,9 +123,35 @@ def affine_grid(
         )
         if isinstance(_out_shape, paddle.Tensor) and _out_shape.size == 0:
             raise ValueError("The out_shape cannot be empty.")
+        if (
+            isinstance(_out_shape, (list, tuple))
+            and len(_out_shape) > 0
+            and len(theta.shape) > 0
+            and isinstance(_out_shape[0], int)
+            and _out_shape[0] >= 0
+            and theta.shape[0] >= 0
+            and _out_shape[0] != theta.shape[0]
+        ):
+            raise ValueError(
+                f"The batch size of out_shape ({_out_shape[0]}) must match "
+                f"theta.shape[0] ({theta.shape[0]})."
+            )
         theta = theta._use_gpudnn(use_cudnn)
         return _C_ops.affine_grid(theta, _out_shape, align_corners)
     elif in_pir_mode():
+        if (
+            isinstance(out_shape, (list, tuple))
+            and len(out_shape) > 0
+            and len(theta.shape) > 0
+            and isinstance(out_shape[0], int)
+            and out_shape[0] >= 0
+            and theta.shape[0] >= 0
+            and out_shape[0] != theta.shape[0]
+        ):
+            raise ValueError(
+                f"The batch size of out_shape ({out_shape[0]}) must match "
+                f"theta.shape[0] ({theta.shape[0]})."
+            )
         return _C_ops.affine_grid(
             theta,
             out_shape,

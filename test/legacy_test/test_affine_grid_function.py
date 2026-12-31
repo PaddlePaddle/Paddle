@@ -166,6 +166,13 @@ class AffineGridErrorTestCase(AffineGridTestCase):
             self.paddle_dygraph_layer()
 
 
+class AffineGridBatchMismatchTestCase(AffineGridTestCase):
+    def runTest(self):
+        place = base.CPUPlace()
+        with dg.guard(place), self.assertRaises(ValueError):
+            self.paddle_dygraph_layer()
+
+
 def add_cases(suite):
     suite.addTest(AffineGridTestCase(methodName='runTest'))
     suite.addTest(AffineGridTestCase(methodName='runTest', align_corners=True))
@@ -192,6 +199,21 @@ def add_error_cases(suite):
     suite.addTest(
         AffineGridErrorTestCase(methodName='runTest', invalid_theta=True)
     )  # to test theta not variable error checking
+    suite.addTest(
+        AffineGridBatchMismatchTestCase(
+            methodName='runTest',
+            theta_shape=(1, 2, 3),
+            output_shape=[2, 1, 2, 2],
+        )
+    )
+    suite.addTest(
+        AffineGridBatchMismatchTestCase(
+            methodName='runTest',
+            theta_shape=(1, 2, 3),
+            output_shape=[2, 1, 2, 2],
+            variable_output_shape=True,
+        )
+    )
 
 
 def load_tests(loader, standard_tests, pattern):
