@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "paddle/phi/kernels/gpu/roi_align_sampling.h"
 #include "paddle/phi/kernels/roi_align_kernel.h"
 
 #include "paddle/phi/backends/gpu/cuda/cuda_graph_with_memory_pool.h"
@@ -97,40 +98,20 @@ __global__ void GPURoiAlignForward(const IndexType nthreads,
     const T* offset_input_rois = input_rois + n * kROISize;
     int roi_batch_ind = roi_batch_id_data[n];
 
-    T roi_offset = continuous_coordinate ? static_cast<T>(0.5) : 0;
-    T roi_xmin = offset_input_rois[0] * spatial_scale - roi_offset;
-    T roi_ymin = offset_input_rois[1] * spatial_scale - roi_offset;
-    T roi_xmax = offset_input_rois[2] * spatial_scale - roi_offset;
-    T roi_ymax = offset_input_rois[3] * spatial_scale - roi_offset;
-
-    T roi_width = roi_xmax - roi_xmin;
-    T roi_height = roi_ymax - roi_ymin;
-    if (!continuous_coordinate) {
-      roi_width = max(roi_width, static_cast<T>(1.));
-      roi_height = max(roi_height, static_cast<T>(1.));
-    }
-
-    T bin_size_h = static_cast<T>(roi_height) / static_cast<T>(pooled_height);
-    T bin_size_w = static_cast<T>(roi_width) / static_cast<T>(pooled_width);
+    auto roi = GetRoiAlignSampling<T>(offset_input_rois, spatial_scale,
+                                      pooled_height, pooled_width,
+                                      sampling_ratio, continuous_coordinate);
+    const int roi_bin_grid_h = roi.grid_h, roi_bin_grid_w = roi.grid_w;
 
     const T* offset_input_data =
         input_data + (roi_batch_ind * channels + c) * height * width;
 
-    int roi_bin_grid_h = (sampling_ratio > 0)
-                             ? sampling_ratio
-                             : ceil(roi_height / pooled_height);
-    int roi_bin_grid_w =
-        (sampling_ratio > 0) ? sampling_ratio : ceil(roi_width / pooled_width);
     const T count = max(roi_bin_grid_h * roi_bin_grid_w, 1);
     T output_val = 0;
     for (int iy = 0; iy < roi_bin_grid_h; iy++) {
-      const T y = roi_ymin + ph * bin_size_h +
-                  static_cast<T>(iy + .5f) * bin_size_h /
-                      static_cast<T>(roi_bin_grid_h);
       for (int ix = 0; ix < roi_bin_grid_w; ix++) {
-        const T x = roi_xmin + pw * bin_size_w +
-                    static_cast<T>(ix + .5f) * bin_size_w /
-                        static_cast<T>(roi_bin_grid_w);
+        T y = 0, x = 0;
+        RoiAlignSamplePosition<T, IndexType>(roi, ph, pw, iy, ix, &y, &x);
         T val = BilinearInterpolate<T, IndexType>(
             offset_input_data, height, width, y, x);
         output_val += val;
