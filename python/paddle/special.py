@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from .tensor import math as _math
 from .tensor.compat_softmax import log_softmax, softmax
 from .tensor.math import (
     erf,
@@ -27,6 +32,9 @@ from .tensor.math import (
     sinc,
 )
 
+if TYPE_CHECKING:
+    from paddle import Tensor
+
 __all__ = [
     "erf",
     "i0",
@@ -41,4 +49,34 @@ __all__ = [
     "sinc",
     "softmax",
     "expm1",
+    "polygamma",
 ]
+
+
+def polygamma(n: int, input: Tensor, *, out: Tensor | None = None) -> Tensor:
+    r"""
+    Calculates the polygamma of the input tensor elementwise.
+
+    This API is equivalent to :ref:`api_paddle_polygamma` with the order
+    argument first.
+
+    Args:
+        n (int): Nonnegative order of the derivative.
+        input (Tensor): Input tensor.
+
+    Keyword Args:
+        out (Tensor|None, optional): The output tensor. Default: None.
+
+    Returns:
+        Tensor: The polygamma of the input tensor.
+
+    Examples:
+        .. code-block:: pycon
+
+            >>> import paddle
+            >>> x = paddle.to_tensor([2.0, 3.0])
+            >>> paddle.special.polygamma(1, x)
+            Tensor(shape=[2], dtype=float32, place=Place(cpu), stop_gradient=True,
+            [0.64493412, 0.39493406])
+    """
+    return _math.polygamma(input, n, out=out)
