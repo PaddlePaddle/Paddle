@@ -423,6 +423,72 @@ class TestPolygammaCompatibility(unittest.TestCase):
                     rtol=1e-6,
                 )
 
+    def _check_invalid_input_types(self, none_error, list_error):
+        for n in [0, 2]:
+            for x, expected_error in [
+                (None, none_error),
+                ([1, 2], list_error),
+            ]:
+                for api in [
+                    lambda: paddle.polygamma(x, n),
+                    lambda: paddle.polygamma(input=x, n=n),
+                    lambda: paddle.special.polygamma(n, x),
+                ]:
+                    with (
+                        self.subTest(n=n, input_type=type(x).__name__),
+                        self.assertRaises(expected_error),
+                    ):
+                        api()
+
+    def test_invalid_input_types_dynamic(self):
+        self._check_invalid_input_types(ValueError, ValueError)
+        out = paddle.full([2], -123.0)
+        for n in [0, 2]:
+            with self.assertRaises(ValueError):
+                paddle.special.polygamma(n, None, out=out)
+            np.testing.assert_array_equal(out.numpy(), [-123.0, -123.0])
+
+    def test_invalid_input_types_static(self):
+        with paddle.pir_utils.IrGuard():
+            self._check_invalid_input_types(ValueError, TypeError)
+        with paddle.pir_utils.OldIrGuard():
+            self._check_invalid_input_types(TypeError, TypeError)
+
+    def test_static_integer_cast(self):
+        for guard in [paddle.pir_utils.IrGuard, paddle.pir_utils.OldIrGuard]:
+            with guard():
+                main = paddle.static.Program()
+                startup = paddle.static.Program()
+                with paddle.static.program_guard(main, startup):
+                    x = paddle.static.data("x", [3], dtype="int64")
+                    outputs = []
+                    for n in [0, 2]:
+                        outputs.extend(
+                            [
+                                paddle.polygamma(x, n),
+                                paddle.special.polygamma(n, x),
+                                paddle.special.polygamma(
+                                    n,
+                                    x,
+                                    out=paddle.full([3], 0, dtype="float32"),
+                                ),
+                            ]
+                        )
+                    for result in outputs:
+                        self.assertEqual(
+                            paddle.base.data_feeder.convert_dtype(result.dtype),
+                            "float32",
+                        )
+                    exe = paddle.static.Executor(paddle.CPUPlace())
+                    exe.run(startup)
+                    data = np.array([1, 2, 4], dtype="int64")
+                    values = exe.run(main, feed={"x": data}, fetch_list=outputs)
+                for n, results in zip([0, 2], [values[:3], values[3:]]):
+                    for result in results:
+                        np.testing.assert_allclose(
+                            result, self.ref_polygamma(n, data), rtol=1e-6
+                        )
+
     def test_invalid_order_preserves_out(self):
         x = paddle.to_tensor(self.data)
         out = paddle.full_like(x, -123)

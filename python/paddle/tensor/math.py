@@ -6772,7 +6772,10 @@ def polygamma(
         raise ValueError(
             f"The input of n must be greater than or equal to 0. But received n = {n}"
         )
-    if convert_dtype(x.dtype) in [
+    # Leave invalid inputs to the existing mode-specific validation.
+    if isinstance(x, (paddle.Tensor, Variable, Value)) and convert_dtype(
+        x.dtype
+    ) in [
         'uint8',
         'int8',
         'int16',
@@ -6791,11 +6794,6 @@ def polygamma(
             [
                 "float32",
                 "float64",
-                "uint8",
-                "int8",
-                "int16",
-                "int32",
-                "int64",
             ],
             "polygamma",
         )
