@@ -20,6 +20,162 @@ import numpy as np
 import paddle
 
 
+# Test special.multigammaln compatibility
+class TestSpecialMultigammalnCompatibility(unittest.TestCase):
+    dtype = 'float32'
+
+    def setUp(self):
+        from op_test import get_device_place
+        from scipy.special import multigammaln
+
+        restore_mode = (
+            paddle.disable_static
+            if paddle.in_dynamic_mode()
+            else paddle.enable_static
+        )
+        self.addCleanup(restore_mode)
+        np.random.seed(1024)
+        self.x = np.random.rand(10, 20).astype(self.dtype) + 1.0
+        self.p = 2
+        self.place = get_device_place()
+        self.ref_multigammaln = multigammaln
+
+    def test_input_alias(self):
+        paddle.disable_static(self.place)
+        try:
+            x = paddle.to_tensor(self.x)
+            expected = self.ref_multigammaln(self.x, self.p)
+            for result in (
+                paddle.multigammaln(x=x, p=self.p),
+                paddle.multigammaln(x, p=self.p),
+                paddle.special.multigammaln(x, self.p),
+                x.multigammaln(self.p),
+                x.multigammaln(p=self.p),
+            ):
+                np.testing.assert_allclose(
+                    result.numpy(), expected, rtol=1e-6, atol=1e-6
+                )
+            np.testing.assert_allclose(
+                paddle.multigammaln(input=x, p=self.p).numpy(),
+                expected,
+                rtol=1e-6,
+                atol=1e-6,
+            )
+            np.testing.assert_allclose(
+                paddle.multigammaln(x, self.p, 'compat').numpy(),
+                expected,
+                rtol=1e-6,
+                atol=1e-6,
+            )
+        finally:
+            paddle.enable_static()
+
+    def test_out(self):
+        paddle.disable_static(self.place)
+        try:
+            x = paddle.to_tensor(self.x)
+            out = paddle.zeros_like(x)
+            result = paddle.multigammaln(x, self.p, out=out)
+            self.assertIs(result, out)
+            np.testing.assert_allclose(
+                out.numpy(),
+                self.ref_multigammaln(self.x, self.p),
+                rtol=1e-6,
+                atol=1e-6,
+            )
+            np.testing.assert_array_equal(x.numpy(), self.x)
+        finally:
+            paddle.enable_static()
+
+    def test_out_shapes(self):
+        paddle.disable_static(self.place)
+        try:
+            for shape in ((), (0,), (2, 0), (2, 3)):
+                values = np.full(shape, 3, dtype=self.x.dtype)
+                x = paddle.to_tensor(values)
+                expected = self.ref_multigammaln(values, self.p)
+                out = paddle.empty([0], dtype=x.dtype)
+                result = paddle.multigammaln(x, self.p, out=out)
+                self.assertIs(result, out)
+                self.assertEqual(tuple(result.shape), shape)
+                np.testing.assert_allclose(
+                    result.numpy(), expected, rtol=1e-6, atol=1e-6
+                )
+                # The computation must finish before assigning to an aliased out.
+                self.assertIs(paddle.multigammaln(x, self.p, out=x), x)
+                np.testing.assert_allclose(
+                    x.numpy(), expected, rtol=1e-6, atol=1e-6
+                )
+        finally:
+            paddle.enable_static()
+
+    def test_special_namespace(self):
+        paddle.disable_static(self.place)
+        try:
+            x = paddle.to_tensor(self.x)
+            out = paddle.zeros_like(x)
+            result = paddle.special.multigammaln(input=x, p=self.p, out=out)
+            self.assertIs(result, out)
+            np.testing.assert_allclose(
+                out.numpy(),
+                self.ref_multigammaln(self.x, self.p),
+                rtol=1e-6,
+                atol=1e-6,
+            )
+        finally:
+            paddle.enable_static()
+
+    def test_static_out(self):
+        paddle.enable_static()
+        with paddle.static.program_guard(paddle.static.Program()):
+            x = paddle.static.data('x', self.x.shape, dtype=self.x.dtype)
+            out = paddle.zeros_like(x)
+            result = paddle.special.multigammaln(input=x, p=self.p, out=out)
+            outputs = [
+                paddle.multigammaln(x, self.p),
+                paddle.multigammaln(x=x, p=self.p),
+                paddle.special.multigammaln(x, self.p),
+                x.multigammaln(self.p),
+                x.multigammaln(p=self.p),
+                result,
+                out,
+            ]
+            exe = paddle.static.Executor(self.place)
+            values = exe.run(feed={'x': self.x}, fetch_list=outputs)
+            for value in values:
+                np.testing.assert_allclose(
+                    value,
+                    self.ref_multigammaln(self.x, self.p),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+    def test_dimension_and_domain_boundary(self):
+        paddle.disable_static(self.place)
+        try:
+            for p in (1, 3, 5):
+                values = np.array(
+                    [(p - 1) / 2 + 1e-3, (p + 1) / 2, p + 2],
+                    dtype=self.x.dtype,
+                )
+                x = paddle.to_tensor(values)
+                out = paddle.zeros_like(x)
+                result = paddle.special.multigammaln(input=x, p=p, out=out)
+                self.assertIs(result, out)
+                np.testing.assert_allclose(
+                    result.numpy(),
+                    self.ref_multigammaln(values, p),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+        finally:
+            paddle.enable_static()
+
+
+class TestSpecialMultigammalnFloat64(TestSpecialMultigammalnCompatibility):
+    dtype = 'float64'
+
+
 # Test histc compatibility
 class TestHistcAPI(unittest.TestCase):
     def setUp(self):

@@ -23,6 +23,7 @@ from .tensor.math import (
     log1p,
     logit,
     logsumexp,
+    multigammaln,
     round,
     sinc,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "log_softmax",
     "logit",
     "logsumexp",
+    "multigammaln",
     "round",
     "sinc",
     "softmax",

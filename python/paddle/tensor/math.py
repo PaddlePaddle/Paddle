@@ -4968,14 +4968,20 @@ def lgamma_(x: Tensor, name: str | None = None) -> Tensor:
         return _C_ops.lgamma_(x)
 
 
-def multigammaln(x: Tensor, p: int, name: str | None = None) -> Tensor:
+@param_one_alias(['x', 'input'])
+def multigammaln(
+    x: Tensor, p: int, name: str | None = None, *, out: Tensor | None = None
+) -> Tensor:
     """
     This function computes the log of multivariate gamma, also sometimes called the generalized gamma.
 
     Args:
-        x (Tensor): Input Tensor. Must be one of the following types: float16, float32, float64, uint16.
+        x (Tensor): Input Tensor. Must be one of the following types: float16, float32, float64, uint16. Alias: ``input``.
         p (int): The dimension of the space of integration.
         name (str|None, optional): Name for the operation (optional, default is None). For more information, please refer to :ref:`api_guide_Name`.
+
+    Keyword Args:
+        out (Tensor|None, optional): The output tensor. Default is None.
 
     Returns:
         out (Tensor): The values of the log multivariate gamma at the given tensor x.
@@ -4998,7 +5004,8 @@ def multigammaln(x: Tensor, p: int, name: str | None = None) -> Tensor:
     )
     c = 0.25 * p * (p - 1) * math.log(math.pi)
     b = 0.5 * paddle.arange(start=(1 - p), end=1, step=1, dtype=x.dtype)
-    return paddle.sum(paddle.lgamma(x.unsqueeze(-1) + b), axis=-1) + c
+    result = paddle.sum(paddle.lgamma(x.unsqueeze(-1) + b), axis=-1) + c
+    return assign(result, out) if out is not None else result
 
 
 @inplace_apis_in_dygraph_only
