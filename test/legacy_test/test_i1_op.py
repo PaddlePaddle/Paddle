@@ -236,5 +236,122 @@ class TestI1API_Compatibility(unittest.TestCase):
             run(place)
 
 
+class Testi1LargeFiniteInputCase(unittest.TestCase):
+    def setUp(self):
+        self.place = get_places()
+
+    def _ref_large_i1_and_grad(self, x_np, out_grad_np):
+        x64 = x_np.astype(np.float64)
+        ax = np.abs(x64)
+        half_exp = np.exp(ax * 0.5)
+        i1_ref = np.copysign(
+            half_exp * np.abs(special.i1e(ax)) * half_exp, x64
+        )
+        i0_ref = half_exp * special.i0e(ax) * half_exp
+        grad_ref = (i0_ref - i1_ref / x64) * out_grad_np.astype(np.float64)
+        return i1_ref.astype(x_np.dtype), grad_ref.astype(x_np.dtype)
+
+    def _check_cases(self):
+        return [
+            (
+                "float64",
+                np.array([713.0, -713.0, 713.9, 713.0], dtype="float64"),
+                np.array([1.0, 1.0, 1.0, 0.0], dtype="float64"),
+                1e-13,
+            ),
+            (
+                "float32",
+                np.array([90.0, -90.0, 91.5, 90.0], dtype="float32"),
+                np.array([1.0, 1.0, 1.0, 0.0], dtype="float32"),
+                1e-5,
+            ),
+        ]
+
+    def test_api_dygraph(self):
+        for place in self.place:
+            with paddle.base.dygraph.guard(place):
+                for dtype, x_np, out_grad_np, rtol in self._check_cases():
+                    expected_out, expected_grad = self._ref_large_i1_and_grad(
+                        x_np, out_grad_np
+                    )
+                    x = paddle.to_tensor(x_np, stop_gradient=False)
+                    out_grad = paddle.to_tensor(out_grad_np)
+                    out = paddle.i1(x)
+                    (x_grad,) = paddle.grad(out, x, grad_outputs=out_grad)
+                    self.assertTrue(np.isfinite(out.numpy()).all())
+                    self.assertTrue(np.isfinite(x_grad.numpy()).all())
+                    np.testing.assert_allclose(
+                        out.numpy(), expected_out, rtol=rtol, atol=0.0
+                    )
+                    np.testing.assert_allclose(
+                        x_grad.numpy(), expected_grad, rtol=rtol, atol=0.0
+                    )
+
+                inf_x = paddle.to_tensor(
+                    np.array([np.inf, -np.inf], dtype="float64"),
+                    stop_gradient=False,
+                )
+                inf_out = paddle.i1(inf_x)
+                (inf_grad,) = paddle.grad(
+                    inf_out, inf_x, grad_outputs=paddle.ones_like(inf_out)
+                )
+                self.assertTrue(np.isposinf(inf_out.numpy()[0]))
+                self.assertTrue(np.isneginf(inf_out.numpy()[1]))
+                self.assertTrue(np.isposinf(inf_grad.numpy()).all())
+
+                for dtype, ovf_vals in [
+                    ("float64", [715.0, -715.0, 1000.0]),
+                    ("float32", [93.0, -93.0, 120.0]),
+                ]:
+                    ovf_x = paddle.to_tensor(
+                        np.array(ovf_vals, dtype=dtype), stop_gradient=False
+                    )
+                    ovf_out = paddle.i1(ovf_x)
+                    (ovf_grad,) = paddle.grad(
+                        ovf_out, ovf_x, grad_outputs=paddle.ones_like(ovf_out)
+                    )
+                    self.assertTrue(np.isposinf(ovf_grad.numpy()).all())
+
+    def test_api_static(self):
+        for place in self.place:
+            for dtype, x_np, out_grad_np, rtol in self._check_cases():
+                expected_out, expected_grad = self._ref_large_i1_and_grad(
+                    x_np, out_grad_np
+                )
+                paddle.enable_static()
+                try:
+                    main = paddle.static.Program()
+                    start = paddle.static.Program()
+                    with paddle.static.program_guard(main, start):
+                        x = paddle.static.data(
+                            name="x", shape=list(x_np.shape), dtype=dtype
+                        )
+                        x.stop_gradient = False
+                        out_grad = paddle.static.data(
+                            name="out_grad",
+                            shape=list(out_grad_np.shape),
+                            dtype=dtype,
+                        )
+                        out = paddle.i1(x)
+                        (x_grad,) = paddle.static.gradients(out, x, out_grad)
+                    exe = paddle.static.Executor(place)
+                    exe.run(start)
+                    out_res, grad_res = exe.run(
+                        main,
+                        feed={"x": x_np, "out_grad": out_grad_np},
+                        fetch_list=[out, x_grad],
+                    )
+                finally:
+                    paddle.disable_static()
+                self.assertTrue(np.isfinite(out_res).all())
+                self.assertTrue(np.isfinite(grad_res).all())
+                np.testing.assert_allclose(
+                    out_res, expected_out, rtol=rtol, atol=0.0
+                )
+                np.testing.assert_allclose(
+                    grad_res, expected_grad, rtol=rtol, atol=0.0
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

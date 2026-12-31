@@ -117,7 +117,21 @@ struct CudaI1GradFunctor {
     auto B = std::get<0>(coeff_pair_B);
     auto len = std::get<1>(coeff_pair_B);
     MT y = (MT{32.0} / x) - MT{2.0};
-
+    constexpr MT kExpOverflowThreshold =
+        std::is_same<MT, float>::value ? MT{88.0} : MT{709.0};
+    if (std::isinf(x)) {
+      return static_cast<T>(x * mp_out_grad);
+    } else if (x > kExpOverflowThreshold) {
+      auto coeff_pair_i1_B = ChebyshevCoefficientsI1e_B<MT>();
+      auto B_i1 = std::get<0>(coeff_pair_i1_B);
+      auto len_i1 = std::get<1>(coeff_pair_i1_B);
+      const MT half_exp = std::exp(x * MT{0.5});
+      const MT scaled_deriv =
+          (Chbevl<MT>(y, B, len) - Chbevl<MT>(y, B_i1, len_i1) / x) /
+          std::sqrt(x);
+      const MT i1_deriv = half_exp * scaled_deriv * half_exp;
+      return static_cast<T>(i1_deriv * mp_out_grad);
+    }
     return static_cast<T>(
         (std::exp(x) * Chbevl<MT>(y, B, len) / std::sqrt(x) - mp_out / mp_x) *
         mp_out_grad);
