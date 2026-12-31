@@ -27,8 +27,8 @@ from paddle import _C_ops
 from ..base.data_feeder import check_type, check_variable_and_dtype
 from ..base.framework import in_dynamic_or_pir_mode
 from ..base.layer_helper import LayerHelper
-from .linalg import matmul, transpose
-from .manipulation import reshape, squeeze, unsqueeze
+from .linalg import diagonal, matmul, transpose
+from .manipulation import moveaxis, reshape, squeeze, unsqueeze
 from .math import (
     multiply,
     sum as paddle_sum,
@@ -188,7 +188,7 @@ def build_view(in_labels: str, out_labels: str) -> list[int]:
 
 
 def build_global_view(
-    nop_labels: Sequence[str], rhs: str | None, n_bcast_dims: int
+    nop_labels: Sequence[str], rhs: str, n_bcast_dims: int
 ) -> tuple[str, list[list[int]], int, list[Tensor | int]]:
     '''
     Build the global view, which is a layout of all dimension labels
@@ -228,13 +228,8 @@ def build_global_view(
         else:
             count[-1] += 1
 
-    if rhs is not None:
-        validate_rhs(rhs, labels, n_bcast_dims)
-        g_labels_out = rhs.replace('...', '.' * n_bcast_dims)
-    else:
-        g_labels_out = '.' * n_bcast_dims + ''.join(
-            l for l, c in zip(labels, count) if c == 1
-        )
+    validate_rhs(rhs, labels, n_bcast_dims)
+    g_labels_out = rhs.replace('...', '.' * n_bcast_dims)
 
     for i in range(len(count))[::-1]:
         if labels[i] in g_labels_out:
@@ -293,9 +288,7 @@ def build_global_shape(
 
     g_shape = [sizes.pop() if len(sizes) > 0 else 1 for sizes in g_set_shape]
 
-    g_masks = [
-        [s > 1 or s == -1 for s in view_shape] for view_shape in view_shapes
-    ]
+    g_masks = [[s != 1 for s in view_shape] for view_shape in view_shapes]
 
     return g_shape, g_masks
 
@@ -320,11 +313,29 @@ def diagonalize(labels: str, operand: Tensor) -> tuple[str, Tensor]:
     --------
     'ijj...i' would be merged into 'ij...'
     '''
-    assert not has_duplicated_labels(labels), (
-        'Duplicate labels are not supported.'
-    )
+    if not has_duplicated_labels(labels):
+        return labels, operand
 
-    return labels, operand
+    label_list = list(labels)
+    while has_duplicated_labels(''.join(label_list)):
+        dup_idx = next(
+            k
+            for k in range(len(label_list))
+            if label_list[k] != '.' and label_list[k] in label_list[:k]
+        )
+        first_idx = label_list.index(label_list[dup_idx])
+        dim_first = operand.shape[first_idx]
+        dim_dup = operand.shape[dup_idx]
+        if dim_first != -1 and dim_dup != -1 and dim_first != dim_dup:
+            raise ValueError(
+                f"Invalid operands: duplicate label '{label_list[dup_idx]}' "
+                f"corresponds to mismatched dimensions {dim_first} and {dim_dup}."
+            )
+        operand = diagonal(operand, 0, first_idx, dup_idx)
+        operand = moveaxis(operand, -1, first_idx)
+        label_list.pop(dup_idx)
+
+    return ''.join(label_list), operand
 
 
 def plan_reduce(
@@ -1027,7 +1038,8 @@ def einsum(equation: str, *operands: Tensor) -> Tensor | None:
 
     **On trace and diagonal**
 
-    The trace and diagonal are planned yet unimplemented features.
+    Repeated labels within the same operand (such as ``'ii->'``, ``'ii->i'``, or ``'iij->j'``)
+    extract the diagonal across the repeated axes before reduction and contraction.
 
     Args:
         equation (`str`):
@@ -1124,6 +1136,11 @@ def einsum(equation: str, *operands: Tensor) -> Tensor | None:
 
     # Parse labels for each operand and count the number of occurrences for each alphabet label
     nop_labels = parse_labels(lhs, operands)
+
+    # Infer implicit output labels before diagonalizing so repeated labels
+    # within a single operand remain counted as dummy (summed) labels.
+    if rhs is None:
+        rhs = rhs_inference(lhs)
 
     # Diagonalize the operands which have duplicate labels
     nop_labels, operands = list(zip(*map(diagonalize, nop_labels, operands)))

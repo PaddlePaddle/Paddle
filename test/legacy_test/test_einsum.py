@@ -28,20 +28,52 @@ class TestErrors(unittest.TestCase):
         pass
 
     def test_diagonalize_errors(self):
-        a = np.arange(4 * 3 * 4 * 4).reshape(4, 3, 4, 4).astype('float')
+        a = np.arange(4 * 3 * 4 * 5).reshape(4, 3, 4, 5).astype('float')
         a = paddle.to_tensor(a)
-        with self.assertRaisesRegex(
-            AssertionError, ('Duplicate labels are not supported.')
-        ):
+        with self.assertRaises(ValueError):
             paddle.einsum('...ii->...i', a)
-        with self.assertRaisesRegex(
-            AssertionError, ('Duplicate labels are not supported.')
-        ):
+        with self.assertRaises(ValueError):
             paddle.einsum('i...i', a)
-        with self.assertRaisesRegex(
-            AssertionError, ('Duplicate labels are not supported.')
-        ):
+        with self.assertRaises(ValueError):
             paddle.einsum('i...i->i...', a)
+
+    def test_diagonalize_repeated_labels(self):
+        x_np = np.arange(2 * 2 * 4).reshape(2, 2, 4).astype('float32')
+        y_np = np.arange(4 * 3).reshape(4, 3).astype('float32')
+        z_np = np.arange(3 * 4 * 3).reshape(3, 4, 3).astype('float32')
+        a_np = np.arange(4 * 3 * 4 * 4).reshape(4, 3, 4, 4).astype('float32')
+        m_np = np.arange(4 * 4).reshape(4, 4).astype('float32')
+        c_np = np.arange(2 * 2 * 2).reshape(2, 2, 2).astype('float32')
+        q_np = np.arange(2 * 2 * 3 * 2).reshape(2, 2, 3, 2).astype('float32')
+        x = paddle.to_tensor(x_np)
+        y = paddle.to_tensor(y_np)
+        z = paddle.to_tensor(z_np)
+        a = paddle.to_tensor(a_np)
+        m = paddle.to_tensor(m_np)
+        c = paddle.to_tensor(c_np)
+        q = paddle.to_tensor(q_np)
+        for eq, ops_pd, ops_np in [
+            ('iij->j', (x,), (x_np,)),
+            ('iij->i', (x,), (x_np,)),
+            ('iij', (x,), (x_np,)),
+            ('ii->', (m,), (m_np,)),
+            ('ii', (m,), (m_np,)),
+            ('iij,jk->k', (x, y), (x_np, y_np)),
+            ('iij,jk', (x, y), (x_np, y_np)),
+            ('iji->ij', (z,), (z_np,)),
+            ('...ii->...i', (a,), (a_np,)),
+            ('...ii->...', (a,), (a_np,)),
+            ('...ii', (a,), (a_np,)),
+            ('i...i', (a,), (a_np,)),
+            ('i...i->i...', (a,), (a_np,)),
+            ('iii->i', (c,), (c_np,)),
+            ('iiji->j', (q,), (q_np,)),
+        ]:
+            np.testing.assert_allclose(
+                paddle.einsum(eq, *ops_pd).numpy(),
+                np.einsum(eq, *ops_np),
+                rtol=1e-5,
+            )
 
     def test_param_errors(self):
         a = np.arange(4 * 3 * 4 * 4).reshape(4, 3, 4, 4).astype('float')
