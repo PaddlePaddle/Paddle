@@ -370,5 +370,27 @@ class TestPowOp_Complex128_7(TestPowOp_Complex128):
         self.attrs = {"factor": 5.4}
 
 
+class TestPowIntTensorFloatScalar(unittest.TestCase):
+    def test_float_scalar_promotes_int_tensor(self):
+        for dtype in ('int8', 'int16', 'int32', 'int64', 'uint8'):
+            with self.subTest(dtype=dtype):
+                x = paddle.to_tensor([4, 9], dtype=dtype)
+                out = paddle.pow(x, 0.5)
+                self.assertEqual(out.dtype, paddle.get_default_dtype())
+                np.testing.assert_allclose(out.numpy(), [2.0, 3.0], rtol=1e-5)
+
+    def test_float_tensor_stays_float64(self):
+        x = paddle.to_tensor([4.0, 9.0], dtype='float64')
+        out = paddle.pow(x, 0.5)
+        self.assertEqual(out.dtype, paddle.float64)
+        np.testing.assert_allclose(out.numpy(), [2.0, 3.0], rtol=1e-5)
+
+    def test_int_scalar_keeps_int_dtype(self):
+        x = paddle.to_tensor([2, 3], dtype='int32')
+        out = paddle.pow(x, 2)
+        self.assertEqual(out.dtype, paddle.int32)
+        np.testing.assert_array_equal(out.numpy(), [4, 9])
+
+
 if __name__ == '__main__':
     unittest.main()
