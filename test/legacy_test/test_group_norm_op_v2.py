@@ -569,6 +569,44 @@ class TestGroupNormDimException(unittest.TestCase):
 
 
 class TestGroupNormWithOptionalgradX(unittest.TestCase):
+    @unittest.skipUnless(core.is_compiled_with_cuda(), "Requires CUDA")
+    def test_nhwc_frozen_affine_gradients(self):
+        def backward(train_weight, train_bias):
+            x = paddle.arange(16, dtype="float32").reshape([1, 2, 2, 4])
+            weight = paddle.arange(1, 5, dtype=x.dtype)
+            bias = paddle.ones([4], dtype=x.dtype)
+            x.stop_gradient = False
+            weight.stop_gradient = not train_weight
+            bias.stop_gradient = not train_bias
+            y = paddle.nn.functional.group_norm(
+                x, 2, weight=weight, bias=bias, data_format="NHWC"
+            )
+            y.sum().backward()
+            return x.grad, weight.grad, bias.grad
+
+        with base.dygraph.guard(base.CUDAPlace(0)):
+            reference = backward(True, True)
+            for train_w, train_b in (
+                (False, False),
+                (False, True),
+                (True, False),
+            ):
+                with self.subTest(weight=train_w, bias=train_b):
+                    grads = backward(train_w, train_b)
+                    for grad, ref, requested in zip(
+                        grads, reference, (True, train_w, train_b)
+                    ):
+                        if requested:
+                            np.testing.assert_allclose(
+                                grad.numpy(),
+                                ref.numpy(),
+                                rtol=1e-5,
+                                atol=1e-6,
+                                equal_nan=False,
+                            )
+                        else:
+                            self.assertIsNone(grad)
+
     def test_group_norm_cpu_with_optional_grad(self):
         with dygraph_guard():
             origin_device = paddle.device.get_device()
