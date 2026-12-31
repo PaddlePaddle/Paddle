@@ -16,6 +16,7 @@
 
 #include <vector>
 
+#include "paddle/common/enforce.h"
 #include "paddle/phi/backends/cpu/cpu_context.h"
 #include "paddle/phi/core/kernel_registry.h"
 
@@ -84,7 +85,7 @@ void SampleNeighbors(const T* row,
   for (int i = 0; i < bs; i++) {
     T node = input[i];
     int cap = col_ptr[node + 1] - col_ptr[node];
-    int k = cap > sample_size ? sample_size : cap;
+    int k = (sample_size >= 0 && cap > sample_size) ? sample_size : cap;
     total_neighbors += k;
     sample_cumsum_sizes[i + 1] = total_neighbors;
     std::vector<T> out_src;
@@ -116,7 +117,9 @@ void SampleNeighbors(const T* row,
     T node = input[i];
     T begin = col_ptr[node], end = col_ptr[node + 1];
     int cap = end - begin;
-    if (sample_size < cap) {
+    if (sample_size == 0) {
+      *(output_count->data() + i) = 0;
+    } else if (sample_size > 0 && sample_size < cap) {
       std::copy(row + begin, row + end, out_src_vec[i].begin());
       if (return_eids) {
         std::copy(eids + begin, eids + end, out_eids_vec[i].begin());
@@ -136,9 +139,11 @@ void SampleNeighbors(const T* row,
       }
       *(output_count->data() + i) = sample_size;
     } else {
-      std::copy(row + begin, row + end, out_src_vec[i].begin());
-      if (return_eids) {
-        std::copy(eids + begin, eids + end, out_eids_vec[i].begin());
+      if (cap > 0) {
+        std::copy(row + begin, row + end, out_src_vec[i].begin());
+        if (return_eids) {
+          std::copy(eids + begin, eids + end, out_eids_vec[i].begin());
+        }
       }
       *(output_count->data() + i) = cap;
     }
@@ -150,13 +155,15 @@ void SampleNeighbors(const T* row,
   // Copy the results parallelism
   for (int i = 0; i < bs; i++) {
     int k = sample_cumsum_sizes[i + 1] - sample_cumsum_sizes[i];
-    std::copy(out_src_vec[i].begin(),
-              out_src_vec[i].begin() + k,
-              output->data() + sample_cumsum_sizes[i]);
-    if (return_eids) {
-      std::copy(out_eids_vec[i].begin(),
-                out_eids_vec[i].begin() + k,
-                output_eids->data() + sample_cumsum_sizes[i]);
+    if (k > 0) {
+      std::copy(out_src_vec[i].begin(),
+                out_src_vec[i].begin() + k,
+                output->data() + sample_cumsum_sizes[i]);
+      if (return_eids) {
+        std::copy(out_eids_vec[i].begin(),
+                  out_eids_vec[i].begin() + k,
+                  output_eids->data() + sample_cumsum_sizes[i]);
+      }
     }
   }
 }
@@ -177,7 +184,123 @@ void GraphSampleNeighborsKernel(const Context& dev_ctx,
   const T* row_data = row.data<T>();
   const T* col_ptr_data = col_ptr.data<T>();
   const T* x_data = x.data<T>();
-  int bs = static_cast<int>(x.dims()[0]);
+  if (return_eids) {
+    PADDLE_ENFORCE_NOT_NULL(
+        eids.get_ptr(),
+        common::errors::InvalidArgument(
+            "Input(eids) should not be nullptr when return_eids is true."));
+  }
+  if (flag_perm_buffer) {
+    PADDLE_ENFORCE_NOT_NULL(
+        perm_buffer.get_ptr(),
+        common::errors::InvalidArgument(
+            "Input(perm_buffer) should not be nullptr when "
+            "flag_perm_buffer is true."));
+  }
+  const int64_t row_size = row.numel();
+  const int64_t len_col_ptr = col_ptr.numel();
+  const int64_t eids_size = return_eids ? eids.get_ptr()->numel() : 0;
+  const int64_t perm_buffer_size =
+      flag_perm_buffer ? perm_buffer.get_ptr()->numel() : 0;
+  const T* perm_buffer_data =
+      flag_perm_buffer ? perm_buffer.get_ptr()->data<T>() : nullptr;
+  const int64_t bs_i64 = x.numel();
+  for (int64_t i = 0; i < bs_i64; ++i) {
+    const int64_t node = static_cast<int64_t>(x_data[i]);
+    PADDLE_ENFORCE_GE(
+        node,
+        0,
+        common::errors::InvalidArgument(
+            "Each element of Input(input_nodes) must be >= 0, "
+            "but received %d at index %d.",
+            node,
+            i));
+    PADDLE_ENFORCE_LT(
+        node,
+        len_col_ptr - 1,
+        common::errors::InvalidArgument(
+            "Each element of Input(input_nodes) must be less than "
+            "colptr.numel() - 1 (%d), but received %d at index %d.",
+            len_col_ptr - 1,
+            node,
+            i));
+    const int64_t begin = static_cast<int64_t>(col_ptr_data[node]);
+    const int64_t end = static_cast<int64_t>(col_ptr_data[node + 1]);
+    PADDLE_ENFORCE_GE(
+        begin,
+        0,
+        common::errors::InvalidArgument(
+            "CSC colptr[%d] must be >= 0, but received %d.", node, begin));
+    PADDLE_ENFORCE_LE(
+        begin,
+        end,
+        common::errors::InvalidArgument(
+            "CSC colptr must be non-decreasing at node %d, "
+            "but received colptr[%d] = %d > colptr[%d] = %d.",
+            node,
+            node,
+            begin,
+            node + 1,
+            end));
+    PADDLE_ENFORCE_LE(end,
+                      row_size,
+                      common::errors::InvalidArgument(
+                          "CSC colptr[%d] (%d) exceeds row size (%d).",
+                          node + 1,
+                          end,
+                          row_size));
+    if (return_eids) {
+      PADDLE_ENFORCE_LE(end,
+                        eids_size,
+                        common::errors::InvalidArgument(
+                            "CSC colptr[%d] (%d) exceeds eids size (%d).",
+                            node + 1,
+                            end,
+                            eids_size));
+    }
+    if (flag_perm_buffer) {
+      PADDLE_ENFORCE_LE(
+          end,
+          perm_buffer_size,
+          common::errors::InvalidArgument(
+              "CSC colptr[%d] (%d) exceeds perm_buffer size (%d).",
+              node + 1,
+              end,
+              perm_buffer_size));
+      for (int64_t p = begin; p < end; ++p) {
+        const int64_t perm_val = static_cast<int64_t>(perm_buffer_data[p]);
+        PADDLE_ENFORCE_GE(
+            perm_val,
+            0,
+            common::errors::InvalidArgument(
+                "Each element of Input(perm_buffer) must be >= 0, "
+                "but received %d at index %d.",
+                perm_val,
+                p));
+        PADDLE_ENFORCE_LT(
+            perm_val,
+            row_size,
+            common::errors::InvalidArgument(
+                "Each element of Input(perm_buffer) must be < row.numel() "
+                "(%d), but received %d at index %d.",
+                row_size,
+                perm_val,
+                p));
+        if (return_eids) {
+          PADDLE_ENFORCE_LT(
+              perm_val,
+              eids_size,
+              common::errors::InvalidArgument(
+                  "Each element of Input(perm_buffer) must be < eids.numel() "
+                  "(%d), but received %d at index %d.",
+                  eids_size,
+                  perm_val,
+                  p));
+        }
+      }
+    }
+  }
+  int bs = static_cast<int>(bs_i64);
 
   std::vector<T> output;
   std::vector<int> output_count;

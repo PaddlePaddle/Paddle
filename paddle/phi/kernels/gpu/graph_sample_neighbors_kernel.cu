@@ -29,10 +29,96 @@
 
 #include "paddle/common/hostdevice.h"
 #include "paddle/phi/backends/gpu/gpu_context.h"
+#include "paddle/phi/common/memory_utils.h"
+#include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/graph_sample_neighbors_kernel.h"
 
 namespace phi {
+
+// Priority-ordered validation codes so atomicMax preserves higher-priority
+// input_nodes / CSC errors over perm_buffer value errors in a single pass.
+enum GraphSampleInputError : int {
+  kGraphSampleOk = 0,
+  kGraphSampleErrPermBuffer = 1,
+  kGraphSampleErrCsc = 2,
+  kGraphSampleErrInputNode = 3,
+};
+
+template <typename T>
+__global__ void ValidateGraphSampleNeighborsInputsKernel(
+    const T* col_ptr,
+    const T* input_nodes,
+    const T* perm_buffer,
+    int64_t n,
+    int64_t len_col_ptr,
+    int64_t row_size,
+    int64_t eids_size,
+    int64_t perm_buffer_size,
+    bool return_eids,
+    bool flag_perm_buffer,
+    int* err_code) {
+  if (!flag_perm_buffer) {
+    int64_t i =
+        static_cast<int64_t>(threadIdx.x) +
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x);
+    if (i >= n) return;
+    int64_t node = static_cast<int64_t>(input_nodes[i]);
+    if (node < 0 || node >= len_col_ptr - 1) {
+      atomicMax(err_code, kGraphSampleErrInputNode);
+      return;
+    }
+    int64_t begin = static_cast<int64_t>(col_ptr[node]);
+    int64_t end = static_cast<int64_t>(col_ptr[node + 1]);
+    if (begin < 0 || begin > end || end > row_size ||
+        (return_eids && end > eids_size)) {
+      atomicMax(err_code, kGraphSampleErrCsc);
+    }
+    return;
+  }
+
+  for (int64_t i = static_cast<int64_t>(blockIdx.x); i < n;
+       i += static_cast<int64_t>(gridDim.x)) {
+    int64_t node = static_cast<int64_t>(input_nodes[i]);
+    if (node < 0 || node >= len_col_ptr - 1) {
+      if (threadIdx.x == 0) {
+        atomicMax(err_code, kGraphSampleErrInputNode);
+      }
+      continue;
+    }
+    int64_t begin = static_cast<int64_t>(col_ptr[node]);
+    int64_t end = static_cast<int64_t>(col_ptr[node + 1]);
+    if (begin < 0 || begin > end || end > row_size ||
+        (return_eids && end > eids_size) || end > perm_buffer_size) {
+      if (threadIdx.x == 0) {
+        atomicMax(err_code, kGraphSampleErrCsc);
+      }
+      continue;
+    }
+    for (int64_t p = begin + static_cast<int64_t>(threadIdx.x); p < end;
+         p += static_cast<int64_t>(blockDim.x)) {
+      int64_t perm_val = static_cast<int64_t>(perm_buffer[p]);
+      if (perm_val < 0 || perm_val >= row_size ||
+          (return_eids && perm_val >= eids_size)) {
+        atomicMax(err_code, kGraphSampleErrPermBuffer);
+        break;
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ int AtomicExchElement(int* addr, int val) {
+  return atomicExch(addr, val);
+}
+
+__device__ __forceinline__ int64_t AtomicExchElement(int64_t* addr,
+                                                     int64_t val) {
+  static_assert(sizeof(int64_t) == sizeof(unsigned long long int),  // NOLINT
+                "int64_t and unsigned long long int must have the same size.");
+  return static_cast<int64_t>(
+      atomicExch(reinterpret_cast<unsigned long long int*>(addr),  // NOLINT
+                 static_cast<unsigned long long int>(val)));       // NOLINT
+}
 
 template <typename T>
 struct DegreeFunctor {
@@ -43,7 +129,7 @@ struct DegreeFunctor {
     this->len_col_ptr = len_col_ptr;
   }
   HOSTDEVICE inline int operator()(T i) const {
-    return i > len_col_ptr - 1 ? 0 : col_ptr[i + 1] - col_ptr[i];
+    return (i < 0 || i >= len_col_ptr - 1) ? 0 : col_ptr[i + 1] - col_ptr[i];
   }
 };
 
@@ -93,7 +179,7 @@ __global__ void SampleKernel(const uint64_t rand_seed,
 
   while (out_row < last_row) {
     T node = nodes[out_row];
-    if (node > len_col_ptr - 1) {
+    if (node < 0 || node >= len_col_ptr - 1 || k == 0) {
       out_row += BLOCK_CTAS;
       continue;
     }
@@ -101,7 +187,7 @@ __global__ void SampleKernel(const uint64_t rand_seed,
     int deg = col_ptr[node + 1] - in_row_start;
     int out_row_start = output_ptr[out_row];
 
-    if (deg <= k) {
+    if (k < 0 || deg <= k) {
       for (int idx = threadIdx.x; idx < deg; idx += CTA_SIZE) {
         output[out_row_start + idx] = row[in_row_start + idx];
         if (return_eids) {
@@ -176,6 +262,9 @@ void SampleNeighbors(const Context& dev_ctx,
                      int total_sample_num,
                      int64_t len_col_ptr,
                      bool return_eids) {
+  if (bs <= 0) {
+    return;
+  }
   thrust::device_vector<int> output_ptr;
   output_ptr.resize(bs);
   thrust::exclusive_scan(
@@ -222,13 +311,13 @@ __global__ void FisherYatesSampleKernel(const uint64_t rand_seed,
 
   CUDA_KERNEL_LOOP(out_row, num_rows) {
     const T row = in_rows[out_row];
-    if (row > len_col_ptr - 1) {
+    if (row < 0 || row >= len_col_ptr - 1) {
       continue;
     }
     const T in_row_start = dst_count[row];
     const int deg = dst_count[row + 1] - in_row_start;
     int split;
-    if (k < deg) {
+    if (k > 0 && k < deg) {
       if (deg < 2 * k) {
         split = k;
       } else {
@@ -240,11 +329,9 @@ __global__ void FisherYatesSampleKernel(const uint64_t rand_seed,
 #else
         const int num = curand(&rng) % (idx + 1);
 #endif
-        src[in_row_start + idx] = static_cast<T>(
-            atomicExch(reinterpret_cast<unsigned long long int*>(  // NOLINT
-                           src + in_row_start + num),
-                       static_cast<unsigned long long int>(  //  NOLINT
-                           src[in_row_start + idx])));
+        src[in_row_start + idx] =
+            AtomicExchElement(src + in_row_start + num,
+                              src[in_row_start + idx]);
       }
     }
   }
@@ -270,12 +357,16 @@ __global__ void GatherEdge(int k,
       min(static_cast<int64_t>(blockIdx.x + 1) * TILE_SIZE, num_rows);
 
   while (out_row < last_row) {
+    if (k == 0) {
+      out_row += BLOCK_CTAS;
+      continue;
+    }
     const T row = in_rows[out_row];
     const T in_row_start = dst_count[row];
     const int deg = dst_count[row + 1] - in_row_start;
     const T out_row_start = output_ptr[out_row];
 
-    if (deg <= k) {
+    if (k < 0 || deg <= k) {
       for (int idx = threadIdx.x; idx < deg; idx += CTA_SIZE) {
         outputs[out_row_start + idx] = src[in_row_start + idx];
         if (return_eids) {
@@ -321,6 +412,9 @@ void FisherYatesSampleNeighbors(const Context& dev_ctx,
                                 int total_sample_num,
                                 int64_t len_col_ptr,
                                 bool return_eids) {
+  if (bs <= 0) {
+    return;
+  }
   thrust::device_vector<int> output_ptr;
   output_ptr.resize(bs);
   thrust::exclusive_scan(
@@ -372,9 +466,119 @@ void GraphSampleNeighborsKernel(const Context& dev_ctx,
   auto* row_data = row.data<T>();
   auto* col_ptr_data = col_ptr.data<T>();
   auto* x_data = x.data<T>();
+  if (return_eids) {
+    PADDLE_ENFORCE_NOT_NULL(
+        eids.get_ptr(),
+        common::errors::InvalidArgument(
+            "Input(eids) should not be nullptr when return_eids is true."));
+  }
+  if (flag_perm_buffer) {
+    PADDLE_ENFORCE_NOT_NULL(
+        perm_buffer.get_ptr(),
+        common::errors::InvalidArgument(
+            "Input(perm_buffer) should not be nullptr when "
+            "flag_perm_buffer is true."));
+  }
   int64_t bs = x.dims()[0];
 
-  int64_t len_col_ptr = col_ptr.dims()[0];
+  if (bs == 0) {
+    out_count->Resize({0});
+    dev_ctx.template Alloc<int>(out_count);
+    out->Resize({0});
+    dev_ctx.template Alloc<T>(out);
+    if (return_eids) {
+      out_eids->Resize({0});
+      dev_ctx.template Alloc<T>(out_eids);
+    }
+    return;
+  }
+
+  int64_t len_col_ptr = col_ptr.numel();
+  {
+    const int64_t row_size = row.numel();
+    const int64_t eids_size = return_eids ? eids.get_ptr()->numel() : 0;
+    const int64_t perm_buffer_size =
+        flag_perm_buffer ? perm_buffer.get_ptr()->numel() : 0;
+    const T* perm_data_check =
+        flag_perm_buffer ? perm_buffer.get_ptr()->data<T>() : nullptr;
+    auto err_buf = memory_utils::Alloc(
+        dev_ctx.GetPlace(),
+        sizeof(int),
+        Stream(reinterpret_cast<StreamId>(dev_ctx.stream())));
+    int* err_dev_ptr = reinterpret_cast<int*>(err_buf->ptr());
+    int err_code = kGraphSampleOk;
+    int validate_grid = flag_perm_buffer
+                            ? static_cast<int>(bs < 65535 ? bs : 65535)
+                            : static_cast<int>((bs + 127) / 128);
+#ifdef PADDLE_WITH_HIP
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        hipMemsetAsync(err_dev_ptr, 0, sizeof(int), dev_ctx.stream()));
+    ValidateGraphSampleNeighborsInputsKernel<T>
+        <<<validate_grid, 128, 0, dev_ctx.stream()>>>(col_ptr_data,
+                                                      x_data,
+                                                      perm_data_check,
+                                                      bs,
+                                                      len_col_ptr,
+                                                      row_size,
+                                                      eids_size,
+                                                      perm_buffer_size,
+                                                      return_eids,
+                                                      flag_perm_buffer,
+                                                      err_dev_ptr);
+    PADDLE_ENFORCE_GPU_SUCCESS(hipGetLastError());
+    PADDLE_ENFORCE_GPU_SUCCESS(hipMemcpyAsync(&err_code,
+                                              err_dev_ptr,
+                                              sizeof(int),
+                                              hipMemcpyDeviceToHost,
+                                              dev_ctx.stream()));
+    PADDLE_ENFORCE_GPU_SUCCESS(hipStreamSynchronize(dev_ctx.stream()));
+#else
+    PADDLE_ENFORCE_GPU_SUCCESS(
+        cudaMemsetAsync(err_dev_ptr, 0, sizeof(int), dev_ctx.stream()));
+    ValidateGraphSampleNeighborsInputsKernel<T>
+        <<<validate_grid, 128, 0, dev_ctx.stream()>>>(col_ptr_data,
+                                                      x_data,
+                                                      perm_data_check,
+                                                      bs,
+                                                      len_col_ptr,
+                                                      row_size,
+                                                      eids_size,
+                                                      perm_buffer_size,
+                                                      return_eids,
+                                                      flag_perm_buffer,
+                                                      err_dev_ptr);
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaGetLastError());
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaMemcpyAsync(&err_code,
+                                               err_dev_ptr,
+                                               sizeof(int),
+                                               cudaMemcpyDeviceToHost,
+                                               dev_ctx.stream()));
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamSynchronize(dev_ctx.stream()));
+#endif
+    PADDLE_ENFORCE_NE(
+        err_code,
+        kGraphSampleErrInputNode,
+        common::errors::InvalidArgument(
+            "Each element of Input(input_nodes) must be in [0, %d).",
+            len_col_ptr > 0 ? len_col_ptr - 1 : 0));
+    PADDLE_ENFORCE_NE(
+        err_code,
+        kGraphSampleErrCsc,
+        common::errors::InvalidArgument(
+            "Inconsistent CSC metadata in graph_sample_neighbors: "
+            "colptr offsets must satisfy 0 <= colptr[node] <= "
+            "colptr[node + 1] <= row.numel() (and <= eids.numel() when "
+            "return_eids is true, <= perm_buffer.numel() when "
+            "flag_perm_buffer is true)."));
+    PADDLE_ENFORCE_EQ(
+        err_code,
+        kGraphSampleOk,
+        common::errors::InvalidArgument(
+            "Each element of Input(perm_buffer) for queried nodes must be "
+            "in [0, %d)%s.",
+            row_size,
+            return_eids ? " and < eids.numel()" : ""));
+  }
 
   const thrust::device_ptr<const T> input(x_data);
 
