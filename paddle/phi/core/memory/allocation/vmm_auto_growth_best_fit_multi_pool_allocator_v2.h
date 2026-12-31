@@ -71,6 +71,12 @@ class VMMAutoGrowthBestFitMultiPoolAllocatorV2 : public Allocator {
       const {
     return large_allocator_;
   }
+  void ClearRemapStream(gpuStream_t stream, bool synchronized) {
+    if (small_allocator_)
+      small_allocator_->ClearRemapStream(stream, synchronized);
+    if (large_allocator_)
+      large_allocator_->ClearRemapStream(stream, synchronized);
+  }
 
  protected:
   phi::Allocation* AllocateImpl(size_t size) override;

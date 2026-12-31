@@ -106,6 +106,42 @@ class TestCUDAStream(unittest.TestCase):
             external_result = external_stream.__cuda_stream__()
             self.assertEqual(result, external_result)
 
+    def test_shared_pool_attach_and_stats(self):
+        if (
+            paddle.is_compiled_with_cuda()
+            and not paddle.is_compiled_with_rocm()
+            and paddle.cuda.is_available()
+        ):
+            import gc
+
+            s = paddle.device.cuda.Stream()
+            self.assertFalse(s._is_shared_pool())
+            if not s._attach_shared_pool():
+                self.skipTest("Shared pool requires VMM-backed CUDA allocator")
+            self.assertTrue(s._is_shared_pool())
+            stats = s._shared_pool_stats()
+            self.assertGreaterEqual(stats["attached_streams"], 2)
+
+            x = paddle.ones([1024, 1024], dtype="float32")
+            ev = paddle.device.cuda.Event()
+            ev.record(paddle.device.cuda.current_stream())
+            s.wait_event(ev)
+            with paddle.device.cuda.stream_guard(s):
+                y = x + 2.0
+                del x
+                z = y * 3.0
+            s.synchronize()
+            np.testing.assert_allclose(z.numpy(), 9.0)
+
+            del s
+            gc.collect()
+            self.assertEqual(
+                paddle.device.cuda.current_stream()._shared_pool_stats()[
+                    "attached_streams"
+                ],
+                1,
+            )
+
 
 class TestCUDAEvent(unittest.TestCase):
     def test_cuda_event(self):

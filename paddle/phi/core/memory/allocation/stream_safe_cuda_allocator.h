@@ -92,9 +92,22 @@ class PADDLE_API StreamSafeCUDAAllocator
   std::vector<StreamSafeCUDAAllocator *> &GetAllocatorByPlace() {
     return allocator_map_[place_];
   }
+  std::vector<StreamSafeCUDAAllocator *> CopyAllocatorsByPlace() const;
   bool IsAllocThreadSafe() const override;
   gpuStream_t GetDefaultStream() const;
   void SetDefaultStream(gpuStream_t stream);
+  void MarkStreamDetached() noexcept {
+    stream_detached_.store(true, std::memory_order_release);
+  }
+  bool IsStreamDetached() const noexcept {
+    return stream_detached_.load(std::memory_order_acquire);
+  }
+  void MarkStreamDestroyed() noexcept {
+    stream_destroyed_.store(true, std::memory_order_release);
+  }
+  bool IsStreamDestroyed() const noexcept {
+    return stream_destroyed_.load(std::memory_order_acquire);
+  }
   // Enable/disable automatic RecordStream(current_stream) using the freeing
   // thread's active stream on cross-stream frees. Callers should disable before
   // static/interpreter teardown.
@@ -139,6 +152,8 @@ class PADDLE_API StreamSafeCUDAAllocator
 
   bool in_cuda_graph_capturing_;
   std::atomic<bool> auto_record_cross_stream_free_{false};
+  std::atomic<bool> stream_detached_{false};
+  std::atomic<bool> stream_destroyed_{false};
 };
 
 }  // namespace allocation

@@ -335,7 +335,9 @@ struct GPUContext::Impl {
       if (destroy_stream_on_release_ && stream != nullptr) {
 #ifdef PADDLE_WITH_HIP
         (void)hipStreamDestroy(stream);
-#else
+#elif defined(PADDLE_WITH_CUDA)
+        paddle::memory::allocation::AllocatorFacade::OnStreamDestroy(
+            GPUPlace(device_id_), stream);
         (void)cudaStreamDestroy(stream);
 #endif
         stream = nullptr;

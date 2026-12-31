@@ -18,6 +18,10 @@
 #include <vector>
 #include "glog/logging.h"
 #include "paddle/phi/api/profiler/event.h"
+#if defined(PADDLE_WITH_CUDA)
+#include "paddle/phi/core/memory/allocation/allocator_facade.h"
+#include "paddle/phi/core/memory/allocation/shared_pool_stream_bridge.h"
+#endif
 #include "paddle/phi/core/platform/device_event_base.h"
 
 namespace py = pybind11;
@@ -357,6 +361,47 @@ void BindCudaStream(py::module *m_ptr) {
           )DOC")
       .def_property_readonly(
           "place", [](phi::CUDAStream &self) { return GPUPlace(self.place()); })
+#if defined(PADDLE_WITH_CUDA)
+      .def(
+          "_attach_shared_pool",
+          [](phi::CUDAStream &self) {
+            return memory::allocation::AllocatorFacade::Instance()
+                .AttachSharedPoolStream(
+                    phi::GPUPlace(self.place().GetDeviceId()),
+                    self.raw_stream());
+          },
+          py::call_guard<py::gil_scoped_release>())
+      .def(
+          "_is_shared_pool",
+          [](phi::CUDAStream &self) {
+            return memory::allocation::AllocatorFacade::Instance()
+                .IsSharedPoolStream(phi::GPUPlace(self.place().GetDeviceId()),
+                                    self.raw_stream());
+          },
+          py::call_guard<py::gil_scoped_release>())
+      .def("_shared_pool_stats",
+           [](phi::CUDAStream &self) {
+             memory::allocation::SharedPoolStreamBridge::Stats s;
+             bool has_bridge = false;
+             {
+               py::gil_scoped_release release;
+               auto bridge = memory::allocation::AllocatorFacade::Instance()
+                                 .GetSharedPoolBridge(
+                                     phi::GPUPlace(self.place().GetDeviceId()));
+               if (bridge != nullptr) {
+                 s = bridge->CollectStats();
+                 has_bridge = true;
+               }
+             }
+             py::dict d;
+             if (has_bridge) {
+               d["attached_streams"] = s.attached_streams;
+               d["dirty_intervals"] = s.dirty_interval_count;
+               d["cross_stream_waits"] = s.cross_stream_waits;
+             }
+             return d;
+           })
+#endif
 #endif
       .def(
           "__init__",

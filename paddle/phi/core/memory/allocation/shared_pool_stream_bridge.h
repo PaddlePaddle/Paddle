@@ -49,8 +49,10 @@ namespace paddle::memory::allocation {
 //   `deferred_capture_frees_` and returned to the underlying pool on
 //   DrainAllStreams(), Release(), Compact(), or bridge destruction (single-
 //   stream mode is a direct passthrough guarded by upper/lower layers).
-// - Standalone layer: not instantiated on default allocator paths until wired
-//   into AllocatorFacade by a follow-up integration PR.
+// - Destruction: callers that continue reusing `underlying` after destroying
+//   the bridge must call DrainAllStreams() first.
+// - AllocatorFacade integration: wired for VMM-backed GPU pools; single-stream
+//   default paths remain direct passthrough until secondary streams attach.
 class PADDLE_API SharedPoolStreamBridge
     : public std::enable_shared_from_this<SharedPoolStreamBridge> {
  private:
@@ -114,12 +116,19 @@ class PADDLE_API SharedPoolStreamBridge
   SharedPoolStreamBridge& operator=(const SharedPoolStreamBridge&) = delete;
 
   std::shared_ptr<Allocator> primary_port();
+  void SetPrimaryStream(gpuStream_t stream);
   std::shared_ptr<Allocator> AttachStream(gpuStream_t stream);
-  // Synchronizes `stream` and detaches it from the shared pool. Callers must
-  // not enqueue further GPU work referencing allocations from this port on
-  // `stream` after DetachStream returns; post-detach frees return directly to
-  // the underlying pool without accessing the (possibly destroyed) stream.
-  bool DetachStream(gpuStream_t stream);
+  // Detaches `stream` from the shared pool. When `allow_during_capture` is
+  // false, enforces `stream` is not capturing and synchronizes `stream`. When
+  // `allow_during_capture` is true (teardown/rollback path), skips
+  // synchronization if `stream` is capturing and reports via `*synchronized`
+  // whether synchronization succeeded. Callers must not enqueue further GPU
+  // work referencing allocations from this port on `stream` after DetachStream
+  // returns; post-detach frees return directly to the underlying pool without
+  // accessing the (possibly destroyed) stream.
+  bool DetachStream(gpuStream_t stream,
+                    bool allow_during_capture = false,
+                    bool* synchronized = nullptr);
   bool HasStream(gpuStream_t stream) const {
     std::shared_lock<std::shared_mutex> g(attach_mu_);
     return stream_states_.count(stream) > 0;
@@ -149,6 +158,10 @@ class PADDLE_API SharedPoolStreamBridge
   // -> state_mu_ (try_lock inside FindCleanOffsetCallback).
   std::shared_ptr<Port> GetOrCreatePortLocked(
       const std::shared_ptr<Port::StreamState>& state);
+  // Caller must hold attach_mu_ (exclusively); acquires state_mu_ internally.
+  void SyncAgainstOtherStreamsLocked(gpuStream_t stream,
+                                     const Port::StreamState* skip,
+                                     const char* op);
   phi::Allocation* AllocateForPort(Port* port, size_t size);
   void FreeForPort(Port* port, phi::Allocation* allocation);
   bool DrainAllStreamsLocked();

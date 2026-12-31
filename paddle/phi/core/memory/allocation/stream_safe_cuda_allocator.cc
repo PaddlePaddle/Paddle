@@ -39,6 +39,7 @@ COMMON_DECLARE_bool(vmm_v2_remap_on_oom);
 
 #if defined(PADDLE_WITH_CUDA)
 #include "paddle/phi/backends/gpu/cuda/cuda_graph.h"
+#include "paddle/phi/core/memory/allocation/shared_pool_stream_bridge.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_multi_pool_allocator_v2.h"
 #include "paddle/phi/core/platform/cuda_device_guard.h"
 #elif defined(PADDLE_WITH_HIP)
@@ -59,6 +60,10 @@ VMMAutoGrowthBestFitMultiPoolAllocatorV2* GetVMMV2MultiPoolAllocator(
           allocator.get())) {
     return vmm;
   }
+  if (auto* port =
+          dynamic_cast<SharedPoolStreamBridge::Port*>(allocator.get())) {
+    return GetVMMV2MultiPoolAllocator(port->GetUnderLyingAllocator());
+  }
   if (auto* retry = dynamic_cast<RetryAllocator*>(allocator.get())) {
     return GetVMMV2MultiPoolAllocator(retry->GetUnderLyingAllocator());
   }
@@ -66,6 +71,25 @@ VMMAutoGrowthBestFitMultiPoolAllocatorV2* GetVMMV2MultiPoolAllocator(
     return GetVMMV2MultiPoolAllocator(stat->GetUnderLyingAllocator());
   }
   return nullptr;
+}
+
+std::shared_ptr<SharedPoolStreamBridge> GetSharedPoolBridge(
+    const std::shared_ptr<Allocator>& allocator) {
+  if (auto* port =
+          dynamic_cast<SharedPoolStreamBridge::Port*>(allocator.get())) {
+    return port->bridge();
+  }
+  return nullptr;
+}
+
+bool DrainBridgeAndReclaim(
+    SharedPoolStreamBridge* bridge,
+    const std::vector<StreamSafeCUDAAllocator*>& allocators) {
+  if (!bridge->DrainAllStreams()) return false;
+  if (bridge->attached_stream_count() <= 1) return true;
+  size_t reclaimed = 0;
+  for (auto* alloc : allocators) reclaimed += alloc->ReclaimCompletedPending();
+  return reclaimed == 0 || bridge->DrainAllStreams();
 }
 
 enum class VMMV2RemapOutcome {
@@ -201,7 +225,7 @@ std::string BuildVMMV2OOMSummary(
 
 void MarkVMMV2RemapPendingStream(StreamSafeCUDAAllocator* allocator,
                                  StreamSafeCUDAAllocation* allocation) {
-  if (!FLAGS_vmm_v2_remap_on_oom) {
+  if (!FLAGS_vmm_v2_remap_on_oom || allocator->IsStreamDetached()) {
     return;
   }
   if (allocator->GetVMMV2Allocator() == nullptr) {
@@ -248,6 +272,12 @@ bool UnderlyingRecordsMemHistory(
   if (dynamic_cast<MultiScalePoolAllocator*>(allocator.get()) != nullptr) {
     return true;
   }
+#if defined(PADDLE_WITH_CUDA)
+  if (auto* port =
+          dynamic_cast<SharedPoolStreamBridge::Port*>(allocator.get())) {
+    return UnderlyingRecordsMemHistory(port->GetUnderLyingAllocator());
+  }
+#endif
   if (auto* retry = dynamic_cast<RetryAllocator*>(allocator.get())) {
     return UnderlyingRecordsMemHistory(retry->GetUnderLyingAllocator());
   }
@@ -449,6 +479,14 @@ StreamSafeCUDAAllocator::~StreamSafeCUDAAllocator() {
   }
 }
 
+std::vector<StreamSafeCUDAAllocator*>
+StreamSafeCUDAAllocator::CopyAllocatorsByPlace() const {
+  std::lock_guard<SpinLock> lock_guard(allocator_map_lock_);
+  auto it = allocator_map_.find(place_);
+  return it == allocator_map_.end() ? std::vector<StreamSafeCUDAAllocator*>{}
+                                    : it->second;
+}
+
 bool StreamSafeCUDAAllocator::IsAllocThreadSafe() const { return true; }
 
 gpuStream_t StreamSafeCUDAAllocator::GetDefaultStream() const {
@@ -467,6 +505,9 @@ phi::Allocation* StreamSafeCUDAAllocator::AllocateImpl(size_t size) {
   phi::RecordEvent record("StreamSafeCUDAAllocator::Allocate",
                           phi::TracerEventType::UserDefined,
                           9 /*level*/);
+  if (UNLIKELY(stream_destroyed_.load(std::memory_order_relaxed))) {
+    stream_destroyed_.store(false, std::memory_order_relaxed);
+  }
   ProcessUnfreedAllocations();
   VLOG(8) << "Try allocate " << size << " bytes";
   AllocationPtr underlying_allocation;
@@ -494,11 +535,9 @@ phi::Allocation* StreamSafeCUDAAllocator::AllocateImpl(size_t size) {
     }
 #if defined(PADDLE_WITH_CUDA)
     if (vmm != nullptr) {
-      std::unique_lock<SpinLock> allocator_map_guard(allocator_map_lock_);
-      for (auto* alloc : allocator_map_[place_]) {
+      for (auto* alloc : CopyAllocatorsByPlace()) {
         alloc->ProcessUnfreedAllocations();
       }
-      allocator_map_guard.unlock();
       try {
         underlying_allocation = underlying_allocator_->Allocate(size);
       } catch (const BadAlloc& second_bad_alloc) {
@@ -506,7 +545,20 @@ phi::Allocation* StreamSafeCUDAAllocator::AllocateImpl(size_t size) {
         VMMRemapAttemptResult remap_result;
         size_t remapped_bytes = 0;
         std::string recovery_retry_summary;
-        if (FLAGS_vmm_v2_remap_on_oom) {
+        bool run_remap = FLAGS_vmm_v2_remap_on_oom;
+        if (auto bridge = run_remap ? GetSharedPoolBridge(underlying_allocator_)
+                                    : nullptr;
+            bridge != nullptr && bridge->attached_stream_count() > 1) {
+          run_remap =
+              DrainBridgeAndReclaim(bridge.get(), CopyAllocatorsByPlace());
+          if (run_remap) {
+            try {
+              underlying_allocation = underlying_allocator_->Allocate(size);
+            } catch (const BadAlloc&) {
+            }
+          }
+        }
+        if (run_remap && !underlying_allocation) {
           const auto* grow_oom =
               dynamic_cast<const VMMGrowOOM*>(&second_bad_alloc);
           const auto remap_start = std::chrono::steady_clock::now();
@@ -708,12 +760,18 @@ uint64_t StreamSafeCUDAAllocator::ReleaseImpl(const Place& place) {
 
 #if defined(PADDLE_WITH_CUDA)
   std::vector<VMMAutoGrowthBestFitMultiPoolAllocatorV2*> vmm_allocators;
+  std::vector<std::shared_ptr<SharedPoolStreamBridge>> bridges;
   for (auto* allocator : allocators) {
     auto* vmm = allocator->vmm_v2_allocator_;
     if (vmm != nullptr &&
         std::find(vmm_allocators.begin(), vmm_allocators.end(), vmm) ==
             vmm_allocators.end()) {
       vmm_allocators.push_back(vmm);
+    }
+    if (auto bridge = GetSharedPoolBridge(allocator->underlying_allocator_);
+        bridge != nullptr &&
+        std::find(bridges.begin(), bridges.end(), bridge) == bridges.end()) {
+      bridges.push_back(std::move(bridge));
     }
   }
   const bool use_coordinated_vmm_release = !vmm_allocators.empty();
@@ -729,17 +787,18 @@ uint64_t StreamSafeCUDAAllocator::ReleaseImpl(const Place& place) {
     }
     const auto stream_start = std::chrono::steady_clock::now();
     uint64_t stream_released = 0;
-    if (use_coordinated_vmm_release) {
-      allocator->ProcessUnfreedAllocations();
+    allocator->ProcessUnfreedAllocations();
 #if defined(PADDLE_WITH_CUDA)
-      if (allocator->vmm_v2_allocator_ == nullptr) {
-        stream_released = allocator->underlying_allocator_->Release(place_);
-      }
-#endif
-    } else {
-      allocator->ProcessUnfreedAllocations();
+    if (GetSharedPoolBridge(allocator->underlying_allocator_) == nullptr &&
+        (!use_coordinated_vmm_release ||
+         allocator->vmm_v2_allocator_ == nullptr)) {
       stream_released = allocator->underlying_allocator_->Release(place_);
     }
+#else
+    if (!use_coordinated_vmm_release) {
+      stream_released = allocator->underlying_allocator_->Release(place_);
+    }
+#endif
     released_size += stream_released;
     if (log_release_stats) {
       const auto pending_after = allocator->GetPendingAllocationStats();
@@ -760,7 +819,17 @@ uint64_t StreamSafeCUDAAllocator::ReleaseImpl(const Place& place) {
   }
 
 #if defined(PADDLE_WITH_CUDA)
-  if (use_coordinated_vmm_release) {
+  bool all_bridges_drained = true;
+  for (const auto& bridge : bridges) {
+    const bool drained = DrainBridgeAndReclaim(bridge.get(), allocators);
+    all_bridges_drained = all_bridges_drained && drained;
+  }
+  if (!use_coordinated_vmm_release && all_bridges_drained) {
+    for (const auto& bridge : bridges) {
+      released_size += bridge->primary_port()->Release(place_);
+    }
+  }
+  if (use_coordinated_vmm_release && all_bridges_drained) {
     bool has_release_candidate = false;
     for (auto* allocator : vmm_allocators) {
       has_release_candidate =

@@ -776,6 +776,17 @@ void VMMAutoGrowthBestFitAllocatorV2::FreeImpl(phi::Allocation* allocation) {
   delete allocation;
 }
 
+void VMMAutoGrowthBestFitAllocatorV2::ClearRemapStream(gpuStream_t stream,
+                                                       bool synchronized) {
+  if (stream == nullptr) {
+    return;
+  }
+  std::lock_guard<SpinLock> guard(spinlock_);
+  for (auto& block : all_blocks_) {
+    block.ClearRemapStream(stream, synchronized);
+  }
+}
+
 void VMMAutoGrowthBestFitAllocatorV2::GetFreeBlockStats(size_t* total_free,
                                                         size_t* max_free) {
   std::lock_guard<SpinLock> guard(spinlock_);

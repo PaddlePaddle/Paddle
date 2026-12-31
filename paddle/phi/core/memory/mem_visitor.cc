@@ -15,6 +15,7 @@
 #include "paddle/phi/core/memory/mem_visitor.h"
 
 #include <mutex>  // NOLINT
+#include <unordered_set>
 
 #include "paddle/phi/core/memory/allocation/allocator.h"
 #include "paddle/phi/core/memory/allocation/auto_growth_best_fit_allocator.h"
@@ -25,6 +26,7 @@
 #include "glog/logging.h"
 
 #ifdef PADDLE_WITH_CUDA
+#include "paddle/phi/core/memory/allocation/shared_pool_stream_bridge.h"
 #include "paddle/phi/core/memory/allocation/stream_safe_cuda_allocator.h"
 #include "paddle/phi/core/memory/allocation/virtual_memory_auto_growth_best_fit_allocator.h"
 #include "paddle/phi/core/memory/allocation/vmm_auto_growth_best_fit_allocator_v2.h"
@@ -50,10 +52,18 @@ void AllocatorVisitor::Visit(StatAllocator* allocator) {
 
 #ifdef PADDLE_WITH_CUDA
 void AllocatorVisitor::Visit(StreamSafeCUDAAllocator* allocator) {
-  const std::vector<StreamSafeCUDAAllocator*>& allocators =
-      allocator->GetAllocatorByPlace();
-  for (StreamSafeCUDAAllocator* allocator : allocators) {
-    allocator->GetUnderLyingAllocator()->Accept(this);
+  auto allocators = allocator->CopyAllocatorsByPlace();
+  std::unordered_set<const allocation::Allocator*> visited_underlying;
+  for (StreamSafeCUDAAllocator* item : allocators) {
+    auto* underlying = item->GetUnderLyingAllocator().get();
+    if (auto* port = dynamic_cast<allocation::SharedPoolStreamBridge::Port*>(
+            underlying)) {
+      underlying = port->GetUnderLyingAllocator().get();
+    }
+    if (!visited_underlying.insert(underlying).second) {
+      continue;
+    }
+    item->GetUnderLyingAllocator()->Accept(this);
   }
 }
 
@@ -85,8 +95,7 @@ void AllocatorVisitor::Visit(
 }
 
 void AllocatorComputeStreamVisitor::Visit(StreamSafeCUDAAllocator* allocator) {
-  const std::vector<StreamSafeCUDAAllocator*>& allocators =
-      allocator->GetAllocatorByPlace();
+  auto allocators = allocator->CopyAllocatorsByPlace();
   assert(!allocators.empty());
   // NOTE(liujinnan): Currently, the Allocator initialization sequence is as
   // follows: the compute stream Allocator is initialized at program startup,

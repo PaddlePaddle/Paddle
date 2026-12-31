@@ -27,8 +27,10 @@
 
 #include "paddle/common/macros.h"
 #include "paddle/phi/backends/gpu/cuda/cuda_graph.h"
+#include "paddle/phi/backends/gpu/no_throw_gpu_device_guard.h"
 #include "paddle/phi/core/enforce.h"
 #include "paddle/phi/core/memory/allocation/free_block_preference.h"
+#include "paddle/phi/core/memory/allocation/vmm_allocator_v2_types.h"
 #include "paddle/phi/core/platform/cuda_device_guard.h"
 
 namespace paddle::memory::allocation {
@@ -192,6 +194,7 @@ SharedPoolStreamBridge::SharedPoolStreamBridge(
     : underlying_(std::move(underlying)), place_(place) {}
 
 SharedPoolStreamBridge::~SharedPoolStreamBridge() {
+  phi::backends::gpu::NoThrowGPUDeviceGuard dev_guard(place_.device);
   std::vector<phi::Allocation*> deferred;
   {
     std::lock_guard<std::mutex> guard(state_mu_);
@@ -203,6 +206,24 @@ SharedPoolStreamBridge::~SharedPoolStreamBridge() {
     deferred.swap(deferred_capture_frees_);
   }
   for (phi::Allocation* a : deferred) underlying_->Free(a);
+}
+
+void SharedPoolStreamBridge::SyncAgainstOtherStreamsLocked(
+    gpuStream_t stream, const Port::StreamState* skip, const char* op) {
+  EnforceNotCapturing(place_.device, stream, op);
+  for (const auto& kv : stream_states_) {
+    if (kv.second.get() != skip)
+      EnforceNotCapturing(place_.device, kv.first, op);
+  }
+  platform::CUDADeviceGuard dev_guard(place_.device);
+  std::lock_guard<std::mutex> state_guard(state_mu_);
+  for (const auto& kv : stream_states_) {
+    Port::StreamState* existing = kv.second.get();
+    if (existing == skip || existing->detached) continue;
+    const uint64_t seq = RecordEventLocked(existing);
+    PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(
+        stream, existing->events[seq % kMaxEventsPerStream], 0));
+  }
 }
 
 std::shared_ptr<SharedPoolStreamBridge::Port>
@@ -219,25 +240,42 @@ std::shared_ptr<Allocator> SharedPoolStreamBridge::primary_port() {
   return GetOrCreatePortLocked(primary_state_);
 }
 
+void SharedPoolStreamBridge::SetPrimaryStream(gpuStream_t stream) {
+  std::unique_lock<std::shared_mutex> guard(attach_mu_);
+  if (primary_state_->stream == stream) return;
+  if (primary_state_->stream != nullptr) {
+    PADDLE_ENFORCE_EQ(
+        stream_states_.size(),
+        static_cast<size_t>(1),
+        common::errors::PreconditionNotMet(
+            "Cannot rebind primary stream %p to %p while secondary streams "
+            "are attached to SharedPoolStreamBridge.",
+            primary_state_->stream,
+            stream));
+  }
+  PADDLE_ENFORCE_EQ(
+      stream_states_.count(stream),
+      static_cast<size_t>(0),
+      common::errors::PreconditionNotMet(
+          "Cannot bind primary stream %p because it is already attached to "
+          "SharedPoolStreamBridge as a secondary stream.",
+          stream));
+  if (stream_states_.size() > 1) {
+    SyncAgainstOtherStreamsLocked(
+        stream, primary_state_.get(), "SetPrimaryStream");
+  }
+  std::lock_guard<std::mutex> state_guard(state_mu_);
+  stream_states_.erase(primary_state_->stream);
+  primary_state_->stream = stream;
+  stream_states_[stream] = primary_state_;
+}
+
 std::shared_ptr<Allocator> SharedPoolStreamBridge::AttachStream(
     gpuStream_t stream) {
   std::unique_lock<std::shared_mutex> guard(attach_mu_);
   if (auto it = stream_states_.find(stream); it != stream_states_.end())
     return GetOrCreatePortLocked(it->second);
-  EnforceNotCapturing(place_.device, stream, "AttachStream");
-  for (const auto& kv : stream_states_)
-    EnforceNotCapturing(place_.device, kv.first, "AttachStream");
-  {
-    platform::CUDADeviceGuard dev_guard(place_.device);
-    std::lock_guard<std::mutex> state_guard(state_mu_);
-    for (const auto& kv : stream_states_) {
-      Port::StreamState* existing = kv.second.get();
-      if (existing->detached) continue;
-      const uint64_t seq = RecordEventLocked(existing);
-      PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamWaitEvent(
-          stream, existing->events[seq % kMaxEventsPerStream], 0));
-    }
-  }
+  SyncAgainstOtherStreamsLocked(stream, nullptr, "AttachStream");
   auto state = std::make_shared<Port::StreamState>();
   state->uid = next_stream_uid_++;
   state->stream = stream;
@@ -245,15 +283,31 @@ std::shared_ptr<Allocator> SharedPoolStreamBridge::AttachStream(
   return GetOrCreatePortLocked(state);
 }
 
-bool SharedPoolStreamBridge::DetachStream(gpuStream_t stream) {
+bool SharedPoolStreamBridge::DetachStream(gpuStream_t stream,
+                                          bool allow_during_capture,
+                                          bool* synchronized) {
   std::unique_lock<std::shared_mutex> guard(attach_mu_);
   auto it = stream_states_.find(stream);
   if (it == stream_states_.end() || it->second->is_primary) return false;
-  EnforceNotCapturing(place_.device, stream, "DetachStream");
-  {
+  bool synced = false;
+  if (!allow_during_capture) {
+    EnforceNotCapturing(place_.device, stream, "DetachStream");
     platform::CUDADeviceGuard dev_guard(place_.device);
     PADDLE_ENFORCE_GPU_SUCCESS(cudaStreamSynchronize(stream));
+    synced = true;
   }
+  phi::backends::gpu::NoThrowGPUDeviceGuard dev_guard(place_.device);
+  if (allow_during_capture && dev_guard.ok()) {
+    try {
+      if (!IsStreamCapturing(place_.device, stream)) {
+        synced = (cudaStreamSynchronize(stream) == cudaSuccess);
+        if (!synced) (void)cudaGetLastError();
+      }
+    } catch (...) {
+      synced = false;
+    }
+  }
+  if (synchronized != nullptr) *synchronized = synced;
   std::lock_guard<std::mutex> state_guard(state_mu_);
   auto state = it->second;
   EraseDirtyIntervalsLocked(state->uid);
@@ -360,6 +414,11 @@ void SharedPoolStreamBridge::FreeForPort(Port* port,
   }
   Port::StreamState* st = port->state_.get();
   if (UNLIKELY(st->detached) || LIKELY(stream_states_.size() <= 1)) {
+    if (UNLIKELY(st->detached)) {
+      if (auto* remap = dynamic_cast<VMMRemapEventAllocation*>(allocation)) {
+        remap->SetVMMRemapEvent(nullptr, nullptr);
+      }
+    }
     underlying_->Free(allocation);
     return;
   }
