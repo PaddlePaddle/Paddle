@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "paddle/fluid/primitive/base/decomp_trans.h"
+#include "paddle/fluid/primitive/base/frozen_batch_norm.h"
 #include <regex>
 #include "paddle/fluid/eager/api/utils/global_utils.h"
 #include "paddle/fluid/imperative/amp_auto_cast.h"
@@ -501,6 +502,22 @@ void DecompProgram::decomp_block(
     }
     bool enable_prim =
         has_decomp_rule(*op) && enable_decomp_by_filter(op->name());
+    if (enable_prim && op->name() == "pd_op.batch_norm_") {
+      auto x = op->operand_source(0);
+      auto use_global_stats =
+          op->attribute<pir::BoolAttribute>("use_global_stats");
+      auto data_format = op->attribute<pir::StrAttribute>("data_format");
+      // Attribute presence is checked here, the predicate itself is shared
+      // with the backward VJP.
+      if (use_global_stats && data_format &&
+          prim::ShouldPreserveGlobalStatsBatchNorm(
+              use_global_stats.data(),
+              data_format.AsString(),
+              static_cast<int64_t>(GetValueDims(x).size()),
+              GetValueDtype(x))) {
+        enable_prim = false;
+      }
+    }
     if (enable_prim && check_decomp_dynamic_shape(op) &&
         (!FLAGS_prim_enable_dynamic ||
          dynamic_shape_blacklist.find(op->name()) !=
