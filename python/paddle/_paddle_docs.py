@@ -4752,8 +4752,7 @@ def dist(x: Tensor, y: Tensor, p: float = 2, name: str | None = None) -> Tensor:
     of distance. The shapes of x and y must be broadcastable. The definition is as follows, for
     details, please refer to the `Introduction to Tensor <../../guides/beginner/tensor_en.html#chapter5-broadcasting-of-tensor>`_:
 
-    - Each input has at least one dimension.
-    - Match the two input dimensions from back to front, the dimension sizes must either be equal, one of them is 1, or one of them does not exist.
+    - Match the two input dimensions from back to front, the dimension sizes must either be equal, one of them is 1, or one of them does not exist (0-D scalar tensors are also supported).
 
     Where, z = x - y, the shapes of x and y are broadcastable, then the shape of z can be
     obtained as follows:
@@ -4801,8 +4800,8 @@ def dist(x: Tensor, y: Tensor, p: float = 2, name: str | None = None) -> Tensor:
         ||z||_{p}=(\sum_{i=1}^{m}|z_i|^p)^{\\frac{1}{p}}
 
     Args:
-        x (Tensor): 1-D to 6-D Tensor, its data type is bfloat16, float16, float32 or float64. Alias: ``input``.
-        y (Tensor): 1-D to 6-D Tensor, its data type is bfloat16, float16, float32 or float64. Alias: ``other``.
+        x (Tensor): Input Tensor of arbitrary rank (including 0-D scalars and high-rank tensors), its data type is bfloat16, float16, float32 or float64. Alias: ``input``.
+        y (Tensor): Input Tensor of arbitrary rank (including 0-D scalars and high-rank tensors), its data type is bfloat16, float16, float32 or float64. Alias: ``other``.
         p (float, optional): The norm to be computed, its data type is float32 or float64. Default: 2.
         name (str|None, optional): The default value is `None`. Normally there is no need for
             user to set this property. For more information, please refer to :ref:`api_guide_Name`.

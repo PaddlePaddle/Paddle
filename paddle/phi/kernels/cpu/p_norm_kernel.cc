@@ -28,10 +28,10 @@ inline void GetDims(
     const DDim& dim, int axis, int* pre, int* n, int* post, bool asvector) {
   *pre = 1;
   *post = 1;
-  *n = static_cast<int>(dim[axis]);
   if (asvector) {
     *n = static_cast<int>(product(dim));
   } else {
+    *n = static_cast<int>(dim[axis]);
     for (int i = 0; i < axis; ++i) {
       (*pre) *= static_cast<int>(dim[i]);
     }

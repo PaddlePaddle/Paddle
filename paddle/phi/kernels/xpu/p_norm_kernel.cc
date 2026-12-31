@@ -26,10 +26,10 @@ inline void GetDims(const DDim& dim,
                     bool asvector) {
   *m = 1;
   *n = 1;
-  *t = dim[axis];
   if (asvector) {
     *t = product(dim);
   } else {
+    *t = dim[axis];
     for (int i = 0; i < axis; ++i) {
       (*m) *= dim[i];
     }
