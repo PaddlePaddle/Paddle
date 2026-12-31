@@ -14,11 +14,14 @@
 
 #include "paddle/phi/kernels/roi_align_kernel.h"
 
+#include <vector>
+
 #include "paddle/phi/backends/xpu/enforce_xpu.h"
 #include "paddle/phi/backends/xpu/xpu_context.h"
 #include "paddle/phi/common/memory_utils.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/full_kernel.h"
+#include "paddle/phi/kernels/funcs/roi_align_utils.h"
 namespace phi {
 
 template <typename T, typename Context>
@@ -51,7 +54,7 @@ void RoiAlignKernel(const Context& dev_ctx,
   int* roi_batch_id_data = dev_ctx.template HostAlloc<int>(&roi_batch_id_list);
   auto xplace = dev_ctx.GetPlace();
   int rois_batch_size = 0;
-  int* cpu_lod = nullptr;
+  std::vector<int> cpu_lod;
   if (boxes_num) {
     rois_batch_size = boxes_num->numel();
     PADDLE_ENFORCE_EQ(
@@ -64,6 +67,7 @@ void RoiAlignKernel(const Context& dev_ctx,
             rois_batch_size,
             batch_size));
 
+    cpu_lod.resize(rois_batch_size + 1);
     if (boxes_num->dtype() == DataType::INT64) {
       std::vector<int64_t> rois_num_list(rois_batch_size);
       memory_utils::Copy(cplace,
@@ -71,11 +75,8 @@ void RoiAlignKernel(const Context& dev_ctx,
                          xplace,
                          boxes_num->data<int64_t>(),
                          sizeof(int64_t) * rois_batch_size);
-      cpu_lod = new int[rois_batch_size + 1];
-      cpu_lod[0] = 0;
-      for (int64_t i = 0; i < rois_batch_size; i++) {
-        cpu_lod[i + 1] = cpu_lod[i] + rois_num_list[i];
-      }
+      funcs::FillRoIBatchLoDFromBoxesNum(
+          rois_num_list.data(), rois_batch_size, rois_num, cpu_lod.data());
     } else if (boxes_num->dtype() == DataType::INT32) {
       std::vector<int> rois_num_list(rois_batch_size);
       memory_utils::Copy(cplace,
@@ -83,11 +84,13 @@ void RoiAlignKernel(const Context& dev_ctx,
                          xplace,
                          boxes_num->data<int>(),
                          sizeof(int) * rois_batch_size);
-      cpu_lod = new int[rois_batch_size + 1];
-      cpu_lod[0] = 0;
-      for (int i = 0; i < rois_batch_size; i++) {
-        cpu_lod[i + 1] = cpu_lod[i] + rois_num_list[i];
-      }
+      funcs::FillRoIBatchLoDFromBoxesNum(
+          rois_num_list.data(), rois_batch_size, rois_num, cpu_lod.data());
+    } else {
+      PADDLE_THROW(common::errors::InvalidArgument(
+          "The data type of boxes_num in RoIAlign must be int32 or int64, "
+          "but received %s.",
+          DataTypeToString(boxes_num->dtype())));
     }
   } else {
     auto lod = boxes.lod();
@@ -122,7 +125,7 @@ void RoiAlignKernel(const Context& dev_ctx,
         roi_batch_id_data[i] = n;
       }
     }
-    cpu_lod = new int[rois_batch_size + 1];
+    cpu_lod.resize(rois_batch_size + 1);
     for (int i = 0; i < rois_batch_size + 1; i++) {
       cpu_lod[i] = rois_lod[i];
     }
@@ -135,9 +138,8 @@ void RoiAlignKernel(const Context& dev_ctx,
   memory_utils::Copy(xplace,
                      roi_id_data,
                      cplace,
-                     cpu_lod,
+                     cpu_lod.data(),
                      (rois_batch_size + 1) * sizeof(int));
-  delete[] cpu_lod;
   int r = xpu::roi_align<T, int>(dev_ctx.x_context(),
                                  x.data<T>(),
                                  dev_ctx.template Alloc<T>(out),

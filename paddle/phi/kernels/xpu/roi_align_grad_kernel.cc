@@ -14,11 +14,14 @@
 
 #include "paddle/phi/kernels/roi_align_kernel.h"
 
+#include <vector>
+
 #include "paddle/phi/backends/xpu/enforce_xpu.h"
 #include "paddle/phi/backends/xpu/xpu_context.h"
 #include "paddle/phi/common/memory_utils.h"
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/full_kernel.h"
+#include "paddle/phi/kernels/funcs/roi_align_utils.h"
 
 namespace phi {
 
@@ -35,6 +38,7 @@ void RoiAlignGradKernel(const Context& dev_ctx,
                         bool aligned,
                         DenseTensor* dx) {
   int rois_num = boxes.dims()[0];
+  int batch_size = x.dims()[0];
   int channels = x.dims()[1];
   int height = x.dims()[2];
   int width = x.dims()[3];
@@ -52,9 +56,19 @@ void RoiAlignGradKernel(const Context& dev_ctx,
   auto xplace = dev_ctx.GetPlace();
 
   int rois_batch_size = 0;
-  int* cpu_lod = nullptr;
+  std::vector<int> cpu_lod;
   if (boxes_num) {
     rois_batch_size = boxes_num->numel();
+    PADDLE_ENFORCE_EQ(
+        rois_batch_size,
+        batch_size,
+        common::errors::InvalidArgument(
+            "The rois_batch_size and imgs "
+            "batch_size must be the same. But received rois_batch_size = %d, "
+            "batch_size = %d",
+            rois_batch_size,
+            batch_size));
+    cpu_lod.resize(rois_batch_size + 1);
     if (boxes_num->dtype() == DataType::INT64) {
       std::vector<int64_t> rois_num_list(rois_batch_size);
       memory_utils::Copy(cplace,
@@ -62,11 +76,8 @@ void RoiAlignGradKernel(const Context& dev_ctx,
                          xplace,
                          boxes_num->data<int64_t>(),
                          sizeof(int64_t) * rois_batch_size);
-      cpu_lod = new int[rois_batch_size + 1];
-      cpu_lod[0] = 0;
-      for (int64_t i = 0; i < rois_batch_size; i++) {
-        cpu_lod[i + 1] = cpu_lod[i] + rois_num_list[i];
-      }
+      funcs::FillRoIBatchLoDFromBoxesNum(
+          rois_num_list.data(), rois_batch_size, rois_num, cpu_lod.data());
     } else if (boxes_num->dtype() == DataType::INT32) {
       std::vector<int> rois_num_list(rois_batch_size);
       memory_utils::Copy(cplace,
@@ -74,16 +85,18 @@ void RoiAlignGradKernel(const Context& dev_ctx,
                          xplace,
                          boxes_num->data<int>(),
                          sizeof(int) * rois_batch_size);
-      cpu_lod = new int[rois_batch_size + 1];
-      cpu_lod[0] = 0;
-      for (int i = 0; i < rois_batch_size; i++) {
-        cpu_lod[i + 1] = cpu_lod[i] + rois_num_list[i];
-      }
+      funcs::FillRoIBatchLoDFromBoxesNum(
+          rois_num_list.data(), rois_batch_size, rois_num, cpu_lod.data());
+    } else {
+      PADDLE_THROW(common::errors::InvalidArgument(
+          "The data type of boxes_num in RoIAlign must be int32 or int64, "
+          "but received %s.",
+          DataTypeToString(boxes_num->dtype())));
     }
   } else {
     auto rois_lod = boxes.lod().back();
     rois_batch_size = rois_lod.size() - 1;
-    cpu_lod = new int[rois_batch_size + 1];
+    cpu_lod.resize(rois_batch_size + 1);
     for (int i = 0; i < rois_batch_size + 1; i++) {
       cpu_lod[i] = rois_lod[i];
     }
@@ -96,13 +109,11 @@ void RoiAlignGradKernel(const Context& dev_ctx,
   memory_utils::Copy(xplace,
                      roi_id_data,
                      cplace,
-                     cpu_lod,
+                     cpu_lod.data(),
                      (rois_batch_size + 1) * sizeof(int));
   dev_ctx.template Alloc<T>(dx);
 
   int output_grad_size = out_grad.numel();
-
-  delete[] cpu_lod;
   if (output_grad_size > 0) {
     int r = xpu::roi_align_grad<T, int>(dev_ctx.x_context(),
                                         out_grad.data<T>(),

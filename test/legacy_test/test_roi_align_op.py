@@ -339,5 +339,39 @@ class TestROIAlignOp_ZeroSize(TestROIAlignOp):
         ).astype('int32')
 
 
+class TestROIAlignInvalidBoxesNum(unittest.TestCase):
+    def test_negative_and_mismatch_boxes_num(self):
+        places = [paddle.base.CPUPlace()]
+        if (
+            paddle.is_compiled_with_cuda()
+            and paddle.device.cuda.device_count() > 0
+        ):
+            places.append(paddle.CUDAPlace(0))
+        if paddle.is_compiled_with_xpu():
+            try:
+                if paddle.base.core.get_xpu_device_count() > 0:
+                    places.append(paddle.XPUPlace(0))
+            except Exception:
+                pass
+        for place in places:
+            with paddle.base.dygraph.guard(place):
+                x = paddle.ones([1, 1, 2, 2], dtype='float32')
+                boxes = paddle.to_tensor(
+                    [[0.0, 0.0, 1.0, 1.0]], dtype='float32'
+                )
+                for dtype in ['int32', 'int64']:
+                    for invalid_counts in [[-1], [2], [0]]:
+                        boxes_num = paddle.to_tensor(
+                            invalid_counts, dtype=dtype
+                        )
+                        with self.assertRaises(ValueError):
+                            paddle.vision.ops.roi_align(
+                                x=x,
+                                boxes=boxes,
+                                boxes_num=boxes_num,
+                                output_size=1,
+                            )
+
+
 if __name__ == '__main__':
     unittest.main()

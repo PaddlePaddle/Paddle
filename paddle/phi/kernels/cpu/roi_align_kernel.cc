@@ -18,6 +18,7 @@
 #include "paddle/phi/core/kernel_registry.h"
 #include "paddle/phi/kernels/empty_kernel.h"
 #include "paddle/phi/kernels/full_kernel.h"
+#include "paddle/phi/kernels/funcs/roi_align_utils.h"
 
 namespace phi {
 
@@ -219,23 +220,20 @@ void RoiAlignKernel(const Context& dev_ctx,
             boxes_batch_size,
             batch_size));
     if (boxes_num->dtype() == DataType::INT64) {
-      auto* boxes_num_data = boxes_num->data<int64_t>();
-      int64_t start = 0;
-      for (int64_t n = 0; n < boxes_batch_size; ++n) {
-        for (int64_t i = start; i < start + boxes_num_data[n]; ++i) {
-          roi_batch_id_data[i] = n;
-        }
-        start += boxes_num_data[n];
-      }
+      funcs::FillRoIBatchIdFromBoxesNum(boxes_num->data<int64_t>(),
+                                        boxes_batch_size,
+                                        rois_num,
+                                        roi_batch_id_data);
     } else if (boxes_num->dtype() == DataType::INT32) {
-      auto* boxes_num_data = boxes_num->data<int>();
-      int start = 0;
-      for (int n = 0; n < boxes_batch_size; ++n) {
-        for (int i = start; i < start + boxes_num_data[n]; ++i) {
-          roi_batch_id_data[i] = n;
-        }
-        start += boxes_num_data[n];
-      }
+      funcs::FillRoIBatchIdFromBoxesNum(boxes_num->data<int>(),
+                                        boxes_batch_size,
+                                        rois_num,
+                                        roi_batch_id_data);
+    } else {
+      PADDLE_THROW(common::errors::InvalidArgument(
+          "The data type of boxes_num in RoIAlign must be int32 or int64, "
+          "but received %s.",
+          DataTypeToString(boxes_num->dtype())));
     }
   } else {
     auto lod = boxes.lod();
