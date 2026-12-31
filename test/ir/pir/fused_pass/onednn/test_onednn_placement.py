@@ -324,5 +324,133 @@ class TestConv2dAddPlacementPass(PassTest):
         self.check_pass_correct()
 
 
+class TestPlacementBilinearInterpAlignCornersTrue(PassTest):
+    def is_program_valid(self, program=None):
+        return True
+
+    def build_ir_program(self):
+        with paddle.pir_utils.IrGuard():
+            main_prog = paddle.static.Program()
+            start_prog = paddle.static.Program()
+            with paddle.pir.core.program_guard(main_prog, start_prog):
+                x = paddle.static.data(
+                    name='x', shape=[1, 8, 24, 24], dtype='float32'
+                )
+                out = paddle.nn.functional.interpolate(
+                    x, scale_factor=2.0, mode='bilinear', align_corners=True
+                )
+                out = paddle.assign(out)
+                self.pass_attr_list = [{'onednn_placement_pass': {}}]
+                self.feeds = {
+                    "x": np.random.RandomState(0)
+                    .rand(1, 8, 24, 24)
+                    .astype("float32")
+                    * 4.0,
+                }
+                self.fetch_list = [out]
+                self.valid_op_map = {
+                    "onednn_op.bilinear_interp": 0,
+                    "pd_op.bilinear_interp": 1,
+                }
+                return [main_prog, start_prog]
+
+    def sample_program(self):
+        yield self.build_ir_program(), False
+
+    def setUp(self):
+        self.places.append(paddle.CPUPlace())
+
+    def test_check_output(self):
+        self.check_pass_correct()
+
+
+class TestPlacementBilinearInterpAlignMode1(PassTest):
+    def is_program_valid(self, program=None):
+        return True
+
+    def build_ir_program(self):
+        with paddle.pir_utils.IrGuard():
+            main_prog = paddle.static.Program()
+            start_prog = paddle.static.Program()
+            with paddle.pir.core.program_guard(main_prog, start_prog):
+                x = paddle.static.data(
+                    name='x', shape=[1, 4, 8, 8], dtype='float32'
+                )
+                out = paddle.nn.functional.interpolate(
+                    x,
+                    scale_factor=2.0,
+                    mode='bilinear',
+                    align_corners=False,
+                    align_mode=1,
+                )
+                out = paddle.assign(out)
+                self.pass_attr_list = [{'onednn_placement_pass': {}}]
+                self.feeds = {
+                    "x": np.random.RandomState(1)
+                    .rand(1, 4, 8, 8)
+                    .astype("float32")
+                    * 4.0,
+                }
+                self.fetch_list = [out]
+                self.valid_op_map = {
+                    "onednn_op.bilinear_interp": 0,
+                    "pd_op.bilinear_interp": 1,
+                }
+                return [main_prog, start_prog]
+
+    def sample_program(self):
+        yield self.build_ir_program(), False
+
+    def setUp(self):
+        self.places.append(paddle.CPUPlace())
+
+    def test_check_output(self):
+        self.check_pass_correct()
+
+
+class TestPlacementBilinearInterpAlignCornersFalse(PassTest):
+    def is_program_valid(self, program=None):
+        return True
+
+    def build_ir_program(self):
+        with paddle.pir_utils.IrGuard():
+            main_prog = paddle.static.Program()
+            start_prog = paddle.static.Program()
+            with paddle.pir.core.program_guard(main_prog, start_prog):
+                x = paddle.static.data(
+                    name='x', shape=[1, 8, 24, 24], dtype='float32'
+                )
+                out = paddle.nn.functional.interpolate(
+                    x,
+                    scale_factor=2.0,
+                    mode='bilinear',
+                    align_corners=False,
+                    align_mode=0,
+                )
+                out = paddle.assign(out)
+                self.pass_attr_list = [{'onednn_placement_pass': {}}]
+                self.feeds = {
+                    "x": np.random.RandomState(0)
+                    .rand(1, 8, 24, 24)
+                    .astype("float32")
+                    * 4.0,
+                }
+                self.fetch_list = [out]
+                self.valid_op_map = {
+                    "onednn_op.bilinear_interp": 1,
+                    "pd_op.bilinear_interp": 0,
+                }
+                return [main_prog, start_prog]
+
+    def sample_program(self):
+        yield self.build_ir_program(), False
+
+    def setUp(self):
+        self.places.append(paddle.CPUPlace())
+
+    def test_check_output(self):
+        self.check_pass_correct()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,33 @@ class OneDNNPlacementPattern : public OpRewritePattern<OpType> {
             isa<UInt8Type>(input_type) || isa<Int8Type>(input_type)))
         return false;
     }
+    if (target_op_name == "pd_op.bilinear_interp") {
+      auto input_type = GetDataTypeFromValue(op->operand_source(0));
+      if (!(isa<Float32Type>(input_type) || isa<BFloat16Type>(input_type) ||
+            isa<Float16Type>(input_type))) {
+        return false;
+      }
+      // oneDNN resampling_linear only implements half-pixel coordinate mapping
+      // (align_corners=false and align_mode=0); keep other modes on CPU.
+      const auto &attrs = op->attributes();
+      auto align_corners_it = attrs.find("align_corners");
+      if (align_corners_it == attrs.end()) {
+        return false;
+      }
+      auto align_corners_attr =
+          align_corners_it->second.dyn_cast<BoolAttribute>();
+      if (!align_corners_attr || align_corners_attr.data()) {
+        return false;
+      }
+      auto align_mode_it = attrs.find("align_mode");
+      if (align_mode_it == attrs.end()) {
+        return false;
+      }
+      auto align_mode_attr = align_mode_it->second.dyn_cast<Int32Attribute>();
+      if (!align_mode_attr || align_mode_attr.data() != 0) {
+        return false;
+      }
+    }
     target_op_name.replace(0, 5, "onednn_op");
 
     auto op_info = IrContext::Instance()->GetRegisteredOpInfo(target_op_name);
