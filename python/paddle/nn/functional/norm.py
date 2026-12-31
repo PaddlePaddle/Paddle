@@ -522,7 +522,7 @@ def instance_norm(
     It is recommended to use :ref:`api_paddle_nn_InstanceNorm1D` , :ref:`api_paddle_nn_InstanceNorm2D` , :ref:`api_paddle_nn_InstanceNorm3D` to call this method internally.
 
     Parameters:
-        x (Tensor): Input Tensor. It's data type should be float32, float64.
+        x (Tensor): Input Tensor. Its data type should be float32 or float64 (float16 and bfloat16 are also supported on GPU).
         running_mean (Tensor, optional): running mean. Default None. Obsolete (that is, no longer usable).
         running_var (Tensor, optional): running variance. Default None. Obsolete (that is, no longer usable).
         weight (Tensor, optional): The weight tensor of instance_norm. Default: None.
@@ -530,13 +530,13 @@ def instance_norm(
         bias (Tensor, optional): The bias tensor of instance_norm. Default: None.
             If its value is None, this parameter will be initialized by zero.
         eps (float, optional): A value added to the denominator for numerical stability. Default is 1e-5.
-        momentum (float, optional): The value used for the moving_mean and moving_var computation. Default: 0.9.
+        momentum (float, optional): Default: 0.9. Obsolete (unused in dynamic and PIR modes; does not update running statistics).
         use_input_stats (bool, optional): Default True. Obsolete (that is, no longer usable).
         data_format (str, optional): Specify the input data format, may be "NC", "NCL", "NCHW" or "NCDHW". Default "NCHW".
-        name (str|None, optional): Name for the InstanceNorm, default is None. For more information, please refer to :ref:`api_guide_Name`..
+        name (str|None, optional): Name for the InstanceNorm, default is None. For more information, please refer to :ref:`api_guide_Name`.
 
     Returns:
-        None.
+        Tensor, a tensor with the same shape and data type as ``x``.
 
     Examples:
 
