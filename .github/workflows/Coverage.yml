@@ -315,6 +315,9 @@ jobs:
     outputs:
       shard-count: ${{ strategy.job-total }}
     steps:
+      - name: Test skip coverage test
+        run: |
+          exit 1
       - name: Check docker image and run container
         env:
           CACHE_DIR: "/root/.cache/coverage"
