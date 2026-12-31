@@ -6772,6 +6772,14 @@ def polygamma(
         raise ValueError(
             f"The input of n must be greater than or equal to 0. But received n = {n}"
         )
+    if convert_dtype(x.dtype) in [
+        'uint8',
+        'int8',
+        'int16',
+        'int32',
+        'int64',
+    ]:
+        x = cast(x, 'float32')
     if n == 0:
         result = digamma(x)
     elif in_dynamic_or_pir_mode():
