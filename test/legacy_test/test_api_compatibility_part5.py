@@ -300,6 +300,176 @@ class TestTakeAPI(unittest.TestCase):
         paddle.disable_static()
 
 
+# Test special.polygamma compatibility
+class TestPolygammaCompatibility(unittest.TestCase):
+    def setUp(self):
+        from scipy.special import polygamma
+
+        restore_mode = (
+            paddle.disable_static
+            if paddle.in_dynamic_mode()
+            else paddle.enable_static
+        )
+        self.addCleanup(restore_mode)
+        paddle.disable_static()
+        self.data = np.array([0.5, 1.0, 2.25, 7.0], dtype="float64")
+        self.ref_polygamma = polygamma
+
+    def test_legacy_signature(self):
+        x = paddle.to_tensor(self.data)
+        for n in range(4):
+            with self.subTest(n=n):
+                for result in (
+                    paddle.polygamma(x, n, "polygamma_test"),
+                    paddle.polygamma(x=x, n=n),
+                    paddle.polygamma(x, n=n),
+                    x.polygamma(n),
+                    x.polygamma(n=n),
+                ):
+                    np.testing.assert_allclose(
+                        result.numpy(),
+                        self.ref_polygamma(n, self.data),
+                        rtol=1e-6,
+                    )
+
+    def test_input_alias(self):
+        x = paddle.to_tensor(self.data)
+        for n in range(4):
+            with self.subTest(n=n):
+                result = paddle.polygamma(input=x, n=n)
+                np.testing.assert_allclose(
+                    result.numpy(), self.ref_polygamma(n, self.data), rtol=1e-6
+                )
+        with self.assertRaises(ValueError):
+            paddle.polygamma(x=x, input=x, n=1)
+
+    def test_special_order_and_keywords(self):
+        x = paddle.to_tensor(self.data)
+        for n in range(4):
+            with self.subTest(n=n):
+                for result in [
+                    paddle.special.polygamma(n, x),
+                    paddle.special.polygamma(n=n, input=x),
+                    paddle.special.polygamma(n, input=x),
+                ]:
+                    np.testing.assert_allclose(
+                        result.numpy(),
+                        self.ref_polygamma(n, self.data),
+                        rtol=1e-6,
+                    )
+
+    def test_out(self):
+        x = paddle.to_tensor(self.data)
+        for n in range(4):
+            for api in [
+                lambda target: paddle.polygamma(x, n, out=target),
+                lambda target: paddle.polygamma(input=x, n=n, out=target),
+                lambda target: paddle.special.polygamma(n, x, out=target),
+            ]:
+                with self.subTest(n=n):
+                    out = paddle.full_like(x, -123)
+                    result = api(out)
+                    self.assertIs(result, out)
+                    np.testing.assert_allclose(
+                        out.numpy(), self.ref_polygamma(n, self.data), rtol=1e-6
+                    )
+                    np.testing.assert_array_equal(x.numpy(), self.data)
+
+    def test_out_aliases_input(self):
+        for n in [0, 2]:
+            with self.subTest(n=n):
+                x = paddle.to_tensor(self.data)
+                result = paddle.special.polygamma(n, x, out=x)
+                self.assertIs(result, x)
+                np.testing.assert_allclose(
+                    x.numpy(), self.ref_polygamma(n, self.data), rtol=1e-6
+                )
+
+    def test_scalar_empty_and_integer(self):
+        cases = [
+            np.array(2.0, dtype="float32"),
+            np.array([], dtype="float32"),
+            np.array([1, 2, 3], dtype="int64"),
+        ]
+        for data in cases:
+            x = paddle.to_tensor(data)
+            for n in [0, 2]:
+                with self.subTest(n=n, shape=data.shape, dtype=data.dtype):
+                    result = paddle.special.polygamma(n, x)
+                    self.assertEqual(result.dtype, paddle.float32)
+                    self.assertEqual(list(result.shape), list(data.shape))
+                    np.testing.assert_allclose(
+                        result.numpy(), self.ref_polygamma(n, data), rtol=1e-6
+                    )
+
+    def test_resize_out(self):
+        x = paddle.to_tensor(self.data)
+        out = paddle.empty([1], dtype=x.dtype)
+        result = paddle.special.polygamma(1, x, out=out)
+        self.assertIs(result, out)
+        np.testing.assert_allclose(
+            out.numpy(), self.ref_polygamma(1, self.data), rtol=1e-6
+        )
+
+    def test_gradient(self):
+        for n in [0, 2]:
+            with self.subTest(n=n):
+                x = paddle.to_tensor(self.data, stop_gradient=False)
+                result = paddle.special.polygamma(n, x)
+                result.sum().backward()
+                np.testing.assert_allclose(
+                    x.grad.numpy(),
+                    self.ref_polygamma(n + 1, self.data),
+                    rtol=1e-6,
+                )
+
+    def test_invalid_order_preserves_out(self):
+        x = paddle.to_tensor(self.data)
+        out = paddle.full_like(x, -123)
+        with self.assertRaises(ValueError):
+            paddle.special.polygamma(-1, x, out=out)
+        np.testing.assert_array_equal(
+            out.numpy(), np.full_like(self.data, -123)
+        )
+
+    def test_invalid_order(self):
+        x = paddle.to_tensor(self.data)
+        with self.assertRaises(ValueError):
+            paddle.special.polygamma(-1, x)
+        with self.assertRaises(TypeError):
+            paddle.special.polygamma(1.5, x)
+
+    def test_static(self):
+        paddle.enable_static()
+        main = paddle.static.Program()
+        startup = paddle.static.Program()
+        with paddle.static.program_guard(main, startup):
+            x = paddle.static.data("x", self.data.shape, dtype="float64")
+            outputs = []
+            for n in [0, 2]:
+                outputs.extend(
+                    [
+                        paddle.polygamma(x, n),
+                        paddle.polygamma(x=x, n=n),
+                        paddle.polygamma(input=x, n=n),
+                        x.polygamma(n),
+                        x.polygamma(n=n),
+                        paddle.special.polygamma(n, x),
+                        paddle.special.polygamma(
+                            n, x, out=paddle.zeros_like(x)
+                        ),
+                    ]
+                )
+            exe = paddle.static.Executor(paddle.CPUPlace())
+            exe.run(startup)
+            values = exe.run(main, feed={"x": self.data}, fetch_list=outputs)
+        for n, results in zip([0, 2], [values[:7], values[7:]]):
+            for result in results:
+                np.testing.assert_allclose(
+                    result, self.ref_polygamma(n, self.data), rtol=1e-6
+                )
+
+
 class TestMatrixExpAPI(unittest.TestCase):
     def setUp(self):
         np.random.seed(2025)

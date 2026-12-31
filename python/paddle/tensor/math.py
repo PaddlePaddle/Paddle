@@ -6727,7 +6727,10 @@ def i0_(x: Tensor, name: str | None = None) -> Tensor:
         return _C_ops.i0_(x)
 
 
-def polygamma(x: Tensor, n: int, name: str | None = None) -> Tensor:
+@param_one_alias(['x', 'input'])
+def polygamma(
+    x: Tensor, n: int, name: str | None = None, *, out: Tensor | None = None
+) -> Tensor:
     r"""
     Calculates the polygamma of the given input tensor, element-wise.
 
@@ -6739,8 +6742,12 @@ def polygamma(x: Tensor, n: int, name: str | None = None) -> Tensor:
     Args:
         x (Tensor): Input Tensor. Must be one of the following types: float32, float64,
             uint8, int8, int16, int32, int64.
+            Alias: ``input``.
         n (int): Order of the derivative. Must be integral.
         name (str|None, optional): Name for the operation (optional, default is None). For more information, please refer to :ref:`api_guide_Name`.
+
+    Keyword Args:
+        out (Tensor|None, optional): The output tensor. Default: None.
 
     Returns:
         - out (Tensor), A Tensor. the polygamma of the input Tensor, the shape and data type is the same with input
@@ -6766,35 +6773,34 @@ def polygamma(x: Tensor, n: int, name: str | None = None) -> Tensor:
             f"The input of n must be greater than or equal to 0. But received n = {n}"
         )
     if n == 0:
-        return digamma(x)
+        result = digamma(x)
+    elif in_dynamic_or_pir_mode():
+        result = _C_ops.polygamma(x, n)
     else:
-        if in_dynamic_or_pir_mode():
-            return _C_ops.polygamma(x, n)
-        else:
-            check_variable_and_dtype(
-                x,
-                "x",
-                [
-                    "float32",
-                    "float64",
-                    "uint8",
-                    "int8",
-                    "int16",
-                    "int32",
-                    "int64",
-                ],
-                "polygamma",
-            )
+        check_variable_and_dtype(
+            x,
+            "x",
+            [
+                "float32",
+                "float64",
+                "uint8",
+                "int8",
+                "int16",
+                "int32",
+                "int64",
+            ],
+            "polygamma",
+        )
 
-            helper = LayerHelper("polygamma", **locals())
-            out = helper.create_variable_for_type_inference(dtype=x.dtype)
-            helper.append_op(
-                type='polygamma',
-                inputs={'x': x},
-                outputs={'out': out},
-                attrs={'n': n},
-            )
-        return out
+        helper = LayerHelper("polygamma", **locals())
+        result = helper.create_variable_for_type_inference(dtype=x.dtype)
+        helper.append_op(
+            type='polygamma',
+            inputs={'x': x},
+            outputs={'out': result},
+            attrs={'n': n},
+        )
+    return assign(result, out) if out is not None else result
 
 
 @inplace_apis_in_dygraph_only
