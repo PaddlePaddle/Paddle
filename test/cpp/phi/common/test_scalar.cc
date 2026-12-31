@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cerrno>
+#include <cmath>
 #include <complex>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "paddle/phi/common/scalar.h"
@@ -134,6 +138,84 @@ TEST(Scalar, WrapAsScalars) {
   ASSERT_EQ(out[0].to<int32_t>(), 1);
   ASSERT_EQ(out[1].to<int32_t>(), 2);
   ASSERT_EQ(out[2].to<int32_t>(), 3);
+}
+
+TEST(Scalar, StringParsing) {
+  ASSERT_EQ(paddle::experimental::Scalar(std::string("True")).dtype(),
+            DataType::BOOL);
+  ASSERT_TRUE(paddle::experimental::Scalar(std::string("True")).to<bool>());
+  ASSERT_EQ(paddle::experimental::Scalar(std::string("False")).dtype(),
+            DataType::BOOL);
+  ASSERT_FALSE(paddle::experimental::Scalar(std::string("False")).to<bool>());
+
+  ASSERT_TRUE(std::isinf(
+      paddle::experimental::Scalar(std::string("inf")).to<double>()));
+  ASSERT_GT(paddle::experimental::Scalar(std::string("+inf")).to<double>(),
+            0.0);
+  ASSERT_LT(paddle::experimental::Scalar(std::string("-inf")).to<double>(),
+            0.0);
+  ASSERT_TRUE(std::isinf(
+      paddle::experimental::Scalar(std::string("Infinity")).to<double>()));
+  ASSERT_TRUE(std::isnan(
+      paddle::experimental::Scalar(std::string("nan")).to<double>()));
+  ASSERT_TRUE(std::isnan(
+      paddle::experimental::Scalar(std::string("NaN")).to<double>()));
+
+  ASSERT_DOUBLE_EQ(
+      paddle::experimental::Scalar(std::string("0")).to<double>(), 0.0);
+  ASSERT_DOUBLE_EQ(
+      paddle::experimental::Scalar(std::string("-3.14e-2")).to<double>(),
+      -3.14e-2);
+  ASSERT_DOUBLE_EQ(
+      paddle::experimental::Scalar(std::string(" 2.5 ")).to<double>(), 2.5);
+  ASSERT_DOUBLE_EQ(
+      paddle::experimental::Scalar(std::string(".5")).to<double>(), 0.5);
+  ASSERT_DOUBLE_EQ(
+      paddle::experimental::Scalar(std::string("5.")).to<double>(), 5.0);
+  // Subnormal, signed zero, overflow, and underflow must parse cleanly without
+  // clobbering errno.
+  errno = EINVAL;
+  ASSERT_GT(paddle::experimental::Scalar(std::string("5e-324")).to<double>(),
+            0.0);
+  ASSERT_GT(paddle::experimental::Scalar(std::string("5.0e-324")).to<double>(),
+            0.0);
+  const double neg_zero =
+      paddle::experimental::Scalar(std::string("-0.0")).to<double>();
+  ASSERT_DOUBLE_EQ(neg_zero, 0.0);
+  ASSERT_TRUE(std::signbit(neg_zero));
+  ASSERT_TRUE(std::isinf(
+      paddle::experimental::Scalar(std::string("1.5e400")).to<double>()));
+  ASSERT_GT(paddle::experimental::Scalar(std::string("1.5e400")).to<double>(),
+            0.0);
+  ASSERT_LT(paddle::experimental::Scalar(std::string("-1.5e400")).to<double>(),
+            0.0);
+  ASSERT_EQ(errno, EINVAL);
+
+  const std::vector<std::string> invalid_inputs = {
+      "invalid_float",
+      "invalid_int",
+      "",
+      "   ",
+      "1.5abc",
+      "1 2",
+      "0x1p2",
+      ".",
+      "+",
+      "-",
+      "1e",
+      "1e+",
+      "1.2.3",
+      "nan(123)",
+      "true",
+      "false",
+      " True ",
+      std::string("\xa0") + "1.0",
+      std::string("1.0\0abc", 7),
+  };
+  for (const auto& bad : invalid_inputs) {
+    ASSERT_THROW(static_cast<void>(paddle::experimental::Scalar(bad)),
+                 ::common::PD_Exception);
+  }
 }
 }  // namespace tests
 }  // namespace phi

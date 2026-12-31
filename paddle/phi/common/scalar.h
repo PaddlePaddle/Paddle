@@ -14,9 +14,13 @@ limitations under the License. */
 
 #pragma once
 
+#include <cerrno>
+#include <clocale>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include "paddle/common/exception.h"
@@ -105,24 +109,138 @@ class ScalarBase {
   // and it will be removed in the future.
   explicit ScalarBase(const std::string& str_value)
       : dtype_(DataType::FLOAT64) {
-    if (str_value == "inf") {
-      data_.f64 = std::numeric_limits<double>::infinity();
-    } else if (str_value == "-inf") {
-      data_.f64 = -std::numeric_limits<double>::infinity();
-    } else if (str_value == "nan") {
-      data_.f64 = std::numeric_limits<double>::quiet_NaN();
-    } else if (str_value == "True") {
+    if (str_value.find('\0') != std::string::npos) {
+      PD_THROW("Invalid string value for Scalar: contains NUL character.");
+    }
+    if (str_value == "True") {
       dtype_ = DataType::BOOL;
       data_.b = true;
-    } else if (str_value == "False") {
+      return;
+    }
+    if (str_value == "False") {
       dtype_ = DataType::BOOL;
       data_.b = false;
-    } else {
-      // NOTE(chenfeiyu): to support subnormal floating point number
-      // std::stod cannot handle subnormal values
-      std::istringstream ss(str_value);
-      ss >> data_.f64;
+      return;
     }
+
+    auto is_ascii_space = [](char c) {
+      return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+             c == '\v';
+    };
+    auto is_ascii_digit = [](char c) { return c >= '0' && c <= '9'; };
+    auto ascii_tolower = [](char c) {
+      return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+
+    size_t begin = 0;
+    size_t end = str_value.size();
+    while (begin < end && is_ascii_space(str_value[begin])) {
+      ++begin;
+    }
+    while (end > begin && is_ascii_space(str_value[end - 1])) {
+      --end;
+    }
+    if (begin == end) {
+      PD_THROW("Invalid string value for Scalar: `", str_value, "`.");
+    }
+
+    const std::string trimmed = str_value.substr(begin, end - begin);
+    std::string lower;
+    lower.reserve(trimmed.size());
+    for (char ch : trimmed) {
+      lower.push_back(ascii_tolower(ch));
+    }
+
+    if (lower == "inf" || lower == "+inf" || lower == "infinity" ||
+        lower == "+infinity") {
+      data_.f64 = std::numeric_limits<double>::infinity();
+      return;
+    }
+    if (lower == "-inf" || lower == "-infinity") {
+      data_.f64 = -std::numeric_limits<double>::infinity();
+      return;
+    }
+    if (lower == "nan" || lower == "+nan" || lower == "-nan") {
+      data_.f64 = std::numeric_limits<double>::quiet_NaN();
+      return;
+    }
+
+    // Validate strict ASCII decimal floating-point syntax:
+    // [+-]? (digits ('.' digits?)? | '.' digits) ([eE] [+-]? digits)?
+    size_t pos = 0;
+    if (trimmed[pos] == '+' || trimmed[pos] == '-') {
+      ++pos;
+    }
+    size_t int_digits = 0;
+    while (pos < trimmed.size() && is_ascii_digit(trimmed[pos])) {
+      ++int_digits;
+      ++pos;
+    }
+    size_t frac_digits = 0;
+    if (pos < trimmed.size() && trimmed[pos] == '.') {
+      ++pos;
+      while (pos < trimmed.size() && is_ascii_digit(trimmed[pos])) {
+        ++frac_digits;
+        ++pos;
+      }
+    }
+    if (int_digits == 0 && frac_digits == 0) {
+      PD_THROW("Invalid string value for Scalar: `", str_value, "`.");
+    }
+    if (pos < trimmed.size() && (trimmed[pos] == 'e' || trimmed[pos] == 'E')) {
+      ++pos;
+      if (pos < trimmed.size() &&
+          (trimmed[pos] == '+' || trimmed[pos] == '-')) {
+        ++pos;
+      }
+      size_t exp_digits = 0;
+      while (pos < trimmed.size() && is_ascii_digit(trimmed[pos])) {
+        ++exp_digits;
+        ++pos;
+      }
+      if (exp_digits == 0) {
+        PD_THROW("Invalid string value for Scalar: `", str_value, "`.");
+      }
+    }
+    if (pos != trimmed.size()) {
+      PD_THROW("Invalid string value for Scalar: `", str_value, "`.");
+    }
+
+    // NOTE(chenfeiyu): to support subnormal floating point number
+    // std::stod cannot handle subnormal values
+    const int saved_errno = errno;
+    errno = 0;
+    char* parse_end = nullptr;
+    double parsed = std::strtod(trimmed.c_str(), &parse_end);
+    if (parse_end == trimmed.c_str() + trimmed.size()) {
+      errno = saved_errno;
+      data_.f64 = parsed;
+      return;
+    }
+
+    // Fallback for non-C LC_NUMERIC locales where '.' is not the decimal
+    // separator: substitute locale decimal_point and re-parse with strtod.
+    const std::lconv* lc = std::localeconv();
+    const size_t dot_pos = trimmed.find('.');
+    if (dot_pos != std::string::npos && lc != nullptr &&
+        lc->decimal_point != nullptr && lc->decimal_point[0] != '\0') {
+      std::string localized;
+      localized.reserve(trimmed.size() + 4);
+      localized.append(trimmed, 0, dot_pos);
+      localized.append(lc->decimal_point);
+      localized.append(trimmed, dot_pos + 1, std::string::npos);
+      errno = 0;
+      parse_end = nullptr;
+      parsed = std::strtod(localized.c_str(), &parse_end);
+      if (parse_end == localized.c_str() + localized.size()) {
+        errno = saved_errno;
+        data_.f64 = parsed;
+        return;
+      }
+    }
+
+    errno = saved_errno;
+    PD_THROW("Invalid string value for Scalar: `", str_value, "`.");
   }
 
   // The Tensor must have one dim
