@@ -337,9 +337,9 @@ class TestGeometricKL(unittest.TestCase):
         )
 
     def _kl(self):
-        return self.probs1 * np.log(self.probs1 / self.probs2) + (
+        return np.log(self.probs1 / self.probs2) + (
             1.0 - self.probs1
-        ) * np.log((1.0 - self.probs1) / (1.0 - self.probs2))
+        ) / self.probs1 * np.log((1.0 - self.probs1) / (1.0 - self.probs2))
 
 
 if __name__ == '__main__':

@@ -266,7 +266,7 @@ class Geometric(distribution.Distribution):
 
         .. math::
 
-            H(X) = -\left[\frac{1}{p} \log p + \frac{1-p}{p^2} \log (1-p) \right]
+            H(X) = -\left[\log p + \frac{1-p}{p} \log (1-p) \right]
 
         Returns:
             Tensor: Entropy.
@@ -327,7 +327,7 @@ class Geometric(distribution.Distribution):
 
         .. math::
 
-            KL(P \| Q) = \frac{p}{q} \log \frac{p}{q} + \log (1-p) - \log (1-q)
+            KL(P \| Q) = \log \frac{p}{q} + \frac{1-p}{p} \log \frac{1-p}{1-q}
 
         Args:
             other (Geometric): An instance of Geometric.
@@ -346,12 +346,13 @@ class Geometric(distribution.Distribution):
                 >>> geom_q = Geometric(0.1)
                 >>> print(geom_p.kl_divergence(geom_q))
                 Tensor(shape=[], dtype=float32, place=Place(cpu), stop_gradient=True,
-                0.51082563)
+                1.02165127)
         """
         if isinstance(other, Geometric):
             p, q = self.probs, other.probs
-            return p * paddle.log(p / q) + (1.0 - p) * paddle.log(
-                (1.0 - p) / (1.0 - q)
+            return (
+                paddle.log(p / q)
+                + (1.0 - p) * (paddle.log1p(-p) - paddle.log1p(-q)) / p
             )
         else:
             raise TypeError(
