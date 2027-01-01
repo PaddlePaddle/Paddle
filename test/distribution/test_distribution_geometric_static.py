@@ -15,6 +15,7 @@
 import unittest
 
 import numpy as np
+import scipy.special
 import scipy.stats
 from distribution.config import ATOL, DEVICES, RTOL
 from parameterize import TEST_CASE_NAME, parameterize_cls, place, xrand
@@ -281,6 +282,11 @@ class TestGeometricPMF(unittest.TestCase):
                 max=1.0,
             ),
         ),
+        (
+            'p-is-one',
+            np.array([1.0, 1.0, 0.5], dtype='float32'),
+            np.array([0.1, 1.0, 0.1], dtype='float32'),
+        ),
     ],
 )
 class TestGeometricKL(unittest.TestCase):
@@ -337,9 +343,12 @@ class TestGeometricKL(unittest.TestCase):
         )
 
     def _kl(self):
-        return np.log(self.probs1 / self.probs2) + (
-            1.0 - self.probs1
-        ) / self.probs1 * np.log((1.0 - self.probs1) / (1.0 - self.probs2))
+        # rel_entr(x, y) is x * log(x / y), and 0 for x = 0
+        return (
+            np.log(self.probs1 / self.probs2)
+            + scipy.special.rel_entr(1.0 - self.probs1, 1.0 - self.probs2)
+            / self.probs1
+        )
 
 
 if __name__ == '__main__':

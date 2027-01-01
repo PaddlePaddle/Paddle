@@ -350,10 +350,13 @@ class Geometric(distribution.Distribution):
         """
         if isinstance(other, Geometric):
             p, q = self.probs, other.probs
-            return (
-                paddle.log(p / q)
+            log_ratio = paddle.log(p / q)
+            kl = (
+                log_ratio
                 + (1.0 - p) * (paddle.log1p(-p) - paddle.log1p(-q)) / p
             )
+            # At p = 1 the second term is 0 * (-inf), its limit is 0.
+            return paddle.where(p == 1.0, log_ratio, kl)
         else:
             raise TypeError(
                 f"Exacted type of other is geometric.Geometric, but got {type(other)}"
