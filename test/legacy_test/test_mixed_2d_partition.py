@@ -226,20 +226,221 @@ class TestMachineBalancedPartition(unittest.TestCase):
     def test_exhausted_machine_is_discarded(self):
         """A machine with no free rank left drops out of the candidates.
 
-        host1 wins the first owner (it is the least crowded machine with two
-        free ranks), and the 4MB fp32 grad wants two owners out of three, so
-        the second pass has to reject a machine whose free list is empty.
+        host0 has one rank and host1 has two; with three 4MB params and a 1MB
+        buffer the bucket needs all three ranks, so after host0 and host1 each
+        take one owner, the third pass revisits host0, discards it as
+        exhausted, and assigns the third owner to host1.
         """
         group_key = (None, (0, 1, 2))
         result = _StubPartitioner(
             comm_buffer_size_MB=1, global_rank=1
         )._partition_2d_parameters_machine_balanced(
-            {group_key: [("weight", 1024 * 1024, "float32", 4)]},
+            {
+                group_key: [
+                    (f"weight_{i}", 1024 * 1024, "float32", 4) for i in range(3)
+                ]
+            },
             {0: "host0", 1: "host1", 2: "host1"},
         )
         self.assertEqual(set(result[group_key]), {0, 1, 2})
-        placed = [n for names in result[group_key].values() for n in names]
-        self.assertEqual(placed, ["weight"])
+        placed = sorted(
+            n for names in result[group_key].values() for n in names
+        )
+        self.assertEqual(placed, ["weight_0", "weight_1", "weight_2"])
+        self.assertTrue(
+            all(len(names) == 1 for names in result[group_key].values())
+        )
+
+
+class TestRailBalancedPartition(unittest.TestCase):
+    """Owner selection within a machine balances across local rail slots."""
+
+    @staticmethod
+    def _cluster_rank_to_machine(num_machines, gpus_per_machine):
+        return {
+            r: f"host{r // gpus_per_machine}"
+            for r in range(num_machines * gpus_per_machine)
+        }
+
+    @staticmethod
+    def _rail_and_machine_stats(
+        result, info, rank_to_machine, gpus_per_machine
+    ):
+        size_of = {p[0]: p[1] * p[3] for ps in info.values() for p in ps}
+        owner_of = {}
+        machine_owners = dict.fromkeys(set(rank_to_machine.values()), 0)
+        rail_owners = [0] * gpus_per_machine
+        rail_bytes = [0] * gpus_per_machine
+        for key, ranks_map in result.items():
+            group_ranks = key[1]
+            for local_rank, names in ranks_map.items():
+                if not names:
+                    continue
+                global_rank = group_ranks[local_rank]
+                machine_owners[rank_to_machine[global_rank]] += 1
+                rail = global_rank % gpus_per_machine
+                rail_owners[rail] += 1
+                for name in names:
+                    owner_of[name] = global_rank
+                    rail_bytes[rail] += size_of[name]
+        return owner_of, machine_owners, rail_owners, rail_bytes
+
+    def test_single_bucket_spreads_owners_across_rails(self):
+        """A single multi-node bucket spreads owners evenly across rails."""
+        num_machines, gpus_per_machine = 16, 8
+        world_size = num_machines * gpus_per_machine
+        rank_to_machine = self._cluster_rank_to_machine(
+            num_machines, gpus_per_machine
+        )
+        group_key = (None, tuple(range(world_size)))
+
+        # (num_params, numel_per_param, expected_active_owners)
+        # 16 * 60 MiB fp32 grad = 960 MiB -> int(960 / 64) + 1 = 16 owners
+        #  5 * 52 MiB fp32 grad = 260 MiB -> int(260 / 64) + 1 =  5 owners
+        cases = (
+            (16, 15 * 1024 * 1024, 16),
+            (5, 13 * 1024 * 1024, 5),
+        )
+        for num_params, numel, expected_owners in cases:
+            with self.subTest(expected_owners=expected_owners):
+                info = {
+                    group_key: [
+                        (f"w{i}", numel, "bfloat16", 2)
+                        for i in range(num_params)
+                    ]
+                }
+                result = _StubPartitioner(
+                    comm_buffer_size_MB=64, global_rank=0
+                )._partition_2d_parameters_machine_balanced(
+                    info, rank_to_machine
+                )
+                owner_of, machine_owners, rail_owners, rail_bytes = (
+                    self._rail_and_machine_stats(
+                        result, info, rank_to_machine, gpus_per_machine
+                    )
+                )
+                self.assertEqual(len(owner_of), num_params)
+                self.assertEqual(
+                    sum(1 for c in machine_owners.values() if c > 0),
+                    expected_owners,
+                )
+                self.assertEqual(max(machine_owners.values()), 1)
+                self.assertEqual(sum(rail_owners), expected_owners)
+                if expected_owners == 16:
+                    self.assertEqual(rail_owners, [2] * gpus_per_machine)
+                    self.assertEqual(len(set(rail_bytes)), 1)
+                else:
+                    self.assertEqual(
+                        sum(1 for c in rail_owners if c > 0), expected_owners
+                    )
+                    self.assertEqual(max(rail_owners), 1)
+
+    def test_multi_bucket_rail_balance_and_determinism(self):
+        """Across multiple buckets and dtypes, rail owner counts and bytes stay balanced."""
+        num_machines, gpus_per_machine = 32, 8
+        world_size = num_machines * gpus_per_machine
+        rank_to_machine = self._cluster_rank_to_machine(
+            num_machines, gpus_per_machine
+        )
+        all_ranks = tuple(range(world_size))
+        numel = 13 * 1024 * 1024  # 52 MiB fp32 grad per param
+
+        # 5 + 5 + 5 + 5 + 3 = 23 owners (< 32 machines).
+        info = {
+            (None, all_ranks): [
+                (f"dense_bf16_{i}", numel, "bfloat16", 2) for i in range(5)
+            ]
+            + [(f"dense_fp32_{i}", numel, "float32", 4) for i in range(5)],
+            ("color_a", all_ranks): [
+                (f"a_bf16_{i}", numel, "bfloat16", 2) for i in range(5)
+            ],
+            ("color_b", all_ranks): [
+                (f"b_bf16_{i}", numel, "bfloat16", 2) for i in range(5)
+            ],
+            ("color_c", all_ranks): [
+                (f"c_fp32_{i}", numel, "float32", 4) for i in range(3)
+            ],
+        }
+        result = _StubPartitioner(
+            comm_buffer_size_MB=64, global_rank=1
+        )._partition_2d_parameters_machine_balanced(info, rank_to_machine)
+
+        owner_of, machine_owners, rail_owners, rail_bytes = (
+            self._rail_and_machine_stats(
+                result, info, rank_to_machine, gpus_per_machine
+            )
+        )
+        self.assertEqual(len(owner_of), 23)
+        # Machine balance preserved: 23 owners sit on 23 distinct machines.
+        self.assertEqual(sum(1 for c in machine_owners.values() if c > 0), 23)
+        self.assertEqual(max(machine_owners.values()), 1)
+        # Rail balance: max - min <= 1 for owner counts, all rails active and balanced.
+        self.assertEqual(sum(rail_owners), 23)
+        self.assertLessEqual(max(rail_owners) - min(rail_owners), 1)
+        self.assertTrue(all(b > 0 for b in rail_bytes), rail_bytes)
+        self.assertLessEqual(
+            (max(rail_bytes) - min(rail_bytes)) / max(rail_bytes),
+            0.25,
+            rail_bytes,
+        )
+
+        # Deterministic regardless of input dict insertion orders.
+        reversed_info = dict(reversed(list(info.items())))
+        reversed_r2m = dict(reversed(list(rank_to_machine.items())))
+        result_reversed = _StubPartitioner(
+            comm_buffer_size_MB=64, global_rank=1
+        )._partition_2d_parameters_machine_balanced(reversed_info, reversed_r2m)
+        self.assertEqual(result_reversed, result)
+
+    def test_non_eight_gpus_per_node_rail_derivation(self):
+        """Rail slots are derived from rank_to_machine without assuming 8 GPUs/node."""
+        num_machines, gpus_per_machine = 4, 4
+        rank_to_machine = self._cluster_rank_to_machine(
+            num_machines, gpus_per_machine
+        )
+        group_key = (None, tuple(range(num_machines * gpus_per_machine)))
+        info = {
+            group_key: [
+                (f"w{i}", 13 * 1024 * 1024, "bfloat16", 2) for i in range(4)
+            ]
+        }
+        result = _StubPartitioner(
+            comm_buffer_size_MB=64, global_rank=1
+        )._partition_2d_parameters_machine_balanced(info, rank_to_machine)
+        _, machine_owners, rail_owners, _ = self._rail_and_machine_stats(
+            result, info, rank_to_machine, gpus_per_machine
+        )
+        self.assertEqual(list(machine_owners.values()), [1] * num_machines)
+        self.assertEqual(rail_owners, [1] * gpus_per_machine)
+
+    def test_single_param_large_buckets_balance_across_rails(self):
+        """Large single-param buckets must not reserve unused owners that skew rails."""
+        num_machines, gpus_per_machine = 4, 8
+        world_size = num_machines * gpus_per_machine
+        rank_to_machine = self._cluster_rank_to_machine(
+            num_machines, gpus_per_machine
+        )
+        all_ranks = tuple(range(world_size))
+        # Each bucket has 1 param with 600 MiB fp32 grad (>> 64 MiB buffer).
+        numel = 150 * 1024 * 1024
+        info = {
+            (f"color_{i}", all_ranks): [(f"w{i}", numel, "bfloat16", 2)]
+            for i in range(6)
+        }
+        result = _StubPartitioner(
+            comm_buffer_size_MB=64, global_rank=1
+        )._partition_2d_parameters_machine_balanced(info, rank_to_machine)
+
+        owner_of, machine_owners, rail_owners, _ = self._rail_and_machine_stats(
+            result, info, rank_to_machine, gpus_per_machine
+        )
+        self.assertEqual(len(owner_of), 6)
+        self.assertLessEqual(
+            max(machine_owners.values()) - min(machine_owners.values()), 1
+        )
+        self.assertEqual(sum(rail_owners), 6)
+        self.assertEqual(sum(1 for c in rail_owners if c > 0), 6)
+        self.assertEqual(max(rail_owners), 1)
 
 
 if __name__ == "__main__":
