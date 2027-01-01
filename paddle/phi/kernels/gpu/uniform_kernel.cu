@@ -70,68 +70,16 @@ struct UniformKernelImpl<T, Context, true> {
     RealType min_val = min.to<RealType>();
     RealType max_val = max.to<RealType>();
 
-    if (seed == 0) {
+    if (funcs::IsDeterministicRNG()) {
+      int64_t size = out->numel();
+      if (size <= 0) return;
+      auto* real_ptr = reinterpret_cast<RealType*>(out->data<T>());
       funcs::uniform_distribution<RealType> dist;
-      funcs::uniform_real_transform<RealType> trans(min_val, max_val);
-      funcs::distribution_and_transform<T>(dev_ctx, out, dist, trans);
-    } else {
-      auto func = [=] __device__(int64_t idx) {
-        thrust::minstd_rand engine;
-        engine.seed(seed);
-        engine.discard(idx);
-        thrust::uniform_real_distribution<RealType> dist(min_val, max_val);
-        return dist(engine);
-      };  // NOLINT(readability/braces)
-      IndexKernel<T, decltype(func)>(dev_ctx, out, func);
+      funcs::uniform_real_transform<RealType, RealType> trans(min_val, max_val);
+      funcs::deterministic_distribution_and_transform<RealType>(
+          dev_ctx, real_ptr, size * 2, dist, trans, seed);
+      return;
     }
-  }
-};
-
-template <typename Context>
-struct UniformKernelImpl<dtype::complex<float>, Context, true> {
-  static void Apply(const Context& dev_ctx,
-                    const Scalar& min,
-                    const Scalar& max,
-                    int seed,
-                    DenseTensor* out) {
-    using T = dtype::complex<float>;
-    using RealType = float;
-    RealType min_val = min.to<RealType>();
-    RealType max_val = max.to<RealType>();
-
-    auto gen_cuda = dev_ctx.GetGenerator();
-
-    size_t size = out->numel();
-    size_t increment = size * 2;
-
-    auto seed_offset = gen_cuda->IncrementOffset(increment);
-    uint64_t actual_seed = seed_offset.first;
-    uint64_t offset = seed_offset.second;
-
-    auto func = [=] __device__(int64_t idx) {
-      thrust::minstd_rand engine;
-      engine.seed(actual_seed);
-      engine.discard(offset + idx * 2);
-      thrust::uniform_real_distribution<RealType> dist(min_val, max_val);
-      RealType real_val = dist(engine);
-      RealType imag_val = dist(engine);
-      return T(real_val, imag_val);
-    };  // NOLINT(readability/braces)
-    IndexKernel<T, decltype(func)>(dev_ctx, out, func);
-  }
-};
-
-template <typename Context>
-struct UniformKernelImpl<dtype::complex<double>, Context, true> {
-  static void Apply(const Context& dev_ctx,
-                    const Scalar& min,
-                    const Scalar& max,
-                    int seed,
-                    DenseTensor* out) {
-    using T = dtype::complex<double>;
-    using RealType = double;
-    RealType min_val = min.to<RealType>();
-    RealType max_val = max.to<RealType>();
 
     auto gen_cuda = dev_ctx.GetGenerator();
 
@@ -168,6 +116,13 @@ struct UniformKernelImpl<T, Context, false> {
       funcs::uniform_real_transform<MT, T> trans(static_cast<MT>(min.to<T>()),
                                                  static_cast<MT>(max.to<T>()));
       funcs::distribution_and_transform<T>(dev_ctx, out, dist, trans);
+    } else if (funcs::IsDeterministicRNG()) {
+      using MT = typename MPTypeTrait<T>::Type;
+      funcs::uniform_distribution<MT> dist;
+      funcs::uniform_real_transform<MT, T> trans(static_cast<MT>(min.to<T>()),
+                                                 static_cast<MT>(max.to<T>()));
+      funcs::deterministic_distribution_and_transform<T>(
+          dev_ctx, out->data<T>(), out->numel(), dist, trans, seed);
     } else {
       auto func = UniformGenerator<T>(
           static_cast<T>(min.to<float>()),

@@ -40,7 +40,9 @@ inline RNGLaunchConfig GetDeterministicRNGConfig(int64_t numel,
                                                  int vec_size = 4) {
   RNGLaunchConfig config;
   constexpr size_t kBlockSize = 256;
-  size_t grid_cap = static_cast<size_t>(FLAGS_deterministic_rng_grid);
+  if (numel <= 0) return {0, kBlockSize, 0};
+  size_t grid_cap =
+      static_cast<size_t>(std::max<int32_t>(1, FLAGS_deterministic_rng_grid));
   size_t needed = (static_cast<size_t>(numel) + kBlockSize - 1) / kBlockSize;
   config.grid_size = std::min(needed, grid_cap);
   config.block_size = kBlockSize;
@@ -49,7 +51,12 @@ inline RNGLaunchConfig GetDeterministicRNGConfig(int64_t numel,
   size_t loop_times =
       (static_cast<size_t>(numel) + vec_size * total_thread - 1) /
       (vec_size * total_thread);
-  config.increment = static_cast<uint64_t>(loop_times * vec_size);
+  // Philox4x32-10 consumes 4 x 32-bit slots per curand call even when
+  // kReturnsCount < 4 (e.g. double2 / uint64_t2).
+  constexpr int kMinPhiloxSlotsPerCall = 4;
+  size_t slots_per_round =
+      static_cast<size_t>(std::max(vec_size, kMinPhiloxSlotsPerCall));
+  config.increment = static_cast<uint64_t>(loop_times * slots_per_round);
 
   return config;
 }

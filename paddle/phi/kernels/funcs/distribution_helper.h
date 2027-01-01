@@ -289,7 +289,7 @@ __global__ void DistributionKernel(size_t size,
                                    TransformOp trans,
                                    T *out_data,
                                    size_t stride) {
-  size_t idx = static_cast<size_t>(BLOCK_ID_X * BLOCK_NUM_X);
+  size_t idx = static_cast<size_t>(BLOCK_ID_X) * BLOCK_NUM_X;
   static constexpr int kCount = DistOp::kReturnsCount;
 #if defined(__NVCC__)
   curandStatePhilox4_32_10_t state;
@@ -315,6 +315,40 @@ __global__ void DistributionKernel(size_t size,
 }
 
 template <typename T, typename DistOp, typename TransformOp>
+uint64_t deterministic_distribution_and_transform(
+    const GPUContext &dev_ctx,
+    T *out_data,
+    int64_t size,
+    DistOp dist,
+    TransformOp trans,
+    int seed = 0,
+    uint64_t explicit_offset = 0) {
+  if (size <= 0) return 0;
+  constexpr int kCount = DistOp::kReturnsCount;
+  auto cfg = funcs::GetDeterministicRNGConfig(size, kCount);
+  size_t total_thread = cfg.block_size * cfg.grid_size;
+  uint64_t actual_seed = 0;
+  uint64_t offset = explicit_offset;
+  if (seed == 0) {
+    auto seed_offset = dev_ctx.GetGenerator()->IncrementOffset(cfg.increment);
+    actual_seed = seed_offset.first;
+    offset = seed_offset.second;
+  } else {
+    actual_seed = static_cast<uint64_t>(static_cast<uint32_t>(seed));
+  }
+  DistributionKernel<T, DistOp, TransformOp>
+      <<<cfg.grid_size, cfg.block_size, 0, dev_ctx.stream()>>>(
+          static_cast<size_t>(size),
+          actual_seed,
+          offset,
+          dist,
+          trans,
+          out_data,
+          total_thread);
+  return cfg.increment;
+}
+
+template <typename T, typename DistOp, typename TransformOp>
 void distribution_and_transform(const GPUContext &dev_ctx,
                                 DenseTensor *out,
                                 DistOp dist,
@@ -325,19 +359,8 @@ void distribution_and_transform(const GPUContext &dev_ctx,
   auto gen_cuda = dev_ctx.GetGenerator();
 
   if (funcs::IsDeterministicRNG()) {
-    constexpr int kCount = DistOp::kReturnsCount;
-    auto cfg = funcs::GetDeterministicRNGConfig(size, kCount);
-    size_t total_thread = cfg.block_size * cfg.grid_size;
-    auto seed_offset = gen_cuda->IncrementOffset(cfg.increment);
-    DistributionKernel<T, DistOp, TransformOp>
-        <<<cfg.grid_size, cfg.block_size, 0, dev_ctx.stream()>>>(
-            size,
-            seed_offset.first,
-            seed_offset.second,
-            dist,
-            trans,
-            out_data,
-            total_thread);
+    deterministic_distribution_and_transform<T, DistOp, TransformOp>(
+        dev_ctx, out_data, size, dist, trans);
     return;
   }
 

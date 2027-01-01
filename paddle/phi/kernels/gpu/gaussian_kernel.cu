@@ -105,6 +105,13 @@ void GaussianRandom(const Context& dev_ctx,
     funcs::normal_transform<MT> trans(static_cast<MT>(mean),
                                       static_cast<MT>(std));
     funcs::distribution_and_transform<T>(dev_ctx, out, dist, trans);
+  } else if (funcs::IsDeterministicRNG()) {
+    using MT = typename MPTypeTrait<T>::Type;
+    funcs::normal_distribution<MT> dist;
+    funcs::normal_transform<MT> trans(static_cast<MT>(mean),
+                                      static_cast<MT>(std));
+    funcs::deterministic_distribution_and_transform<T>(
+        dev_ctx, out->data<T>(), out->numel(), dist, trans, seed);
   } else {
     // use OP seed
     auto func =
@@ -137,14 +144,30 @@ void GaussianRandom(const Context& dev_ctx,
     DenseTensor out_imag;
     out_real.Resize(shape.GetData());
     out_imag.Resize(shape.GetData());
-    dev_ctx.template Alloc<T>(&out_real);
-    dev_ctx.template Alloc<T>(&out_imag);
+    dev_ctx.template Alloc<RealT>(&out_real);
+    dev_ctx.template Alloc<RealT>(&out_imag);
     funcs::normal_distribution<RealT> dist;
     funcs::normal_distribution<RealT> dist_imag;
     funcs::normal_transform<RealT> trans(mean_real, std_of_real_or_imag);
     funcs::distribution_and_transform<RealT>(dev_ctx, &out_real, dist, trans);
     funcs::distribution_and_transform<RealT>(
         dev_ctx, &out_imag, dist_imag, trans);
+    ComplexKernel<RealT>(dev_ctx, out_real, out_imag, out);
+  } else if (funcs::IsDeterministicRNG()) {
+    int64_t size = out->numel();
+    if (size <= 0) return;
+    DenseTensor out_real;
+    DenseTensor out_imag;
+    out_real.Resize(shape.GetData());
+    out_imag.Resize(shape.GetData());
+    RealT* real_data = dev_ctx.template Alloc<RealT>(&out_real);
+    RealT* imag_data = dev_ctx.template Alloc<RealT>(&out_imag);
+    funcs::normal_distribution<RealT> dist;
+    funcs::normal_transform<RealT> trans(mean_real, std_of_real_or_imag);
+    uint64_t inc = funcs::deterministic_distribution_and_transform<RealT>(
+        dev_ctx, real_data, size, dist, trans, seed, 0);
+    funcs::deterministic_distribution_and_transform<RealT>(
+        dev_ctx, imag_data, size, dist, trans, seed, inc);
     ComplexKernel<RealT>(dev_ctx, out_real, out_imag, out);
   } else {
     // use OP seed
