@@ -19,6 +19,7 @@
 #include "paddle/fluid/eager/autograd_meta.h"
 #include "paddle/fluid/eager/grad_node_info.h"
 #include "paddle/fluid/eager/hooks.h"
+#include "paddle/fluid/eager/utils.h"
 #include "paddle/phi/core/compat/convert_utils.h"
 #include "paddle/phi/core/distributed/auto_parallel/dist_tensor.h"
 #include "paddle/phi/core/tensor_meta.h"
@@ -48,6 +49,9 @@ class GradNodePyLayer : public GradNodeBase {
     this->name_ = other.name_;
     this->forward_outputs_meta_ = other.forward_outputs_meta_;
     this->forward_outputs_place_ = other.forward_outputs_place_;
+    this->forward_inputs_meta_ = other.forward_inputs_meta_;
+    this->forward_inputs_place_ = other.forward_inputs_place_;
+    this->forward_inputs_is_leaf_ = other.forward_inputs_is_leaf_;
     this->forward_outputs_dist_attr_ = other.forward_outputs_dist_attr_;
     this->forward_outputs_global_dims_ = other.forward_outputs_global_dims_;
     this->forward_outputs_is_dist_meta_ = other.forward_outputs_is_dist_meta_;
@@ -107,6 +111,32 @@ class GradNodePyLayer : public GradNodeBase {
     }
   }
 
+  void SaveForwardInputsMeta(
+      const paddle::small_vector<std::vector<paddle::Tensor*>>& inputs_tensor) {
+    // Record forward-input meta so a backward that returns None for a
+    // non-stop_gradient input can materialize a zero gradient instead of an
+    // empty tensor (which the outer backward would dereference and crash).
+    forward_inputs_meta_.resize(inputs_tensor.size());
+    forward_inputs_place_.resize(inputs_tensor.size());
+    forward_inputs_is_leaf_.resize(inputs_tensor.size());
+    for (size_t i = 0; i < inputs_tensor.size(); i++) {
+      forward_inputs_meta_[i].reserve(inputs_tensor[i].size());
+      forward_inputs_place_[i].reserve(inputs_tensor[i].size());
+      forward_inputs_is_leaf_[i].reserve(inputs_tensor[i].size());
+      for (auto tensor : inputs_tensor[i]) {
+        if (tensor->is_dense_tensor()) {
+          forward_inputs_meta_[i].push_back(
+              static_cast<phi::DenseTensor*>(tensor->impl().get())->meta());
+        } else {
+          forward_inputs_meta_[i].emplace_back();
+        }
+        forward_inputs_place_[i].emplace_back(tensor->place());
+        forward_inputs_is_leaf_[i].push_back(
+            egr::EagerUtils::IsLeafTensor(*tensor));
+      }
+    }
+  }
+
   std::shared_ptr<GradNodeBase> Copy() const override {
     auto copied_node =
         std::shared_ptr<GradNodePyLayer>(new GradNodePyLayer(*this));
@@ -122,6 +152,9 @@ class GradNodePyLayer : public GradNodeBase {
   std::string name_{""};
   std::vector<std::vector<phi::DenseTensorMeta>> forward_outputs_meta_;
   std::vector<std::vector<phi::Place>> forward_outputs_place_;
+  std::vector<std::vector<phi::DenseTensorMeta>> forward_inputs_meta_;
+  std::vector<std::vector<phi::Place>> forward_inputs_place_;
+  std::vector<std::vector<bool>> forward_inputs_is_leaf_;
   std::vector<std::vector<phi::distributed::TensorDistAttr>>
       forward_outputs_dist_attr_;
   std::vector<std::vector<phi::DDim>> forward_outputs_global_dims_;

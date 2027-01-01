@@ -606,6 +606,7 @@ PyObject* pylayer_method_apply(PyObject* cls,
 
     if (ctx->materialize_grads) {
       grad_node->SaveForwardOutputsMeta(outputs_tensor);
+      grad_node->SaveForwardInputsMeta(inputs_tensor);
     }
     grad_node->SetGradInDtypeConsistent(ctx->grad_in_dtype_consistent);
 
