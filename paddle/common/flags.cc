@@ -907,6 +907,26 @@ PHI_DEFINE_EXPORTED_bool(
 
 /**
  * Debug related FLAG
+ * Name: tensor_md5_checksum_gpu_tree
+ * Since Version: 3.3
+ * Value Range: bool, default=false
+ * Example:
+ * Note: Only takes effect with tensor_md5_checksum_use_binary_format=true on
+ * GPU tensors. The checksum is computed on GPU as a two-level tree instead of
+ * plain md5 (so the value differs from plain md5; enable it on both sides of a
+ * comparison). Equivalent python for the raw bytes `buf` of a tensor:
+ *   C = 65536
+ *   hashlib.md5(b"".join(hashlib.md5(buf[i:i + C]).digest()
+ *                        for i in range(0, len(buf), C))).hexdigest()
+ */
+PHI_DEFINE_EXPORTED_bool(
+    tensor_md5_checksum_gpu_tree,
+    false,
+    "Whether to compute binary tensor md5 checksum as a chunked md5 tree on "
+    "GPU, avoiding the device-to-host copy.");
+
+/**
+ * Debug related FLAG
  * Name: sort_sum_gradient
  * Since Version: 2.0.0
  * Value Range: bool, default=false
