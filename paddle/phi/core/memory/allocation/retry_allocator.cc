@@ -23,9 +23,23 @@ COMMON_DECLARE_int64(offload_retry_times);
 namespace paddle::memory::allocation {
 
 static std::function<size_t(Place, size_t)> g_oom_callback;
+static thread_local bool g_disable_allocation_retry = false;
 
 void RegisterOOMCallback(std::function<size_t(Place, size_t)> callback) {
   g_oom_callback = std::move(callback);
+}
+
+ScopedDisableAllocationRetry::ScopedDisableAllocationRetry()
+    : prev_(g_disable_allocation_retry) {
+  g_disable_allocation_retry = true;
+}
+
+ScopedDisableAllocationRetry::~ScopedDisableAllocationRetry() {
+  g_disable_allocation_retry = prev_;
+}
+
+bool ScopedDisableAllocationRetry::IsDisabled() {
+  return g_disable_allocation_retry;
 }
 
 class WaitedAllocateSizeGuard {
@@ -62,6 +76,9 @@ phi::Allocation* RetryAllocator::AllocateImpl(size_t size) {
   auto alloc_func = [&, this]() {
     return underlying_allocator_->Allocate(size).release();
   };
+  if (UNLIKELY(ScopedDisableAllocationRetry::IsDisabled())) {
+    return alloc_func();
+  }
   // In fact, we can unify the code of allocation success and failure
   // But it would add lock even when allocation success at the first time
   try {

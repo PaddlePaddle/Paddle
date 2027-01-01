@@ -126,3 +126,7 @@
 	path = third_party/sleef
 	url = https://github.com/shibatch/sleef.git
 	ignore = dirty
+[submodule "third_party/cudnn-frontend"]
+	path = third_party/cudnn-frontend
+	url = https://github.com/NVIDIA/cudnn-frontend.git
+	ignore = dirty

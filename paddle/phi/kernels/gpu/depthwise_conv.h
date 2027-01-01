@@ -14,12 +14,16 @@ limitations under the License. */
 
 #pragma once
 #include <cstdint>
+#include <limits>
+#include <string>
 #include <vector>
 
+#include "glog/logging.h"
 #include "paddle/common/enforce.h"
 #include "paddle/common/hostdevice.h"
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/backends/gpu/gpu_device_function.h"
+#include "paddle/phi/backends/gpu/gpu_info.h"
 #include "paddle/phi/backends/gpu/gpu_primitives.h"
 #include "paddle/phi/kernels/funcs/cub.h"
 #include "paddle/phi/kernels/funcs/math_function.h"
@@ -116,6 +120,158 @@ struct DWConvParams {
     return true;
   }
 };
+
+constexpr int64_t kDepthwiseConvInt32Max = std::numeric_limits<int>::max();
+
+inline bool DepthwiseConv2dCoordFitsInt32(int64_t in_size,
+                                          int64_t out_size,
+                                          int64_t k_size,
+                                          int stride,
+                                          int pad,
+                                          int dilation) {
+  if (pad < 0 || stride <= 0 || dilation <= 0) {
+    return false;
+  }
+  const int64_t max_out = out_size > 0 ? out_size - 1 : 0;
+  const int64_t max_k = k_size > 0 ? k_size - 1 : 0;
+  const int64_t max_out_term = max_out * stride;
+  const int64_t max_k_term = max_k * dilation;
+  return max_out_term <= kDepthwiseConvInt32Max - 1 &&
+         max_k_term <= kDepthwiseConvInt32Max - 1 &&
+         max_out_term + max_k_term <= kDepthwiseConvInt32Max - 1 &&
+         static_cast<int64_t>(pad) + in_size <= kDepthwiseConvInt32Max;
+}
+
+inline bool DepthwiseConv2dCanUseInt32Index(int64_t input_numel,
+                                            int64_t output_numel,
+                                            int64_t filter_numel,
+                                            int64_t h_in,
+                                            int64_t w_in,
+                                            int64_t h_out,
+                                            int64_t w_out,
+                                            int64_t kH,
+                                            int64_t kW,
+                                            int strideH,
+                                            int strideW,
+                                            int padH,
+                                            int padW,
+                                            int dH,
+                                            int dW) {
+  return input_numel <= kDepthwiseConvInt32Max &&
+         output_numel <= kDepthwiseConvInt32Max &&
+         filter_numel <= kDepthwiseConvInt32Max &&
+         DepthwiseConv2dCoordFitsInt32(h_in, h_out, kH, strideH, padH, dH) &&
+         DepthwiseConv2dCoordFitsInt32(w_in, w_out, kW, strideW, padW, dW);
+}
+
+template <typename Context>
+bool UseCudnnDepthwiseCompatible(const Context& dev_ctx,
+                                 const DenseTensor& input,
+                                 const DenseTensor& filter,
+                                 const DenseTensor& output,
+                                 const std::vector<int>& strides,
+                                 const std::vector<int>& dilations,
+                                 const std::string& data_format) {
+  // cudnn_enabled / compiledWithCuDNN; is_depthwise() covers 4-D and 5-D.
+  const int ndim = input.dims().size();
+  if (!dynload::HasCUDNN() || (ndim != 4 && ndim != 5)) {
+    return false;
+  }
+  const bool channel_last = data_format == "NHWC" || data_format == "NDHWC";
+  // Align torch 2.12's dispatch behavior for tensors beyond 32-bit indexing.
+  // This only picks the backend; whether such a tensor actually runs is
+  // decided by the size checks of the cuDNN path it lands on.
+  if (input.numel() >= kDepthwiseConvInt32Max ||
+      filter.numel() >= kDepthwiseConvInt32Max ||
+      output.numel() >= kDepthwiseConvInt32Max) {
+    if (input.dtype() == DataType::FLOAT64) {
+      return false;
+    }
+    const int version = phi::backends::gpu::DnnVersion();
+    // 64-bit channels-last depthwise is broken in cuDNN 9.11 - 9.14
+    if (channel_last && version > 91000 && version < 91500) {
+      return false;
+    }
+#ifdef PADDLE_WITH_CUDNN_FRONTEND
+    if (version < 90300 || !dynload::IsCudnnFrontendEnabled()) {
+      LOG_FIRST_N(WARNING, 1)
+          << "cuDNN cannot be used if the V8 API is not enabled or before "
+             "cuDNN version 9.3+. Upgrade cuDNN or set "
+             "FLAGS_enable_cudnn_frontend=1 to use cuDNN";
+      return false;
+    }
+    return true;
+#else
+    LOG_FIRST_N(WARNING, 1) << "cuDNN cannot be used since Paddle is built "
+                               "without cuDNN frontend (V8 API). "
+                               "Rebuild with WITH_CUDNN_FRONTEND=ON and cuDNN "
+                               "9.3+ to use cuDNN";
+    return false;
+#endif
+  }
+
+  // Channels-last (ChannelsLast / ChannelsLast3d) inputs except FP64 always
+  // use cuDNN.
+  if (channel_last) {
+    return input.dtype() != DataType::FLOAT64;
+  }
+  // kernel_cond requires a 4-D input: 5-D contiguous depthwise always stays on
+  // the native kernel.
+  if (ndim != 4) {
+    return false;
+  }
+  // kernel_cond of use_cudnn_depthwise for contiguous inputs:
+  // supportsDepthwiseConvolutionWithCuDNN (Volta or later), FP16 input and
+  // weight, no dilation, square stride or 1-D (H == 1), at least 32 channels.
+  if (!IsVoltaOrLater(dev_ctx) || input.dtype() != DataType::FLOAT16) {
+    return false;
+  }
+  for (int d : dilations) {
+    if (d != 1) return false;
+  }
+  const int64_t batch = input.dims()[0];
+  const int64_t channels = input.dims()[1];
+  const int64_t height = input.dims()[2];
+  const int64_t width = input.dims()[3];
+  if ((strides[0] != strides[1] && height != 1) || channels < 32) {
+    return false;
+  }
+
+  // check_cudnn_depthwise_workload_with_filter (torch's heuristic for
+  // cuDNN >= 8.2), which only looks at the width stride.
+  const int stride = strides[1];
+  // 1-D conv: cuDNN for every stride-1 conv.
+  if (height == 1 && stride == 1) {
+    return true;
+  }
+  // 2-D conv: square 1x1 / 3x3 / 5x5 filters only, and width >= 7 (the input
+  // height is not checked, to keep the heuristic small).
+  const int64_t ksize = filter.dims()[3];
+  if (filter.dims()[2] != ksize || (ksize != 1 && ksize != 3 && ksize != 5) ||
+      width < 7) {
+    return false;
+  }
+  // Only stride 1 and 2 are considered; cuDNN for every stride-1 conv.
+  if (stride == 1) {
+    return true;
+  }
+  if (stride != 2) {
+    return false;
+  }
+  // Stride 2, batch 1 (performs well in most cases): 1x1 needs width <= 28,
+  // 3x3 / 5x5 always use cuDNN.
+  if (batch == 1) {
+    return ksize != 1 || width <= 28;
+  }
+  // Stride 2, batch > 1: 1x1 needs batch <= 16, >= 128 channels and
+  // width <= 7.
+  if (ksize == 1) {
+    return batch <= 16 && channels >= 128 && width <= 7;
+  }
+  // Stride 2, batch > 1, 3x3 / 5x5: >= 512 channels, or >= 256 channels with
+  // width >= 28.
+  return channels >= 512 || (channels >= 256 && width >= 28);
+}
 
 }  // namespace phi
 
@@ -1132,7 +1288,7 @@ __device__ __forceinline__ void NoReturnAtomicAdd(T* tensor,
   // Check if 32 bit aligned
   __nv_bfloat16* target_addr = reinterpret_cast<__nv_bfloat16*>(tensor + index);
   bool low_byte =
-      (reinterpret_cast<std::uintptr_t>(target_addr) % sizeof(__nv_bfloat16) ==
+      (reinterpret_cast<std::uintptr_t>(target_addr) % sizeof(__nv_bfloat162) ==
        0);
 
   if (low_byte && index < (numel - 1)) {

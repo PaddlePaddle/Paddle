@@ -23,6 +23,7 @@ limitations under the License. */
 #include "glog/logging.h"
 
 #include "paddle/common/enforce.h"
+#include "paddle/phi/backends/gpu/cuda/cudnn_workspace_helper.h"
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/common/memory_utils.h"
 #include "paddle/phi/kernels/autotune/cache.h"
@@ -42,8 +43,14 @@ static inline double ToMegaBytes(size_t bytes) {
   return static_cast<double>(bytes) / (1 << 20);
 }
 
+static inline bool IsConvWorkspaceSizeLimitUnspecified() {
+  return FLAGS_conv_workspace_size_limit ==
+         phi::backends::gpu::kUnspecifiedConvWorkspaceSizeLimit;
+}
+
 static inline bool UseFixedWorkspace() {
-  return FLAGS_conv_workspace_size_limit >= 0;
+  return FLAGS_conv_workspace_size_limit >= 0 ||
+         IsConvWorkspaceSizeLimitUnspecified();
 }
 
 static size_t CalcWorkspaceLimitInBytes(bool use_fixed_workspace) {
@@ -59,7 +66,11 @@ static size_t CalcWorkspaceLimitInBytes(bool use_fixed_workspace) {
             << " MB, available_to_alloc=" << ToMegaBytes(available) << " MB.";
     return std::max(available, reserved - allocated);
   } else {
-    return FLAGS_conv_workspace_size_limit * 1024 * 1024;
+    int64_t limit_mb =
+        IsConvWorkspaceSizeLimitUnspecified()
+            ? phi::backends::gpu::kDefaultConvWorkspaceSizeLimitMB
+            : FLAGS_conv_workspace_size_limit;
+    return limit_mb * 1024 * 1024;
   }
 }
 

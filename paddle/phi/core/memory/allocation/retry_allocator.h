@@ -32,6 +32,25 @@ namespace allocation {
 PADDLE_API void RegisterOOMCallback(
     std::function<size_t(Place, size_t)> callback);
 
+// Temporarily disables RetryAllocator's OOM offload/sleep-retry loop on the
+// current thread. Intended for speculative allocations (e.g. cuDNN workspace
+// fallback) where the caller immediately catches BadAlloc and retries a
+// smaller plan instead of stalling for FLAGS_gpu_allocator_retry_time ms.
+class PADDLE_API ScopedDisableAllocationRetry {
+ public:
+  ScopedDisableAllocationRetry();
+  ~ScopedDisableAllocationRetry();
+
+  ScopedDisableAllocationRetry(const ScopedDisableAllocationRetry&) = delete;
+  ScopedDisableAllocationRetry& operator=(const ScopedDisableAllocationRetry&) =
+      delete;
+
+  static bool IsDisabled();
+
+ private:
+  bool prev_;
+};
+
 class PADDLE_API RetryAllocator : public Allocator {
  public:
   RetryAllocator(std::shared_ptr<Allocator> allocator,

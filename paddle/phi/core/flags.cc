@@ -20,17 +20,26 @@
  * CUDNN related FLAG
  * Name: FLAGS_conv_workspace_size_limit
  * Since Version: 0.13.0
- * Value Range: uint64, default=512 (MB)
+ * Value Range: int64, default=-2 (MB)
  * Example:
- * Note: The internal function of cuDNN obtains the fastest matching algorithm
+ * Note: -2 means the user did not set the flag: the cuDNN V8 default path
+ *       path imposes no fixed limit (plan workspace is allocated on demand
+ *       and falls back to another plan on OOM).
+ *       -1 means dynamic limit based on available GPU memory.
+ *       Values >= 0 set an explicit cuDNN convolution workspace limit in MB.
+ *       The internal function of cuDNN obtains the fastest matching algorithm
  *       within this memory limit. Usually, faster algorithms can be chosen in
  *       larger workspaces, but memory space can also be significantly
  * increased.
  *       Users need to balance memory and speed.
  */
-PHI_DEFINE_EXPORTED_int64(conv_workspace_size_limit,
-                          phi::backends::gpu::kDefaultConvWorkspaceSizeLimitMB,
-                          "cuDNN convolution workspace limit in MB unit.");
+PHI_DEFINE_EXPORTED_int64(
+    conv_workspace_size_limit,
+    phi::backends::gpu::kUnspecifiedConvWorkspaceSizeLimit,
+    "cuDNN convolution workspace limit in MB unit. "
+    "-2 (default): unspecified (no fixed limit on cuDNN V8 default path) "
+    "-1: dynamic limit based on available GPU memory; "
+    ">= 0: explicit limit in MB.");
 
 #ifdef PADDLE_WITH_MEMORY_EFFICIENT_ATTENTION
 PHI_DEFINE_EXPORTED_bool(

@@ -259,41 +259,20 @@ void ConvCudnnKernelImplV8(const DenseTensor* input_tensor,
       handle,
       alpha,
       beta);
+  auto feature_vector = helper::GetConvFeatureVector(
+      op_graph, input_tensor, output_tensor, filter_channel_tensor);
 
-  if (plan_cache.FindPlan(op_graph, handle)) {
-    const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
-    int64_t workspace_size = 0;
-    plan_cache.GetPlanAndWorkspaceSize(
-        op_graph, &cached_plan, &workspace_size, handle);
-    helper::ExecutePlan(handle,
-                        &workspace_handle,
-                        input_data,
-                        output_data,
-                        filter_data,
-                        cached_plan->get_raw_desc(),
-                        workspace_size);
-    return;
-  }
-
-  auto plans = helper::FindExecutionPlans(&op_graph,
-                                          exhaustive_search,
-                                          deterministic,
-                                          input_data,
-                                          output_data,
-                                          filter_data,
-                                          handle,
-                                          &workspace_handle,
-                                          input_tensor->dtype());
-
-  helper::ExecutePlansAndCache(handle,
+  helper::QueryCacheAndExecute(handle,
                                &workspace_handle,
+                               &op_graph,
                                input_data,
                                output_data,
                                filter_data,
-                               &plans,
                                exhaustive_search,
-                               op_graph,
-                               &plan_cache);
+                               deterministic,
+                               feature_vector,
+                               &plan_cache,
+                               input_tensor->dtype());
 }
 #endif
 
@@ -340,11 +319,9 @@ void ConvCudnnKernel(const Context& dev_ctx,
   auto compute_format = DataLayout::NCHW;
 #else
 #if CUDNN_VERSION_MIN(8, 1, 0)
+  // Match Torch's contiguous compute format for FP64 in NHWC data format.
   const bool compute_in_nhwc =
-      FLAGS_use_accuracy_compatible_kernel
-          ? channel_last
-          : ((dtype == CUDNN_DATA_HALF || dtype == CUDNN_DATA_BFLOAT16) &&
-             IsVoltaOrLater(dev_ctx));
+      dtype != CUDNN_DATA_DOUBLE && IsVoltaOrLater(dev_ctx);
 #else
   // Tensor Core introduced from Volta GPUs supports more faster conv op
   // with FP16 in NHWC data format. (BF16 require cudnn >= 8.1.0)
@@ -488,12 +465,23 @@ void ConvCudnnKernel(const Context& dev_ctx,
                                                 : DataLayout::NCDHW;
   }
 
-  CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_input);
-  CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_filter_channel);
-  CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_output);
 #ifdef PADDLE_WITH_CUDNN_FRONTEND
-  if (dynload ::IsCudnnFrontendEnabled() &&
-      (FLAGS_use_accuracy_compatible_kernel || groups == 1))
+  const bool use_cudnn_frontend = dynload::IsCudnnFrontendEnabled();
+  const bool cudnn_supports_large_tensor =
+      use_cudnn_frontend && phi::backends::gpu::DnnVersion() >= 90300;
+#else
+  const bool cudnn_supports_large_tensor = false;
+#endif
+  if (!cudnn_supports_large_tensor) {
+    CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_input);
+    CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_filter_channel);
+    CUDNN_ENFORCE_TENSOR_SIZE_SUPPORTED(transformed_output);
+  }
+#ifdef PADDLE_WITH_CUDNN_FRONTEND
+  // Grouped convolution needs no group attribute in the cuDNN backend API:
+  // x is [N, G*C, ...] and w is [G*K, C, ...], so G is implied by the channel
+  // dims of the descriptors built in CudnnFrontendConvHelper.
+  if (use_cudnn_frontend)
     ConvCudnnKernelImplV8<T>(&transformed_input,
                              &transformed_filter_channel,
                              dev_ctx,

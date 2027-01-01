@@ -110,6 +110,13 @@ class CudnnFrontendPlanCache {
     local_map.insert(std::make_pair(GetExtendedFeature(feature, handle), plan));
   }
 
+  void RemovePlan(const cudnn_frontend::feature_vector_t &feature,
+                  cudnnHandle_t handle) {
+    std::lock_guard<std::mutex> lock(*cache_mutex_);
+    auto &local_map = map_[hasher(std::this_thread::get_id())];
+    local_map.erase(GetExtendedFeature(feature, handle));
+  }
+
   bool IsStable(const cudnn_frontend::feature_vector_t &feature,
                 const std::string &tag,
                 cudnnHandle_t handle) {

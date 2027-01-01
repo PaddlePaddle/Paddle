@@ -132,5 +132,55 @@ class TestFunctionalConv1DTranspose_ZeroSize2(
         self.np_out = np.zeros([2, 0, 4])
 
 
+class TestFunctionalConv1DTransposeAccuracyCompatibleNLC(TestCase):
+    def setUp(self):
+        self.old_flag = paddle.get_flags(
+            ['FLAGS_use_accuracy_compatible_kernel']
+        )
+
+    def tearDown(self):
+        paddle.set_flags(self.old_flag)
+
+    def test_nlc_matches_ncl(self):
+        np.random.seed(2026)
+        x_ncl_np = np.random.randn(2, 4, 7).astype('float32')
+        x_nlc_np = np.transpose(x_ncl_np, [0, 2, 1])
+        w_np = np.random.randn(4, 3, 3).astype('float32')
+        b_np = np.random.randn(3).astype('float32')
+
+        for place in get_places():
+            with dg.guard(place):
+                paddle.set_flags({'FLAGS_use_accuracy_compatible_kernel': True})
+                x_ncl = paddle.to_tensor(x_ncl_np)
+                x_nlc = paddle.to_tensor(x_nlc_np)
+                w = paddle.to_tensor(w_np)
+                b = paddle.to_tensor(b_np)
+
+                y_ncl = F.conv1d_transpose(
+                    x_ncl,
+                    w,
+                    b,
+                    stride=2,
+                    padding=1,
+                    output_padding=1,
+                    data_format='NCL',
+                )
+                y_nlc = F.conv1d_transpose(
+                    x_nlc,
+                    w,
+                    b,
+                    stride=2,
+                    padding=1,
+                    output_padding=1,
+                    data_format='NLC',
+                )
+                np.testing.assert_allclose(
+                    y_nlc.numpy(),
+                    np.transpose(y_ncl.numpy(), [0, 2, 1]),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

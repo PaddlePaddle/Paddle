@@ -15,6 +15,9 @@ limitations under the License. */
 
 #pragma once
 
+#include <algorithm>
+#include <exception>
+#include <limits>
 #include <vector>
 
 #include "glog/logging.h"
@@ -24,6 +27,8 @@ limitations under the License. */
 #include "paddle/phi/backends/gpu/cuda/cudnn_desc.h"
 #include "paddle/phi/backends/gpu/gpu_context.h"
 #include "paddle/phi/core/dense_tensor.h"
+#include "paddle/phi/core/memory/allocation/allocator.h"
+#include "paddle/phi/core/memory/allocation/retry_allocator.h"
 #include "paddle/phi/core/utils/data_type.h"
 #include "paddle/phi/kernels/autotune/cache.h"
 #include "paddle/phi/kernels/autotune/switch_autotune.h"
@@ -49,7 +54,7 @@ class CudnnFrontendConvHelper {
     // alignment are in bytes
     uint8_t alignment = 1;
     uint64_t address = reinterpret_cast<uint64_t>(tensor->data());
-    while (address % alignment == 0 && alignment < 16) alignment *= 2;
+    while (alignment < 16 && address % (alignment * 2) == 0) alignment *= 2;
     return alignment;
   }
 
@@ -185,6 +190,22 @@ class CudnnFrontendConvHelper {
         .build();
   }
 
+  // The op_graph feature vector does not encode tensor alignment, but the
+  // execution plan is built against it. Append the alignments to the plan
+  // cache key so that a plan built for 16B-aligned pointers is never reused
+  // for less-aligned pointers (CUDNN_STATUS_BAD_PARAM_MISALIGNED_POINTER).
+  static cudnn_frontend::feature_vector_t GetConvFeatureVector(
+      const cudnn_frontend::OperationGraph& op_graph,
+      const DenseTensor* x_tensor,
+      const DenseTensor* y_tensor,
+      const DenseTensor* w_tensor) {
+    auto feature_vector = op_graph.getFeatureVector();
+    feature_vector.push_back(GetAlignment(x_tensor));
+    feature_vector.push_back(GetAlignment(y_tensor));
+    feature_vector.push_back(GetAlignment(w_tensor));
+    return feature_vector;
+  }
+
   static cudnn_frontend::executionPlans_t FindExecutionPlans(
       cudnn_frontend::OperationGraph* op_graph_pointer,
       bool exhaustive_search,
@@ -235,20 +256,24 @@ class CudnnFrontendConvHelper {
     cudnn_frontend::EngineConfigGenerator generator(sources.size(),
                                                     sources.data());
 
-    size_t workspace_size_limit =
-        CalcWorkspaceLimitInBytes(UseFixedWorkspace());
-    auto predicate_function =
-        [=](cudnn_frontend::ExecutionPlan const& plan) -> bool {
-      if (FLAGS_use_accuracy_compatible_kernel)
-        return false;
-      else
-        return plan.getWorkspaceSize() > workspace_size_limit;
-    };
-    VLOG(6) << "[cudnn_frontend] Max workspace size: " << workspace_size_limit;
     cudnn_frontend::executionPlans_t plans;
     bool use_autotune = phi::autotune::AutoTuneStatus::Instance().UseAutoTune();
 
     if (!deterministic && (exhaustive_search || use_autotune)) {
+      // Keep the exhaustive-search / autotune path unchanged: pre-filter
+      // candidates by the effective workspace limit and allocate the search
+      // workspace from that limit.
+      size_t workspace_size_limit =
+          CalcWorkspaceLimitInBytes(UseFixedWorkspace());
+      auto predicate_function =
+          [=](cudnn_frontend::ExecutionPlan const& plan) -> bool {
+        if (FLAGS_use_accuracy_compatible_kernel)
+          return false;
+        else
+          return plan.getWorkspaceSize() > workspace_size_limit;
+      };
+      VLOG(6) << "[cudnn_frontend] Max workspace size: "
+              << workspace_size_limit;
       workspace_handle->RunFunc(
           [&](void* workspace_ptr) {
             auto variant_pack =
@@ -268,8 +293,10 @@ class CudnnFrontendConvHelper {
           },
           workspace_size_limit);
     } else {
-      plans =
-          generator.cudnnGetPlan(handle, *op_graph_pointer, predicate_function);
+      // Default path: do not pre-filter by workspace size. Plans are tried in
+      // heuristic order and the workspace limit (if explicitly set) and
+      // allocation failure are handled at execution time.
+      plans = generator.cudnnGetPlan(handle, *op_graph_pointer);
     }
 
     std::for_each(
@@ -344,6 +371,108 @@ class CudnnFrontendConvHelper {
                               data_type);
   }
 
+  struct WorkspaceFallbackState {
+    size_t failed_alloc_size = std::numeric_limits<size_t>::max();
+    std::exception_ptr last_bad_alloc = nullptr;
+  };
+
+  // O(1) check for an explicit fixed workspace limit (>= 0 MB). Used on the
+  // cache-hit hot path so dynamic mode (-1) does not invoke cudaMemGetInfo()
+  // on every cached launch (which also breaks CUDA Graph capture).
+  // FLAGS_use_accuracy_compatible_kernel takes precedence over the workspace
+  // limit to preserve Torch-aligned engine selection.
+  static bool GetExplicitFixedWorkspaceSizeLimit(size_t* workspace_size_limit) {
+    if (FLAGS_use_accuracy_compatible_kernel ||
+        FLAGS_conv_workspace_size_limit < 0) {
+      return false;
+    }
+    *workspace_size_limit =
+        static_cast<size_t>(FLAGS_conv_workspace_size_limit) * 1024 * 1024;
+    return true;
+  }
+
+  static bool GetExplicitWorkspaceSizeLimit(size_t* workspace_size_limit) {
+    if (FLAGS_use_accuracy_compatible_kernel ||
+        IsConvWorkspaceSizeLimitUnspecified()) {
+      return false;
+    }
+    *workspace_size_limit = CalcWorkspaceLimitInBytes(UseFixedWorkspace());
+    return true;
+  }
+
+  static bool TryExecuteCachedPlan(
+      cudnnHandle_t handle_,
+      phi::DnnWorkspaceHandle* workspace_handle,
+      std::vector<void*>* data_ptrs,
+      std::vector<int64_t>* uids,
+      const cudnn_frontend::feature_vector_t& feature_vector,
+      phi::autotune::CudnnFrontendPlanCache* plan_cache,
+      WorkspaceFallbackState* fallback_state = nullptr) {
+    if (!plan_cache->FindPlan(feature_vector, handle_)) {
+      return false;
+    }
+    const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
+    int64_t workspace_size = 0;
+    plan_cache->GetPlanAndWorkspaceSize(
+        feature_vector, &cached_plan, &workspace_size, handle_);
+    size_t explicit_limit = 0;
+    if (workspace_size > 0 &&
+        GetExplicitFixedWorkspaceSizeLimit(&explicit_limit) &&
+        static_cast<size_t>(workspace_size) > explicit_limit) {
+      VLOG(4) << "Cached plan " << cached_plan->describe()
+              << " requires workspace " << workspace_size
+              << " bytes, exceeding explicit limit " << explicit_limit
+              << " bytes. Re-searching.";
+      plan_cache->RemovePlan(feature_vector, handle_);
+      return false;
+    }
+    try {
+      if (workspace_size > 0) {
+        // Avoid RetryAllocator's sleep/offload loop on speculative cached
+        // workspace allocation so we can fall back immediately to a smaller
+        // plan.
+        paddle::memory::allocation::ScopedDisableAllocationRetry disable_retry;
+        ExecutePlan(handle_,
+                    workspace_handle,
+                    data_ptrs,
+                    uids,
+                    cached_plan->get_raw_desc(),
+                    workspace_size);
+      } else {
+        ExecutePlan(handle_,
+                    workspace_handle,
+                    data_ptrs,
+                    uids,
+                    cached_plan->get_raw_desc(),
+                    workspace_size);
+      }
+      return true;
+    } catch (const cudnn_frontend::cudnnException& e) {
+      VLOG(4) << "Cached plan " << cached_plan->describe()
+              << " failed to execute: " << e.what() << ". Re-searching.";
+      workspace_handle->ResetWorkspace();
+    } catch (const common::enforce::EnforceNotMet& e) {
+      VLOG(4) << "Cached plan " << cached_plan->describe()
+              << " failed to execute: " << e.what() << ". Re-searching.";
+      workspace_handle->ResetWorkspace();
+    } catch (const paddle::memory::allocation::BadAlloc& e) {
+      VLOG(4) << "Cached plan " << cached_plan->describe()
+              << " failed to allocate workspace: " << e.what()
+              << ". Re-searching.";
+      workspace_handle->ResetWorkspace();
+      if (fallback_state != nullptr) {
+        if (workspace_size > 0) {
+          fallback_state->failed_alloc_size =
+              std::min(fallback_state->failed_alloc_size,
+                       static_cast<size_t>(workspace_size));
+        }
+        fallback_state->last_bad_alloc = std::current_exception();
+      }
+    }
+    plan_cache->RemovePlan(feature_vector, handle_);
+    return false;
+  }
+
   static void ExecutePlan(cudnnHandle_t handle_,
                           phi::DnnWorkspaceHandle* workspace_handle,
                           std::vector<void*>* data_ptrs,
@@ -389,32 +518,115 @@ class CudnnFrontendConvHelper {
       cudnn_frontend::executionPlans_t* plans,
       bool exhaustive_search,
       const cudnn_frontend::feature_vector_t& feature_vector,
-      phi::autotune::CudnnFrontendPlanCache* plan_cache) {
-    for (auto& plan : *plans) {
+      phi::autotune::CudnnFrontendPlanCache* plan_cache,
+      const WorkspaceFallbackState* fallback_state = nullptr) {
+    bool limit_initialized = false;
+    bool has_explicit_limit = false;
+    size_t explicit_limit = 0;
+    auto exceeds_explicit_limit = [&](size_t required_bytes) -> bool {
+      if (required_bytes == 0) {
+        return false;
+      }
+      if (!limit_initialized) {
+        has_explicit_limit = GetExplicitWorkspaceSizeLimit(&explicit_limit);
+        limit_initialized = true;
+      }
+      return has_explicit_limit && required_bytes > explicit_limit;
+    };
+
+    size_t failed_alloc_size = fallback_state != nullptr
+                                   ? fallback_state->failed_alloc_size
+                                   : std::numeric_limits<size_t>::max();
+    std::exception_ptr last_bad_alloc =
+        fallback_state != nullptr ? fallback_state->last_bad_alloc : nullptr;
+    bool skipped_by_explicit_limit = false;
+
+    for (size_t i = 0; i < plans->size(); ++i) {
+      auto& plan = (*plans)[i];
+      const size_t plan_workspace_size =
+          static_cast<size_t>(plan.getWorkspaceSize());
+      if (exceeds_explicit_limit(plan_workspace_size)) {
+        skipped_by_explicit_limit = true;
+        VLOG(4) << "Skipping plan " << plan.describe()
+                << " requiring workspace " << plan_workspace_size
+                << " bytes, exceeding explicit limit " << explicit_limit
+                << " bytes.";
+        continue;
+      }
+      if (plan_workspace_size >= failed_alloc_size) {
+        VLOG(4) << "Skipping plan " << plan.describe()
+                << " requiring workspace " << plan_workspace_size
+                << " bytes, >= previously failed allocation size "
+                << failed_alloc_size << " bytes.";
+        continue;
+      }
+
+      bool has_smaller_fallback = false;
+      if (plan_workspace_size > 0) {
+        for (size_t j = i + 1; j < plans->size(); ++j) {
+          const size_t next_ws =
+              static_cast<size_t>((*plans)[j].getWorkspaceSize());
+          if (next_ws < plan_workspace_size &&
+              !exceeds_explicit_limit(next_ws)) {
+            has_smaller_fallback = true;
+            break;
+          }
+        }
+      }
+
       try {
-        ExecutePlan(handle_,
-                    workspace_handle,
-                    data_ptrs,
-                    uids,
-                    plan.get_raw_desc(),
-                    plan.getWorkspaceSize());
+        if (has_smaller_fallback) {
+          paddle::memory::allocation::ScopedDisableAllocationRetry
+              disable_retry;
+          ExecutePlan(handle_,
+                      workspace_handle,
+                      data_ptrs,
+                      uids,
+                      plan.get_raw_desc(),
+                      plan.getWorkspaceSize());
+        } else {
+          ExecutePlan(handle_,
+                      workspace_handle,
+                      data_ptrs,
+                      uids,
+                      plan.get_raw_desc(),
+                      plan.getWorkspaceSize());
+        }
         if (!exhaustive_search ||
             plan_cache->IsStable(feature_vector, plan.getTag(), handle_)) {
           plan_cache->InsertPlan(feature_vector, plan, handle_);
         }
         return;
-      } catch (cudnn_frontend::cudnnException& e) {
+      } catch (const cudnn_frontend::cudnnException& e) {
         VLOG(4) << "Plan " << plan.describe()
-                << "failed to execute. Trying next plan.";
-      } catch (common::enforce::EnforceNotMet& e) {
+                << " failed to execute: " << e.what() << ". Trying next plan.";
+        workspace_handle->ResetWorkspace();
+      } catch (const common::enforce::EnforceNotMet& e) {
         VLOG(4) << "Plan " << plan.describe()
-                << "failed to execute. Trying next plan.";
+                << " failed to execute: " << e.what() << ". Trying next plan.";
+        workspace_handle->ResetWorkspace();
+      } catch (const paddle::memory::allocation::BadAlloc& e) {
+        VLOG(4) << "Plan " << plan.describe()
+                << " failed to allocate workspace: " << e.what()
+                << ". Trying next plan.";
+        workspace_handle->ResetWorkspace();
+        last_bad_alloc = std::current_exception();
+        if (plan_workspace_size > 0) {
+          failed_alloc_size = std::min(failed_alloc_size, plan_workspace_size);
+        }
       }
     }
+    if (last_bad_alloc) {
+      std::rethrow_exception(last_bad_alloc);
+    }
+    if (skipped_by_explicit_limit) {
+      PADDLE_THROW(common::errors::InvalidArgument(
+          "[CUDNN Frontend API] No valid plan could "
+          "be found to execute. Try setting FLAGS_conv_workspace_size_limit "
+          "higher."));
+    }
     PADDLE_THROW(common::errors::InvalidArgument(
-        "[CUDNN Frontend API] No valid plan could "
-        "be found to execute. Try setting FLAGS_conv_workspace_size_limit "
-        "higher."));
+        "[CUDNN Frontend API] No valid plan could be found to execute."));
   }
 
   static void ExecutePlansAndCache(
@@ -425,8 +637,9 @@ class CudnnFrontendConvHelper {
       void* w_data,
       cudnn_frontend::executionPlans_t* plans,
       bool exhaustive_search,
-      const cudnn_frontend::OperationGraph& op_graph,
-      phi::autotune::CudnnFrontendPlanCache* plan_cache) {
+      const cudnn_frontend::feature_vector_t& feature_vector,
+      phi::autotune::CudnnFrontendPlanCache* plan_cache,
+      const WorkspaceFallbackState* fallback_state = nullptr) {
     std::vector<void*> data_ptrs({x_data, y_data, w_data});
     std::vector<int64_t> uids({'x', 'y', 'w'});
     ExecutePlansAndCache(handle_,
@@ -435,8 +648,9 @@ class CudnnFrontendConvHelper {
                          &uids,
                          plans,
                          exhaustive_search,
-                         op_graph.getFeatureVector(),
-                         plan_cache);
+                         feature_vector,
+                         plan_cache,
+                         fallback_state);
   }
 
   static void QueryCacheAndExecute(
@@ -448,18 +662,16 @@ class CudnnFrontendConvHelper {
       bool exhaustive_search,
       bool deterministic,
       const cudnn_frontend::feature_vector_t& feature_vector,
-      phi::autotune::CudnnFrontendPlanCache* plan_cache) {
-    if (plan_cache->FindPlan(feature_vector, handle)) {
-      const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
-      int64_t workspace_size = 0;
-      plan_cache->GetPlanAndWorkspaceSize(
-          feature_vector, &cached_plan, &workspace_size, handle);
-      ExecutePlan(handle,
-                  workspace_handle,
-                  data_ptrs,
-                  uids,
-                  cached_plan->get_raw_desc(),
-                  workspace_size);
+      phi::autotune::CudnnFrontendPlanCache* plan_cache,
+      DataType data_type = DataType::UNDEFINED) {
+    WorkspaceFallbackState fallback_state;
+    if (TryExecuteCachedPlan(handle,
+                             workspace_handle,
+                             data_ptrs,
+                             uids,
+                             feature_vector,
+                             plan_cache,
+                             &fallback_state)) {
       return;
     }
 
@@ -469,7 +681,8 @@ class CudnnFrontendConvHelper {
                                     data_ptrs,
                                     uids,
                                     handle,
-                                    workspace_handle);
+                                    workspace_handle,
+                                    data_type);
 
     ExecutePlansAndCache(handle,
                          workspace_handle,
@@ -478,7 +691,34 @@ class CudnnFrontendConvHelper {
                          &plans,
                          exhaustive_search,
                          feature_vector,
-                         plan_cache);
+                         plan_cache,
+                         &fallback_state);
+  }
+
+  static void QueryCacheAndExecute(
+      cudnnHandle_t handle,
+      phi::DnnWorkspaceHandle* workspace_handle,
+      cudnn_frontend::OperationGraph* op_graph_pointer,
+      void* x_data,
+      void* y_data,
+      void* w_data,
+      bool exhaustive_search,
+      bool deterministic,
+      const cudnn_frontend::feature_vector_t& feature_vector,
+      phi::autotune::CudnnFrontendPlanCache* plan_cache,
+      DataType data_type = DataType::UNDEFINED) {
+    std::vector<void*> data_ptrs({x_data, y_data, w_data});
+    std::vector<int64_t> uids({'x', 'y', 'w'});
+    QueryCacheAndExecute(handle,
+                         workspace_handle,
+                         op_graph_pointer,
+                         &data_ptrs,
+                         &uids,
+                         exhaustive_search,
+                         deterministic,
+                         feature_vector,
+                         plan_cache,
+                         data_type);
   }
 
   static cudnn_frontend::Operation MakePointwiseOp(
@@ -545,41 +785,20 @@ void CudnnConvBwdDataV8(const DenseTensor* dy_tensor,
       handle,
       alpha,
       beta);
+  auto feature_vector =
+      helper::GetConvFeatureVector(op_graph, dx_tensor, dy_tensor, w_tensor);
 
-  if (plan_cache_bwd_data.FindPlan(op_graph, handle)) {
-    const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
-    int64_t workspace_size = 0;
-    plan_cache_bwd_data.GetPlanAndWorkspaceSize(
-        op_graph, &cached_plan, &workspace_size, handle);
-    helper::ExecutePlan(handle,
-                        workspace_handle,
-                        dx_tensor_data,
-                        dy_tensor_data,
-                        w_tensor_data,
-                        cached_plan->get_raw_desc(),
-                        workspace_size);
-    return;
-  }
-
-  auto plans = helper::FindExecutionPlans(&op_graph,
-                                          exhaustive_search,
-                                          deterministic,
-                                          dx_tensor_data,
-                                          dy_tensor_data,
-                                          w_tensor_data,
-                                          handle,
-                                          workspace_handle,
-                                          dy_tensor->dtype());
-
-  helper::ExecutePlansAndCache(handle,
+  helper::QueryCacheAndExecute(handle,
                                workspace_handle,
+                               &op_graph,
                                dx_tensor_data,
                                dy_tensor_data,
                                w_tensor_data,
-                               &plans,
                                exhaustive_search,
-                               op_graph,
-                               &plan_cache_bwd_data);
+                               deterministic,
+                               feature_vector,
+                               &plan_cache_bwd_data,
+                               dy_tensor->dtype());
 }
 
 template <typename T>
@@ -620,41 +839,20 @@ void CudnnConvBwdFilterV8(const DenseTensor* x_tensor,
       handle,
       alpha,
       beta);
+  auto feature_vector =
+      helper::GetConvFeatureVector(op_graph, x_tensor, dy_tensor, dw_tensor);
 
-  if (plan_cache_bwd_filter.FindPlan(op_graph, handle)) {
-    const cudnn_frontend::ExecutionPlan* cached_plan = nullptr;
-    int64_t workspace_size = 0;
-    plan_cache_bwd_filter.GetPlanAndWorkspaceSize(
-        op_graph, &cached_plan, &workspace_size, handle);
-    helper::ExecutePlan(handle,
-                        workspace_handle,
-                        x_tensor_data,
-                        dy_tensor_data,
-                        dw_tensor_data,
-                        cached_plan->get_raw_desc(),
-                        workspace_size);
-    return;
-  }
-
-  auto plans = helper::FindExecutionPlans(&op_graph,
-                                          exhaustive_search,
-                                          deterministic,
-                                          x_tensor_data,
-                                          dy_tensor_data,
-                                          dw_tensor_data,
-                                          handle,
-                                          workspace_handle,
-                                          x_tensor->dtype());
-
-  helper::ExecutePlansAndCache(handle,
+  helper::QueryCacheAndExecute(handle,
                                workspace_handle,
+                               &op_graph,
                                x_tensor_data,
                                dy_tensor_data,
                                dw_tensor_data,
-                               &plans,
                                exhaustive_search,
-                               op_graph,
-                               &plan_cache_bwd_filter);
+                               deterministic,
+                               feature_vector,
+                               &plan_cache_bwd_filter,
+                               x_tensor->dtype());
 }
 
 }  // namespace phi
