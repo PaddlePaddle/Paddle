@@ -325,7 +325,7 @@ void FlagRegistry::InitLinkedFlags() {
   // Set the related flags map
   linked_flags_["dump_api_python_stack_path"] = {{"enable_unique_name", "true"},
                                                  {"call_stack_level", "3"}};
-  linked_flags_["tensor_md5_checksum_output_path"] = {
+  linked_flags_["tensor_checksum_output_path"] = {
       {"enable_unique_name", "true"}};
   linked_flags_["dump_grad_node_forward_stack_path"] = {
       {"enable_unique_name", "true"}, {"call_stack_level", "3"}};

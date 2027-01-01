@@ -103,7 +103,7 @@ class TestCaptureBackwardSubGraphGuard(unittest.TestCase):
         func = paddle.jit.to_static(matmul_func, full_graph=True)
         dump_dir_path = "./dy2st_debug"
         paddle.set_flags(
-            {"FLAGS_tensor_md5_checksum_output_path": "./dy2st_md5.txt"}
+            {"FLAGS_tensor_checksum_output_path": "./dy2st_md5.txt"}
         )
         with (
             paddle.utils.capture_backward_subgraph_guard(dump_dir_path, True),

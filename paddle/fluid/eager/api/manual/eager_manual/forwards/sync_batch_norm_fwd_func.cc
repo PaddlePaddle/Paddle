@@ -26,7 +26,7 @@ COMMON_DECLARE_bool(check_nan_inf);
 COMMON_DECLARE_string(tensor_operants_mode);
 COMMON_DECLARE_bool(check_cuda_error);
 COMMON_DECLARE_bool(enable_unique_name);
-COMMON_DECLARE_string(tensor_md5_checksum_output_path);
+COMMON_DECLARE_string(tensor_checksum_output_path);
 COMMON_DECLARE_string(dump_api_python_stack_path);
 
 std::tuple<paddle::Tensor,
@@ -220,18 +220,17 @@ sync_batch_norm__ad_func(const paddle::Tensor& x,
     egr::SetTensorName(unique_api_name, "reserve_space", &reserve_space);
   }
   // Save the tensors checksum to file_path
-  if (!FLAGS_tensor_md5_checksum_output_path.empty()) {
-    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path,
-                                     out);
-    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path,
+  if (!FLAGS_tensor_checksum_output_path.empty()) {
+    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path, out);
+    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path,
                                      mean_out);
-    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path,
+    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path,
                                      variance_out);
-    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path,
+    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path,
                                      saved_mean);
-    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path,
+    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path,
                                      saved_variance);
-    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_md5_checksum_output_path,
+    egr::SaveTensorMD5CheckSumToFile(FLAGS_tensor_checksum_output_path,
                                      reserve_space);
   }
   // Get Output AutoGradMeta
