@@ -42,6 +42,7 @@ from .extension_utils import (
     find_rocm_home,
     normalize_extension_kwargs,
     define_paddle_extension_name,
+    _inject_compat_pyimport_wrap,
 )
 from .extension_utils import (
     is_cuda_file,
@@ -452,6 +453,8 @@ class BuildExtension(build_ext):
             self._valid_clang_compiler()
 
         self._check_abi()
+        for extension in self.extensions:
+            _inject_compat_pyimport_wrap(extension, self.build_temp)
         current_extension_builder = self
 
         # Check nvcc_dlink

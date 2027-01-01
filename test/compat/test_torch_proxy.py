@@ -34,7 +34,8 @@ def _reset_scoped_torch_proxy():
         sys.meta_path.remove(finder)
     with finder._lock:
         finder._scope = frozenset()
-        finder._proxy_table.clear()
+        finder._scoped_extension_paths.clear()
+        finder.drop_proxy_table()
 
 
 def use_torch_inside_inner_function():
@@ -520,6 +521,236 @@ class TestLexicalScopedTorchProxy(unittest.TestCase):
             _forget()
             P.TORCH_PROXY_BLOCKED_MODULES.clear()
             P.TORCH_PROXY_BLOCKED_MODULES.update(blocked_modules)
+
+    def test_scoped_sys_modules_reads_and_lazy_proxy(self):
+        P = paddle.compat.proxy
+        g = self._make_scoped_globals()
+        exec(
+            "import sys, types\n"
+            "from sys import modules as imported_modules\n"
+            "m_get = sys.modules.get('torch')\n"
+            "has_torch = 'torch' in sys.modules\n"
+            "m_idx = sys.modules['torch']\n"
+            "m_nn = sys.modules.get('torch.nn')\n"
+            "m_missing = sys.modules.get('torch.no_such_submodule')\n"
+            "has_missing = 'torch.no_such_submodule' in sys.modules\n"
+            "is_dict = isinstance(sys.modules, dict)\n"
+            "is_truthy = bool(sys.modules)\n"
+            "is_module = isinstance(sys, types.ModuleType)\n"
+            "same_modules = sys.modules is imported_modules\n"
+            "sys_ver = sys.version\n"
+            "snap = sys.modules.copy()\n"
+            "has_in_keys = 'torch' in list(sys.modules.keys())\n"
+            "has_sys_self = sys.modules.get('sys') is not None\n",
+            g,
+        )
+        self.assertIsInstance(g["m_get"], P.ProxyModule)
+        self.assertTrue(g["has_torch"])
+        self.assertIs(g["m_idx"], g["m_get"])
+        self.assertIs(g["m_idx"].sin, paddle.sin)
+        self.assertIsInstance(g["m_nn"], P.ProxyModule)
+        self.assertIsNone(g["m_missing"])
+        self.assertFalse(g["has_missing"])
+        self.assertTrue(g["is_dict"])
+        self.assertTrue(g["is_truthy"])
+        self.assertTrue(g["is_module"])
+        self.assertTrue(g["same_modules"])
+        self.assertEqual(g["sys_ver"], sys.version)
+        self.assertIs(g["snap"]["torch"], g["m_get"])
+        self.assertTrue(g["has_in_keys"])
+        self.assertTrue(g["has_sys_self"])
+        self.assertNotIsInstance(sys.modules.get("torch"), P.ProxyModule)
+
+        with self.assertRaises(KeyError):
+            exec("import sys; _ = sys.modules['torch.no_such_submodule']", g)
+
+    def test_scoped_sys_modules_ignores_global_none_sentinel(self):
+        P = paddle.compat.proxy
+        g = self._make_scoped_globals()
+        had_torch = "torch" in sys.modules
+        prev_torch = sys.modules.get("torch")
+        sys.modules["torch"] = None
+        try:
+            exec(
+                "import sys, importlib\n"
+                "m = sys.modules.get('torch')\n"
+                "present = 'torch' in sys.modules\n"
+                "spec = importlib.util.find_spec('torch')\n",
+                g,
+            )
+            self.assertIsInstance(g["m"], P.ProxyModule)
+            self.assertTrue(g["present"])
+            self.assertIsNotNone(g["spec"])
+            self.assertEqual(g["spec"].name, "torch")
+            # Out-of-scope global sentinel remains untouched.
+            self.assertIn("torch", sys.modules)
+            self.assertIsNone(sys.modules["torch"])
+        finally:
+            if had_torch:
+                sys.modules["torch"] = prev_torch
+            else:
+                sys.modules.pop("torch", None)
+
+    def test_scoped_sys_modules_write_and_delete_isolation(self):
+        P = paddle.compat.proxy
+        g = self._make_scoped_globals()
+        sentinel = object()
+        g["sentinel"] = sentinel
+        exec(
+            "import sys, importlib\n"
+            "old = sys.modules.get('torch')\n"
+            "sys.modules['torch'] = sentinel\n"
+            "overridden_sys = sys.modules['torch']\n"
+            "overridden_imp = importlib.import_module('torch')\n"
+            "sys.modules['torch'] = old\n"
+            "restored = sys.modules['torch']\n"
+            "del sys.modules['torch']\n"
+            "after_del_in = 'torch' in sys.modules\n"
+            "after_del_get = sys.modules.get('torch')\n"
+            "pop_default = sys.modules.pop('torch', 'fallback')\n"
+            "import torch\n"
+            "after_reimport = sys.modules.get('torch')\n"
+            "popped = sys.modules.pop('torch')\n"
+            "after_pop_in = 'torch' in sys.modules\n",
+            g,
+        )
+        self.assertIsInstance(g["old"], P.ProxyModule)
+        self.assertIs(g["overridden_sys"], sentinel)
+        self.assertIs(g["overridden_imp"], sentinel)
+        self.assertIs(g["restored"], g["old"])
+        self.assertFalse(g["after_del_in"])
+        self.assertIsNone(g["after_del_get"])
+        self.assertEqual(g["pop_default"], "fallback")
+        self.assertIsInstance(g["after_reimport"], P.ProxyModule)
+        self.assertIs(g["popped"], g["after_reimport"])
+        self.assertFalse(g["after_pop_in"])
+        self.assertNotIn("torch", sys.modules)
+
+    def test_scoped_importlib_and_find_spec(self):
+        import importlib.machinery as real_machinery
+        import importlib.util as real_util
+
+        P = paddle.compat.proxy
+        g = self._make_scoped_globals()
+        exec(
+            "import importlib\n"
+            "spec_without_util_import = importlib.util.find_spec('torch')\n"
+            "import importlib.metadata\n"
+            "spec_after_metadata = importlib.util.find_spec('torch')\n"
+            "import importlib.machinery\n"
+            "spec_after_machinery = importlib.util.find_spec('torch.nn')\n"
+            "ext_loader = importlib.machinery.ExtensionFileLoader\n"
+            "spec_missing = importlib.util.find_spec('torch.no_such_sub')\n"
+            "import importlib.util as ilu\n"
+            "spec_alias = ilu.find_spec('torch')\n"
+            "from importlib.util import find_spec, spec_from_file_location\n"
+            "spec_from = find_spec('torch')\n"
+            "from importlib import import_module\n"
+            "mod_torch = import_module('torch')\n"
+            "mod_nn = importlib.import_module('torch.nn')\n"
+            "sys_mod = importlib.import_module('sys')\n"
+            "mod_sys_torch = sys_mod.modules.get('torch')\n",
+            g,
+        )
+        self.assertIsNotNone(g["spec_without_util_import"])
+        self.assertEqual(g["spec_without_util_import"].name, "torch")
+        self.assertIsNotNone(g["spec_after_metadata"])
+        self.assertIsNotNone(g["spec_after_machinery"])
+        self.assertEqual(g["spec_after_machinery"].name, "torch.nn")
+        self.assertIs(g["ext_loader"], real_machinery.ExtensionFileLoader)
+        self.assertIsNone(g["spec_missing"])
+        self.assertIsNotNone(g["spec_alias"])
+        self.assertIsNotNone(g["spec_from"])
+        self.assertIs(
+            g["spec_from_file_location"], real_util.spec_from_file_location
+        )
+        self.assertIsInstance(g["mod_torch"], P.ProxyModule)
+        self.assertIsInstance(g["mod_nn"], P.ProxyModule)
+        self.assertIs(g["mod_sys_torch"], g["mod_torch"])
+        self.assertNotIsInstance(sys.modules.get("torch"), P.ProxyModule)
+
+    def test_triton_driver_pattern_and_concurrent_use_compat_guard(self):
+        import threading
+        import warnings
+
+        P = paddle.compat.proxy
+        g = self._make_scoped_globals()
+        # Simulate Triton 3.8 CudaDriver check inside an in-scope module
+        # while an out-of-scope thread inspects global sys.modules.
+        exec(
+            "import sys\n"
+            "def detect_torch():\n"
+            "    return sys.modules.get('torch')\n",
+            g,
+        )
+        results = {}
+        barrier = threading.Barrier(2)
+
+        def in_scope_worker():
+            barrier.wait()
+            results["in_scope"] = g["detect_torch"]()
+
+        def out_of_scope_worker():
+            barrier.wait()
+            results["out_of_scope"] = sys.modules.get("torch")
+
+        t_in = threading.Thread(target=in_scope_worker)
+        t_out = threading.Thread(target=out_of_scope_worker)
+        t_in.start()
+        t_out.start()
+        t_in.join()
+        t_out.join()
+
+        self.assertIsInstance(results["in_scope"], P.ProxyModule)
+        self.assertIsNone(results["out_of_scope"])
+
+        # Concurrent global use_compat_guard threads: Thread A exits before
+        # Thread B, yet compat stays active until Thread B also exits, and a
+        # UserWarning is emitted on concurrent entry.
+        entered_both = threading.Barrier(2)
+        a_exited = threading.Event()
+        guard_results = {}
+
+        def guard_thread_a():
+            with paddle.use_compat_guard():
+                entered_both.wait()
+            a_exited.set()
+
+        def guard_thread_b():
+            with paddle.use_compat_guard():
+                entered_both.wait()
+                a_exited.wait(timeout=5)
+                guard_results["b_still_active"] = (
+                    P.TORCH_PROXY_FINDER in sys.meta_path
+                )
+                import torch
+
+                guard_results["b_torch_is_proxy"] = isinstance(
+                    torch, P.ProxyModule
+                )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ta = threading.Thread(target=guard_thread_a)
+            tb = threading.Thread(target=guard_thread_b)
+            ta.start()
+            tb.start()
+            ta.join()
+            tb.join()
+
+        guard_warnings = [
+            str(w.message)
+            for w in caught
+            if issubclass(w.category, UserWarning)
+        ]
+        self.assertTrue(guard_results["b_still_active"])
+        self.assertTrue(guard_results["b_torch_is_proxy"])
+        self.assertTrue(
+            any("concurrent threads" in msg for msg in guard_warnings),
+            f"Expected concurrent thread warning, got {guard_warnings}",
+        )
+        self.assertNotIn(P.TORCH_PROXY_FINDER, sys.meta_path)
+        self.assertNotIsInstance(sys.modules.get("torch"), P.ProxyModule)
 
 
 if __name__ == "__main__":

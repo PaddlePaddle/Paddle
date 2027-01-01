@@ -29,7 +29,8 @@ def _reset_scoped_torch_proxy():
         sys.meta_path.remove(finder)
     with finder._lock:
         finder._scope = frozenset()
-        finder._proxy_table.clear()
+        finder._scoped_extension_paths.clear()
+        finder.drop_proxy_table()
 
 
 class TestTorchProxyMixRealTorch(unittest.TestCase):
@@ -150,8 +151,8 @@ class TestTorchProxyMixRealTorch(unittest.TestCase):
                 if k == "torch" or k.startswith("torch.")
             }
             self.assertEqual(before, after)
-            # Known gap documented by design: importlib.import_module("torch")
-            # and sys.modules["torch"] still return the real torch.
+            # Out-of-scope code still sees the real torch through global
+            # importlib.import_module("torch") and sys.modules["torch"].
             import importlib
 
             self.assertIs(importlib.import_module("torch"), real_torch)
@@ -211,6 +212,105 @@ class TestTorchProxyMixRealTorch(unittest.TestCase):
             P.TORCH_PROXY_BLOCKED_MODULES.clear()
             P.TORCH_PROXY_BLOCKED_MODULES.update(blocked_modules)
             _reset_scoped_torch_proxy()
+
+    def test_scoped_sys_and_importlib_resolve_proxy_while_real_torch_preserved(
+        self,
+    ):
+        P = paddle.compat.proxy
+        if P._use_legacy_scoped_proxy():
+            self.skipTest("Lexical scoped import invariant")
+        import importlib
+
+        import torch as real_torch
+        import torch._dynamo as real_dynamo
+
+        finder = P.SCOPED_TORCH_PROXY_FINDER
+        P._register_compat_override()
+        finder.extend_scope({"fake_scoped_mixed"})
+        finder._refresh_scoped_builtins()
+        g = {
+            "__name__": "fake_scoped_mixed",
+            "__builtins__": finder._scoped_builtins,
+        }
+        blocked_modules = set(P.TORCH_PROXY_BLOCKED_MODULES)
+        try:
+            paddle.compat.extend_torch_proxy_blocked_modules({"torch._dynamo"})
+            exec(
+                "import sys, importlib\n"
+                "m_sys = sys.modules['torch']\n"
+                "m_sys_get = sys.modules.get('torch.nn')\n"
+                "m_imp = importlib.import_module('torch')\n"
+                "spec_torch = importlib.util.find_spec('torch')\n"
+                "sentinel = object()\n"
+                "sys.modules['torch'] = sentinel\n"
+                "after_set = sys.modules['torch']\n"
+                "sys.modules['torch'] = m_sys\n"
+                "blocked_sys = sys.modules.get('torch._dynamo')\n"
+                "blocked_imp = importlib.import_module('torch._dynamo')\n"
+                "blocked_spec = importlib.util.find_spec('torch._dynamo')\n",
+                g,
+            )
+            self.assertIsInstance(g["m_sys"], ProxyModule)
+            self.assertIsNot(g["m_sys"], real_torch)
+            self.assertIsInstance(g["m_sys_get"], ProxyModule)
+            self.assertIs(g["m_imp"], g["m_sys"])
+            self.assertIsNotNone(g["spec_torch"])
+            self.assertEqual(
+                type(g["spec_torch"].loader).__name__, "TorchProxyLoader"
+            )
+            self.assertIs(g["after_set"], g["sentinel"])
+
+            # Blocked torch submodule falls through to real torch even in scope.
+            self.assertIs(g["blocked_sys"], real_dynamo)
+            self.assertIs(g["blocked_imp"], real_dynamo)
+            self.assertIsNotNone(g["blocked_spec"])
+            self.assertNotEqual(
+                type(g["blocked_spec"].loader).__name__, "TorchProxyLoader"
+            )
+
+            # Out-of-scope global sys.modules and importlib remain untouched.
+            self.assertIs(sys.modules["torch"], real_torch)
+            self.assertIs(importlib.import_module("torch"), real_torch)
+        finally:
+            P.TORCH_PROXY_BLOCKED_MODULES.clear()
+            P.TORCH_PROXY_BLOCKED_MODULES.update(blocked_modules)
+            _reset_scoped_torch_proxy()
+
+    def test_concurrent_use_compat_guard_preserves_real_torch(self):
+        import threading
+
+        import torch as real_torch
+
+        P = paddle.compat.proxy
+        entered_both = threading.Barrier(2)
+        a_exited = threading.Event()
+        state = {}
+
+        def worker_a():
+            with paddle.use_compat_guard(silent=True):
+                entered_both.wait()
+            a_exited.set()
+
+        def worker_b():
+            with paddle.use_compat_guard(silent=True):
+                entered_both.wait()
+                a_exited.wait(timeout=5)
+                import torch
+
+                state["b_proxy"] = isinstance(torch, ProxyModule)
+                state["finder_present"] = P.TORCH_PROXY_FINDER in sys.meta_path
+
+        ta = threading.Thread(target=worker_a)
+        tb = threading.Thread(target=worker_b)
+        ta.start()
+        tb.start()
+        ta.join()
+        tb.join()
+
+        self.assertTrue(state["b_proxy"])
+        self.assertTrue(state["finder_present"])
+        self.assertNotIn(P.TORCH_PROXY_FINDER, sys.meta_path)
+        self.assertIs(sys.modules["torch"], real_torch)
 
 
 if __name__ == "__main__":
